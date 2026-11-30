@@ -138,6 +138,8 @@ impl Form {
     fn look_again(&mut self) { self.folder = Folder::look(&self.text(0)); }
     /// An act on these texts failed (Start, "Choose…"): its line stays until the next edit (`Form::refused`).
     pub(super) fn refuse(&mut self, line: String) { self.refused = Some(line); }
+    /// The owner has edited a field of the form (the folder it opened with is not his text).
+    pub fn typed(&self) -> bool { self.touched }
     /// The one writer of the line under the fields (`Ui::recheck_new_session`): Start's outcome for these texts, else
     /// what the checks say now once a field was edited (`touched`): a form just opened shows nothing.
     fn show_line(&mut self, line: Option<String>) { self.error = self.refused.clone().or(line.filter(|_| self.touched)); }

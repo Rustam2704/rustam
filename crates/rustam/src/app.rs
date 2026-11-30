@@ -297,9 +297,12 @@ enum Shift {
 
 /// The ask of a launch that wants the window to hand over to the installed build `id` (`rustam-ctl install`). The answer of
 /// that launch travels with it: it is given when the hand-over is over (`takeover::hand_over`), `None` when nobody waits.
+/// The commands that were queued behind it (but a `Quit`) travel too: they go to the window that has the name when it is over.
 pub struct HandOverAsk {
     pub id: String,
     pub answer: Option<rustam_instance::Answer>,
+    /// The other commands of the queue, in queue order.
+    pub rest: Vec<rustam_instance::Command>,
 }
 
 /// What one pass of the loop (an event, a time, a frame signal, a wake-up) gives the content and takes back from it.

@@ -89,6 +89,17 @@ impl Default for Voice {
     }
 }
 impl Voice {
+    /// A hold that is running and speaks into nothing, for the tests of who asks whether one runs.
+    #[cfg(test)]
+    pub(super) fn pretend_running(&mut self) {
+        struct Inert;
+        impl Dictation for Inert {
+            fn release(&self) {}
+        }
+        self.running = Some(Running { serial: 1, hold: Box::new(Inert), session: String::new(), target: Target::Own(0), lead: false, tail: false, released: false, level: 0 });
+    }
+    /// A hold is running (the microphone is open or its words are still coming).
+    pub(super) fn is_running(&self) -> bool { self.running.is_some() }
     /// Join the loop: the holds' events wake it.
     pub(super) fn attach(&mut self, handle: &LoopHandle<'static, Win>) {
         let (tx, rx) = channel();

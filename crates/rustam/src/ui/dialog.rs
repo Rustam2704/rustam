@@ -124,6 +124,18 @@ impl Dialog {
     pub fn editor(&self) -> Option<&Editor> { if let Dialog::Prompt { editor, .. } = self { Some(&**editor) } else { None } }
     #[cfg(test)]
     pub fn focus(&self) -> usize { match self { Dialog::Alert { focus, .. } | Dialog::Prompt { focus, .. } => *focus, Dialog::Form(form) => form.focus, Dialog::Settings(page) => page.focus, Dialog::NewProject(form) => form.focus } }
+    /// The dialog holds text the owner typed and nothing has taken yet, which leaving now would lose: a prompt's field that is
+    /// not empty, a new session whose fields were edited, a new project with a name, a settings page whose texts differ from
+    /// the saved ones (`saved`: what the page was filled from). An alert has no field.
+    pub fn holds_typed_text(&self, saved: &super::settings_dialog::PromptFields) -> bool {
+        match self {
+            Dialog::Alert { .. } => false,
+            Dialog::Prompt { editor, .. } => !editor.text().is_empty(),
+            Dialog::Form(form) => form.typed(),
+            Dialog::NewProject(form) => !form.fields[1].editor.text().is_empty(),
+            Dialog::Settings(page) => page.prompts != *saved,
+        }
+    }
     /// The dialog has a text field (the input method goes with it).
     pub fn has_field(&self) -> bool { matches!(self, Dialog::Prompt { .. } | Dialog::Form(_) | Dialog::NewProject(_)) || matches!(self, Dialog::Settings(page) if page.field_focus().is_some()) }
     fn slots(&self) -> usize { match self { Dialog::Alert { buttons, .. } => buttons.len().max(1), Dialog::Prompt { .. } => 3, Dialog::Form(_) | Dialog::NewProject(_) => FORM_ORDER.len(), Dialog::Settings(page) => if page.listing.is_some() { 8 } else if page.asking.is_some() { 2 } else { 3 } } }

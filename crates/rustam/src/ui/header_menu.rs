@@ -29,6 +29,11 @@ pub const NO_SUMMARIES: &str = "Generating summaries is off: this window may not
 /// The batch: the projects in the order the store lists them, the position of the one waited for, "Cancel" chosen.
 #[derive(Debug)]
 pub struct Batch { paths: Vec<PathBuf>, at: usize, cancelled: bool }
+#[cfg(test)]
+impl Batch {
+    /// A batch that waits for its first project, for the tests of who asks whether one runs.
+    pub(super) fn waiting() -> Self { Self { paths: vec![PathBuf::from("/p")], at: 0, cancelled: false } }
+}
 
 impl Ui {
     /// The items as the window stands now. "Generate missing summaries" is off without the right (it says why) and

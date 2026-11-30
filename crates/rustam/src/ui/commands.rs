@@ -49,6 +49,17 @@ impl Waiting {
         let at = self.held.iter().position(|held| held.from < command && command <= held.until)?;
         self.held.remove(at).map(|held| held.answer)
     }
+    /// The command at place `place` of the queue leaves it without being served: the answer held for its request is taken
+    /// out (as `take_of`), and the places of every command behind it move up by one. `None`: nobody waits for that request.
+    fn remove(&mut self, place: usize) -> Option<Answer> {
+        let answer = self.take_of(place);
+        let command = self.served + place as u64 + 1;
+        self.queued -= 1;
+        for held in &mut self.held {
+            if held.from >= command { held.from -= 1; held.until -= 1; } else if held.until >= command { held.until -= 1; }
+        }
+        answer
+    }
     /// `count` commands left the queue: the answers whose commands are all gone are given.
     fn left(&mut self, count: usize) {
         self.served += count as u64;
@@ -82,22 +93,7 @@ impl Ui {
     }
     /// Serve the queue from its front, as far as it can go now. The window is rebuilt once at the end.
     pub fn run_commands(&mut self, cx: &mut Cx) {
-        // A `HandOver` is served at once, like a `Quit` (and before it: the window that hands over leaves anyway). The rest of
-        // the queue is dropped and answered as it is today; the answer of the request that carried the `HandOver` is not
-        // given here, it goes with the hand-over (`Cx::hand_over`) and is given when it is over. A build that is not
-        // installed is the launch's error and the window stays.
-        if let Some(place) = self.commands.iter().position(|c| matches!(c, Command::HandOver(_))) {
-            let Some(Command::HandOver(id)) = self.commands.get(place).cloned() else { return };
-            let answer = self.waiting.take_of(place);
-            let dropped = self.commands.len();
-            self.commands.clear();
-            self.waiting.left(dropped);
-            match self.installed(&id) {
-                Ok(()) => cx.hand_over(HandOverAsk { id, answer }),
-                Err(why) => if let Some(answer) = answer { answer.give(Err(why)) },
-            }
-            return;
-        }
+        if self.run_hand_overs(cx) { return; }
         // A `Quit` anywhere in the queue is served at once, before the first load and before any unresolved start: the
         // window leaves (`cx.quit()`, as Ctrl+Q) and the rest of the queue is dropped, nobody is left to serve it.
         if self.commands.iter().any(|c| matches!(c, Command::Quit)) {
@@ -116,6 +112,54 @@ impl Ui {
             self.waiting.left(1);
         }
         if changed { self.sync_pane(false); self.rebuild(cx); }
+    }
+    /// A `HandOver` is served at once, like a `Quit`, before the first load and before any unresolved start. A `Quit` in the
+    /// queue wins: the window leaves without a hand-over and the ask is answered so. A build that is not installed and a
+    /// window that is busy (`busy`) are the launch's error: the command leaves the queue, the window stays and the rest of the
+    /// queue is served as usual. Otherwise the window leaves for the hand-over: the answer of the request that carried it is
+    /// not given here, it goes with the ask (`Cx::hand_over`) and is given when the hand-over is over, and the other commands
+    /// of the queue travel with it (`HandOverAsk::rest`) to be served by the window that has the name; their own answers are
+    /// given as the queue leaves ("taken"). True when the window is leaving.
+    fn run_hand_overs(&mut self, cx: &mut Cx) -> bool {
+        while let Some(place) = self.commands.iter().position(|c| matches!(c, Command::HandOver(_))) {
+            let Some(Command::HandOver(id)) = self.commands.get(place).cloned() else { return false };
+            let refusal = if self.commands.iter().any(|c| matches!(c, Command::Quit)) {
+                Some("the window was asked to quit".to_owned())
+            } else {
+                self.installed(&id).err().or_else(|| self.busy().map(|why| format!("{}{why}", rustam_instance::BUSY)))
+            };
+            if let Some(why) = refusal {
+                self.commands.remove(place);
+                if let Some(answer) = self.waiting.remove(place) { answer.give(Err(why)); }
+                continue;
+            }
+            let answer = self.waiting.take_of(place);
+            let all = std::mem::take(&mut self.commands);
+            let dropped = all.len();
+            let mut rest = Vec::with_capacity(dropped);
+            for (at, command) in all.into_iter().enumerate() {
+                match command {
+                    Command::HandOver(_) if at == place => {}
+                    // One hand-over at a time: a second ask is refused, as the window refuses one while the first is under way.
+                    Command::HandOver(_) => if let Some(other) = self.waiting.take_of(at) { other.give(Err("a hand-over is already under way".into())); },
+                    command => rest.push(command),
+                }
+            }
+            self.waiting.left(dropped);
+            cx.hand_over(HandOverAsk { id, answer, rest });
+            return true;
+        }
+        false
+    }
+    /// Why the window must not leave under the owner's hands now, or `None`: a dialog holds text he typed, a dictation is
+    /// running, summaries are being generated. A dialog with no text typed is closed by a hand-over like any other state of
+    /// the window. The one place that tells it (a hand-over asks it, so will the Update row).
+    pub fn busy(&self) -> Option<&'static str> {
+        let saved = super::settings_dialog::PromptFields::new(&self.settings);
+        if self.dialog.as_ref().is_some_and(|dialog| dialog.holds_typed_text(&saved)) { return Some("a dialog with unsent text is open"); }
+        if self.questions.dictating() { return Some("a dictation is running"); }
+        if self.batch.is_some() { return Some("summaries are being generated"); }
+        None
     }
     /// Whether `id` is an installed build: the folder `versions/<id>` of the install holds its `rustam`. `Err`: the text the
     /// launch is told.
@@ -327,24 +371,116 @@ mod tests {
         let request = |commands: Vec<Command>| Request { commands, activation_token: None };
         let dir = r.ui.model.projects[0].dir.clone();
         inbox.borrow_mut().push((request(vec![Command::CloseTab("nope".into())]), before));
-        inbox.borrow_mut().push((request(vec![Command::Select(dir), Command::HandOver("b-1".into())]), ask));
+        inbox.borrow_mut().push((request(vec![Command::Select(dir.clone()), Command::HandOver("b-1".into())]), ask));
         inbox.borrow_mut().push((request(vec![Command::CloseTab("s1".into())]), after));
         // Before the first load: like a `Quit`, it does not wait.
         r.ui.model.loading = true;
         r.ui.take_inbox();
         r.ui.run_commands(&mut r.cx);
-        assert!(r.ui.commands.is_empty(), "the queue is dropped");
+        assert!(r.ui.commands.is_empty(), "the queue has left");
         assert!(!r.cx.take_quit(), "the window leaves by the hand-over, not as for a quit");
         let ask_held = r.cx.take_hand_over().expect("the hand-over is asked");
         assert_eq!(ask_held.id, "b-1");
+        assert_eq!(ask_held.rest, vec![Command::CloseTab("nope".into()), Command::Select(dir), Command::CloseTab("s1".into())], "the other commands travel with it, in queue order");
         let answer = ask_held.answer.expect("the answer travels with the ask");
         assert!(answer.is_awaited());
         assert_eq!(ask_told.get(), None, "nobody has answered it yet");
-        assert_eq!(before_told.get(), Some(Ok(())), "the other requests are answered as the queue is dropped");
+        assert_eq!(before_told.get(), Some(Ok(())), "the other requests are answered as the queue leaves: they are taken");
         assert_eq!(after_told.get(), Some(Ok(())));
         answer.give(Err("did not come up".into()));
         assert_eq!(ask_told.get(), Some(Err("did not come up".to_owned())));
         assert!(r.cx.take_hand_over().is_none(), "taken once");
+    }
+    #[test]
+    fn what_was_queued_beside_a_hand_over_travels_with_it_and_a_quit_beside_it_wins() {
+        use rustam_instance::Answer;
+        let mut r = rig("life-hand-over-rest");
+        let _root = install_in(&mut r.ui, "hand-over-rest", &["b-1"]);
+        let inbox: super::Inbox = Rc::default();
+        r.ui.set_inbox(inbox.clone());
+        let (first, first_told) = Answer::watched();
+        let (ask, ask_told) = Answer::watched();
+        let (last, last_told) = Answer::watched();
+        let (a, b) = (PathBuf::from("/a"), PathBuf::from("/b"));
+        let request = |commands: Vec<Command>| Request { commands, activation_token: None };
+        inbox.borrow_mut().push((request(vec![Command::Select(a.clone())]), first));
+        inbox.borrow_mut().push((request(vec![Command::HandOver("b-1".into())]), ask));
+        inbox.borrow_mut().push((request(vec![Command::OpenNew(b.clone())]), last));
+        r.ui.take_inbox();
+        r.ui.run_commands(&mut r.cx);
+        let held = r.cx.take_hand_over().expect("asked");
+        assert_eq!(held.rest, vec![Command::Select(a), Command::OpenNew(b)]);
+        assert_eq!((first_told.get(), last_told.get()), (Some(Ok(())), Some(Ok(()))), "both launches are told they are taken");
+        assert_eq!(ask_told.get(), None, "the hand-over's own answer is still open");
+        assert!(held.answer.is_some_and(|answer| answer.is_awaited()));
+        // A second hand-over in the queue is refused at once: one at a time.
+        let mut r = rig("life-hand-over-twice");
+        let _root = install_in(&mut r.ui, "hand-over-twice", &["b-1"]);
+        let (one, one_told) = Answer::watched();
+        let (two, two_told) = Answer::watched();
+        r.ui.submit_answered(request(vec![Command::HandOver("b-1".into())]), one);
+        r.ui.submit_answered(request(vec![Command::HandOver("b-1".into())]), two);
+        r.ui.run_commands(&mut r.cx);
+        let held = r.cx.take_hand_over().expect("asked");
+        assert!(held.rest.is_empty());
+        assert_eq!((one_told.get(), two_told.get()), (None, Some(Err("a hand-over is already under way".to_owned()))));
+        // A `Quit` in the queue wins: no hand-over, the ask is told so, the window leaves as for Ctrl+Q.
+        let mut r = rig("life-hand-over-quit");
+        let _root = install_in(&mut r.ui, "hand-over-quit", &["b-1"]);
+        let (ask, ask_told) = Answer::watched();
+        r.ui.submit_answered(request(vec![Command::HandOver("b-1".into()), Command::Quit]), ask);
+        r.ui.run_commands(&mut r.cx);
+        assert!(r.cx.take_hand_over().is_none());
+        assert!(r.cx.take_quit(), "the window quits");
+        assert_eq!(ask_told.get(), Some(Err("the window was asked to quit".to_owned())));
+        assert!(r.ui.commands.is_empty());
+    }
+    #[test]
+    fn a_busy_window_refuses_a_hand_over_stays_and_serves_the_rest_of_its_queue() {
+        use rustam_instance::{Answer, BUSY};
+        use super::super::dialog::{Dialog, DialogAct};
+        type Setup = fn(&mut Ui);
+        let cases: [(&str, &str, Setup); 3] = [
+            ("dialog", "a dialog with unsent text is open", |ui| ui.dialog = Some(Dialog::prompt("Rename", "Name", "typed", "OK", DialogAct::Close))),
+            ("dictation", "a dictation is running", |ui| ui.questions.pretend_dictating()),
+            ("batch", "summaries are being generated", |ui| ui.batch = Some(super::super::header_menu::Batch::waiting())),
+        ];
+        for (name, why, setup) in cases {
+            let mut r = rig(&format!("life-hand-over-busy-{name}"));
+            r.ui.link.hooks.send = Some(Box::new(|_, _| Ok(())));
+            let _root = install_in(&mut r.ui, &format!("hand-over-busy-{name}"), &["b-1"]);
+            setup(&mut r.ui);
+            assert_eq!(r.ui.busy(), Some(why), "{name}");
+            let (ask, ask_told) = Answer::watched();
+            let (behind, behind_told) = Answer::watched();
+            let missing = std::env::temp_dir().join("rustam-hand-over-busy-no-such-project");
+            r.ui.submit_answered(Request { commands: vec![Command::HandOver("b-1".into())], activation_token: None }, ask);
+            r.ui.submit(Request { commands: vec![Command::Select(missing)], activation_token: None });
+            r.ui.submit_answered(Request { commands: vec![Command::CloseTab("s1".into())], activation_token: None }, behind);
+            r.ui.run_commands(&mut r.cx);
+            assert_eq!(ask_told.get(), Some(Err(format!("{BUSY}{why}"))), "{name}");
+            assert!(r.cx.take_hand_over().is_none() && !r.cx.take_quit(), "{name}: the window stays");
+            assert!(r.ui.commands.is_empty(), "{name}: the queue behind it is served");
+            assert!(r.ui.state.note.as_deref().is_some_and(|note| note.contains("Project not found")), "{name}: the select was served");
+            assert_eq!(behind_told.get(), Some(Ok(())), "{name}: the held answer behind it is given when its own command is served");
+        }
+    }
+    #[test]
+    fn busy_is_the_one_place_that_knows_and_an_idle_window_or_an_empty_dialog_is_not_busy() {
+        use super::super::dialog::{Button, Dialog, DialogAct};
+        let (mut ui, _cx) = window();
+        assert_eq!(ui.busy(), None);
+        ui.dialog = Some(Dialog::alert("Sure?", "body", vec![Button { label: "OK".into(), act: DialogAct::Close, danger: false }]));
+        assert_eq!(ui.busy(), None, "an alert holds no text");
+        ui.dialog = Some(Dialog::prompt("Rename", "Name", "", "OK", DialogAct::Close));
+        assert_eq!(ui.busy(), None, "nothing typed: the hand-over closes it like any other state");
+        ui.dialog = Some(Dialog::prompt("Rename", "Name", "x", "OK", DialogAct::Close));
+        assert_eq!(ui.busy(), Some("a dialog with unsent text is open"));
+        ui.dialog = None;
+        ui.batch = Some(super::super::header_menu::Batch::waiting());
+        assert_eq!(ui.busy(), Some("summaries are being generated"));
+        ui.questions.pretend_dictating();
+        assert_eq!(ui.busy(), Some("a dictation is running"), "the dialog, then the dictation, then the batch: the first that holds");
     }
     #[test]
     fn a_hand_over_to_a_build_that_is_not_installed_is_refused_and_the_window_stays() {

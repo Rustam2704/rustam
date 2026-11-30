@@ -3,12 +3,14 @@
 //! `wl::window::leave` calls [`hand_over`] after the window is gone and the helpers are stopped, and before the claim of the
 //! bus name is dropped. This module starts the target in a transient unit of its own (`rustam --take-over`, with a socket as
 //! standard input: `rustam_update::handover::supervise` owns the marks and the order), lets the name go to it when it says it
-//! is ready (`release`), and gives the outcome to the launch that asked. Nothing here decides how the new window starts
+//! is ready (`release`), gives the outcome to the launch that asked and hands the commands that were queued behind the ask to
+//! the window that has the name. Nothing here decides how the new window starts
 //! (that is `--take-over`).
 //!
 //! The same module holds the new window's side (`receive`, `Child`, `commit_layout`): `rustam --take-over` is started with
-//! the socket as standard input, writes `R` when its window is drawn and its sessions are attached, and, once the bus has
-//! given it the name, makes itself the installed build and writes `C`.
+//! the socket as standard input, writes `R` when its window is drawn and one of its sessions is attached (a window on the way
+//! back: when it is drawn), and, once the bus has given it the name, makes itself the installed build and writes `C` (`F`
+//! when it could not).
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -16,8 +18,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use rustam_client::window_unit::{self, Bus};
-use rustam_update::handover::{self, COMMITTED, Plan, READY, Verdict, Windows};
+use rustam_update::handover::{self, COMMITTED, NOT_INSTALLED as NOT_INSTALLED_MARK, Plan, READY, Verdict, Windows};
 use rustam_update::layout::{self, Dirs, Lock, Origin};
+use rustam_instance::{Command, Request};
 use crate::app::HandOverAsk;
 
 /// How long the old window waits for the new one's "ready" mark. It bounds only that wait; the supervisor prints the
@@ -42,13 +45,16 @@ fn extra_environment(token: Option<String>, failed: Option<&str>) -> Vec<(String
 }
 
 /// The unit names of the starts of one hand-over: they are made from the clock in seconds and the process id, so the
-/// second start (the way back, possibly in the same second) gets a mark of its own.
-fn unit_name(starts: u32) -> String {
-    let name = window_unit::fresh_name();
+/// second start (the way back, possibly in the same second) gets a mark of its own. Where the mark goes does not depend on
+/// the shape of `fresh_name()` beyond its `.service` suffix: before the suffix, and at the end of a name that has none.
+fn unit_name(starts: u32) -> String { back_name(window_unit::fresh_name(), starts) }
+
+/// `name` of the start number `starts` of a hand-over: the first start keeps it, a later one carries `-back<starts>`.
+fn back_name(name: String, starts: u32) -> String {
     if starts == 0 { return name; }
     match name.strip_suffix(".service") {
         Some(stem) => format!("{stem}-back{starts}.service"),
-        None => name,
+        None => format!("{name}-back{starts}"),
     }
 }
 
@@ -71,21 +77,39 @@ impl Windows for Units {
 /// took over; `Err`: it did not, and why). `token` is the activation token for the new window; `release` lets the bus name go
 /// (`Leaving::release`). The caller drops the claim of the name after this returns, and the process ends.
 pub fn hand_over(ask: HandOverAsk, token: Option<String>, release: &mut dyn FnMut() -> Result<(), String>) {
-    let HandOverAsk { id, answer } = ask;
-    let outcome = match run(&id, token, release) {
+    let HandOverAsk { id, answer, rest } = ask;
+    let verdict = run(&id, token, release);
+    let outcome = match &verdict {
         Ok(Verdict::TookOver) => Ok(()),
         Ok(Verdict::TookOverNotInstalled) => Err(format!("{NOT_INSTALLED}build {id} has the window, but it could not make itself the installed build (its journal says why); the next start is the build before it")),
-        Ok(Verdict::Returned { why }) => Err(why),
+        Ok(Verdict::Returned { why }) => Err(why.clone()),
         Ok(Verdict::Lost { why }) => {
             eprintln!("rustam: hand-over: no window is left: {why}");
-            Err(why)
+            Err(why.clone())
         }
         Err(why) => {
             eprintln!("rustam: hand-over: {why}");
-            Err(why)
+            Err(why.clone())
         }
     };
     if let Some(answer) = answer { answer.give(outcome); }
+    pass_on(&verdict, rest, &mut |request| match rustam_instance::send(None, &request)? {
+        rustam_instance::Sent::Delivered => Ok(()),
+        rustam_instance::Sent::NoWindow => Err("no window has the name".to_owned()),
+    });
+}
+
+/// The commands that were queued behind the ask go to the window that has the name now: the new build, or the old one that
+/// came back. `send` hands one request to it. When no window is left (`Lost`, or the supervisor did not start), the
+/// commands are told as lost.
+fn pass_on(verdict: &Result<Verdict, String>, rest: Vec<Command>, send: &mut dyn FnMut(Request) -> Result<(), String>) {
+    if rest.is_empty() { return; }
+    match verdict {
+        Ok(Verdict::TookOver | Verdict::TookOverNotInstalled | Verdict::Returned { .. }) => {
+            if let Err(error) = send(Request { commands: rest, activation_token: None }) { eprintln!("rustam: hand-over: the commands queued behind it were not delivered: {error}"); }
+        }
+        Ok(Verdict::Lost { .. }) | Err(_) => eprintln!("rustam: hand-over: no window is left; these commands are lost: {rest:?}"),
+    }
 }
 
 /// The supervisor's verdict, or why it could not start.
@@ -147,7 +171,8 @@ pub fn failed_line(id: &str) -> String {
 
 /// Makes this build the installed one, when it runs from the install (`versions/<id>/`): `current` names it, the links
 /// and the desktop entry are true for it, the builds nothing uses are removed. The lock is taken (it waits for an
-/// install that holds it). A build that runs from elsewhere has nothing to make true.
+/// install that holds it). A build that runs from elsewhere has nothing to make true. `Err`: `switch` or `make_true` failed
+/// (the build is not the installed one); a failing `collect` only prints a warning.
 pub fn commit_layout() -> Result<(), String> {
     let dirs = match Dirs::from_env(&|name| std::env::var_os(name)) {
         Err(error) if error.kind() == io::ErrorKind::Unsupported => return Ok(()),
@@ -158,19 +183,22 @@ pub fn commit_layout() -> Result<(), String> {
     let lock = Lock::take(&dirs).map_err(|e| format!("the install lock: {e}"))?;
     layout::switch(&dirs, &lock, &id).map_err(|e| format!("making {id} current: {e}"))?;
     layout::make_true(&dirs, &lock).map_err(|e| format!("the links: {e}"))?;
-    layout::collect(&dirs, &lock).map_err(|e| format!("removing unused builds: {e}"))?;
+    // A build that is current and true is installed; failing to remove the unused ones is a warning, not a failure of it.
+    if let Err(error) = layout::collect(&dirs, &lock) { eprintln!("rustam: install: removing unused builds: {error}"); }
     Ok(())
 }
 
-/// The work of the commit: what `C` waits for. It runs on a thread of its own.
+/// The work of the commit: what `C` or `F` waits for. It runs on a thread of its own.
 type Commit = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 /// The new window's side of the marks. It is told three facts, in any order, each when it becomes true: the first frame is
 /// drawn and committed to the compositor (`frame_drawn`), the content says it is ready (`content_ready`), and the bus gave
-/// this window the name (`name_acquired`). `R` is written once, when the first two hold; the commit starts when `R` is
-/// written and the name is acquired, on a thread named `install`, and `C` follows it whatever the commit's outcome (the
-/// old window waits for `C` or for the end of this process, and the window is up). A peer that is gone (the old window died
-/// first) is not an error: the window goes on alone.
+/// this window the name (`name_acquired`). `R` is written once, when the first two hold; a window on the way back (`back`: the
+/// build it replaced did not come up) needs no content, it ran a moment ago and whatever is wrong with a session is not its
+/// fault. The commit starts when `R` is written and the name is acquired, on a thread named `install`, and its outcome is
+/// the last mark: `C` when the build is the installed one (or has nothing to install), `F` when it could not make itself
+/// that (the old window waits for the mark or for the end of this process, and the window is up). A peer that is gone (the
+/// old window died first) is not an error: the window goes on alone.
 pub struct Child {
     /// Both ends of the commit hold it; the socket closes when the thread that wrote `C` is done.
     stream: Option<Arc<UnixStream>>,
@@ -179,14 +207,16 @@ pub struct Child {
     content: bool,
     name: bool,
     ready_sent: bool,
+    /// This window is the old build coming back: `R` does not wait for the content.
+    back: bool,
 }
 
 impl Child {
     /// The window of `--take-over`: `commit_layout` is its commit.
-    pub fn new(received: Received) -> Child { Child::with_commit(received.stream, commit_layout) }
+    pub fn new(received: Received) -> Child { Child::with_commit(received.stream, received.failed.is_some(), commit_layout) }
 
-    fn with_commit(stream: UnixStream, commit: impl FnOnce() -> Result<(), String> + Send + 'static) -> Child {
-        Child { stream: Some(Arc::new(stream)), commit: Some(Box::new(commit)), frame: false, content: false, name: false, ready_sent: false }
+    fn with_commit(stream: UnixStream, back: bool, commit: impl FnOnce() -> Result<(), String> + Send + 'static) -> Child {
+        Child { stream: Some(Arc::new(stream)), commit: Some(Box::new(commit)), frame: false, content: false, name: false, ready_sent: false, back }
     }
 
     /// The first frame is drawn and committed to the compositor.
@@ -195,11 +225,12 @@ impl Child {
     pub fn content_ready(&mut self) { self.content = true; self.advance(); }
     /// The bus gave this window the name.
     pub fn name_acquired(&mut self) { self.name = true; self.advance(); }
-    /// Whether the window still has to ask its content (`R` is not written, and the content has not said it yet).
-    pub fn waits_for_content(&self) -> bool { !self.content && !self.ready_sent }
+    /// Whether the window still has to ask its content (`R` is not written, and the content has not said it yet). A window
+    /// on the way back never does.
+    pub fn waits_for_content(&self) -> bool { !self.back && !self.content && !self.ready_sent }
 
     fn advance(&mut self) {
-        if !self.ready_sent && self.frame && self.content {
+        if !self.ready_sent && self.frame && (self.content || self.back) {
             self.ready_sent = true;
             if let Some(stream) = &self.stream { write_mark(stream, READY); }
         }
@@ -209,14 +240,18 @@ impl Child {
     fn commit(&mut self, commit: Commit) {
         let Some(stream) = self.stream.take() else { return };
         let theirs = stream.clone();
-        let job = move || {
-            if let Err(error) = commit() { eprintln!("rustam: install: {error}"); }
-            write_mark(&theirs, COMMITTED);
+        let job = move || match commit() {
+            Ok(()) => write_mark(&theirs, COMMITTED),
+            Err(error) => {
+                eprintln!("rustam: install: {error}");
+                write_mark(&theirs, NOT_INSTALLED_MARK);
+            }
         };
         // The thread is not waited for: it ends with this process at the latest.
         if let Err(error) = std::thread::Builder::new().name("install".into()).spawn(job) {
+            // The commit did not run: the build is not the installed one.
             eprintln!("rustam: install: {error}");
-            write_mark(&stream, COMMITTED);
+            write_mark(&stream, NOT_INSTALLED_MARK);
         }
     }
 }
@@ -247,18 +282,28 @@ mod tests {
     fn two_starts_of_one_hand_over_never_share_a_unit_name() {
         let (first, back) = (unit_name(0), unit_name(1));
         assert_ne!(first, back);
-        assert!(first.starts_with("app-rustam-") && first.ends_with(".service"));
-        assert!(back.starts_with("app-rustam-") && back.ends_with("-back1.service"), "{back}");
+        assert!(first.starts_with("app-rustam") && first.ends_with(".service"));
+        assert!(back.starts_with("app-rustam") && back.ends_with("-back1.service"), "{back}");
+    }
+
+    #[test]
+    fn the_mark_of_the_way_back_goes_before_the_suffix_whatever_the_shape_of_the_name() {
+        for name in ["app-rustam-1700000000-42.service", "app-rustam@1700000000-42.service"] {
+            assert_eq!(back_name(name.into(), 0), name);
+            assert_eq!(back_name(name.into(), 2), name.replace(".service", "-back2.service"));
+        }
+        assert_eq!(back_name("app-rustam@7-1".into(), 1), "app-rustam@7-1-back1", "a name without the suffix still differs");
     }
 
     use std::io::Read;
     use std::sync::mpsc;
 
     /// A child on one end of a pair whose commit reports the name of its thread, in the order it ran.
-    fn pair(commit: Result<(), String>) -> (Child, UnixStream, mpsc::Receiver<Option<String>>) {
+    fn pair(commit: Result<(), String>) -> (Child, UnixStream, mpsc::Receiver<Option<String>>) { pair_on(false, commit) }
+    fn pair_on(back: bool, commit: Result<(), String>) -> (Child, UnixStream, mpsc::Receiver<Option<String>>) {
         let (ours, peer) = UnixStream::pair().unwrap();
         let (told, ran) = mpsc::channel();
-        let child = Child::with_commit(ours, move || { told.send(std::thread::current().name().map(str::to_owned)).unwrap(); commit });
+        let child = Child::with_commit(ours, back, move || { told.send(std::thread::current().name().map(str::to_owned)).unwrap(); commit });
         (child, peer, ran)
     }
     fn available(peer: &mut UnixStream) -> Vec<u8> {
@@ -304,15 +349,61 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_commit_still_ends_with_c() {
-        let (mut child, mut peer, ran) = pair(Err("the lock".into()));
-        child.name_acquired();
-        child.content_ready();
+    fn the_last_mark_tells_the_outcome_of_the_commit() {
+        // Done, or nothing to commit (`commit_layout` is `Ok` for a build that does not run from `versions/`): C.
+        // Failed: F, and the failure is the build's, not a reason to withhold the window.
+        for (commit, mark) in [(Ok(()), b"RC"), (Err("the lock".to_owned()), b"RF")] {
+            let (mut child, mut peer, ran) = pair(commit);
+            child.name_acquired();
+            child.content_ready();
+            child.frame_drawn();
+            ran.recv().unwrap();
+            drop(child);
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).unwrap();
+            assert_eq!(got, mark);
+        }
+    }
+
+    #[test]
+    fn a_window_on_the_way_back_writes_ready_at_its_first_frame_and_never_asks_its_content() {
+        let (mut child, mut peer, ran) = pair_on(true, Ok(()));
+        assert!(!child.waits_for_content(), "the way back is never gated on sessions");
+        assert!(available(&mut peer).is_empty());
         child.frame_drawn();
+        assert_eq!(available(&mut peer), b"R", "R at the first frame, with no content ready");
+        child.name_acquired();
         ran.recv().unwrap();
-        let mut got = Vec::new();
-        peer.read_to_end(&mut got).unwrap();
-        assert_eq!(got, b"RC");
+        drop(child);
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"C");
+        // The name alone is not enough: without a frame nothing is written.
+        let (mut child, mut peer, _ran) = pair_on(true, Ok(()));
+        child.name_acquired();
+        assert!(available(&mut peer).is_empty());
+        // A first start still waits for its content.
+        let (mut child, mut peer, _ran) = pair_on(false, Ok(()));
+        child.frame_drawn();
+        assert!(available(&mut peer).is_empty() && child.waits_for_content());
+    }
+
+    #[test]
+    fn what_was_queued_behind_the_hand_over_goes_to_the_window_that_has_the_name() {
+        let queued = || vec![Command::Select("/a".into()), Command::OpenNew("/b".into())];
+        for verdict in [Ok(Verdict::TookOver), Ok(Verdict::TookOverNotInstalled), Ok(Verdict::Returned { why: "no".into() })] {
+            let mut sent = Vec::new();
+            pass_on(&verdict, queued(), &mut |request| { sent.push(request); Ok(()) });
+            assert_eq!(sent.len(), 1, "{verdict:?}");
+            assert_eq!(sent[0].commands, queued());
+            assert!(sent[0].activation_token.is_none());
+        }
+        for verdict in [Ok(Verdict::Lost { why: "both".into() }), Err("no manager".to_owned())] {
+            pass_on(&verdict, queued(), &mut |_| panic!("no window is there to take them: {verdict:?}"));
+        }
+        pass_on(&Ok(Verdict::TookOver), Vec::new(), &mut |_| panic!("nothing to send"));
+        // A send that fails is printed and nothing more.
+        pass_on(&Ok(Verdict::TookOver), queued(), &mut |_| Err("no bus".into()));
     }
 
     #[test]

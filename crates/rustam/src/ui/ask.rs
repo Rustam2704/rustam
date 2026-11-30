@@ -171,6 +171,10 @@ pub struct Questions {
     pub(super) showing: bool,
 }
 impl Questions {
+    /// A dictation is running into one of the panel's fields.
+    pub(super) fn dictating(&self) -> bool { self.voice.is_running() }
+    #[cfg(test)]
+    pub(super) fn pretend_dictating(&mut self) { self.voice.pretend_running(); }
     pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
     /// The session whose terminal the work area showed at the last layout: the one the right panel is for.
     pub(super) fn shown_session(&self) -> Option<&str> { self.shown.as_deref() }
