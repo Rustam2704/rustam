@@ -359,8 +359,13 @@ fn keygen(args: &[String]) -> Result<(), String> {
     if fs::symlink_metadata(&out).is_ok() { return Err(format!("{} exists already: a key file is never overwritten", out.display())) }
     let password = new_password(std::env::var(PASSWORD_VARIABLE).ok(), &mut |prompt| rpassword::prompt_password(prompt))?;
     let public = keygen_to(&out, &password)?;
+    // The public line also lies beside the secret file, so it is taken from there and not retyped.
+    let mut beside = out.clone().into_os_string();
+    beside.push(".pub");
+    let beside = PathBuf::from(beside);
+    fs::write(&beside, format!("{public}\n")).map_err(|e| format!("{}: {e}", beside.display()))?;
     println!("secret key: {}", out.display());
-    println!("public key: {public}");
+    println!("public key: {public}   (also in {})", beside.display());
     println!("Add this line to {KEYS_FILE}, commit, and every build from then on trusts releases signed with this key.");
     Ok(())
 }
