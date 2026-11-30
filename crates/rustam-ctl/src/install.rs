@@ -66,50 +66,66 @@ fn next(sent: Result<Sent, String>, current: Option<&str>, id: &str, label: &str
     match sent {
         Ok(Sent::NoWindow) => Next::Switch { note: None },
         Ok(Sent::Delivered) if current == Some(id) => Next::Restarted,
-        Ok(Sent::Delivered) => Next::Failed(format!("install: the window did not confirm the hand-over; the installed build is still {}", current.unwrap_or("none"))),
+        Ok(Sent::Delivered) => Next::Failed(format!("the window did not confirm the hand-over; the installed build is still {}", current.unwrap_or("none"))),
         Err(why) if why == OLDER_BUILD => Next::Switch { note: Some(format!("the running window cannot hand over (it is of an older build): restart it to use rustam {label}")) },
-        Err(why) => Next::Failed(format!("install: {why}")),
+        Err(why) => Next::Failed(why),
     }
 }
 
-/// `install`: takes the lock, then opens the package, adds it, makes it current, makes the rest true and collects the
-/// builds nothing uses. Every step but the last is atomic in the library; a failure stops there and says so. A failed
-/// `collect` is a warning: the install itself is done.
-///
-/// With an `asker` (no `--prefix`) and a package that is not the current build yet, the running window is asked to hand over
-/// to it instead of the install switching `current` itself: the new window makes itself current when it has the window. The
-/// lock is let go for the question (the new window takes it to switch). Without a window, or with one of an older build that
-/// does not know the command, the install switches as before.
+/// `install`: takes the lock, then opens the package, adds it, and makes it the running build (`activate`). Every step but
+/// the last is atomic in the library; a failure stops there and says so.
 pub fn install(dirs: &Dirs, dir: &Path, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> Result<(), String> {
     let say = |e: std::io::Error| e.to_string();
     let lock = Lock::take(dirs).map_err(say)?;
     let package = Package::open(dir).map_err(say)?;
     let added = layout::add(dirs, &lock, &package).map_err(say)?;
-    let mut lines = vec![word(added.fresh, &added.dir)];
-    let label = package.build.label();
+    let lead = vec![word(added.fresh, &added.dir)];
+    activate(dirs, lock, &package.id, &package.build.label(), asker, lead, out, err).map_err(|why| format!("install: {why}"))
+}
+
+/// Makes the installed build `id` (named `label` for the user) the running one, and tells what was done: with an `asker`
+/// (no `--prefix`) and an `id` that is not the current build yet, the running window is asked to hand over to it instead of
+/// this switching `current` itself: the new window makes itself current when it has the window. The `lock` is let go for the
+/// question (the new window takes it to switch). Without a window, or with one of an older build that does not know the
+/// command, `current` is switched here, the rest made true and the builds nothing uses collected. A failed `collect` is a
+/// warning: the switch itself is done.
+///
+/// The `lead` lines are told first, and every line only when the whole has worked (nothing is printed for an error).
+#[allow(clippy::too_many_arguments)]
+pub fn activate(
+    dirs: &Dirs,
+    lock: Lock,
+    id: &str,
+    label: &str,
+    asker: Option<Asker<'_>>,
+    lead: Vec<String>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), String> {
+    let say = |e: std::io::Error| e.to_string();
+    let mut lines = lead;
     let mut note = None;
-    let mut lock = Some(lock);
-    if let Some(ask) = asker.filter(|_| layout::current(dirs).as_deref() != Some(package.id.as_str())) {
-        drop(lock.take());
-        let sent = ask(&package.id);
-        match next(sent, layout::current(dirs).as_deref(), &package.id, &label) {
+    let mut lock = lock;
+    if let Some(ask) = asker.filter(|_| layout::current(dirs).as_deref() != Some(id)) {
+        drop(lock);
+        let sent = ask(id);
+        match next(sent, layout::current(dirs).as_deref(), id, label) {
             Next::Restarted => {
                 lines.push(format!("the window restarted on rustam {label}"));
                 for line in lines { writeln!(out, "{line}").map_err(|e| e.to_string())? }
                 return Ok(());
             }
             Next::Failed(why) => return Err(why),
-            Next::Switch { note: told } => { note = told; lock = Some(Lock::take(dirs).map_err(say)?); }
+            Next::Switch { note: told } => { note = told; lock = Lock::take(dirs).map_err(say)?; }
         }
     }
-    let lock = lock.ok_or("install: the lock is gone")?;
-    let switched = layout::switch(dirs, &lock, &package.id).map_err(say)?;
+    let switched = layout::switch(dirs, &lock, id).map_err(say)?;
     for step in layout::make_true(dirs, &lock).map_err(say)? { lines.push(word(step.changed, &step.path)) }
     match layout::collect(dirs, &lock) {
         Ok(removed) => lines.extend(removed.into_iter().map(|id| format!("removed {id}"))),
         Err(e) => { writeln!(err, "rustam-ctl: install: the install is done, but the builds nothing uses were not removed: {e}").map_err(|e| e.to_string())?; }
     }
-    lines.push(format!("rustam {label} is installed ({})", package.id));
+    lines.push(format!("rustam {label} is installed ({id})"));
     if let Some(from) = switched.from.filter(|_| switched.changed) { lines.push(format!("the previous build is {from}")) }
     lines.extend(note);
     for line in lines { writeln!(out, "{line}").map_err(|e| e.to_string())? }
@@ -217,7 +233,7 @@ mod tests {
         assert!(matches!(next(Ok(Sent::Delivered), None, id, label), Next::Failed(_)));
         let Next::Switch { note: Some(note) } = next(Err(OLDER_BUILD.to_owned()), Some("b-1"), id, label) else { panic!("an older window is not asked again") };
         assert_eq!(note, "the running window cannot hand over (it is of an older build): restart it to use rustam 0.1");
-        assert_eq!(next(Err("the running window does not answer".into()), Some("b-1"), id, label), Next::Failed("install: the running window does not answer".into()));
+        assert_eq!(next(Err("the running window does not answer".into()), Some("b-1"), id, label), Next::Failed("the running window does not answer".into()));
     }
 
     /// `install` with a sender that answers `sent` and runs `during` (what the window does while it is asked) first.

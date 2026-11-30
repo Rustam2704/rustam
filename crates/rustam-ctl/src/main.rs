@@ -3,6 +3,7 @@ mod filter;
 mod install;
 mod session;
 mod systemd;
+mod update;
 
 use rustam_proto::{ProgramState, names};
 use rustam_client::{launch::SessionRequest, plugin};
@@ -30,6 +31,8 @@ enum Command {
     Package { dir: PathBuf },
     /// `dir` is the package (default: the directory of this program); `prefix` replaces the user's own folders.
     Install { dir: Option<PathBuf>, prefix: Option<PathBuf> },
+    /// `update`, `update --check` or `update --back`.
+    Update(update::Mode),
     Help,
     Version,
 }
@@ -102,6 +105,13 @@ fn parse(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::Install { dir, prefix })
         }
+        "update" => match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] => Ok(Command::Update(update::Mode::Update)),
+            ["--check"] => Ok(Command::Update(update::Mode::Check)),
+            ["--back"] => Ok(Command::Update(update::Mode::Back)),
+            ["--check", "--back"] | ["--back", "--check"] => Err("update: --check and --back cannot be given together".into()),
+            _ => Err(format!("invalid update argument: {}", rest.join(" "))),
+        },
         _ => Err(format!("invalid {command} command or arguments")),
     }
 }
@@ -153,7 +163,7 @@ pub(crate) mod exit {
 }
 
 fn help_text() -> String {
-    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n                                 the session is $RUSTAM_SESSION without --session; prints the report id on stdout\n  plugin-dir   create the Claude Code plugin and print its directory\n  --version, -V   print the version and the commit this program was built from\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
+    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n                                 the session is $RUSTAM_SESSION without --session; prints the report id on stdout\n  update   download the newest release, install it and restart the window on it\n  update --check   only tell whether a newer release exists\n  update --back   make the previous build the running one again\n  plugin-dir   create the Claude Code plugin and print its directory\n  --version, -V   print the version and the commit this program was built from\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
         exit::BUSY);
     for (code, meaning) in exit::LIST { text.push_str(&format!("  {code:<6} {meaning}\n")) }
     text.push_str("  128+N  attach stopped by signal N (SIGHUP and SIGTERM leave the session running and give 0)\n");
@@ -276,6 +286,7 @@ fn execute(command: Command) -> Result<i32, String> {
             report_command(&source, session, &|key| env::var_os(key), &mut std::io::stdin(), &mut std::io::stdout(), std::time::SystemTime::now()),
         Command::PluginDir => { println!("{}", plugin::plugin_dir()?.display()); Ok(0) }
         Command::Package { dir } => install::package(&dir, &mut std::io::stdout()).map(|()| 0),
+        Command::Update(mode) => update::command(mode),
         Command::Install { dir, prefix } => {
             let dirs = install::dirs_for(prefix.as_deref(), &|key| env::var_os(key))?;
             let dir = match dir { Some(dir) => dir, None => install::own_dir()? };
@@ -335,6 +346,12 @@ mod tests {
         assert_eq!(parse(&args(&["install", "/d"])), Ok(Command::Install { dir: Some("/d".into()), prefix: None }));
         assert_eq!(parse(&args(&["install", "--prefix", "/p", "/d"])), Ok(Command::Install { dir: Some("/d".into()), prefix: Some("/p".into()) }));
         assert_eq!(parse(&args(&["install", "/d", "--prefix", "/p"])), Ok(Command::Install { dir: Some("/d".into()), prefix: Some("/p".into()) }));
+        assert_eq!(parse(&args(&["update"])), Ok(Command::Update(update::Mode::Update)));
+        assert_eq!(parse(&args(&["update", "--check"])), Ok(Command::Update(update::Mode::Check)));
+        assert_eq!(parse(&args(&["update", "--back"])), Ok(Command::Update(update::Mode::Back)));
+        for wrong in [&["update", "--check", "--back"][..], &["update", "--back", "--check"], &["update", "--bogus"], &["update", "--check", "--check"], &["update", "x"]] {
+            assert!(parse(&args(wrong)).is_err(), "{wrong:?}");
+        }
         for wrong in [&["install", "--prefix"][..], &["install", "a", "b"], &["install", "--bogus"], &["install", "--prefix", "/a", "--prefix", "/b"], &["install", "--prefix", "--x"]] {
             assert!(parse(&args(wrong)).is_err(), "{wrong:?}");
         }
