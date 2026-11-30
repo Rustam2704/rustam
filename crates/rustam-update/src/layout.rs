@@ -29,7 +29,7 @@ use std::path::{Component, Path, PathBuf};
 /// The programs of a package, at the top of its directory.
 pub const BINARIES: [&str; 4] = ["rustam", "rustam-ctl", "rustam-session", "rustam-work"];
 
-const MANIFEST: &str = "BUILD.json";
+pub(crate) const MANIFEST: &str = "BUILD.json";
 /// No `BUILD.json` is bigger than this.
 const MANIFEST_LIMIT: u64 = 1 << 20;
 const SCHEMA: u32 = 1;
@@ -222,7 +222,7 @@ pub struct Package {
 /// A path of a package: one of the programs, the desktop entry, or an icon of the hicolor theme. Nothing else: what is
 /// under `share/` is copied into the user's data folder (`make_true`), where the install itself (`rustam/current`),
 /// services of the bus and units of systemd also live — a package names none of those.
-fn path_ok(path: &str) -> bool {
+pub(crate) fn path_ok(path: &str) -> bool {
     if BINARIES.contains(&path) || path == "share/applications/rustam.desktop" { return true }
     let Some(size) = path.strip_prefix("share/icons/hicolor/").and_then(|rest| rest.strip_suffix("/apps/rustam.png")) else { return false };
     let number = |text: &str| !text.is_empty() && text.len() <= 4 && text.bytes().all(|b| b.is_ascii_digit());
@@ -363,7 +363,7 @@ impl Package {
     }
 }
 
-fn mode_of(path: &str) -> u32 { if BINARIES.contains(&path) { 0o755 } else { 0o644 } }
+pub(crate) fn mode_of(path: &str) -> u32 { if BINARIES.contains(&path) { 0o755 } else { 0o644 } }
 
 // ---- the folder of builds ----
 
@@ -654,13 +654,28 @@ pub fn collect(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<String>> {
     }
     let mut removed = Vec::new();
     for (id, path) in doomed {
-        let gone = versions.join(format!("{TEMP}rm-{id}-{}", std::process::id()));
-        fs::rename(&path, &gone).map_err(|e| wrap(&path, "renaming away", e))?;
-        fs::remove_dir_all(&gone).map_err(|e| wrap(&gone, "removing", e))?;
+        take_away(&versions, &id, &path)?;
         removed.push(id);
     }
     if !removed.is_empty() { sync_dir(&versions)? }
     Ok(removed)
+}
+
+/// Renames the build directory `path` to `.tmp-rm-<id>-<pid>` and removes it, so a half-deleted build never looks
+/// installed.
+fn take_away(versions: &Path, id: &str, path: &Path) -> io::Result<()> {
+    let gone = versions.join(format!("{TEMP}rm-{id}-{}", std::process::id()));
+    fs::rename(path, &gone).map_err(|e| wrap(path, "renaming away", e))?;
+    fs::remove_dir_all(&gone).map_err(|e| wrap(&gone, "removing", e))
+}
+
+/// Takes back a build that `add` has just made (`fresh: true`) and that turned out not to run. Not for a build that
+/// anything may be using: `collect` is the way to remove those.
+pub(crate) fn discard(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<()> {
+    check_id(id)?;
+    let versions = dirs.versions();
+    take_away(&versions, id, &dirs.version(id))?;
+    sync_dir(&versions)
 }
 
 /// Where a program runs from.
