@@ -34,6 +34,9 @@ pub const NOT_INSTALLED: &str = "not installed: ";
 const TOKEN: &str = "XDG_ACTIVATION_TOKEN";
 /// The variable that tells a window started on the way back which build did not come up.
 pub const FAILED: &str = "RUSTAM_TAKE_OVER_FAILED";
+/// The variable that tells the new window which build the old one was (the JSON of its `Build::own()`), for the line it
+/// shows when it has come up (`arrival_line`).
+pub const FROM: &str = "RUSTAM_TAKE_OVER_FROM";
 
 /// The variables that go to a new window besides the environment of this one: the token of the first start only (the
 /// compositor honours it once), and, on the way back, the id of the build that did not come up.
@@ -42,6 +45,11 @@ fn extra_environment(token: Option<String>, failed: Option<&str>) -> Vec<(String
     if let Some(token) = token.filter(|token| !token.is_empty()) { extra.push((TOKEN.to_owned(), token)); }
     if let Some(id) = failed { extra.push((FAILED.to_owned(), id.to_owned())); }
     extra
+}
+
+/// The variable that names this window's own build to the next one (nothing when it cannot be written as JSON).
+fn from_variable(own: &rustam_proto::build::Build) -> Option<(String, String)> {
+    serde_json::to_string(own).ok().map(|json| (FROM.to_owned(), json))
 }
 
 /// The unit names of the starts of one hand-over: they are made from the clock in seconds and the process id, so the
@@ -63,7 +71,8 @@ struct Units { connection: Bus, token: Option<String>, starts: u32 }
 
 impl Windows for Units {
     fn start(&mut self, exe: &Path, socket: OwnedFd, failed: Option<&str>) -> Result<String, String> {
-        let extra = extra_environment(self.token.take(), failed);
+        let mut extra = extra_environment(self.token.take(), failed);
+        extra.extend(from_variable(&rustam_proto::build::Build::own()));
         let name = unit_name(self.starts);
         self.starts += 1;
         window_unit::start(&self.connection, &name, exe, &["--take-over"], &extra, socket).map(|unit| unit.name)
@@ -131,6 +140,8 @@ pub struct Received {
     pub stream: UnixStream,
     /// `RUSTAM_TAKE_OVER_FAILED`: the build that did not come up.
     pub failed: Option<String>,
+    /// `RUSTAM_TAKE_OVER_FROM`: the build of the window that handed over (none from a window of an older build).
+    pub from: Option<rustam_proto::build::Build>,
 }
 
 /// The error of a `--take-over` that was not started by a window.
@@ -146,9 +157,10 @@ pub fn receive() -> Result<Received, String> {
     // SAFETY: plain calls on descriptors this function owns; the file is closed on drop, descriptor 0 stays on /dev/null.
     if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 { return Err(format!("standard input: {}", io::Error::last_os_error())); }
     let failed = std::env::var(FAILED).ok().filter(|id| !id.is_empty());
+    let from = std::env::var(FROM).ok().and_then(|json| serde_json::from_str(&json).ok());
     // SAFETY: called at the start of `start`, before this process has started any thread.
-    unsafe { std::env::remove_var(FAILED) };
-    Ok(Received { stream, failed })
+    unsafe { std::env::remove_var(FAILED); std::env::remove_var(FROM); }
+    Ok(Received { stream, failed, from })
 }
 
 /// A copy of the socket on `fd` with close-on-exec set, on a descriptor above 2. Anything that is not a socket (a
@@ -167,6 +179,17 @@ fn dup_socket(fd: RawFd) -> Result<UnixStream, String> {
 /// The line the window that came back shows (and prints) when `id` did not come up.
 pub fn failed_line(id: &str) -> String {
     format!("rustam {id} did not start \u{2014} still on {}", rustam_proto::build::Build::own().label())
+}
+
+/// The line the window shows once it has come up after a hand-over from the build `from`: newer, older, or the same or
+/// not to be told apart (`Build::age`).
+pub fn arrival_line(from: &rustam_proto::build::Build, own: &rustam_proto::build::Build) -> String {
+    let label = own.label();
+    match own.age(from) {
+        Some(std::cmp::Ordering::Greater) => format!("Updated to rustam {label}"),
+        Some(std::cmp::Ordering::Less) => format!("Went back to rustam {label}"),
+        _ => format!("Restarted on rustam {label}"),
+    }
 }
 
 /// Makes this build the installed one, when it runs from the install (`versions/<id>/`): `current` names it, the links
@@ -267,6 +290,19 @@ fn write_mark(stream: &UnixStream, mark: u8) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_new_window_says_which_way_the_hand_over_went() {
+        use rustam_proto::build::Build;
+        let build = |version: &str, release: bool| Build { version: version.into(), release, commit: None, commit_time: None, dirty: false };
+        let (old, new) = (build("0.1.0", true), build("0.2.0", true));
+        assert_eq!(super::arrival_line(&old, &new), "Updated to rustam 0.2.0");
+        assert_eq!(super::arrival_line(&new, &old), "Went back to rustam 0.1.0");
+        assert_eq!(super::arrival_line(&new, &new), "Restarted on rustam 0.2.0");
+        assert_eq!(super::arrival_line(&build("0.2.0", false), &build("x", false)), "Restarted on rustam x-dev", "cannot tell");
+        let (name, json) = super::from_variable(&old).unwrap();
+        assert_eq!(name, "RUSTAM_TAKE_OVER_FROM");
+        assert_eq!(serde_json::from_str::<Build>(&json).unwrap(), old);
+    }
     use super::*;
 
     #[test]

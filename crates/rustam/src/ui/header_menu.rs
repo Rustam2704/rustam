@@ -178,7 +178,7 @@ mod tests {
     fn labels(r: &Rig) -> Vec<(&'static str, bool)> {
         assert!(r.ui.account.open, "the account menu is open");
         r.ui.header_items().iter().enumerate().map(|(k, i)| {
-            let laid = r.ui.laid.get(item_key(account::ITEMS.len() + k)).expect("the item is laid out");
+            let laid = r.ui.laid.get(item_key(r.ui.account_rows().len() + k)).expect("the item is laid out");
             assert_eq!(laid.behave.click, i.act.is_some() || i.why.is_some(), "{}", i.label);
             (i.label, i.act.is_some())
         }).collect()
@@ -190,7 +190,7 @@ mod tests {
         assert!(r.ui.laid.get(Key::from_text("header-menu")).is_none(), "no menu button in the header");
         click(&mut r, account::bar_key());
         assert_eq!(labels(&r), [(GENERATE, true), (CANCEL, false), ("Quit", true)]);
-        assert_eq!(account::item_index(item_key(0), account::ITEMS.len() + 3), Some(0), "Settings… stays first");
+        assert_eq!(account::item_index(item_key(0), r.ui.account_rows().len() + 3), Some(0), "Settings… stays first");
         let menu = r.ui.laid.get(account::menu_key()).unwrap().rect;
         let (sep, quit) = (r.ui.laid.get(account::menu_key().child_text("separator")).unwrap().rect, r.ui.laid.get(item_key(3)).unwrap().rect);
         assert!(sep.y >= r.ui.laid.get(item_key(0)).unwrap().rect.bottom() && sep.bottom() <= r.ui.laid.get(item_key(1)).unwrap().rect.y, "the separator between");

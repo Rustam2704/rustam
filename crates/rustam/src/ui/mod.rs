@@ -58,6 +58,7 @@ pub(crate) use self::settings::Settings;
 mod settings_dialog;
 pub(crate) mod text;
 mod toast;
+mod update;
 mod tooltip;
 #[cfg(test)]
 pub(crate) mod test_dir;
@@ -349,6 +350,8 @@ pub struct Ui {
     tray: Option<tray::Link>,
     /// The account bar and its menu: the only copy of that fact (see `account.rs`).
     account: account::Strip,
+    /// The update row of the account menu and what stands behind it (see `update.rs`).
+    update: update::Update,
     /// What was read of the usage limits and the window of them (see `usage.rs`).
     usage: usage::Usage,
     /// The picture of the last screen of the shown dead tab's card (`card_screen.rs`).
@@ -417,7 +420,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -608,7 +611,7 @@ impl Ui {
         let head = self.reader_head().map(|mut head| { if self.reader_session().is_some() { head.buttons = std::mem::take(&mut ask_button); } head });
         // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
         let projects_folded = self.state.shown_columns().0.folded;
-        let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
+        let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded, self.update.dot())), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
         let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref(), self.reader_focus()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
@@ -618,7 +621,7 @@ impl Ui {
         // The picture viewer over the work area (`gallery.rs`).
         tree.children.extend(self.gallery_branch());
         tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120));
-        tree.children.extend(self.account.menu_branch(&self.header_items(), projects_folded));
+        tree.children.extend(self.account.menu_branch(&self.account_rows(), &self.header_items(), projects_folded));
         // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself); a
         // branch painted after the modal one takes the pointer, so a click closes that toast as anywhere else.
         let toast = self.toasts.branch(work, self.state.scale120);
@@ -1082,6 +1085,7 @@ impl Content for Ui {
         // reader's text with its scroll past the edge, the press in its search field, the row in the hand; and, on the leave,
         // which side a held button belongs to (the tree forgets its capture, the terminal node is told the leave below).
         // A key held when the keyboard leaves the window counts as released: a dictation held by Space ends as a release does.
+        self.update.input(&ev);
         if matches!(ev, InputEvent::KeyboardFocus(false)) { self.voice_keyboard_left(); }
         if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel() | self.field_let_go(cx) | self.summary_let_go(cx)) { self.rebuild(cx); }
         if matches!(ev, InputEvent::PointerLeave) { self.route.let_go(); }
@@ -1130,6 +1134,9 @@ impl Content for Ui {
         if self.data.is_some() {
             if let Some(why) = self.account.ask(&self.places) { self.toast_error(format!("Could not read the account: {why}"), cx); }
             self.usage.startup(cx.now());
+            // A window of real data asks what it is (a release of the install, a developer build, neither) and checks once.
+            self.update = update::Update::live();
+            self.update.attach(handle, cx.now());
         }
         if let Some(data) = &mut self.data { data.attach(handle); }
         self.start_tray(handle);
@@ -1138,7 +1145,10 @@ impl Content for Ui {
         // (`launch.rs`). Without them (the sample, a channel that could not join the loop) nothing is judged dead.
         if self.data.as_ref().and_then(Data::sessions).is_none() { self.sessions_up(None); }
     }
-    fn front(&mut self, front: bool) { self.alerts_front(front); }
+    fn front(&mut self, front: bool) {
+        self.alerts_front(front);
+        if front { self.update.front(Instant::now()); }
+    }
     fn wake(&mut self, cx: &mut Cx) {
         if self.import.is_some() { self.import_wake(cx); return; }
         let model = self.data.as_mut().and_then(Data::pump);
@@ -1149,7 +1159,7 @@ impl Content for Ui {
         self.take_alert_shows(cx);
         self.reader_wake(cx);
         self.gallery_wake(cx);
-        if self.account.take() | self.usage.take(cx.now()) { self.rebuild(cx); }
+        if self.account.take() | self.usage.take(cx.now()) | self.take_update(cx) { self.rebuild(cx); }
         self.take_trash(cx);
         self.take_picks(cx);
         self.take_summaries(cx);

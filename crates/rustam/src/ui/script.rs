@@ -514,7 +514,7 @@ impl Ui {
             ScriptAction::SettingsRestorePick(n) => { self.restore_pick(n, cx); (0, 0) }
             ScriptAction::SettingsRestoreConfirm => { self.restore_trash_now(cx); (0, 0) }
             ScriptAction::SettingsCount(entries, bytes) => { self.script_trash_count(entries, bytes, cx); (0, 0) }
-            ScriptAction::AccountMenu => if self.open_account_menu() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::AccountMenu => if self.open_account_menu(cx.now()) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Search(text) => self.script_search(&text, cx),
             ScriptAction::SearchPick(n) => self.script_search_pick(n, cx),
             ScriptAction::DelegatesToggle => { self.state.delegates_open = !self.state.delegates_open; self.rebuild(cx) }

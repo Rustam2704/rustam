@@ -8,7 +8,7 @@
 //! - the sample window (`--sample`) shows a made-up account and reads nothing;
 //! - the menu is a branch "over" the root (a modal overlay of the tree, no surface of its own) that opens upward from
 //!   the bar. It closes by a click outside, Esc, losing the window's keyboard focus and by a chosen item;
-//! - what is not here: the settings window with the trash ("Settings…" is dimmed until it is built).
+//! - the update rows come from `update.rs` (its state is the one owner of the fact); this file draws what they say.
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -48,15 +48,35 @@ pub fn chevron_key() -> Key { bar_key().child_text("chevron") }
 pub fn panel_key() -> Key { menu_key().child_text("panel") }
 fn items_key() -> Key { Key::from_text("account-item") }
 pub fn item_key(k: usize) -> Key { items_key().child_number(k as u64) }
+/// The accent dot on the avatar of the bar (or of the rail's plate) while an update waits.
+pub fn dot_key() -> Key { Key::from_text("account-update-dot") }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Act { Settings }
-/// The account's own items, in order: the label, what it does and whether the window can do it now. After them, past a
-/// separator, come the items of the old hub's header menu (`header_menu.rs`, `header_items`; "Quit" is the last of them).
-pub const ITEMS: [(&str, Act, bool); 1] = [("Settings…", Act::Settings, true)];
+pub enum Act { Settings, Restart, Check, Update, Notes }
+/// One of the account's own items: what it says, what it does, whether the window can do it now, why or what about it (the
+/// tooltip) and whether it is drawn muted. The list is made at every rebuild (`Ui::account_rows`: the update rows from
+/// `update.rs`, then "Settings…" last). After it, past a separator, come the items of the old hub's header menu
+/// (`header_menu.rs`, `header_items`; "Quit" is the last of them).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row { pub label: String, pub act: Act, pub works: bool, pub tip: Option<String>, pub muted: bool, pub icon: &'static str }
+impl Row {
+    pub fn new(label: impl Into<String>, act: Act, icon: &'static str) -> Self { Self { label: label.into(), act, works: true, tip: None, muted: false, icon } }
+    pub fn off(mut self, tip: Option<String>) -> Self { self.works = false; self.tip = tip; self }
+    pub fn muted(mut self) -> Self { self.muted = true; self }
+}
+/// The accent dot on the avatar says that an update is waiting.
+const DOT: f32 = 9.0;
 /// The position of the item that `key` is among the `count` items of the menu, when it is one (the one rule of every
 /// menu, `menu::child_index`).
 pub fn item_index(key: Key, count: usize) -> Option<usize> { super::menu::child_index(items_key(), key, count) }
+/// An own row as it is drawn: a muted one keeps its click, a one that does not work is dimmed and, with a tip, still
+/// shows it (it takes the click to do nothing, as an item of the header menu that knows why).
+fn own_row(row: Node, own: &Row) -> Node {
+    let mut row = if own.works && !own.muted { row } else { dimmed(row) };
+    if own.works { row.behave.disabled = false; row.behave.click = true; row.behave.hover = true; }
+    if let Some(tip) = &own.tip { row.behave.disabled = false; row.behave.click = own.works; row.behave.tooltip = Some(tip.clone()); }
+    row
+}
 /// The separator between the groups of the menu: the head, the account's items, the summaries, "Quit".
 const SEPARATOR: f32 = 9.0;
 /// The theme icon of an item of the menu, by its label (the old hub's lines had a 16 px picture before the name,
@@ -72,7 +92,7 @@ fn item_icon(label: &str) -> &'static str {
 /// "Quit" stands in a group of its own, last.
 fn starts_group(label: &str) -> bool { label == "Quit" }
 /// A row of the menu: the icon and the label at the left, the hover of the other menus.
-fn menu_row(key: Key, label: &'static str) -> Node {
+fn menu_row(key: Key, label: &str, icon: &str) -> Node {
     let mut row = Node::new(key, Kind::Row);
     row.size.w = fill(); row.size.h = fixed(ROW);
     row.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
@@ -80,7 +100,7 @@ fn menu_row(key: Key, label: &'static str) -> Node {
     row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
     row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
     row.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-    row.children.push(super::theme_icons::symbol(key.child_text("icon"), item_icon(label), "", TEXT));
+    row.children.push(super::theme_icons::symbol(key.child_text("icon"), icon, "", TEXT));
     row.children.push(text(key.child_text("label"), label, TEXT, 13.0, true));
     row
 }
@@ -166,18 +186,35 @@ impl Strip {
     /// The menu closes (true when it was open).
     pub fn close(&mut self) -> bool { std::mem::take(&mut self.open) }
 
-    fn badge(&self, key: Key, side: f32) -> Node {
-        let mut badge = Node::new(key, Kind::Row);
+    /// The avatar; with `dot`, an accent dot at its top right (a stack: the letter's row and the dot's row over each other).
+    fn badge(&self, key: Key, side: f32, dot: bool) -> Node {
+        let mut badge = Node::new(key, if dot { Kind::Stack } else { Kind::Row });
         badge.size.w = fixed(side); badge.size.h = fixed(side);
         badge.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         badge.style.radius = side / 2.0;
         badge.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: None, pressed: None, disabled: None, selected: None });
-        badge.children.push(text(key.child_text("letter"), self.letter(), TEXT, 13.0, false));
+        let letter = text(key.child_text("letter"), self.letter(), TEXT, 13.0, false);
+        if !dot { badge.children.push(letter); return badge; }
+        let mut centre = Node::new(key.child_text("centre"), Kind::Row);
+        centre.size.w = fill(); centre.size.h = fill();
+        centre.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+        centre.children.push(letter);
+        let mut corner = Node::new(key.child_text("corner"), Kind::Row);
+        corner.size.w = fill(); corner.size.h = fill();
+        corner.flex = Flex { align: Align::Start, justify: Justify::End, ..Flex::default() };
+        let mut mark = Node::new(dot_key(), Kind::Row);
+        mark.size.w = fixed(DOT); mark.size.h = fixed(DOT);
+        mark.style.radius = DOT / 2.0;
+        mark.style.fill = Some(Fills { normal: super::widgets::ACCENT, hover: None, pressed: None, disabled: None, selected: None });
+        mark.style.stroke = Some(Stroke { color: MENU_BG, width: 1.5 });
+        corner.children.push(mark);
+        badge.children.push(centre);
+        badge.children.push(corner);
         badge
     }
     /// The bar of the project column: the plate, the name and the plan (the plan line is left out when there is none).
     /// In the rail only the plate is left.
-    pub fn bar(&self, rail: bool) -> Node {
+    pub fn bar(&self, rail: bool, dot: bool) -> Node {
         let tooltip = if self.email().is_empty() { self.name().to_string() } else { self.email().to_string() };
         let hover = Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None };
         let behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tooltip), ..Behave::default() };
@@ -185,7 +222,7 @@ impl Strip {
             let mut row = Node::new(rail_key(), Kind::Row);
             row.size.w = fill(); row.size.h = fixed(BAR);
             row.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
-            let mut plate = self.badge(bar_key(), 40.0);
+            let mut plate = self.badge(bar_key(), 40.0, dot);
             // The plate of an open menu stays lit, as the full bar does.
             let normal = if self.open { super::widgets::PRESSED } else { super::widgets::SELECTED };
             plate.style.fill = Some(Fills { normal, hover: Some(super::widgets::PRESSED), pressed: Some(super::widgets::ROW_PRESSED), disabled: None, selected: None });
@@ -199,7 +236,7 @@ impl Strip {
         bar.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
         bar.style.fill = Some(if self.open { Fills { normal: BAR_OPEN, ..hover } } else { hover });
         bar.behave = behave;
-        bar.children.push(self.badge(bar_key().child_text("badge"), 28.0));
+        bar.children.push(self.badge(bar_key().child_text("badge"), 28.0, dot));
         let mut labels = Node::new(bar_key().child_text("labels"), Kind::Col);
         labels.size.w = fill();
         labels.children.push(text(bar_key().child_text("name"), self.name(), TEXT, 13.0, true));
@@ -217,7 +254,7 @@ impl Strip {
         head.size.w = fill(); head.size.h = fixed(HEAD);
         head.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
         head.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
-        head.children.push(self.badge(key.child_text("badge"), 32.0));
+        head.children.push(self.badge(key.child_text("badge"), 32.0, false));
         let mut labels = Node::new(key.child_text("labels"), Kind::Col);
         labels.size.w = fill();
         labels.children.push(text(key.child_text("name"), self.name(), TEXT, 13.0, true));
@@ -237,7 +274,7 @@ impl Strip {
     /// that knows why says it in its tooltip and, clicked, in a message).
     /// `rail`: the menu stands on the rail's row instead of the full bar (the same menu, `MENU_W` wide, over the column
     /// beside the rail).
-    pub fn menu_branch(&self, window: &[Item], rail: bool) -> Option<Node> {
+    pub fn menu_branch(&self, rows: &[Row], window: &[Item], rail: bool) -> Option<Node> {
         if !self.open { return None; }
         let mut panel = Node::new(panel_key(), Kind::Col);
         panel.size.w = fill();
@@ -247,15 +284,15 @@ impl Strip {
         panel.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
         panel.children.push(self.head());
         panel.children.push(separator(menu_key().child_text("separator-head")));
-        for (k, (label, _, works)) in ITEMS.iter().enumerate() {
-            let row = menu_row(item_key(k), label);
-            panel.children.push(if *works { row } else { dimmed(row) });
+        for (k, own) in rows.iter().enumerate() {
+            let row = menu_row(item_key(k), &own.label, own.icon);
+            panel.children.push(own_row(row, own));
         }
         // The old header menu's items, a group after a separator, "Quit" alone in the last group.
         for (k, item) in window.iter().enumerate() {
             if k == 0 { panel.children.push(separator(menu_key().child_text("separator"))); }
             if starts_group(item.label) { panel.children.push(separator(menu_key().child_text("separator").child_number(k as u64))); }
-            let row = menu_row(item_key(ITEMS.len() + k), item.label);
+            let row = menu_row(item_key(rows.len() + k), item.label, item_icon(item.label));
             if item.act.is_some() { panel.children.push(row); continue; }
             // Dimmed to the eye; one that knows why still takes the click, to say so (as `menu.rs` `item_node`).
             let mut row = dimmed(row);
@@ -263,7 +300,7 @@ impl Strip {
             panel.children.push(row);
         }
         let separators = 1 + usize::from(!window.is_empty()) + window.iter().filter(|i| starts_group(i.label)).count();
-        let height = 2.0 * PAD + HEAD + ROW * (ITEMS.len() + window.len()) as f32 + SEPARATOR * separators as f32;
+        let height = 2.0 * PAD + HEAD + ROW * (rows.len() + window.len()) as f32 + SEPARATOR * separators as f32;
         panel.size.h = fixed(height);
         // The branch: the panel with the margins at the bar's sides and the gap above it; as wide as the bar it opens from
         // (the rail's row is narrower than `MENU_W`, so from the rail it is `MENU_W` wide).
@@ -278,6 +315,12 @@ impl Strip {
 }
 
 impl super::Ui {
+    /// The account's own items as the window stands now: the update rows, then "Settings…".
+    pub(super) fn account_rows(&self) -> Vec<Row> {
+        let mut rows = self.update.rows();
+        rows.push(Row::new("Settings…", Act::Settings, "emblem-system-symbolic"));
+        rows
+    }
     /// The bar or the window of limits is open.
     pub(super) fn chrome_open(&self) -> bool { self.account.open || self.usage.open }
     /// Both close (true when one was open).
@@ -289,25 +332,35 @@ impl super::Ui {
         self.state.tree.set_overlay_dim(super::usage::popup_key(), Color { r: 0, g: 0, b: 0, a: 0 });
         changed | self.usage.open_window(now)
     }
-    pub(super) fn open_account_menu(&mut self) -> bool {
+    pub(super) fn open_account_menu(&mut self, now: std::time::Instant) -> bool {
         let changed = self.close_menu() | self.usage.close();
         self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+        // Which build is the installed one is read at every opening; a check is made when the last began over an hour ago.
+        self.update.opened(now);
         changed | self.account.open_menu()
     }
     /// A click on the ring, the bar or an item of the account menu; `None` when the key is none of them.
     pub(super) fn chrome_click(&mut self, key: Key, cx: &mut crate::app::Cx) -> Option<bool> {
         if key == super::usage::ring_key() { return Some(self.open_usage(cx.now())); }
         if key == super::usage::refresh_key() { return Some(self.usage.refresh()); }
-        if key == bar_key() { return Some(self.open_account_menu()); }
+        if key == bar_key() { return Some(self.open_account_menu(cx.now())); }
         if !self.account.open { return None; }
-        let window = self.header_items();
-        let k = item_index(key, ITEMS.len() + window.len())?;
-        if let Some((_, act, _)) = ITEMS.get(k) {
+        let (rows, window) = (self.account_rows(), self.header_items());
+        let k = item_index(key, rows.len() + window.len())?;
+        if let Some(own) = rows.get(k) {
+            // A row that is off (a check that runs, a build that does not exist) takes the click and does nothing.
+            if !own.works { return Some(false); }
             self.account.close();
-            match act { Act::Settings => self.open_settings(cx) }
+            match own.act {
+                Act::Settings => self.open_settings(cx),
+                Act::Restart => self.update_restart(cx),
+                Act::Check => self.update_check_now(cx),
+                Act::Update => self.update_download(cx),
+                Act::Notes => self.update_notes(cx),
+            }
             return Some(true);
         }
-        match window[k - ITEMS.len()] {
+        match window[k - rows.len()] {
             Item { act: Some(act), .. } => { self.account.close(); self.run_act(act, Target::Window, cx); }
             // A dimmed item that knows why says so; the menu stays (the old menu's rule, `menu.rs` `choose_item`).
             Item { act: None, why: Some(why), .. } => self.toast(why, cx),

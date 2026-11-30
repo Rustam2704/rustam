@@ -407,6 +407,9 @@ fn start() -> Result<(), Box<dyn Error>> {
             let line = takeover::failed_line(id);
             eprintln!("rustam: {line}");
             ui.toast_error(line, &mut cx);
+        } else if let Some(from) = received.as_ref().and_then(|r| r.from.as_ref()) {
+            // A window that took over says which build it is now.
+            ui.toast(takeover::arrival_line(from, &rustam_proto::build::Build::own()), &mut cx);
         }
         Box::new(ui)
     };
