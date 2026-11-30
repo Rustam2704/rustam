@@ -429,10 +429,13 @@ mod tests {
     }
 
     #[test]
-    fn this_build_has_no_key_yet() {
-        assert!(compiled_keys().is_empty());
+    fn this_build_trusts_the_release_key_and_the_spare_and_nothing_else() {
+        let compiled = compiled_keys();
+        assert_eq!(compiled.len(), 2, "the release key and the spare");
+        for line in &compiled { assert!(PublicKey::from_base64(line).is_ok(), "{line} is not a public key"); }
+        // a feed signed with any other key is refused by this build
         let key = keys();
-        assert_eq!(failed(run(feed_of(&key, &manifest("0.3.0")), HTTPS, &compiled_keys(), "0.2.0")), Why::NoKeys);
+        assert_eq!(failed(run(feed_of(&key, &manifest("0.3.0")), HTTPS, &compiled, "0.2.0")), Why::BadSignature);
     }
 
     #[test]

@@ -1,2 +1,6 @@
 # The public keys a release manifest may be signed with: one base64 minisign public key per line.
-# Empty lines and lines that begin with # are skipped. The release key is added here in a later step.
+# Empty lines and lines that begin with # are skipped.
+# The release key (30.11.2026):
+RWTbdTlKCQjRDH2VUhLivU/pKu8doYOw6aK5iG5zy7yuF64hNLaEjGLj
+# The spare key (30.11.2026): a release signed with it is trusted the same, should the release key be lost.
+RWRd1Q/7uc+21Uo2qDVN797o8OGsevhn/9i+xvBfFJ3rL5j8nJhEWytr
