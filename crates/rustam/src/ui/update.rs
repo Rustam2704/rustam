@@ -20,7 +20,6 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -187,7 +186,8 @@ impl Update {
     pub fn live() -> Self {
         let lookup = |name: &str| std::env::var_os(name);
         let dirs = Dirs::from_env(&lookup).ok();
-        let cache = cache_dir(&lookup);
+        // The one place of a download (`fetch::cache_dir`); without it nothing is fetched and the reason is told.
+        let cache = fetch::cache_dir(&lookup).map_err(|e| e.to_string());
         let address = feed::address(&lookup);
         let no_install = || "the install's folders cannot be found".to_owned();
         let probe = {
@@ -225,7 +225,10 @@ impl Update {
             let dirs = dirs.clone();
             Arc::new(move |release: &Release, progress: &mut dyn FnMut(Stage)| {
                 let dirs = dirs.as_ref().ok_or_else(|| FetchError::Io(no_install()))?;
-                let fetched = fetch::fetch(&Net::new(), release, dirs, &cache, progress)?;
+                let cache = cache.as_ref().map_err(|why| FetchError::Io(why.clone()))?;
+                // one update at a time, the window's and the command line's alike
+                let one = fetch::UpdateLock::acquire(cache)?;
+                let fetched = fetch::fetch(&Net::new(), release, dirs, cache, &one, progress)?;
                 Ok(Built::new(fetched.id, fetched.hold))
             })
         };
@@ -379,13 +382,6 @@ fn older_than(builds: &[Option<Build>], from: &str) -> usize {
     builds.iter().filter(|build| build.as_ref().and_then(|build| numbers(&build.version)).is_none_or(|version| version < from)).count()
 }
 
-/// `<XDG cache>/rustam/update`: where a download is kept until it is installed.
-fn cache_dir(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
-    let base = lookup("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-        .or_else(|| lookup("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("rustam").join("update")
-}
 
 impl Ui {
     /// "Restart to update": the window hands over to the build, unless something in it would be lost.
@@ -550,7 +546,6 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::path::Path;
     use rustam_update::feed::{Artifact, Trouble, Why};
     use super::*;
     use super::super::model::Model;
@@ -1143,13 +1138,5 @@ mod tests {
         toasts.dismiss(t0);
         toasts.push_step("Downloading rustam 0.2.1\u{2026} 5 %", t0);
         assert_eq!(toasts.due(), Some(t0 + ERROR), "a step of a download stays through the gap to the next");
-    }
-
-    #[test]
-    fn the_cache_is_under_the_cache_home() {
-        let env = |name: &str| match name { "XDG_CACHE_HOME" => Some("/c".into()), _ => None };
-        assert_eq!(cache_dir(&env), Path::new("/c/rustam/update"));
-        let home = |name: &str| (name == "HOME").then(|| "/h".into());
-        assert_eq!(cache_dir(&home), Path::new("/h/.cache/rustam/update"));
     }
 }

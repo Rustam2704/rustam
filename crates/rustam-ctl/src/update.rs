@@ -9,7 +9,8 @@ use rustam_update::feed::{self, Check, Release, Transport};
 use rustam_update::fetch::{self, Stage};
 use rustam_update::layout::{self, Dirs, Lock, Origin, Package};
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+#[cfg(test)]
+use std::fs::{self, File};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -47,11 +48,7 @@ pub struct Setup<'a> {
 
 /// `<XDG cache>/rustam/update`: `$XDG_CACHE_HOME` when it is absolute, else `$HOME/.cache`.
 pub fn cache_dir(lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
-    let base = match lookup("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
-        Some(base) => base,
-        None => lookup("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or("update: neither XDG_CACHE_HOME nor HOME names a folder")?.join(".cache"),
-    };
-    Ok(base.join("rustam").join("update"))
+    fetch::cache_dir(lookup).map_err(|e| format!("update: {e}"))
 }
 
 fn tell(err: &mut impl Write, setup: &Setup<'_>, text: &str) {
@@ -79,23 +76,10 @@ pub fn check_only(setup: &Setup<'_>, check: &Check, platform: &str, out: &mut im
     0
 }
 
-/// The lock of the update while it is held. Let go by saying so and not by closing the file alone (see
-/// `rustam_update::layout::Lock`: a program being started on another thread holds a copy of the descriptor for a moment).
-struct OneAtATime(File);
-impl Drop for OneAtATime {
-    fn drop(&mut self) { let _ = self.0.unlock(); }
-}
-
-/// Takes the lock of the update: one at a time, `Ok(None)` when another holds it.
-fn one_at_a_time(cache: &Path) -> Result<Option<OneAtATime>, String> {
-    fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    let path = cache.join("lock");
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(OneAtATime(file))),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(e)) => Err(format!("{}: locking: {e}", path.display())),
-    }
+/// One update at a time, the window's and the command line's alike: the lock of the cache folder, which `fetch` asks
+/// for (`rustam_update::fetch::UpdateLock`). `Ok(None)`: another update holds it.
+fn one_at_a_time(cache: &Path) -> Result<Option<fetch::UpdateLock>, String> {
+    fetch::UpdateLock::try_take(cache).map_err(|e| e.to_string())
 }
 
 /// The progress of a fetch on `out`: one line rewritten in place on a terminal, else a line per stage and per 10 %.
@@ -175,8 +159,8 @@ pub fn update(
         tell(err, setup, &format!("this rustam ({label}) was not installed from a release, so it does not update itself: {why}"));
         return NOT_HERE;
     }
-    let _one = match one_at_a_time(setup.cache) {
-        Ok(Some(file)) => file,
+    let one = match one_at_a_time(setup.cache) {
+        Ok(Some(lock)) => lock,
         Ok(None) => { tell(err, setup, "another update is running"); return FAILED }
         Err(why) => { tell(err, setup, &why); return FAILED }
     };
@@ -184,16 +168,16 @@ pub fn update(
     if let Some(code) = say_check(setup, &checked, platform, out, err) { return code }
     let Check::Available(release) = checked else { return 0 };
     // the fetched build is held (`Fetched::hold`) until it is current or given up: through `activate`
-    let fetched = match download(setup, transport, &release, out) {
+    let fetched = match download(setup, transport, &release, &one, out) {
         Ok(fetched) => fetched,
         Err(why) => { tell(err, setup, &why); return FAILED }
     };
     make_running_told(setup, &fetched.id, asker, out, err)
 }
 
-fn download(setup: &Setup<'_>, transport: &dyn Transport, release: &Release, out: &mut impl Write) -> Result<fetch::Fetched, String> {
+fn download(setup: &Setup<'_>, transport: &dyn Transport, release: &Release, one: &fetch::UpdateLock, out: &mut impl Write) -> Result<fetch::Fetched, String> {
     let mut progress = Progress { out, tty: setup.tty, version: &release.version, open: false, told: None };
-    fetch::fetch(transport, release, setup.dirs, setup.cache, &mut |stage| progress.stage(stage)).map_err(|e| e.text())
+    fetch::fetch(transport, release, setup.dirs, setup.cache, one, &mut |stage| progress.stage(stage)).map_err(|e| e.text())
 }
 
 /// How `update --back` ended, before it is told to anyone.
@@ -332,7 +316,7 @@ mod tests {
     struct Memory(Vec<u8>);
 
     impl Transport for Memory {
-        fn get(&self, _url: &str, _limit: u64, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
+        fn get(&self, _url: &str, _limit: u64, _within: std::time::Duration, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
             for chunk in self.0.chunks(7000) { sink(chunk).map_err(|e| Trouble::Other(e.to_string()))? }
             Ok(())
         }
@@ -342,7 +326,7 @@ mod tests {
     struct Nothing;
 
     impl Transport for Nothing {
-        fn get(&self, url: &str, _: u64, _: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> { panic!("fetched {url}") }
+        fn get(&self, url: &str, _: u64, _: std::time::Duration, _: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> { panic!("fetched {url}") }
     }
 
     fn build(version: &str, release: bool) -> Build { Build { version: version.into(), release, commit: None, commit_time: None, dirty: false } }
