@@ -8,8 +8,15 @@
 //! 0, the commit's time, no gzip name or time: the same commit gives the same bytes) and the `.json` beside it with the
 //! size, the SHA-256 and the unpacked size that the release tool puts into the signed manifest. Nothing is signed,
 //! uploaded or installed.
+//!
+//! `xtask keygen --out FILE` makes a release key pair (the secret key encrypted with a password of 16 or more
+//! characters, the public key printed as one line for `crates/rustam-update/src/keys.txt`). `xtask manifest --version V
+//! --dir DIR --key FILE` checks every archive that `dist` described in DIR, signs the manifest with that key and writes
+//! `DIR/update.json`, the file the program updates itself from; it proves the signature with the keys of `keys.txt`
+//! before it writes anything.
 
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -18,13 +25,18 @@ use std::process::{Command, ExitCode};
 
 const BINARIES: [&str; 4] = ["rustam-session", "rustam-ctl", "rustam-work", "rustam"];
 const ICON_SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
-const USAGE: &str = "usage: xtask install [--prefix <dir>]\n       xtask dist [--out <dir>]\n\n\
+const USAGE: &str = "usage: xtask install [--prefix <dir>]\n       xtask dist [--out <dir>]\n       xtask keygen --out <file>\n\
+    \x20      xtask manifest --version <V> --dir <dir> --key <file> [--notes-url <url>] [--attaches-from <A.B.C>] [--base-url <url>]\n\n\
     install   build rustam, rustam-ctl and rustam-session in release mode, stage the build as a package and install it\n\
     \x20         as the current build next to the one before it, with the launcher and icons\n\
     \x20         (default prefix: $HOME/.local; the package is target/install/package)\n\
     dist      build the committed, clean tree as a release (version = the workspace's), and write the archive\n\
     \x20         rustam-<version>-<platform>.tar.gz and its .json (size, sha256, unpacked) to <dir>\n\
-    \x20         (default: target/dist; the build is in target/dist-build)\n";
+    \x20         (default: target/dist; the build is in target/dist-build)\n\
+    keygen    make a release key pair: the secret key (encrypted with a password of 16 or more characters) goes to <file>,\n\
+    \x20         the public key is printed as one line for crates/rustam-update/src/keys.txt\n\
+    manifest  check the archives that dist wrote to <dir>, sign the manifest with the key and write <dir>/update.json\n\
+    \x20         (the password is asked, or comes from RUSTAM_RELEASE_KEY_PASSWORD)\n";
 
 /// The compile-time variables that tell a binary what it was built from (`rustam_proto::build::Build::own`).
 const BUILD_VARIABLES: [&str; 4] =
@@ -271,6 +283,233 @@ fn dist(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The variable that gives the key's password without asking (for tests and for a stand).
+const PASSWORD_VARIABLE: &str = "RUSTAM_RELEASE_KEY_PASSWORD";
+/// A password shorter than this is refused: the crate's key derivation is fast (55 ms a try), so the file is only as
+/// strong as the password.
+const PASSWORD_MIN: usize = 16;
+/// Where the program's trusted keys are, from the root of the tree, and where its feed address is.
+const KEYS_FILE: &str = "crates/rustam-update/src/keys.txt";
+const FEED_SOURCE: &str = "crates/rustam-update/src/feed.rs";
+
+/// The flags of a command: every `--name value` pair; a flag outside `allowed`, a flag without a value or a repeated
+/// flag is an error.
+fn flags(args: &[String], allowed: &[&str]) -> Result<BTreeMap<String, String>, String> {
+    let mut found = BTreeMap::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let name = arg.strip_prefix("--").filter(|n| allowed.contains(n)).ok_or_else(|| format!("unknown argument: {arg}"))?;
+        let value = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
+        if found.insert(name.to_string(), value.clone()).is_some() { return Err(format!("{arg} is given twice")) }
+    }
+    Ok(found)
+}
+
+fn required(found: &BTreeMap<String, String>, name: &str) -> Result<String, String> {
+    found.get(name).cloned().ok_or_else(|| format!("--{name} is required"))
+}
+
+/// A password is long enough to protect a key file.
+fn check_password(password: &str) -> Result<(), String> {
+    if password.chars().count() >= PASSWORD_MIN { return Ok(()) }
+    Err(format!(
+        "the password has fewer than {PASSWORD_MIN} characters: the key file is only as strong as its password (its key derivation is fast, \
+         55 ms a try), so it has to be long: four or more random words"
+    ))
+}
+
+/// The password for a new key: from `RUSTAM_RELEASE_KEY_PASSWORD`, or asked twice (`ask` shows the prompt and reads
+/// without echo). The two must match; the length rule holds either way.
+fn new_password(from_env: Option<String>, ask: &mut dyn FnMut(&str) -> io::Result<String>) -> Result<String, String> {
+    let password = match from_env {
+        Some(password) => password,
+        None => {
+            let first = ask("New password for the release key: ").map_err(|e| format!("the password could not be read: {e}"))?;
+            check_password(&first)?;
+            let again = ask("The same password again: ").map_err(|e| format!("the password could not be read: {e}"))?;
+            if first != again { return Err("the two passwords differ".into()) }
+            first
+        }
+    };
+    check_password(&password)?;
+    Ok(password)
+}
+
+/// Makes the key pair, writes the encrypted secret key to `out` (a new file, mode 0600; an existing file is never
+/// touched) and returns the public key as one base64 line.
+fn keygen_to(out: &Path, password: &str) -> Result<String, String> {
+    check_password(password)?;
+    if fs::symlink_metadata(out).is_ok() { return Err(format!("{} exists already: a key file is never overwritten", out.display())) }
+    let pair = minisign::KeyPair::generate_encrypted_keypair(Some(password.to_string())).map_err(|e| format!("the key could not be made: {e}"))?;
+    let text = pair.sk.to_box(Some("rustam release key")).map_err(|e| format!("the key could not be stored: {e}"))?.into_string();
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))? }
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(pair.pk.to_base64())
+}
+
+/// `xtask keygen --out FILE`. The two-key routine: the RELEASE key is made on this machine (its secret file stays here,
+/// protected by the password asked at each signing); the SPARE key is made the same way with `--out` on a removable
+/// drive that is kept off this machine, and its public line goes into `keys.txt` too, so a lost or stolen release key
+/// can be replaced by a build signed with the spare.
+fn keygen(args: &[String]) -> Result<(), String> {
+    let found = flags(args, &["out"])?;
+    let out = PathBuf::from(required(&found, "out")?);
+    // asked before the password is: `keygen_to` still decides with `create_new`
+    if fs::symlink_metadata(&out).is_ok() { return Err(format!("{} exists already: a key file is never overwritten", out.display())) }
+    let password = new_password(std::env::var(PASSWORD_VARIABLE).ok(), &mut |prompt| rpassword::prompt_password(prompt))?;
+    let public = keygen_to(&out, &password)?;
+    println!("secret key: {}", out.display());
+    println!("public key: {public}");
+    println!("Add this line to {KEYS_FILE}, commit, and every build from then on trusts releases signed with this key.");
+    Ok(())
+}
+
+/// Days since 1970-01-01 to the civil date `(year, month, day)` (proleptic Gregorian).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * shifted_month + 2) / 5 + 1) as u32;
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 } as u32;
+    (year_of_era + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// `YYYY-MM-DD` of a Unix time, UTC.
+fn date_of(unix_seconds: u64) -> String {
+    let (year, month, day) = civil_from_days((unix_seconds / 86_400) as i64);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The repository's address (`https://github.com/<owner>/<repository>`) read from `feed::ADDRESS` in the source text, so
+/// the manifest's defaults and the feed's address cannot drift apart.
+fn repository_of(feed_source: &str) -> Option<String> {
+    let after = feed_source.split_once("pub const ADDRESS: &str = \"")?.1;
+    let address = after.split_once('"')?.0;
+    Some(address.split_once("/releases/latest/")?.0.to_string())
+}
+
+/// What the signed manifest says about one archive, and the line shown to the releaser.
+#[derive(Debug)]
+struct Listed {
+    platform: String,
+    url: String,
+    size: u64,
+    sha256: String,
+    unpacked: u64,
+}
+
+/// What `xtask manifest` is asked for.
+struct Request {
+    version: String,
+    dir: PathBuf,
+    key: PathBuf,
+    notes_url: String,
+    attaches_from: Option<String>,
+    base_url: String,
+}
+
+/// The side files `rustam-<version>-*.json` of `dir`, each with the archive it names looked at: the archive has to be
+/// there with exactly the size and the SHA-256 the side file says.
+fn listed_artifacts(request: &Request) -> Result<Vec<Listed>, String> {
+    let prefix = format!("rustam-{}-", request.version);
+    let mut sides: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&request.dir).map_err(|e| format!("{}: {e}", request.dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name.starts_with(&prefix) && name.ends_with(".json") { sides.push(path) }
+    }
+    sides.sort();
+    if sides.is_empty() { return Err(format!("{} has no {prefix}*.json: run dist first", request.dir.display())) }
+    let mut listed = Vec::new();
+    for side in sides {
+        let shown = side.display();
+        let value: serde_json::Value = serde_json::from_str(&fs::read_to_string(&side).map_err(|e| format!("{shown}: {e}"))?).map_err(|e| format!("{shown}: {e}"))?;
+        let text = |name: &str| value.get(name).and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| format!("{shown}: \"{name}\" is missing or not text"));
+        let number = |name: &str| value.get(name).and_then(|v| v.as_u64()).ok_or_else(|| format!("{shown}: \"{name}\" is missing or not a number"));
+        let (file, platform, sha256) = (text("file")?, text("platform")?, text("sha256")?);
+        let (size, unpacked) = (number("size")?, number("unpacked")?);
+        if text("version")? != request.version { return Err(format!("{shown}: it describes version {}, not {}", text("version")?, request.version)) }
+        if file.contains('/') || file.is_empty() { return Err(format!("{shown}: the archive name {file:?} is not a plain file name")) }
+        let archive = request.dir.join(&file);
+        let (found_size, found_sha256) = size_and_sha256(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+        if found_size != size { return Err(format!("{}: it has {found_size} bytes but {shown} says {size}", archive.display())) }
+        if found_sha256 != sha256 { return Err(format!("{}: its SHA-256 is {found_sha256} but {shown} says {sha256}", archive.display())) }
+        listed.push(Listed { platform, url: format!("{}/{file}", request.base_url.trim_end_matches('/')), size, sha256, unpacked });
+    }
+    Ok(listed)
+}
+
+/// Signs the manifest of `request` with the key file (unlocked with `password`), proves the signature against the keys
+/// of `keys_text` the way the program will, and only then writes `update.json` into the folder. Returns its path and
+/// the artifacts it names.
+fn sign_update(request: &Request, password: &str, keys_text: &str, date: &str) -> Result<(PathBuf, Vec<Listed>), String> {
+    let listed = listed_artifacts(request)?;
+    let mut artifacts = serde_json::Map::new();
+    for item in &listed {
+        let entry = serde_json::json!({ "url": item.url, "size": item.size, "sha256": item.sha256, "unpacked": item.unpacked });
+        if artifacts.insert(item.platform.clone(), entry).is_some() { return Err(format!("two side files describe the platform {}", item.platform)) }
+    }
+    let mut manifest = serde_json::json!({
+        "schema": 1, "channel": "stable", "version": request.version, "date": date,
+        "notes_url": request.notes_url, "artifacts": artifacts,
+    });
+    if let Some(from) = &request.attaches_from { manifest["attaches_sessions_from"] = from.clone().into() }
+    // serialised once: this string is what is signed and what goes into the file, byte for byte
+    let manifest = manifest.to_string();
+    let key_text = fs::read_to_string(&request.key).map_err(|e| format!("{}: {e}", request.key.display()))?;
+    let secret = minisign::SecretKeyBox::from_string(&key_text)
+        .and_then(|boxed| boxed.into_secret_key(Some(password.to_string())))
+        .map_err(|e| format!("{}: {e}", request.key.display()))?;
+    let trusted = format!("rustam {} {date}", request.version);
+    let signature = minisign::sign(None, &secret, io::Cursor::new(manifest.as_bytes()), Some(&trusted), Some("rustam release signature"))
+        .map_err(|e| format!("signing failed: {e}"))?
+        .to_string();
+    let decoded = minisign_verify::Signature::decode(&signature).map_err(|e| format!("the signature does not decode: {e}"))?;
+    let trusted_key = keys_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).any(|line| {
+        minisign_verify::PublicKey::from_base64(line).is_ok_and(|key| key.verify(manifest.as_bytes(), &decoded, false).is_ok())
+    });
+    if !trusted_key { return Err(format!("this key is not one the program trusts: add its public key to {KEYS_FILE} first")) }
+    let path = request.dir.join("update.json");
+    let file = serde_json::to_string_pretty(&serde_json::json!({ "manifest": manifest, "signature": signature })).map_err(|e| e.to_string())?;
+    fs::write(&path, format!("{file}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((path, listed))
+}
+
+/// `xtask manifest --version V --dir DIR --key FILE [--notes-url URL] [--attaches-from A.B.C] [--base-url URL]`.
+fn manifest(args: &[String]) -> Result<(), String> {
+    let found = flags(args, &["version", "dir", "key", "notes-url", "attaches-from", "base-url"])?;
+    let version = required(&found, "version")?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().map_err(|e| e.to_string())?;
+    let repository = || {
+        let source = fs::read_to_string(root.join(FEED_SOURCE)).map_err(|e| format!("{FEED_SOURCE}: {e}"))?;
+        repository_of(&source).ok_or_else(|| format!("{FEED_SOURCE}: no ADDRESS with /releases/latest/ in it"))
+    };
+    let request = Request {
+        dir: PathBuf::from(required(&found, "dir")?),
+        key: PathBuf::from(required(&found, "key")?),
+        notes_url: match found.get("notes-url") { Some(url) => url.clone(), None => format!("{}/releases/tag/v{version}", repository()?) },
+        base_url: match found.get("base-url") { Some(url) => url.clone(), None => format!("{}/releases/download/v{version}", repository()?) },
+        attaches_from: found.get("attaches-from").cloned(),
+        version,
+    };
+    let password = match std::env::var(PASSWORD_VARIABLE) {
+        Ok(password) => password,
+        Err(_) => rpassword::prompt_password("Password of the release key: ").map_err(|e| format!("the password could not be read: {e}"))?,
+    };
+    let keys = fs::read_to_string(root.join(KEYS_FILE)).map_err(|e| format!("{KEYS_FILE}: {e}"))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
+    let (path, listed) = sign_update(&request, &password, &keys, &date_of(now))?;
+    println!("{}", path.display());
+    for item in listed {
+        println!("{}\n  url    {}\n  size   {}\n  sha256 {}", item.platform, item.url, item.size, item.sha256);
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -278,7 +517,12 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some(name @ ("install" | "dist")) => match if name == "dist" { dist(&args[1..]) } else { install(&args[1..]) } {
+        Some(name @ ("install" | "dist" | "keygen" | "manifest")) => match match name {
+            "dist" => dist(&args[1..]),
+            "keygen" => keygen(&args[1..]),
+            "manifest" => manifest(&args[1..]),
+            _ => install(&args[1..]),
+        } {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 eprintln!("xtask: {msg}");
@@ -509,5 +753,189 @@ mod tests {
         assert_eq!(unpacked, sum);
         let expected: u64 = tree(&package).iter().map(|(_, bytes, _)| bytes.len() as u64).sum();
         assert_eq!(unpacked, expected);
+    }
+
+    const PASSWORD: &str = "correct horse battery staple";
+
+    /// A key pair in `dir` and its public line.
+    fn make_key(dir: &Path, name: &str) -> (PathBuf, String) {
+        let path = dir.join(name);
+        let public = keygen_to(&path, PASSWORD).unwrap();
+        (path, public)
+    }
+
+    /// A folder with one fake archive and its side file per platform; the numbers are the real ones of the bytes.
+    fn release_dir(tmp: &Tmp, version: &str, platforms: &[&str]) -> PathBuf {
+        let dir = tmp.0.join("release");
+        fs::create_dir_all(&dir).unwrap();
+        for platform in platforms {
+            let file = format!("rustam-{version}-{platform}.tar.gz");
+            fs::write(dir.join(&file), format!("archive bytes of {platform}")).unwrap();
+            let (size, sha256) = size_and_sha256(&dir.join(&file)).unwrap();
+            let side = serde_json::json!({ "platform": platform, "version": version, "file": file, "size": size, "sha256": sha256, "unpacked": size * 3 });
+            fs::write(dir.join(format!("rustam-{version}-{platform}.json")), side.to_string()).unwrap();
+        }
+        dir
+    }
+
+    fn request(dir: &Path, key: &Path) -> Request {
+        Request {
+            version: "9.9.9".into(),
+            dir: dir.into(),
+            key: key.into(),
+            notes_url: "https://example.test/notes".into(),
+            attaches_from: Some("0.2.0".into()),
+            base_url: "https://example.test/dl/".into(),
+        }
+    }
+
+    #[test]
+    fn keygen_writes_a_private_new_file_and_prints_a_public_key() {
+        let tmp = Tmp::new("keygen");
+        let (path, public) = make_key(&tmp.0, "release.key");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        minisign_verify::PublicKey::from_base64(&public).unwrap();
+        assert!(!public.contains('\n') && !public.contains(' '));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(PASSWORD));
+        minisign::SecretKeyBox::from_string(&text).unwrap().into_secret_key(Some(PASSWORD.into())).unwrap();
+        // a second run on the same file fails and leaves it
+        assert!(keygen_to(&path, PASSWORD).unwrap_err().contains("never overwritten"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        // a missing folder is made
+        keygen_to(&tmp.0.join("a/b/second.key"), PASSWORD).unwrap();
+    }
+
+    #[test]
+    fn a_short_or_mismatching_password_makes_no_key() {
+        let tmp = Tmp::new("keygen-password");
+        let path = tmp.0.join("release.key");
+        assert!(keygen_to(&path, "fifteen chars!!").unwrap_err().contains("fewer than 16"));
+        assert!(!path.exists());
+        assert!(keygen_to(&path, "sixteen chars!!!").is_ok());
+        let mut replies = vec!["long enough password one", "long enough password two"].into_iter();
+        let mut ask = |_: &str| Ok(replies.next().unwrap().to_string());
+        assert!(new_password(None, &mut ask).unwrap_err().contains("differ"));
+        let mut ask_same = |_: &str| Ok("long enough password".to_string());
+        assert_eq!(new_password(None, &mut ask_same).unwrap(), "long enough password");
+        let mut ask_short = |_: &str| Ok("short".to_string());
+        assert!(new_password(None, &mut ask_short).unwrap_err().contains("fewer than 16"));
+        let mut never = |_: &str| -> io::Result<String> { panic!("nothing is asked when the variable gives the password") };
+        assert!(new_password(Some("short".into()), &mut never).unwrap_err().contains("fewer than 16"));
+        assert_eq!(new_password(Some(PASSWORD.into()), &mut never).unwrap(), PASSWORD);
+    }
+
+    #[test]
+    fn the_signed_file_verifies_and_says_what_the_archives_are() {
+        let tmp = Tmp::new("manifest");
+        let (key, public) = make_key(&tmp.0, "release.key");
+        let dir = release_dir(&tmp, "9.9.9", &["x86_64-v3-linux-gnu", "aarch64-linux-gnu"]);
+        let keys = format!("# test keys\n\n  {public}  \n");
+        let (path, listed) = sign_update(&request(&dir, &key), PASSWORD, &keys, "2026-12-01").unwrap();
+        assert_eq!(path, dir.join("update.json"));
+        assert_eq!(listed.len(), 2);
+        let file: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let text = file["manifest"].as_str().unwrap();
+        let signature = minisign_verify::Signature::decode(file["signature"].as_str().unwrap()).unwrap();
+        minisign_verify::PublicKey::from_base64(&public).unwrap().verify(text.as_bytes(), &signature, false).unwrap();
+        assert_eq!(signature.trusted_comment(), "rustam 9.9.9 2026-12-01");
+        let manifest: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!((manifest["schema"].as_u64(), manifest["channel"].as_str(), manifest["version"].as_str()), (Some(1), Some("stable"), Some("9.9.9")));
+        assert_eq!((manifest["date"].as_str(), manifest["notes_url"].as_str(), manifest["attaches_sessions_from"].as_str()), (Some("2026-12-01"), Some("https://example.test/notes"), Some("0.2.0")));
+        let artifacts = manifest["artifacts"].as_object().unwrap();
+        assert_eq!(artifacts.len(), 2);
+        for platform in ["x86_64-v3-linux-gnu", "aarch64-linux-gnu"] {
+            let side: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join(format!("rustam-9.9.9-{platform}.json"))).unwrap()).unwrap();
+            let one = &artifacts[platform];
+            assert_eq!(one["url"], format!("https://example.test/dl/rustam-9.9.9-{platform}.tar.gz"));
+            assert_eq!((&one["size"], &one["sha256"], &one["unpacked"]), (&side["size"], &side["sha256"], &side["unpacked"]));
+        }
+        // without the optional field the manifest does not carry it
+        let mut plain = request(&dir, &key);
+        plain.attaches_from = None;
+        sign_update(&plain, PASSWORD, &keys, "2026-12-01").unwrap();
+        let again: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!again["manifest"].as_str().unwrap().contains("attaches_sessions_from"));
+    }
+
+    #[test]
+    fn a_key_the_program_does_not_trust_writes_nothing() {
+        let tmp = Tmp::new("manifest-untrusted");
+        let (key, _) = make_key(&tmp.0, "release.key");
+        let other = keygen_to(&tmp.0.join("other.key"), PASSWORD).unwrap();
+        let dir = release_dir(&tmp, "9.9.9", &["p"]);
+        for keys in [format!("{other}\n"), "# none\n".to_string(), "not a key\n".to_string()] {
+            let error = sign_update(&request(&dir, &key), PASSWORD, &keys, "2026-12-01").unwrap_err();
+            assert!(error.contains("not one the program trusts") && error.contains("keys.txt"), "{error}");
+            assert!(!dir.join("update.json").exists());
+        }
+    }
+
+    #[test]
+    fn an_archive_that_was_not_looked_at_is_refused() {
+        let tmp = Tmp::new("manifest-archive");
+        let (key, public) = make_key(&tmp.0, "release.key");
+        let dir = release_dir(&tmp, "9.9.9", &["p", "q"]);
+        let run = || sign_update(&request(&dir, &key), PASSWORD, &public, "2026-12-01").map(|_| ());
+        run().unwrap();
+        fs::remove_file(dir.join("update.json")).unwrap();
+        // the same size, another content: the hash differs
+        fs::write(dir.join("rustam-9.9.9-q.tar.gz"), "archive bytes of X").unwrap();
+        let error = run().unwrap_err();
+        assert!(error.contains("rustam-9.9.9-q.tar.gz") && error.contains("SHA-256"), "{error}");
+        // another size
+        fs::write(dir.join("rustam-9.9.9-q.tar.gz"), "short").unwrap();
+        let error = run().unwrap_err();
+        assert!(error.contains("rustam-9.9.9-q.tar.gz") && error.contains("bytes"), "{error}");
+        // the archive is gone
+        fs::remove_file(dir.join("rustam-9.9.9-q.tar.gz")).unwrap();
+        assert!(run().unwrap_err().contains("rustam-9.9.9-q.tar.gz"));
+        assert!(!dir.join("update.json").exists());
+        // a side file of another version in a file named for this one
+        let side = dir.join("rustam-9.9.9-p.json");
+        fs::write(&side, fs::read_to_string(&side).unwrap().replace("9.9.9", "1.0.0")).unwrap();
+        fs::remove_file(dir.join("rustam-9.9.9-q.json")).unwrap();
+        assert!(run().unwrap_err().contains("describes version 1.0.0"));
+    }
+
+    #[test]
+    fn no_side_files_and_a_wrong_password_are_errors() {
+        let tmp = Tmp::new("manifest-none");
+        let (key, public) = make_key(&tmp.0, "release.key");
+        let empty = tmp.0.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        fs::write(empty.join("rustam-1.0.0-p.json"), "{}").unwrap();
+        assert!(sign_update(&request(&empty, &key), PASSWORD, &public, "2026-12-01").unwrap_err().contains("no rustam-9.9.9-*.json"));
+        let dir = release_dir(&tmp, "9.9.9", &["p"]);
+        let error = sign_update(&request(&dir, &key), "a wrong password, long enough", &public, "2026-12-01").unwrap_err();
+        assert!(error.contains("Wrong password"), "{error}");
+        assert!(!dir.join("update.json").exists());
+    }
+
+    #[test]
+    fn the_date_is_the_utc_day() {
+        assert_eq!(date_of(0), "1970-01-01");
+        assert_eq!(date_of(951_782_400), "2000-02-29");
+        assert_eq!(date_of(1_795_953_600), "2026-11-29");
+        assert_eq!(date_of(1_796_000_000), "2026-11-30");
+    }
+
+    #[test]
+    fn the_default_address_comes_from_the_feed_source() {
+        let source = "/// Where\npub const ADDRESS: &str = \"https://github.com/O/R/releases/latest/download/update.json\";\n";
+        assert_eq!(repository_of(source).as_deref(), Some("https://github.com/O/R"));
+        assert_eq!(repository_of("nothing"), None);
+        let real = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(FEED_SOURCE)).unwrap();
+        assert_eq!(repository_of(&real).as_deref(), Some("https://github.com/Rustam2704/rustam"));
+    }
+
+    #[test]
+    fn flags_are_named_valued_and_known() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(flags(&args(&["--out", "x"]), &["out"]).unwrap()["out"], "x");
+        assert!(flags(&args(&["--out"]), &["out"]).is_err());
+        assert!(flags(&args(&["--other", "x"]), &["out"]).is_err());
+        assert!(flags(&args(&["--out", "x", "--out", "y"]), &["out"]).is_err());
+        assert!(flags(&args(&["x"]), &["out"]).is_err());
     }
 }
