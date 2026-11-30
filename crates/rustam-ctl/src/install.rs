@@ -60,11 +60,21 @@ const WENT_AWAY: &str = "the window went away before it answered; the new build 
 #[derive(Debug, PartialEq, Eq)]
 enum Next {
     /// Nobody to hand over (no window, or one that cannot): the installed build is switched here, with `note` told after.
-    Switch { note: Option<String> },
+    /// `no_window`: the question was answered "there is no window" (nothing runs that could show the build).
+    Switch { note: Option<String>, no_window: bool },
     /// The window restarted on the new build.
     Restarted,
     /// Nothing was switched here; this is the error.
     Failed(String),
+}
+
+/// Pure: whether the window is asked at all. A build that does not take over (`layout::takes_over`: sealed before the hand-over
+/// existed) is never handed the window: started with `--take-over` it would open as an ordinary launch and be stopped at
+/// the deadline with no window on the screen. It is made the installed build here, the window is left as it is, and the line
+/// says so. `Ok(())`: ask the window.
+fn asks(takes_over: bool, label: &str) -> Result<(), Next> {
+    if takes_over { return Ok(()) }
+    Err(Next::Switch { note: Some(format!("rustam {label} is older than restart-in-place: it is the installed build now and runs after the window's next start")), no_window: false })
 }
 
 /// Pure: the answer of `send` and the build that is `current` after it (`None`: none) give what is done next. "Delivered"
@@ -74,14 +84,31 @@ enum Next {
 /// make itself the installed one is told as it is (`current` is the old build).
 fn next(sent: Result<Sent, String>, current: Option<&str>, id: &str, label: &str) -> Next {
     match sent {
-        Ok(Sent::NoWindow) => Next::Switch { note: None },
+        Ok(Sent::NoWindow) => Next::Switch { note: None, no_window: true },
         Ok(Sent::Delivered) if current == Some(id) => Next::Restarted,
         Ok(Sent::Delivered) => Next::Failed(WENT_AWAY.to_owned()),
-        Err(why) if why == OLDER_BUILD => Next::Switch { note: Some(format!("the running window cannot hand over (it is of an older build): restart it to use rustam {label}")) },
-        Err(why) if why.starts_with(BUSY) => Next::Switch { note: Some(format!("{}: the window was not restarted; it runs the new build after its next start", &why[BUSY.len()..])) },
+        Err(why) if why == OLDER_BUILD => Next::Switch { note: Some(format!("the running window cannot hand over (it is of an older build): restart it to use rustam {label}")), no_window: false },
+        Err(why) if why.starts_with(BUSY) => Next::Switch { note: Some(format!("{}: the window was not restarted; it runs the new build after its next start", &why[BUSY.len()..])), no_window: false },
         Err(why) if why.starts_with(NOT_INSTALLED) => Next::Failed(why[NOT_INSTALLED.len()..].to_owned()),
         Err(why) => Next::Failed(why),
     }
+}
+
+/// The end of `activate` when the window restarted on the build: every line, and it is done.
+fn restarted(label: &str, mut lines: Vec<String>, out: &mut impl Write) -> Result<Went, String> {
+    lines.push(format!("the window restarted on rustam {label}"));
+    for line in lines { writeln!(out, "{line}").map_err(|e| e.to_string())? }
+    Ok(Went::HandedOver)
+}
+
+/// How `activate` made the build the running one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Went {
+    /// The running window restarted on it.
+    HandedOver,
+    /// `current` was switched here. `note`: the line told after the others (the window was not restarted, and why);
+    /// `no_window`: no window was running when it was asked.
+    Switched { note: Option<String>, no_window: bool },
 }
 
 /// `install`: takes the lock, then opens the package, holds and adds it, and makes it the running build (`activate`). Every step but
@@ -95,7 +122,7 @@ pub fn install(dirs: &Dirs, dir: &Path, asker: Option<Asker<'_>>, out: &mut impl
     let _hold = layout::hold(dirs, &lock, &package.id).map_err(say)?;
     let added = layout::add(dirs, &lock, &package).map_err(say)?;
     let lead = vec![word(added.fresh, &added.dir)];
-    activate(dirs, lock, &package.id, &package.build.label(), asker, lead, out, err).map_err(|why| format!("install: {why}"))
+    activate(dirs, lock, &package.id, &package.build.label(), asker, lead, out, err).map(|_| ()).map_err(|why| format!("install: {why}"))
 }
 
 /// Makes the installed build `id` (named `label` for the user) the running one, and tells what was done: with an `asker`
@@ -116,22 +143,31 @@ pub fn activate(
     lead: Vec<String>,
     out: &mut impl Write,
     err: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<Went, String> {
     let say = |e: std::io::Error| e.to_string();
     let mut lines = lead;
-    let mut note = None;
+    let (mut note, mut no_window) = (None, false);
     let mut lock = lock;
     if let Some(ask) = asker.filter(|_| layout::current(dirs).as_deref() != Some(id)) {
-        drop(lock);
-        let sent = ask(id);
-        match next(sent, layout::current(dirs).as_deref(), id, label) {
-            Next::Restarted => {
-                lines.push(format!("the window restarted on rustam {label}"));
-                for line in lines { writeln!(out, "{line}").map_err(|e| e.to_string())? }
-                return Ok(());
+        // a build that does not take over is not asked: the lock is kept, nobody else needs it
+        let decided = match asks(layout::takes_over(dirs, id), label) {
+            Err(decided) => decided,
+            Ok(()) => {
+                drop(lock);
+                let sent = ask(id);
+                let decided = next(sent, layout::current(dirs).as_deref(), id, label);
+                // the lock is taken again only to switch: the answers that end here leave it let go
+                match decided {
+                    Next::Restarted => return restarted(label, lines, out),
+                    Next::Failed(why) => return Err(why),
+                    switch @ Next::Switch { .. } => { lock = Lock::take(dirs).map_err(say)?; switch }
+                }
             }
+        };
+        match decided {
+            Next::Switch { note: told, no_window: none } => { note = told; no_window = none; }
+            Next::Restarted => return restarted(label, lines, out),
             Next::Failed(why) => return Err(why),
-            Next::Switch { note: told } => { note = told; lock = Lock::take(dirs).map_err(say)?; }
         }
     }
     let switched = layout::switch(dirs, &lock, id).map_err(say)?;
@@ -142,9 +178,9 @@ pub fn activate(
     }
     lines.push(format!("rustam {label} is installed ({id})"));
     if let Some(from) = switched.from.filter(|_| switched.changed) { lines.push(format!("the previous build is {from}")) }
-    lines.extend(note);
+    lines.extend(note.clone());
     for line in lines { writeln!(out, "{line}").map_err(|e| e.to_string())? }
-    Ok(())
+    Ok(Went::Switched { note, no_window })
 }
 
 #[cfg(test)]
@@ -241,7 +277,7 @@ mod tests {
     #[test]
     fn what_is_done_after_the_window_was_asked() {
         let (id, label) = ("b-2", "0.1");
-        assert_eq!(next(Ok(Sent::NoWindow), None, id, label), Next::Switch { note: None });
+        assert_eq!(next(Ok(Sent::NoWindow), None, id, label), Next::Switch { note: None, no_window: true });
         assert_eq!(next(Ok(Sent::Delivered), Some("b-2"), id, label), Next::Restarted);
         let Next::Failed(why) = next(Ok(Sent::Delivered), Some("b-1"), id, label) else { panic!("delivered alone is no proof") };
         assert_eq!(why, "the window went away before it answered; the new build was started and takes the window if it comes up — rustam --version tells which build is installed");
@@ -250,12 +286,12 @@ mod tests {
         let busy = format!("{BUSY}a session is being made");
         assert_eq!(
             next(Err(busy), Some("b-1"), id, label),
-            Next::Switch { note: Some("a session is being made: the window was not restarted; it runs the new build after its next start".into()) },
+            Next::Switch { note: Some("a session is being made: the window was not restarted; it runs the new build after its next start".into()), no_window: false },
         );
         // the new build has the window and is not installed: said as it is, nothing switched here
         let refused = format!("{NOT_INSTALLED}build b-2 has the window, but it could not make itself the installed build");
         assert_eq!(next(Err(refused), Some("b-1"), id, label), Next::Failed("build b-2 has the window, but it could not make itself the installed build".into()));
-        let Next::Switch { note: Some(note) } = next(Err(OLDER_BUILD.to_owned()), Some("b-1"), id, label) else { panic!("an older window is not asked again") };
+        let Next::Switch { note: Some(note), no_window: false } = next(Err(OLDER_BUILD.to_owned()), Some("b-1"), id, label) else { panic!("an older window is not asked again") };
         assert_eq!(note, "the running window cannot hand over (it is of an older build): restart it to use rustam 0.1");
         assert_eq!(next(Err("the running window does not answer".into()), Some("b-1"), id, label), Next::Failed("the running window does not answer".into()));
     }
@@ -332,6 +368,44 @@ mod tests {
         let (result, _, calls) = asked(&dirs, &two, Err("must not be asked".into()), &|| {});
         result.unwrap();
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn a_build_that_does_not_take_over_is_never_handed_the_window() {
+        assert!(asks(true, "0.2").is_ok());
+        assert_eq!(
+            asks(false, "0.1"),
+            Err(Next::Switch { note: Some("rustam 0.1 is older than restart-in-place: it is the installed build now and runs after the window's next start".into()), no_window: false }),
+        );
+
+        let td = TestDir::new("ctl-install", "older");
+        let dirs = Dirs::under(&td.join("prefix"));
+        let (one, two) = (files(&td, "one", "a"), files(&td, "two", "b"));
+        let (first, second) = (id_of(&one), id_of(&two));
+        run(&dirs, &one).0.unwrap();
+        // the second build, as a build sealed before the hand-over existed would be installed
+        let (result, _, calls) = asked(&dirs, &two, Ok(Sent::NoWindow), &|| {});
+        result.unwrap();
+        assert_eq!(calls, std::slice::from_ref(&second));
+        run(&dirs, &one).0.unwrap();
+        let manifest = dirs.version(&second).join("BUILD.json");
+        let text = fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("\"hand_over\": 1"), "{text}");
+        fs::write(&manifest, text.replace("\"hand_over\": 1", "\"hand_over\": 0")).unwrap();
+        assert!(!layout::takes_over(&dirs, &second) && layout::takes_over(&dirs, &first));
+
+        // the window is never asked, `current` is the target, the line says why
+        let label = Build::own().label();
+        let (result, lines, calls) = asked(&dirs, &two, Err("must not be asked".into()), &|| panic!("the window was asked"));
+        result.unwrap();
+        assert!(calls.is_empty());
+        assert_eq!(layout::current(&dirs).as_deref(), Some(second.as_str()));
+        assert_eq!(lines.last().unwrap(), &format!("rustam {label} is older than restart-in-place: it is the installed build now and runs after the window's next start"));
+        // and a build that does take over is asked, as before
+        let (result, _, calls) = asked(&dirs, &one, Ok(Sent::NoWindow), &|| {});
+        result.unwrap();
+        assert_eq!(calls, std::slice::from_ref(&first));
+        assert_eq!(layout::current(&dirs).as_deref(), Some(first.as_str()));
     }
 
     #[test]

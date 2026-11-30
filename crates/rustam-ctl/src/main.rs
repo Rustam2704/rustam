@@ -33,7 +33,7 @@ enum Command {
     Package { dir: PathBuf },
     /// `dir` is the package (default: the directory of this program); `prefix` replaces the user's own folders.
     Install { dir: Option<PathBuf>, prefix: Option<PathBuf> },
-    /// `update`, `update --check` or `update --back`.
+    /// `update`, `update --check`, `update --back` or `update --back --from-launcher`.
     Update(update::Mode),
     Help,
     Version,
@@ -112,6 +112,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
             [] => Ok(Command::Update(update::Mode::Update)),
             ["--check"] => Ok(Command::Update(update::Mode::Check)),
             ["--back"] => Ok(Command::Update(update::Mode::Back)),
+            ["--back", "--from-launcher"] | ["--from-launcher", "--back"] => Ok(Command::Update(update::Mode::BackFromLauncher)),
+            ["--from-launcher"] => Err("update: --from-launcher is only for --back".into()),
             ["--check", "--back"] | ["--back", "--check"] => Err("update: --check and --back cannot be given together".into()),
             _ => Err(format!("invalid update argument: {}", rest.join(" "))),
         },
@@ -166,7 +168,7 @@ pub(crate) mod exit {
 }
 
 fn help_text() -> String {
-    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n                                 the session is $RUSTAM_SESSION without --session; prints the report id on stdout\n  update   download the newest release, install it and restart the window on it\n  update --check   only tell whether a newer release exists\n  update --back   make the previous build the running one again\n  plugin-dir   create the Claude Code plugin and print its directory\n  platform   print the platform name of this build (as in rustam-<version>-<platform>.tar.gz)\n  --version, -V   print the version and the commit this program was built from\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
+    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n                                 the session is $RUSTAM_SESSION without --session; prints the report id on stdout\n  update   download the newest release, install it and restart the window on it\n  update --check   only tell whether a newer release exists\n  update --back   make the previous build the running one again\n  update --back --from-launcher   the same for the launcher's action: the outcome is a desktop notification,\n                                  and the window starts on that build when none was running\n  plugin-dir   create the Claude Code plugin and print its directory\n  platform   print the platform name of this build (as in rustam-<version>-<platform>.tar.gz)\n  --version, -V   print the version and the commit this program was built from\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
         exit::BUSY);
     for (code, meaning) in exit::LIST { text.push_str(&format!("  {code:<6} {meaning}\n")) }
     text.push_str("  128+N  attach stopped by signal N (SIGHUP and SIGTERM leave the session running and give 0)\n");
@@ -356,7 +358,9 @@ mod tests {
         assert_eq!(parse(&args(&["update"])), Ok(Command::Update(update::Mode::Update)));
         assert_eq!(parse(&args(&["update", "--check"])), Ok(Command::Update(update::Mode::Check)));
         assert_eq!(parse(&args(&["update", "--back"])), Ok(Command::Update(update::Mode::Back)));
-        for wrong in [&["update", "--check", "--back"][..], &["update", "--back", "--check"], &["update", "--bogus"], &["update", "--check", "--check"], &["update", "x"]] {
+        assert_eq!(parse(&args(&["update", "--back", "--from-launcher"])), Ok(Command::Update(update::Mode::BackFromLauncher)));
+        assert_eq!(parse(&args(&["update", "--from-launcher", "--back"])), Ok(Command::Update(update::Mode::BackFromLauncher)));
+        for wrong in [&["update", "--check", "--back"][..], &["update", "--back", "--check"], &["update", "--bogus"], &["update", "--check", "--check"], &["update", "x"], &["update", "--from-launcher"], &["update", "--check", "--from-launcher"], &["update", "--back", "--from-launcher", "--check"], &["update", "--back", "--from-launcher", "--from-launcher"]] {
             assert!(parse(&args(wrong)).is_err(), "{wrong:?}");
         }
         for wrong in [&["install", "--prefix"][..], &["install", "a", "b"], &["install", "--bogus"], &["install", "--prefix", "/a", "--prefix", "/b"], &["install", "--prefix", "--x"]] {

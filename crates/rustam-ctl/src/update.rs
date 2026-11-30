@@ -1,9 +1,9 @@
-//! `rustam-ctl update [--check] [--back]`: the command line of `rustam_update`. The library owns what is true (the feed,
+//! `rustam-ctl update [--check] [--back [--from-launcher]]`: the command line of `rustam_update`. The library owns what is true (the feed,
 //! the download, the install layout); this reads the arguments, takes the one-update-at-a-time lock and tells each step,
 //! one line each. The functions below take everything that is outside the program (the folders, this program's own build
 //! and origin, the check, the transport, the question to the window) as parameters, so a test passes fakes.
 
-use crate::install::{self, Asker};
+use crate::install::{self, Asker, Went};
 use rustam_proto::build::Build;
 use rustam_update::feed::{self, Check, Release, Transport};
 use rustam_update::fetch::{self, Stage};
@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-/// Which of the three things the command line asked for.
+/// Which of the things the command line asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// `update`: check, download, install, make it the running build.
@@ -22,6 +22,9 @@ pub enum Mode {
     Check,
     /// `update --back`: make the previous build the running one.
     Back,
+    /// `update --back --from-launcher`: the launcher's action. The same as `Back`, and no terminal reads it: the outcome is
+    /// posted as one desktop notification, and when no window was running the window of the build that is current starts.
+    BackFromLauncher,
 }
 
 /// Exit code: the command cannot run here.
@@ -136,12 +139,16 @@ fn label_of(dirs: &Dirs, id: &str) -> String {
     Package::open(&dirs.version(id)).map(|p| p.build.label()).unwrap_or_else(|_| id.to_owned())
 }
 
-/// Makes `id` the running build, one line per step on `out`; an error is told and is the exit code.
-fn make_running(setup: &Setup<'_>, id: &str, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> i32 {
-    let done = Lock::take(setup.dirs).map_err(|e| e.to_string())
-        .and_then(|lock| install::activate(setup.dirs, lock, id, &label_of(setup.dirs, id), asker, Vec::new(), out, err));
-    match done {
-        Ok(()) => 0,
+/// Makes `id` the running build, one line per step on `out`.
+fn make_running(setup: &Setup<'_>, id: &str, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> Result<Went, String> {
+    Lock::take(setup.dirs).map_err(|e| e.to_string())
+        .and_then(|lock| install::activate(setup.dirs, lock, id, &label_of(setup.dirs, id), asker, Vec::new(), out, err))
+}
+
+/// `make_running` for `update`: an error is told and is the exit code.
+fn make_running_told(setup: &Setup<'_>, id: &str, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> i32 {
+    match make_running(setup, id, asker, out, err) {
+        Ok(_) => 0,
         Err(why) => { tell(err, setup, &why); FAILED }
     }
 }
@@ -181,7 +188,7 @@ pub fn update(
         Ok(fetched) => fetched,
         Err(why) => { tell(err, setup, &why); return FAILED }
     };
-    make_running(setup, &fetched.id, asker, out, err)
+    make_running_told(setup, &fetched.id, asker, out, err)
 }
 
 fn download(setup: &Setup<'_>, transport: &dyn Transport, release: &Release, out: &mut impl Write) -> Result<fetch::Fetched, String> {
@@ -189,18 +196,99 @@ fn download(setup: &Setup<'_>, transport: &dyn Transport, release: &Release, out
     fetch::fetch(transport, release, setup.dirs, setup.cache, &mut |stage| progress.stage(stage)).map_err(|e| e.text())
 }
 
-/// `update --back`: the previous build becomes the running one (the hand-over swaps the two). No network, no release guard.
-pub fn back(setup: &Setup<'_>, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> i32 {
+/// How `update --back` ended, before it is told to anyone.
+enum Back {
+    /// The previous build is the running one now (`label`); `went` says how.
+    Went { label: String, went: Went },
+    /// No previous build: nothing was done.
+    NoPrevious,
+    /// Another update holds the lock, or the work failed: `why` is the reason.
+    Failed(String),
+}
+
+/// `update --back` without telling: no network, no release guard.
+fn go_back(setup: &Setup<'_>, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> Back {
     let _one = match one_at_a_time(setup.cache) {
         Ok(Some(file)) => file,
-        Ok(None) => { tell(err, setup, "another update is running"); return FAILED }
-        Err(why) => { tell(err, setup, &why); return FAILED }
+        Ok(None) => return Back::Failed("another update is running".into()),
+        Err(why) => return Back::Failed(why),
     };
-    let Some(previous) = layout::previous(setup.dirs) else {
-        let _ = writeln!(err, "{}: update: there is no previous build to go back to", setup.exe.display());
-        return FAILED;
+    let Some(previous) = layout::previous(setup.dirs) else { return Back::NoPrevious };
+    let label = label_of(setup.dirs, &previous);
+    match make_running(setup, &previous, asker, out, err) {
+        Ok(went) => Back::Went { label, went },
+        Err(why) => Back::Failed(why),
+    }
+}
+
+/// What the terminal gets of a `Back` that did not work: the line on `err` and the exit code.
+fn tell_back(back: &Back, setup: &Setup<'_>, err: &mut impl Write) -> i32 {
+    match back {
+        Back::Went { .. } => 0,
+        Back::NoPrevious => { let _ = writeln!(err, "{}: update: there is no previous build to go back to", setup.exe.display()); FAILED }
+        Back::Failed(why) => { tell(err, setup, why); FAILED }
+    }
+}
+
+/// `update --back`: the previous build becomes the running one (the hand-over swaps the two). No network, no release guard.
+pub fn back(setup: &Setup<'_>, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> i32 {
+    let done = go_back(setup, asker, out, err);
+    tell_back(&done, setup, err)
+}
+
+/// The launcher's action: `back`, and its outcome is also ONE desktop notification (`post(body)`, the line a terminal would
+/// get). When no window was running (the switch was made without one) the program that is the installed build now is then
+/// started in place of this one (`start(program)`; it returns only when it could not start, with the reason): the click ends
+/// with rustam open on the previous build. An error starts nothing.
+pub fn back_from_launcher(
+    setup: &Setup<'_>,
+    asker: Option<Asker<'_>>,
+    post: &dyn Fn(&str) -> Result<(), String>,
+    start: &dyn Fn(&Path) -> Result<(), String>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
+    let done = go_back(setup, asker, out, err);
+    let code = tell_back(&done, setup, err);
+    let body = match &done {
+        Back::Went { went: Went::Switched { note: Some(note), .. }, .. } => note.clone(),
+        Back::Went { label, .. } => format!("Went back to rustam {label}"),
+        Back::NoPrevious => "There is no previous build to go back to".to_owned(),
+        Back::Failed(why) => why.clone(),
     };
-    make_running(setup, &previous, asker, out, err)
+    if let Err(why) = post(&body) { tell(err, setup, &format!("the notification was not posted: {why}")) }
+    if let Back::Went { went: Went::Switched { no_window: true, .. }, .. } = done {
+        let program = setup.dirs.bin.join("rustam");
+        if let Err(why) = start(&program) {
+            tell(err, setup, &format!("{}: not started: {why}", program.display()));
+            return FAILED;
+        }
+    }
+    code
+}
+
+/// One desktop notification (summary `rustam`, application name and icon `rustam`) through the session bus.
+fn post_notification(body: &str) -> Result<(), String> {
+    use std::collections::HashMap;
+    use zbus::zvariant::Value;
+    let connection = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+    let hints: HashMap<&str, Value<'_>> = HashMap::from([("desktop-entry", Value::from("rustam"))]);
+    connection
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &("rustam", 0u32, "rustam", "rustam", body, Vec::<&str>::new(), hints, -1i32),
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Replaces this program with `program`; returns only when it could not.
+fn exec_program(program: &Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    Err(std::process::Command::new(program).exec().to_string())
 }
 
 /// The command as the program runs it: the real folders, the real network, the real window.
@@ -217,6 +305,7 @@ pub fn command(mode: Mode) -> Result<i32, String> {
     let (address, keys, platform) = (feed::address(&lookup), feed::compiled_keys(), feed::platform());
     Ok(match mode {
         Mode::Back => back(&setup, asker, &mut out, &mut err),
+        Mode::BackFromLauncher => back_from_launcher(&setup, asker, &post_notification, &exec_program, &mut out, &mut err),
         Mode::Check => check_only(&setup, &feed::check(&rustam_update::net::Net::new(), &address, &keys, &own, platform), platform, &mut out, &mut err),
         Mode::Update => {
             let net = rustam_update::net::Net::new();
@@ -493,6 +582,106 @@ mod tests {
         assert!(said.1.contains(&format!("rustam 1.0.0 is installed ({})", s.old)), "{:?}", said.1);
         assert_eq!(s.current().as_deref(), Some(s.old.as_str()));
         assert_eq!(layout::previous(&s.dirs).as_deref(), Some(new.id.as_str()));
+    }
+
+    /// `back_from_launcher`: what it said, what it posted, what it asked to start, and what the window was asked.
+    fn run_launcher(stand: &Stand, sent: Result<Sent, String>, during: &dyn Fn()) -> (Said, Vec<String>, Vec<PathBuf>, Vec<String>) {
+        let (asked, posted, started) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let ask = |id: &str| { asked.borrow_mut().push(id.to_owned()); during(); sent.clone() };
+        let post = |body: &str| { posted.borrow_mut().push(body.to_owned()); Ok(()) };
+        let start = |program: &Path| { started.borrow_mut().push(program.to_path_buf()); Ok(()) };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let origin = stand.managed(false);
+        let code = back_from_launcher(&stand.setup(&origin), Some(&ask), &post, &start, &mut out, &mut err);
+        (said(code, out, err), posted.into_inner(), started.into_inner(), asked.into_inner())
+    }
+
+    /// The stand with a second build (2.0.0) installed and current, so that the first one is the previous.
+    fn with_newer(s: &Stand) -> Package {
+        let new = package(&s.td, "2.0.0", true, GOOD_CTL);
+        let lock = Lock::take(&s.dirs).unwrap();
+        layout::add(&s.dirs, &lock, &new).unwrap();
+        layout::switch(&s.dirs, &lock, &new.id).unwrap();
+        new
+    }
+
+    #[test]
+    fn the_launchers_action_posts_one_notification_and_starts_the_window_only_when_there_was_none() {
+        let s = stand("launcher");
+        let rustam = s.dirs.bin.join("rustam");
+
+        // no previous build: the notification, nothing started
+        let (said, posted, started, asked) = run_launcher(&s, Ok(Sent::NoWindow), &|| {});
+        assert_eq!(said.0, 1);
+        assert_eq!(posted, vec!["There is no previous build to go back to".to_owned()]);
+        assert!(started.is_empty() && asked.is_empty());
+        assert_eq!(said.2, format!("{}: update: there is no previous build to go back to\n", s.exe.display()));
+
+        let new = with_newer(&s);
+        // a window that was running and handed over: the notification, nothing started
+        let hand_over = { let (dirs, id) = (s.dirs.clone(), s.old.clone()); move || {
+            let lock = Lock::try_take(&dirs).unwrap().expect("the lock is let go for the window");
+            layout::switch(&dirs, &lock, &id).unwrap();
+        } };
+        let (said, posted, started, asked) = run_launcher(&s, Ok(Sent::Delivered), &hand_over);
+        assert_eq!(said.0, 0, "{}", said.2);
+        assert_eq!(posted, vec!["Went back to rustam 1.0.0".to_owned()]);
+        assert!(started.is_empty());
+        assert_eq!(asked, vec![s.old.clone()]);
+        assert_eq!(s.current().as_deref(), Some(s.old.as_str()));
+
+        // a busy window: the busy line is the notification, nothing started, the switch is made
+        let busy = format!("{}a hand-over is under way", rustam_instance::BUSY);
+        let (said, posted, started, _) = run_launcher(&s, Err(busy), &|| {});
+        assert_eq!(said.0, 0, "{}", said.2);
+        assert_eq!(posted, vec!["a hand-over is under way: the window was not restarted; it runs the new build after its next start".to_owned()]);
+        assert!(started.is_empty());
+        assert_eq!(s.current().as_deref(), Some(new.id.as_str()));
+
+        // no window: switched, the notification, the start of <bin>/rustam asked
+        let (said, posted, started, _) = run_launcher(&s, Ok(Sent::NoWindow), &|| {});
+        assert_eq!(said.0, 0, "{}", said.2);
+        assert_eq!(posted, vec!["Went back to rustam 1.0.0".to_owned()]);
+        assert_eq!(started, vec![rustam]);
+        assert_eq!(s.current().as_deref(), Some(s.old.as_str()));
+
+        // a failure: its reason is the notification, nothing started
+        let (said, posted, started, _) = run_launcher(&s, Err("the running window does not answer".into()), &|| {});
+        assert_eq!(said.0, 1);
+        assert_eq!(posted, vec!["the running window does not answer".to_owned()]);
+        assert!(started.is_empty());
+        assert_eq!(s.current().as_deref(), Some(s.old.as_str()));
+    }
+
+    #[test]
+    fn the_launcher_goes_back_to_a_build_that_does_not_take_over_without_asking_the_window() {
+        let s = stand("launcher-old");
+        with_newer(&s);
+        let manifest = s.dirs.version(&s.old).join("BUILD.json");
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, text.replace("\"hand_over\": 1", "\"hand_over\": 0")).unwrap();
+        let (said, posted, started, asked) = run_launcher(&s, Err("must not be asked".into()), &|| {});
+        assert_eq!(said.0, 0, "{}", said.2);
+        assert!(asked.is_empty() && started.is_empty());
+        let line = "rustam 1.0.0 is older than restart-in-place: it is the installed build now and runs after the window's next start";
+        assert_eq!(posted, vec![line.to_owned()]);
+        assert_eq!(said.1.last().unwrap(), line);
+        assert_eq!(s.current().as_deref(), Some(s.old.as_str()));
+    }
+
+    #[test]
+    fn a_notification_that_cannot_be_posted_and_a_start_that_fails_are_told() {
+        let s = stand("launcher-fail");
+        with_newer(&s);
+        let post = |_: &str| Err("no bus".to_owned());
+        let start = |_: &Path| Err("no such file".to_owned());
+        let ask = |_: &str| Ok(Sent::NoWindow);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let origin = s.managed(false);
+        let code = back_from_launcher(&s.setup(&origin), Some(&ask), &post, &start, &mut out, &mut err);
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1);
+        assert!(err.contains("the notification was not posted: no bus") && err.contains("not started: no such file"), "{err}");
     }
 
     #[test]
