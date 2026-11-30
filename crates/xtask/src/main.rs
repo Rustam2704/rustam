@@ -428,8 +428,66 @@ struct Request {
     base_url: String,
 }
 
+/// The most the decompressed stream of an archive may hold, and the most `BUILD.json` may hold.
+const ARCHIVE_LIMIT: u64 = 1 << 30;
+const BUILD_JSON_LIMIT: u64 = 1 << 20;
+
+/// Passes the bytes of `inner` on and fails once more than `left` have gone through.
+struct Bounded<R> {
+    inner: R,
+    left: u64,
+    what: &'static str,
+}
+
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let got = self.inner.read(buffer)?;
+        match self.left.checked_sub(got as u64) {
+            Some(left) => self.left = left,
+            None => return Err(io::Error::other(format!("{} passes the limit", self.what))),
+        }
+        Ok(got)
+    }
+}
+
+/// Opens the gzipped tar `archive` and requires that it is the release `version`: `BUILD.json` at the top level says
+/// `build.version` is `version` and `build.release` is true; the regular files add up to `unpacked`; nothing in it is
+/// but a regular file or a folder. Reading stops with an error past `archive_limit` bytes of decompressed stream or
+/// `build_limit` bytes of `BUILD.json`.
+fn inspect_archive(archive: &Path, version: &str, unpacked: u64, archive_limit: u64, build_limit: u64) -> Result<(), String> {
+    let shown = archive.display();
+    let file = fs::File::open(archive).map_err(|e| format!("{shown}: {e}"))?;
+    let stream = Bounded { inner: flate2::read::GzDecoder::new(file), left: archive_limit, what: "the decompressed stream" };
+    let mut tar = tar::Archive::new(stream);
+    let (mut sum, mut build) = (0u64, None::<Vec<u8>>);
+    for entry in tar.entries().map_err(|e| format!("{shown}: it is not a gzipped tar: {e}"))? {
+        let entry = entry.map_err(|e| format!("{shown}: it cannot be read: {e}"))?;
+        let name = entry.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "(a name that is not text)".into());
+        match entry.header().entry_type() {
+            tar::EntryType::Directory => continue,
+            tar::EntryType::Regular => sum = sum.saturating_add(entry.size()),
+            other => return Err(format!("{shown}: the entry {name:?} is neither a file nor a folder ({other:?})")),
+        }
+        if name == "BUILD.json" {
+            if build.is_some() { return Err(format!("{shown}: it holds BUILD.json twice")) }
+            let mut bytes = Vec::new();
+            Bounded { inner: entry, left: build_limit, what: "BUILD.json" }.read_to_end(&mut bytes).map_err(|e| format!("{shown}: {e}"))?;
+            build = Some(bytes);
+        }
+    }
+    let build = build.ok_or_else(|| format!("{shown}: it has no BUILD.json at the top level"))?;
+    let value: serde_json::Value = serde_json::from_slice(&build).map_err(|e| format!("{shown}: its BUILD.json is not JSON: {e}"))?;
+    let found = value.pointer("/build/version").and_then(|v| v.as_str()).ok_or_else(|| format!("{shown}: its BUILD.json has no build.version text"))?;
+    let release = value.pointer("/build/release").and_then(|v| v.as_bool()).ok_or_else(|| format!("{shown}: its BUILD.json has no build.release true or false"))?;
+    if !release { return Err(format!("{shown} holds a developer build of {found}, not the release {version}")) }
+    if found != version { return Err(format!("{shown} holds the release {found}, not the release {version}")) }
+    if sum != unpacked { return Err(format!("{shown}: its files add up to {sum} bytes but the side file says unpacked is {unpacked}")) }
+    Ok(())
+}
+
 /// The side files `rustam-<version>-*.json` of `dir`, each with the archive it names looked at: the archive has to be
-/// there with exactly the size and the SHA-256 the side file says.
+/// there with exactly the size and the SHA-256 the side file says, and to hold the release it is named for (see
+/// `inspect_archive`).
 fn listed_artifacts(request: &Request) -> Result<Vec<Listed>, String> {
     let prefix = format!("rustam-{}-", request.version);
     let mut sides: Vec<PathBuf> = Vec::new();
@@ -454,6 +512,7 @@ fn listed_artifacts(request: &Request) -> Result<Vec<Listed>, String> {
         let (found_size, found_sha256) = size_and_sha256(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
         if found_size != size { return Err(format!("{}: it has {found_size} bytes but {shown} says {size}", archive.display())) }
         if found_sha256 != sha256 { return Err(format!("{}: its SHA-256 is {found_sha256} but {shown} says {sha256}", archive.display())) }
+        inspect_archive(&archive, &request.version, unpacked, ARCHIVE_LIMIT, BUILD_JSON_LIMIT)?;
         listed.push(Listed { platform, url: format!("{}/{file}", request.base_url.trim_end_matches('/')), size, sha256, unpacked });
     }
     Ok(listed)
@@ -652,13 +711,21 @@ fn publish_release(request: &Publish, gh: Gh, gate: Gate) -> Result<(), String> 
     let (update, listed) = sign_update(&sign, &request.password, &request.keys, &request.date).map_err(|e| format!("signing failed: {e}\nOn GitHub: the draft is as it was; nothing was changed"))?;
     print_signed(&update, listed);
     // 4. the gate
-    match &request.gate {
-        Some(program) => match gate(program, &request.dir, version) {
-            Ok(0) => {}
-            Ok(code) => return Err(format!("the gate refused the release (exit {code}): nothing was uploaded")),
-            Err(e) => return Err(format!("the gate could not be run ({e}): nothing was uploaded")),
-        },
-        None => eprintln!("xtask: no --gate: the release goes out without a gate"),
+    if let Some(program) = &request.gate {
+        let refusal = match gate(program, &request.dir, version) {
+            Ok(0) => None,
+            Ok(code) => Some(format!("the gate refused the release (exit {code})")),
+            Err(e) => Some(format!("the gate could not be run ({e})")),
+        };
+        if let Some(refusal) = refusal {
+            // a valid signature of a refused build must not stay in the folder
+            return Err(match fs::remove_file(&update) {
+                Ok(()) => format!("{refusal}: nothing was uploaded and the signed update.json was removed"),
+                Err(e) => format!("{refusal}: nothing was uploaded, but the signed update.json could not be removed ({}: {e}): delete it by hand", update.display()),
+            });
+        }
+    } else {
+        eprintln!("xtask: no --gate: the release goes out without a gate");
     }
     // 5. upload (never over an asset that is there), then publish
     let update_path = update.to_string_lossy().into_owned();
@@ -962,7 +1029,7 @@ mod tests {
         (path, public)
     }
 
-    /// A folder with one fake archive and its side file per platform; the numbers are the real ones of the bytes.
+    /// A folder with one small real archive of the release and its side file per platform; the numbers are the real ones.
     fn release_dir(tmp: &Tmp, version: &str, platforms: &[&str]) -> PathBuf {
         let dir = tmp.0.join("release");
         write_release(&dir, version, platforms);
@@ -972,12 +1039,35 @@ mod tests {
     fn write_release(dir: &Path, version: &str, platforms: &[&str]) {
         fs::create_dir_all(dir).unwrap();
         for platform in platforms {
-            let file = format!("rustam-{version}-{platform}.tar.gz");
-            fs::write(dir.join(&file), format!("archive bytes of {platform}")).unwrap();
-            let (size, sha256) = size_and_sha256(&dir.join(&file)).unwrap();
-            let side = serde_json::json!({ "platform": platform, "version": version, "file": file, "size": size, "sha256": sha256, "unpacked": size * 3 });
-            fs::write(dir.join(format!("rustam-{version}-{platform}.json")), side.to_string()).unwrap();
+            let (bytes, unpacked) = real_archive(dir, version, true, true);
+            write_side(dir, version, platform, &bytes, unpacked);
         }
+    }
+
+    /// A small real archive (made by `write_archive` from a staged folder next to `dir`): a `BUILD.json` saying
+    /// `build_version` and `release` when `with_build`, and one more file. Its bytes and the sum of its file sizes.
+    fn real_archive(dir: &Path, build_version: &str, release: bool, with_build: bool) -> (Vec<u8>, u64) {
+        let stage = dir.parent().unwrap().join("stage");
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(stage.join("share")).unwrap();
+        fs::write(stage.join("share/note.txt"), "a small file").unwrap();
+        if with_build {
+            let build = serde_json::json!({ "schema": 1, "build": { "version": build_version, "release": release }, "files": [] });
+            fs::write(stage.join("BUILD.json"), build.to_string()).unwrap();
+        }
+        let mut bytes = Vec::new();
+        let unpacked = write_archive(&stage, 1_700_000_000, &mut bytes).unwrap();
+        fs::remove_dir_all(&stage).unwrap();
+        (bytes, unpacked)
+    }
+
+    /// The archive file and its side file, with `unpacked` as given.
+    fn write_side(dir: &Path, version: &str, platform: &str, bytes: &[u8], unpacked: u64) {
+        let file = format!("rustam-{version}-{platform}.tar.gz");
+        fs::write(dir.join(&file), bytes).unwrap();
+        let (size, sha256) = size_and_sha256(&dir.join(&file)).unwrap();
+        let side = serde_json::json!({ "platform": platform, "version": version, "file": file, "size": size, "sha256": sha256, "unpacked": unpacked });
+        fs::write(dir.join(format!("rustam-{version}-{platform}.json")), side.to_string()).unwrap();
     }
 
     fn request(dir: &Path, key: &Path) -> Request {
@@ -1060,6 +1150,99 @@ mod tests {
         assert!(!again["manifest"].as_str().unwrap().contains("attaches_sessions_from"));
     }
 
+    /// Signing the folder `dir` of one archive must fail with `part` in the error and leave no `update.json`.
+    fn refused_with(tmp: &Tmp, dir: &Path, part: &str) {
+        let (key, public) = make_key(&tmp.0, "release.key");
+        let error = sign_update(&request(dir, &key), PASSWORD, &public, "2026-12-01").unwrap_err();
+        assert!(error.contains(part), "{error}");
+        assert!(!dir.join("update.json").exists());
+    }
+
+    #[test]
+    fn an_archive_that_is_not_the_release_it_is_named_for_is_not_signed() {
+        // a developer build
+        let tmp = Tmp::new("sign-dev");
+        let dir = tmp.0.join("release");
+        fs::create_dir_all(&dir).unwrap();
+        let (bytes, unpacked) = real_archive(&dir, "0.2.0", false, true);
+        write_side(&dir, "9.9.9", "p", &bytes, unpacked);
+        refused_with(&tmp, &dir, "rustam-9.9.9-p.tar.gz holds a developer build of 0.2.0, not the release 9.9.9");
+        // another version's release
+        let tmp = Tmp::new("sign-other");
+        let dir = tmp.0.join("release");
+        fs::create_dir_all(&dir).unwrap();
+        let (bytes, unpacked) = real_archive(&dir, "9.9.8", true, true);
+        write_side(&dir, "9.9.9", "p", &bytes, unpacked);
+        refused_with(&tmp, &dir, "holds the release 9.9.8, not the release 9.9.9");
+        // a wrong unpacked size
+        let tmp = Tmp::new("sign-unpacked");
+        let dir = tmp.0.join("release");
+        fs::create_dir_all(&dir).unwrap();
+        let (bytes, unpacked) = real_archive(&dir, "9.9.9", true, true);
+        write_side(&dir, "9.9.9", "p", &bytes, unpacked + 1);
+        refused_with(&tmp, &dir, &format!("its files add up to {unpacked} bytes but the side file says unpacked is {}", unpacked + 1));
+        // no BUILD.json
+        let tmp = Tmp::new("sign-nobuild");
+        let dir = tmp.0.join("release");
+        fs::create_dir_all(&dir).unwrap();
+        let (bytes, unpacked) = real_archive(&dir, "9.9.9", true, false);
+        write_side(&dir, "9.9.9", "p", &bytes, unpacked);
+        refused_with(&tmp, &dir, "no BUILD.json at the top level");
+        // bytes that are not an archive at all
+        let tmp = Tmp::new("sign-junk");
+        let dir = tmp.0.join("release");
+        fs::create_dir_all(&dir).unwrap();
+        write_side(&dir, "9.9.9", "p", b"archive bytes", 13);
+        refused_with(&tmp, &dir, "tar.gz");
+        // a BUILD.json that is not JSON, and one without the fields
+        for (tag, content, part) in [("text", "not json", "is not JSON"), ("fields", "{\"build\":{}}", "no build.version")] {
+            let tmp = Tmp::new(&format!("sign-build-{tag}"));
+            let dir = tmp.0.join("release");
+            fs::create_dir_all(&dir).unwrap();
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            tar.append_data(&mut header, "BUILD.json", content.as_bytes()).unwrap();
+            let bytes = tar.into_inner().unwrap().finish().unwrap();
+            write_side(&dir, "9.9.9", "p", &bytes, content.len() as u64);
+            refused_with(&tmp, &dir, part);
+        }
+    }
+
+    #[test]
+    fn an_archive_with_a_link_in_it_is_not_signed() {
+        let tmp = Tmp::new("sign-link");
+        let dir = tmp.0.join("release");
+        fs::create_dir_all(&dir).unwrap();
+        let build = r#"{"schema":1,"build":{"version":"9.9.9","release":true},"files":[]}"#;
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(build.len() as u64);
+        tar.append_data(&mut header, "BUILD.json", build.as_bytes()).unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        tar.append_link(&mut link, "share/escape", "/etc/passwd").unwrap();
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        write_side(&dir, "9.9.9", "p", &bytes, build.len() as u64);
+        refused_with(&tmp, &dir, "the entry \"share/escape\" is neither a file nor a folder");
+    }
+
+    #[test]
+    fn an_archive_is_read_only_up_to_the_limits() {
+        let tmp = Tmp::new("sign-limits");
+        let dir = tmp.0.join("release");
+        fs::create_dir_all(&dir).unwrap();
+        let (bytes, unpacked) = real_archive(&dir, "9.9.9", true, true);
+        write_side(&dir, "9.9.9", "p", &bytes, unpacked);
+        let archive = dir.join("rustam-9.9.9-p.tar.gz");
+        inspect_archive(&archive, "9.9.9", unpacked, ARCHIVE_LIMIT, BUILD_JSON_LIMIT).unwrap();
+        let error = inspect_archive(&archive, "9.9.9", unpacked, 600, BUILD_JSON_LIMIT).unwrap_err();
+        assert!(error.contains("the decompressed stream passes the limit"), "{error}");
+        let error = inspect_archive(&archive, "9.9.9", unpacked, ARCHIVE_LIMIT, 10).unwrap_err();
+        assert!(error.contains("BUILD.json passes the limit"), "{error}");
+    }
+
     #[test]
     fn a_key_the_program_does_not_trust_writes_nothing() {
         let tmp = Tmp::new("manifest-untrusted");
@@ -1082,7 +1265,9 @@ mod tests {
         run().unwrap();
         fs::remove_file(dir.join("update.json")).unwrap();
         // the same size, another content: the hash differs
-        fs::write(dir.join("rustam-9.9.9-q.tar.gz"), "archive bytes of X").unwrap();
+        let mut changed = fs::read(dir.join("rustam-9.9.9-q.tar.gz")).unwrap();
+        changed[20] ^= 1;
+        fs::write(dir.join("rustam-9.9.9-q.tar.gz"), changed).unwrap();
         let error = run().unwrap_err();
         assert!(error.contains("rustam-9.9.9-q.tar.gz") && error.contains("SHA-256"), "{error}");
         // another size
@@ -1255,19 +1440,21 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_that_refuses_stops_before_the_upload_and_leaves_the_folder() {
+    fn a_gate_that_refuses_stops_before_the_upload_and_removes_the_signed_file() {
         let mut stand = stand("publish-gate");
         stand.request.gate = Some("gate".into());
         let fake = FakeGh::new();
         let error = publish_release(&stand.request, &|a| fake.call(a), &|_, _, _| Ok(3)).unwrap_err();
-        assert!(error.contains("the gate refused the release (exit 3): nothing was uploaded"), "{error}");
+        assert!(error.contains("the gate refused the release (exit 3): nothing was uploaded and the signed update.json was removed"), "{error}");
         assert_eq!(fake.verbs(), ["release view", "release download"]);
-        assert!(stand.request.dir.join("update.json").exists());
+        assert!(!stand.request.dir.join("update.json").exists());
+        assert!(stand.request.dir.join("rustam-9.9.9-p.tar.gz").exists(), "the archives stay");
         // a gate that cannot start is a refusal too
         let fake = FakeGh::new();
         let error = publish_release(&stand.request, &|a| fake.call(a), &|_, _, _| Err("no such program".into())).unwrap_err();
-        assert!(error.contains("no such program") && error.contains("nothing was uploaded"), "{error}");
+        assert!(error.contains("no such program") && error.contains("nothing was uploaded and the signed update.json was removed"), "{error}");
         assert_eq!(fake.verbs(), ["release view", "release download"]);
+        assert!(!stand.request.dir.join("update.json").exists());
     }
 
     #[test]
