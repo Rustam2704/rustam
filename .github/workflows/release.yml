@@ -1,0 +1,94 @@
+# Builds a release and leaves it as a DRAFT on GitHub. Nothing here signs or publishes: the draft's archives are
+# checked and signed on the owner's machine (`cargo run -p xtask -- manifest …`), which uploads update.json and
+# publishes the release. The signing key is never on GitHub.
+#
+# Run it by hand (Actions → release → Run workflow) on the commit whose Cargo.toml carries the version to release,
+# or push a branch named release/<anything>.
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/**']
+
+permissions:
+  contents: write
+
+env:
+  RUST_TOOLCHAIN: 1.100.0
+  # What the build needs from the system; the tests also need a bus daemon (they start private ones) and kill(1).
+  BUILD_PACKAGES: build-essential pkg-config curl ca-certificates git libxkbcommon-dev libasound2-dev libsystemd-dev libfontconfig1-dev libfreetype-dev
+
+jobs:
+  # Lint and tests, as an ordinary user (four tests check that a read-only folder refuses a write: root is not refused).
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $BUILD_PACKAGES dbus procps fonts-dejavu-core
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # The archives. Built in Debian 12, so they run on glibc 2.35 and newer; one job per platform. A platform that does
+  # not build is simply absent from the release: the updater there says "no build for this system".
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: x86_64-v3-linux-gnu
+          - runner: ubuntu-24.04-arm
+            platform: aarch64-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    container: debian:12
+    steps:
+      - name: System packages
+        run: apt-get update && apt-get install -y --no-install-recommends $BUILD_PACKAGES
+      - uses: actions/checkout@v4
+      - name: The checkout is this job's own (git refuses a folder owned by another user)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Release archive
+        run: cargo run --release --locked -p xtask -- dist --out dist-out
+      - name: The archive starts here
+        run: |
+          mkdir unpacked && tar -xzf dist-out/*.tar.gz -C unpacked
+          ./unpacked/rustam-ctl --version
+          ./unpacked/rustam --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist-out/*
+          if-no-files-found: error
+
+  # The draft: made when the tests passed and at least the x86-64 archive exists.
+  draft:
+    needs: [test, build]
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          test -f "out/rustam-$version-x86_64-v3-linux-gnu.tar.gz"
+          cp install.sh out/install.sh
+          gh release create "v$version" --draft --target "$GITHUB_SHA" --title "rustam $version" \
+            --notes "Install: \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh\`. A running rustam updates itself from its account menu." \
+            out/*
