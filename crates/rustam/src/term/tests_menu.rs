@@ -9,7 +9,6 @@ use super::*;
 use crate::app::Board;
 use crate::wl::input::TouchPhase;
 
-const OPEN: &str = "/home/user/.local/bin/open-path";
 const RIGHT: u32 = 0x111;
 const BORDER: &str = "────────────────────────────────────────";
 
@@ -101,7 +100,7 @@ fn the_right_button_on_a_path_word_offers_show_location_and_open_with_that_word(
     );
     p.menu_act(MenuAct::Open, &mut cx);
     p.menu_act(MenuAct::ShowLocation, &mut cx);
-    assert_eq!(launched(&mut p), [(OPEN.to_owned(), args(&["/tmp/a.rs"])), (OPEN.to_owned(), args(&["--reveal", "/tmp/a.rs"]))]);
+    assert_eq!(launched(&mut p), [(open_path().to_owned(), args(&["/tmp/a.rs"])), (open_path().to_owned(), args(&["--reveal", "/tmp/a.rs"]))]);
     assert_eq!(inputs(&mut p), 0, "nothing went to the program");
 }
 
@@ -114,7 +113,7 @@ fn a_web_address_is_no_target_and_an_osc8_file_link_gives_its_path_whatever_its_
     right(&mut p, &mut cx, (1, 1));
     assert_eq!(menu(&mut p).1[1].0, "Open");
     p.menu_act(MenuAct::Open, &mut cx);
-    assert_eq!(launched(&mut p), [(OPEN.to_owned(), args(&["/tmp/a b.txt"]))]);
+    assert_eq!(launched(&mut p), [(open_path().to_owned(), args(&["/tmp/a b.txt"]))]);
     // a link to the web is not a file: no target, and its text is not taken as a word either
     right(&mut p, &mut cx, (1, 2));
     assert_eq!(menu(&mut p).1[0].0, "Copy");
@@ -133,7 +132,7 @@ fn with_a_selection_and_no_target_show_location_takes_the_selected_text() {
         [("Show location", true), ("Copy", true), ("Paste", true), ("Open selection…", true), ("Select all", true)]
     );
     p.menu_act(MenuAct::ShowLocation, &mut cx);
-    assert_eq!(launched(&mut p), [(OPEN.to_owned(), args(&["--reveal", "my notes"]))], "trimmed");
+    assert_eq!(launched(&mut p), [(open_path().to_owned(), args(&["--reveal", "my notes"]))], "trimmed");
     // no target and no selection: the four items, Copy and Open selection… off
     p.core.select_clear();
     right(&mut p, &mut cx, (20, 2));
@@ -169,7 +168,7 @@ fn the_other_items_run_the_nodes_own_actions() {
     p.menu_act(MenuAct::Copy, &mut cx);
     assert_eq!(cx.take_copies(), [(Board::Clipboard, "/tmp/a.rs".to_owned())], "as Ctrl+Shift+C");
     p.menu_act(MenuAct::OpenSelection, &mut cx);
-    assert_eq!(launched(&mut p), [(OPEN.to_owned(), args(&["--menu", "/tmp/a.rs"]))], "as Ctrl+Shift+Alt+O");
+    assert_eq!(launched(&mut p), [(open_path().to_owned(), args(&["--menu", "/tmp/a.rs"]))], "as Ctrl+Shift+Alt+O");
     p.menu_act(MenuAct::Paste, &mut cx);
     assert_eq!(cx.take_picture_pastes(), [Board::Clipboard], "as Ctrl+Shift+V");
     p.menu_act(MenuAct::SelectAll, &mut cx);

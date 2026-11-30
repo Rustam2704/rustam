@@ -420,13 +420,13 @@ impl Ui {
         let Some(selected) = own.or_else(|| self.reader.text_selection()) else { return false };
         let text = selected.trim().trim_start_matches('@').trim_matches('"').trim();
         if text.is_empty() { return false; }
-        let mut command = std::process::Command::new(crate::term::OPEN_PATH);
+        let mut command = std::process::Command::new(crate::term::open_path());
         if menu { command.arg("--menu"); }
         command.arg(text);
         let dir = self.reader.row().and_then(|row| self.model.sessions.iter().find(|s| s.id == row))
             .and_then(|s| self.model.projects.iter().find(|p| p.id == s.project_id)).map(|p| p.dir.clone());
         if let Some(dir) = dir.filter(|d| d.is_dir()) { command.current_dir(dir); }
-        if let Err(error) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { eprintln!("rustam: {}: {error}", crate::term::OPEN_PATH); }
+        if let Err(error) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { eprintln!("rustam: {}: {error}", crate::term::open_path()); }
         true
     }
     /// A start the window waited for failed: the owner is told; when it carried a reader's message (`reader`, its row),
@@ -722,7 +722,7 @@ mod tests {
         chord(&mut ui, &mut cx, 'a', true);
         open_chord(&mut ui, &mut cx, false);
         open_chord(&mut ui, &mut cx, true);
-        let program = crate::term::OPEN_PATH.to_string();
+        let program = crate::term::open_path().to_string();
         assert_eq!(*spawned.borrow(), vec![(program.clone(), vec!["/tmp/a b.txt".to_string()]), (program, vec!["--menu".to_string(), "/tmp/a b.txt".to_string()])]);
         assert_eq!(value(&ui), "  @\"/tmp/a b.txt\"  ", "the chord does not edit the text");
         type_in(&mut ui, &mut cx, "   ");
@@ -780,7 +780,7 @@ mod tests {
         open_chord(&mut ui, &mut cx, true);
         chord(&mut ui, &mut cx, 'a', true);
         open_chord(&mut ui, &mut cx, false);
-        let program = crate::term::OPEN_PATH.to_string();
+        let program = crate::term::open_path().to_string();
         assert_eq!(*spawned.borrow(), vec![(program.clone(), vec!["/tmp/x.txt".to_string()]), (program.clone(), vec!["--menu".to_string(), "/tmp/x.txt".to_string()]), (program, vec!["/tmp/own".to_string()])],
             "the conversation's selection, also from the composer without its own; the composer's when it has one");
     }

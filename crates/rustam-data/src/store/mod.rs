@@ -19,6 +19,9 @@ use chrono::Utc;
 use std::{collections::BTreeMap, fs, io::{self, Write}, path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
 use crate::load::Places;
 
+/// The owner's home folder, from `HOME`; the catalog of projects names the folders projects live in by it.
+fn home_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(PathBuf::from) }
+
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     atomic_write_checked(path, data, || Ok(()))
 }
@@ -100,7 +103,7 @@ impl Scanned {
         // says nothing about the names. A name goes when the hub deletes its session (`delete_session`).
         let registry = registry::load(&registry_path);
         let projects = projects::discover(&config, sessions(), &registry, places);
-        if let Err(error) = registry::export_catalog(&config_dir.join("PROJECTS.md"), &projects) { eprintln!("export catalog: {error}"); }
+        if let Err(error) = registry::export_catalog(&config_dir.join("PROJECTS.md"), &projects, home_dir().as_deref()) { eprintln!("export catalog: {error}"); }
         Self { config, registry, projects, began_at_change, began_at_registry_write }
     }
     /// A scan result made by hand (tests): these sessions, the config and the registry of the config folder, as of now.
@@ -396,7 +399,7 @@ impl Store {
         registry::save(&self.registry_path, &self.registry)?;
         self.export_catalog()
     }
-    pub fn export_catalog(&self) -> io::Result<()> { registry::export_catalog(&self.catalog_path, &self.projects) }
+    pub fn export_catalog(&self) -> io::Result<()> { registry::export_catalog(&self.catalog_path, &self.projects, home_dir().as_deref()) }
     /// Session ids held by a background job whose process exists (`BgSession::alive`).
     pub fn running_bg_ids(&self) -> Vec<String> {
         self.bg.iter().filter(|b| b.alive()).filter_map(|b| b.session_id.clone()).collect()

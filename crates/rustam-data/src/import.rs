@@ -264,10 +264,13 @@ pub fn import_settings_with(
 
 /// The project roots the old hub and rustam's builds before 2026-11-25 used when `config.toml` named none: their
 /// built-in default. `Config` has no default roots any more; [`carry_roots`] writes these into a config that came from
-/// the old hub, so that no project of such an installation drops out of the list.
-pub const FORMER_DEFAULT_ROOTS: [&str; 2] = ["/home/user/ai/claude", "/home/user/ai"];
+/// the old hub, so that no project of such an installation drops out of the list. They lie under the owner's home
+/// folder (`<home>/ai/claude`, `<home>/ai`); the caller says which folder that is (the `HOME` of the process).
+pub fn former_default_roots(home: &Path) -> [PathBuf; 2] {
+    [home.join("ai/claude"), home.join("ai")]
+}
 
-/// The one-time carry of the former built-in roots ([`FORMER_DEFAULT_ROOTS`]) into the settings the old hub's data was
+/// The one-time carry of the former built-in roots ([`former_default_roots`] of `home`) into the settings the old hub's data was
 /// imported into (`new`, `<config>/rustam`, from `old`, `<config>/claude-hub`): when `new/config.toml` has no `roots`
 /// key (missing, or a file without it) these roots were the ones in force, and the file gets them, written in front of
 /// its own bytes, which stay as they were. Nothing is done when the old hub's data is not there (no import was made
@@ -275,8 +278,11 @@ pub const FORMER_DEFAULT_ROOTS: [&str; 2] = ["/home/user/ai/claude", "/home/user
 /// does not parse (the window says why; the next start looks again). Done once: the mark [`ROOTS_MARK`] in `new` says
 /// so, written after the roots (or at once when the key is there already, as in a config carried before the mark
 /// existed), and a marked folder is never written again — a `roots` key the owner deletes later stays deleted. The
-/// caller holds [`lock`] of `new`. Returns whether the file was written.
-pub fn carry_roots(old: &Path, new: &Path) -> io::Result<bool> {
+/// caller holds [`lock`] of `new`. Returns whether the file was written. Without a home folder (`HOME` not set) the
+/// roots cannot be told: nothing is written, no mark is made, and `Ok(false)` is returned, so a start that has `HOME`
+/// carries them.
+pub fn carry_roots(old: &Path, new: &Path, home: Option<&Path>) -> io::Result<bool> {
+    let Some(home) = home else { return Ok(false) };
     let mark = new.join(ROOTS_MARK);
     if old.join("projects.json").symlink_metadata().is_err()
         || new.join("projects.json").symlink_metadata().is_err()
@@ -295,7 +301,7 @@ pub fn carry_roots(old: &Path, new: &Path) -> io::Result<bool> {
         Err(_) => return Ok(false),
     };
     if due {
-        let roots = toml::Value::Array(FORMER_DEFAULT_ROOTS.iter().map(|root| toml::Value::String((*root).to_owned())).collect());
+        let roots = toml::Value::Array(former_default_roots(home).iter().map(|root| toml::Value::String(root.to_string_lossy().into_owned())).collect());
         // In front: a top-level key after a `[table]` header would belong to that table.
         let carried = format!("# The project roots that applied before rustam had no built-in ones (carried over once).\nroots = {roots}\n{text}");
         crate::store::atomic_write(&file, carried.as_bytes())?;
@@ -426,6 +432,7 @@ mod tests {
     fn the_former_roots_are_carried_once_into_an_imported_config_without_them() {
         use crate::store::projects::load_config;
         let d = TestDir::new("import", "carry-roots");
+        let home = PathBuf::from("/home/someone");
         let (old, new) = (d.join("claude-hub"), d.join("rustam"));
         fs::create_dir_all(&old).unwrap();
         fs::create_dir_all(&new).unwrap();
@@ -434,43 +441,46 @@ mod tests {
         fs::write(&config, own).unwrap();
         // No import was made from the old hub (its registry is not there): nothing.
         fs::write(new.join("projects.json"), "{}").unwrap();
-        assert!(!carry_roots(&old, &new).unwrap());
+        assert!(!carry_roots(&old, &new, Some(&home)).unwrap());
         assert_eq!(fs::read_to_string(&config).unwrap(), own);
         fs::write(old.join("projects.json"), "{}").unwrap();
-        assert!(carry_roots(&old, &new).unwrap());
+        assert!(!carry_roots(&old, &new, None).unwrap(), "no home folder: nothing is carried");
+        assert!(!new.join(ROOTS_MARK).exists(), "and nothing is marked");
+        assert!(carry_roots(&old, &new, Some(&home)).unwrap());
+        assert_eq!(former_default_roots(&home), [PathBuf::from("/home/someone/ai/claude"), PathBuf::from("/home/someone/ai")]);
         let text = fs::read_to_string(&config).unwrap();
         assert!(text.ends_with(own), "the owner's bytes stay as they were: {text}");
         let loaded = load_config(&config, None);
         assert_eq!(loaded.load_error, None);
-        assert_eq!(loaded.roots, FORMER_DEFAULT_ROOTS.map(PathBuf::from));
+        assert_eq!(loaded.roots, former_default_roots(&home));
         assert_eq!(loaded.claude_bin, "/opt/claude");
         assert!(new.join(ROOTS_MARK).is_file(), "the carry is marked done");
         // Once: the key is there now.
-        assert!(!carry_roots(&old, &new).unwrap());
+        assert!(!carry_roots(&old, &new, Some(&home)).unwrap());
         assert_eq!(fs::read_to_string(&config).unwrap(), text);
         // Once for good: the owner deletes the key afterwards (he wants no roots) and it does not come back.
         fs::write(&config, own).unwrap();
-        assert!(!carry_roots(&old, &new).unwrap());
+        assert!(!carry_roots(&old, &new, Some(&home)).unwrap());
         assert_eq!(fs::read_to_string(&config).unwrap(), own, "a deleted roots key stays deleted");
         fs::remove_file(new.join(ROOTS_MARK)).unwrap();
         // The owner's own roots, an empty list among them, are his word; a config carried before the mark existed has
         // the key: it gets the mark, and its file is not written.
         for named in ["roots = []\n", "roots = [\"/w\"]\n"] {
             fs::write(&config, named).unwrap();
-            assert!(!carry_roots(&old, &new).unwrap());
+            assert!(!carry_roots(&old, &new, Some(&home)).unwrap());
             assert_eq!(fs::read_to_string(&config).unwrap(), named);
             assert!(new.join(ROOTS_MARK).is_file(), "a config with its roots is marked done");
             fs::remove_file(new.join(ROOTS_MARK)).unwrap();
         }
         // A file that does not parse is not written over, and not marked: the next start looks again.
         fs::write(&config, "roots = [\n").unwrap();
-        assert!(!carry_roots(&old, &new).unwrap());
+        assert!(!carry_roots(&old, &new, Some(&home)).unwrap());
         assert_eq!(fs::read_to_string(&config).unwrap(), "roots = [\n");
         assert!(!new.join(ROOTS_MARK).exists());
         // No config at all: the roots are its only key.
         fs::remove_file(&config).unwrap();
-        assert!(carry_roots(&old, &new).unwrap());
-        assert_eq!(load_config(&config, None).roots, FORMER_DEFAULT_ROOTS.map(PathBuf::from));
+        assert!(carry_roots(&old, &new, Some(&home)).unwrap());
+        assert_eq!(load_config(&config, None).roots, former_default_roots(&home));
     }
 
     /// After a move made without them, the old hub's trash entries rustam's trash does not hold and its saved usage

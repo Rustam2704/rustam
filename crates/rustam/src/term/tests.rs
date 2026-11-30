@@ -1055,7 +1055,7 @@ fn ctrl_shift_o_opens_the_selection_with_open_path() {
     drag(&mut p, &mut cx, (0, 0), (8, 0));
     p.event(letter('o', true, true, false), &mut cx);
     p.event(letter('o', true, true, true), &mut cx);
-    let open = "/home/user/.local/bin/open-path".to_owned();
+    let open = open_path().to_owned();
     assert_eq!(
         p.local.launched,
         vec![(open.clone(), vec!["/tmp/a.rs".to_owned()]), (open, vec!["--menu".to_owned(), "/tmp/a.rs".to_owned()])]
@@ -1073,7 +1073,7 @@ fn ctrl_shift_o_on_a_selection_over_a_wrapped_path_hands_its_lines_without_their
     p.event(letter('o', true, true, false), &mut cx);
     assert_eq!(
         p.local.launched,
-        vec![("/home/user/.local/bin/open-path".to_owned(), vec!["/w/work/2026-11\n-16-hinge".to_owned()])]
+        vec![(open_path().to_owned(), vec!["/w/work/2026-11\n-16-hinge".to_owned()])]
     );
 }
 
@@ -1082,7 +1082,7 @@ fn ctrl_click_opens_a_link_with_xdg_open_and_a_path_word_with_open_path() {
     let (mut p, mut cx) = pane_sized(40, 5);
     out(&mut p, &mut cx, b"\x1b]8;;https://example.org/\x1b\\click me\x1b]8;;\x1b\\ see /tmp/a.rs: ok\r\nhttps://example.org/x end");
     p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
-    let open = "/home/user/.local/bin/open-path".to_owned();
+    let open = open_path().to_owned();
     for (col, row) in [(2, 0), (16, 0), (3, 1)] {
         p.local.clicks = None;
         let at = pt(&p, col, row, false);
@@ -1111,7 +1111,7 @@ fn the_middle_button_opens_the_menu_for_the_word_under_it() {
     press(&mut p, &mut cx, at, 0x112, false);
     assert_eq!(
         p.local.launched,
-        vec![("/home/user/.local/bin/open-path".to_owned(), vec!["--menu".to_owned(), "world".to_owned()])]
+        vec![(open_path().to_owned(), vec!["--menu".to_owned(), "world".to_owned()])]
     );
     assert!(inputs(&mut p).is_empty());
 }

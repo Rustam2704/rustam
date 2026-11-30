@@ -64,7 +64,9 @@ pub fn save(path: &Path, registry: &Registry) -> io::Result<()> {
     WRITES.fetch_add(1, Ordering::Relaxed);
     super::atomic_write(path, &serde_json::to_vec_pretty(registry)?)
 }
-pub fn export_catalog(path: &Path, projects: &[Project]) -> io::Result<()> {
+/// Writes the catalog of projects. The sentence about where projects live (`<home>/ai/claude/<name>` and
+/// `<home>/ai/<name>`) takes `home`, the home folder from `HOME`; without it the sentence is left out.
+pub fn export_catalog(path: &Path, projects: &[Project], home: Option<&Path>) -> io::Result<()> {
     let mut rows: Vec<&Project> = projects.iter().filter(|p| !p.archived).collect();
     rows.sort_by(|a, b| super::projects::project_order(a, b));
     let mut archived: Vec<&Project> = projects.iter().filter(|p| p.archived).collect();
@@ -75,7 +77,11 @@ pub fn export_catalog(path: &Path, projects: &[Project]) -> io::Result<()> {
         out.push_str("# Archived\n\n");
         for p in archived { write_project(&mut out, p); }
     }
-    out.push_str("## How to work with these projects\nProjects live under /home/user/ai/claude/<name> and /home/user/ai/<name>.\nResume points are in RESUME.md or the newest work/*/RESUME.md.\nResume a session with claude --resume <id> from its project directory.\n");
+    out.push_str("## How to work with these projects\n");
+    if let Some(home) = home {
+        out.push_str(&format!("Projects live under {}/<name> and {}/<name>.\n", home.join("ai/claude").display(), home.join("ai").display()));
+    }
+    out.push_str("Resume points are in RESUME.md or the newest work/*/RESUME.md.\nResume a session with claude --resume <id> from its project directory.\n");
     // the catalog is rewritten when its content changed; the "Generated" line alone is no change (it made every
     // 60 s reload write and fsync the file)
     let body_of = |text: &str| text.split_once("\n\n").map(|(_, body)| body.to_owned());
@@ -139,11 +145,15 @@ mod tests {
     fn catalog_work_instructions_and_resume_point() {
         let dir = crate::test_dir::TestDir::new("registry", "catalog-instructions");
         let path = dir.join("PROJECTS.md");
-        export_catalog(&path, &[project()]).unwrap();
+        export_catalog(&path, &[project()], Some(Path::new("/home/someone"))).unwrap();
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("/tmp/example/work/new/RESUME.md (resume point)"));
         assert!(content.contains("## How to work with these projects\n"));
         assert!(content.contains("claude --resume <id>"));
+        assert!(content.contains("Projects live under /home/someone/ai/claude/<name> and /home/someone/ai/<name>.\n"));
+        export_catalog(&path, &[project()], None).unwrap();
+        let bare = fs::read_to_string(&path).unwrap();
+        assert!(!bare.contains("Projects live under") && bare.contains("Resume points are in RESUME.md"), "without a home the sentence is left out");
     }
     #[test]
     fn catalog_prefers_regular_sessions_and_defaults_to_seed() {

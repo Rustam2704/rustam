@@ -571,7 +571,8 @@ mod tests {
     fn control_characters_are_shaped_as_signs_of_the_face_with_no_font_looked_up() {
         if !fonts_present() { eprintln!("skipped: DejaVu fonts missing"); return; }
         let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
-        let mono = TextStyle { family: "monospace".into(), size_px: 14.0, ..style_of(UI, false) };
+        // A named face, not "monospace": that one is the owner's fontconfig choice, which depends on the home folder.
+        let mono = TextStyle { family: "DejaVu Sans Mono".into(), size_px: 14.0, ..style_of(UI, false) };
         let cell = fonts.shape("M", &mono).width;
         let families = fonts.engine.families().len();
         let controls = "\u{0}\u{4}\u{7}\u{8}\u{b}\u{c}\u{e}\u{1b}\u{7f}\u{85}";

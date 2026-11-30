@@ -121,10 +121,12 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
 
 /// The step of the settings after the move, at every start of the main window: a config that came from the old hub and
 /// names no project roots gets the roots that applied to it until rustam stopped having built-in ones
-/// (`import::carry_roots`, under the import's lock). True when the file was written.
+/// (`import::carry_roots`, under the import's lock). The roots lie under the home folder, taken from `HOME`; without
+/// it nothing is carried. True when the file was written.
 pub fn carry_roots(dirs: &Dirs) -> io::Result<bool> {
     let _lock = import::lock(&dirs.new_config)?;
-    import::carry_roots(&dirs.old_config, &dirs.new_config)
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    import::carry_roots(&dirs.old_config, &dirs.new_config, home.as_deref())
 }
 
 /// The step after the move, at every start of the main window until it is done once: the old hub's trash entries and
@@ -323,7 +325,7 @@ mod tests {
         assert!(carry_roots(&d).unwrap());
         assert!(!carry_roots(&d).unwrap());
         let config = load_config(&d.new_config.join("config.toml"), None);
-        assert_eq!(config.roots, rustam_data::import::FORMER_DEFAULT_ROOTS.map(PathBuf::from));
+        assert_eq!(config.roots, rustam_data::import::former_default_roots(std::path::Path::new(&std::env::var_os("HOME").expect("the test needs HOME"))));
         assert_eq!(config.claude_bin, "/opt/claude");
         assert_eq!(snapshot(&d.old_config), old_before);
         let bare = TestDir::new("m2", "roots-none");

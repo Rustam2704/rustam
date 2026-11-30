@@ -28,8 +28,16 @@ const CTRL_W: &[u8] = b"\x17";
 /// xterm-style Ctrl+Delete: Claude Code deletes the word after the cursor. (original :21)
 const CTRL_DELETE: &[u8] = b"\x1b[3;5~";
 const CTRL_A: &[u8] = b"\x01";
-/// The owner's opener of paths and URLs; one for the crate (the reader's Ctrl+Shift+O uses it too).
-pub(crate) const OPEN_PATH: &str = "/home/user/.local/bin/open-path";
+/// The owner's opener of paths and URLs; one for the crate (the reader's Ctrl+Shift+O uses it too). It is
+/// `$HOME/.local/bin/open-path`, worked out once from the environment; without `HOME` it is `open-path`, which the
+/// `PATH` finds.
+pub(crate) fn open_path() -> &'static str {
+    static OPENER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OPENER.get_or_init(|| match std::env::var_os("HOME") {
+        Some(home) => Path::new(&home).join(".local/bin/open-path").to_string_lossy().into_owned(),
+        None => "open-path".to_owned(),
+    })
+}
 /// The characters of a path word, `PATH_REGEX` of the original without the brackets. (original :24-25)
 const WORD_CHARS: &str = "@-./_~?&=%+#:";
 /// How many rows on each side of the clicked line may hold more of a path the program wrapped itself.
@@ -529,20 +537,20 @@ impl Pane {
     fn open_path(&mut self, act: PathAct, target: &PathText) {
         if target.glued.is_empty() {
             let args = plain_args(act, &target.text);
-            self.launch(OPEN_PATH, &args.iter().map(String::as_str).collect::<Vec<_>>());
+            self.launch(open_path(), &args.iter().map(String::as_str).collect::<Vec<_>>());
             return;
         }
         let args = resolve_args(self.local.cwd.as_deref(), &target.text, &target.glued);
-        if self.record_launch(OPEN_PATH, &args.iter().map(String::as_str).collect::<Vec<_>>()) {
+        if self.record_launch(open_path(), &args.iter().map(String::as_str).collect::<Vec<_>>()) {
             return;
         }
         let Some(handle) = self.handle.clone() else {
-            eprintln!("rustam: {OPEN_PATH}: the node has no event loop yet");
+            eprintln!("rustam: {}: the node has no event loop yet", open_path());
             return;
         };
         let cwd = self.local.cwd.clone();
         let helper = move |args: &[String]| {
-            let mut command = Command::new(OPEN_PATH);
+            let mut command = Command::new(open_path());
             command.args(args);
             if let Some(cwd) = &cwd {
                 command.current_dir(cwd);
@@ -551,7 +559,7 @@ impl Pane {
         };
         let word = target.text.clone();
         if let Err(error) = ask_then_act(&handle, helper, &args, move |found| args_after_resolve(act, found, &word)) {
-            eprintln!("{OPEN_PATH}: {error}");
+            eprintln!("{}: {error}", open_path());
         }
     }
 

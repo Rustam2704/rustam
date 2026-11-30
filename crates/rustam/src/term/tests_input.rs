@@ -151,7 +151,7 @@ fn ctrl_click_after_a_wide_character_takes_the_word_under_the_pointer() {
     out(&mut p, &mut cx, "\u{2705} /tmp/x y".as_bytes());
     assert_eq!(p.core.row_cells(0)[2].col, 3, "the core's column of `/`");
     p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
-    let word = vec![(OPEN_PATH.to_owned(), vec!["/tmp/x".to_owned()])];
+    let word = vec![(open_path().to_owned(), vec!["/tmp/x".to_owned()])];
     click(&mut p, &mut cx, 8, 0);
     assert_eq!(p.local.launched, word, "the `x` in column 8");
     click(&mut p, &mut cx, 2, 0);
@@ -167,7 +167,7 @@ fn ctrl_click_on_a_wrapped_path_takes_the_whole_path() {
     out(&mut p, &mut cx, format!("see {path} ok\r\nnext /tmp/b").as_bytes());
     assert!(p.core.wraps_into_next(0) && !p.core.wraps_into_next(1), "the setup wraps row 0 only");
     p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
-    let whole = vec![(OPEN_PATH.to_owned(), vec![path.clone()])];
+    let whole = vec![(open_path().to_owned(), vec![path.clone()])];
     click(&mut p, &mut cx, 6, 0);
     assert_eq!(p.local.launched, whole, "a click on the first row");
     p.local.launched.clear();
@@ -175,7 +175,7 @@ fn ctrl_click_on_a_wrapped_path_takes_the_whole_path() {
     assert_eq!(p.local.launched, whole, "a click on the second row");
     p.local.launched.clear();
     click(&mut p, &mut cx, 7, 2);
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["/tmp/b".to_owned()])], "a row that does not wrap is its own");
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), vec!["/tmp/b".to_owned()])], "a row that does not wrap is its own");
 }
 
 /// Owner 29.11: Claude Code wrapped a path itself — `…/work/2026-11`, a new row, an indent, `-16-tablet-hinge/…html.` —
@@ -189,7 +189,7 @@ fn ctrl_click_on_a_path_the_program_wrapped_itself_offers_it_glued_over_the_rows
     p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
     let asked = |word: &str, glued: &str| {
         let args = ["--resolve", "--near", word, "--", glued].iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
-        vec![(OPEN_PATH.to_owned(), args)]
+        vec![(open_path().to_owned(), args)]
     };
     let whole = "/w/setup/work/2026-11-16-hinge/reply-3.html.";
     click(&mut p, &mut cx, 12, 0);
@@ -201,17 +201,17 @@ fn ctrl_click_on_a_path_the_program_wrapped_itself_offers_it_glued_over_the_rows
     // a word in the middle of a row has no neighbour; one that ends its row is offered with the next row's first word,
     // and open-path, finding no such file, gets the word alone afterwards
     click(&mut p, &mut cx, 27, 1);
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["Open".to_owned()])]);
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), vec!["Open".to_owned()])]);
     p.local.launched.clear();
     click(&mut p, &mut cx, 34, 1);
     assert_eq!(p.local.launched, asked("in", "inthe"));
     p.local.launched.clear();
     // an empty row ends it: the last word of the text and the first of the next paragraph are not neighbours
     click(&mut p, &mut cx, 7, 2);
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["browser.".to_owned()])]);
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), vec!["browser.".to_owned()])]);
     p.local.launched.clear();
     click(&mut p, &mut cx, 1, 4);
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["see".to_owned()])]);
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), vec!["see".to_owned()])]);
 }
 
 /// The session's folder goes to open-path with the question, and a path over three rows is glued whole first.
@@ -223,7 +223,7 @@ fn the_glued_readings_are_asked_in_the_sessions_folder_longest_first() {
     p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
     click(&mut p, &mut cx, 4, 1);
     let args: Vec<String> = ["--resolve", "--cwd", "/w", "--near", "bbbbbbbb", "--", "src/aaaabbbbbbbbcc/d.rs", "src/aaaabbbbbbbb", "bbbbbbbbcc/d.rs"].iter().map(|a| (*a).to_owned()).collect();
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), args)]);
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), args)]);
 }
 
 /// The critic's cases (29.11): open-path reads an address or a path out of the middle of a text, so a word is never
@@ -235,13 +235,13 @@ fn a_word_beside_a_web_address_is_opened_alone_and_the_other_buttons_ask_the_sam
     p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
     let own = |list: &[&str]| -> Vec<String> { list.iter().map(|a| (*a).to_owned()).collect() };
     click(&mut p, &mut cx, 6, 0);
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), own(&["/etc/hosts"]))], "the address under it is not its rest");
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), own(&["/etc/hosts"]))], "the address under it is not its rest");
     p.local.launched.clear();
     click(&mut p, &mut cx, 3, 2);
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), own(&["README.md"]))], "nor the address above its start");
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), own(&["README.md"]))], "nor the address above its start");
     p.local.launched.clear();
     click(&mut p, &mut cx, 3, 1);
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), own(&["https://e.org/a"]))], "an address is opened as written");
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), own(&["https://e.org/a"]))], "an address is opened as written");
     p.local.launched.clear();
     p.event(InputEvent::Modifiers(Modifiers::default()), &mut cx);
     // the middle button: the same question; its answer then goes to open-path's menu
@@ -251,7 +251,7 @@ fn a_word_beside_a_web_address_is_opened_alone_and_the_other_buttons_ask_the_sam
     p.event(InputEvent::PointerMove { x, y }, &mut cx);
     p.event(InputEvent::PointerButton { x, y, button: 0x112, pressed: true }, &mut cx);
     p.event(InputEvent::PointerButton { x, y, button: 0x112, pressed: false }, &mut cx);
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), question.clone())]);
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), question.clone())]);
     p.local.launched.clear();
     // the context menu keeps the word with its readings: "Open" and "Show location" ask it too
     p.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, &mut cx);
@@ -259,7 +259,7 @@ fn a_word_beside_a_web_address_is_opened_alone_and_the_other_buttons_ask_the_sam
     p.take_asks();
     p.menu_act(crate::term::MenuAct::Open, &mut cx);
     p.menu_act(crate::term::MenuAct::ShowLocation, &mut cx);
-    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), question.clone()), (OPEN_PATH.to_owned(), question)]);
+    assert_eq!(p.local.launched, vec![(open_path().to_owned(), question.clone()), (open_path().to_owned(), question)]);
 }
 
 /// A2-05: a click in the input box after a wide character sends the right number of arrows. The caret is on the
