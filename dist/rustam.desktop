@@ -10,3 +10,8 @@ StartupNotify=true
 Categories=Development;
 Keywords=rustam;claude;codex;hub;sessions;terminal;
 Terminal=false
+Actions=back;
+
+[Desktop Action back]
+Name=Go back to the previous version
+Exec=@BIN@/rustam-ctl update --back

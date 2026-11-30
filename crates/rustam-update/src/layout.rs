@@ -528,6 +528,12 @@ fn link_id(dirs: &Dirs, name: &str) -> Option<String> {
 /// The id `current` names.
 pub fn current(dirs: &Dirs) -> Option<String> { link_id(dirs, "current") }
 
+/// The build recorded in `versions/<id>/BUILD.json`; `None` when `id` is not an id or the file does not read.
+pub fn build_of(dirs: &Dirs, id: &str) -> Option<Build> {
+    if !valid_id(id) { return None }
+    Package::read_manifest(&dirs.version(id).join(MANIFEST)).ok().map(|manifest| manifest.build)
+}
+
 /// The id `previous` names, when its directory exists and it is not the current one.
 pub fn previous(dirs: &Dirs) -> Option<String> { link_id(dirs, "previous").filter(|id| current(dirs).as_ref() != Some(id)) }
 

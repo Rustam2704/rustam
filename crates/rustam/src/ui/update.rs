@@ -96,10 +96,23 @@ pub struct Hooks {
     pub check: Arc<dyn Fn() -> Check + Send + Sync>,
     /// One download and install, on a worker, with its progress.
     pub fetch: Arc<FetchFn>,
+    /// The build the install keeps to go back to: its id and its label (the id again when its `BUILD.json` does not read).
+    pub previous: Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>,
     /// Makes a build the install's current one (under the install's lock), on a worker.
     pub switch: Arc<SwitchFn>,
     /// Starts a worker.
     pub spawn: Arc<dyn Fn(Job) + Send + Sync>,
+}
+
+/// What the Settings page says of the build that runs, read when the page opens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct About {
+    /// `rustam <label of this build>`.
+    pub own: String,
+    /// How this build came to be where it is, and what updates it.
+    pub line: String,
+    /// The build "Go back" would restart on: its id and its label. Only a window that runs from the install has one.
+    pub back: Option<(String, String)>,
 }
 
 /// What the window knows of the newest release.
@@ -167,6 +180,12 @@ impl Update {
             })
         };
         let current = { let dirs = dirs.clone(); Arc::new(move || dirs.as_ref().and_then(layout::current)) };
+        let previous = { let dirs = dirs.clone(); Arc::new(move || {
+            let dirs = dirs.as_ref()?;
+            let id = layout::previous(dirs)?;
+            let label = layout::build_of(dirs, &id).map_or_else(|| id.clone(), |build| build.label());
+            Some((id, label))
+        }) };
         let check = Arc::new(move || {
             let net = Net::new();
             feed::check(&net, &address, &feed::compiled_keys(), &Build::own(), feed::platform())
@@ -185,7 +204,7 @@ impl Update {
             layout::switch(dirs, &lock, id).map(|_| ()).map_err(|e| e.to_string())
         });
         let spawn = Arc::new(|job: Job| { std::thread::spawn(job); });
-        Self::with(Hooks { probe, current, check, fetch, switch, spawn }, Build::own())
+        Self::with(Hooks { probe, current, previous, check, fetch, switch, spawn }, Build::own())
     }
 
     /// Joins the loop: what a worker says comes into the inbox and wakes the window; then `start`.
@@ -235,6 +254,20 @@ impl Update {
         if matches!(event, InputEvent::Key { pressed: true, .. } | InputEvent::PointerButton { pressed: true, .. }) { self.touched = true; }
     }
 
+    /// What the Settings page shows of this window; read once, when the page opens.
+    pub fn about(&self) -> About {
+        let line = match (self.mode, self.own_id.as_deref()) {
+            (Mode::Updating, _) => "Installed from a release; it updates itself from the account menu.".to_owned(),
+            (Mode::Developer, id) => format!("A developer build installed by xtask ({}).", id.unwrap_or("unknown")),
+            (Mode::Outside, _) => {
+                let folder = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|p| p.display().to_string()));
+                format!("Not installed: it runs from {}.", folder.as_deref().unwrap_or("an unknown folder"))
+            }
+        };
+        let back = if self.mode == Mode::Outside { None } else { self.hooks.as_ref().and_then(|hooks| (hooks.previous)()) };
+        About { own: format!("rustam {}", self.own.label()), line, back }
+    }
+
     /// The build "Restart to update" would restart on: the one that is ready, or the install's current when it is not
     /// the build this window runs from.
     pub fn restart_target(&self) -> Option<String> {
@@ -282,6 +315,11 @@ impl Ui {
     /// "Restart to update": the window hands over to the build, unless something in it would be lost.
     pub(super) fn update_restart(&mut self, cx: &mut Cx) {
         let Some(id) = self.update.restart_target() else { return };
+        self.restart_on(id, cx);
+    }
+    /// The window hands over to build `id`, unless something in it would be lost (the one path of "Restart to update"
+    /// and of "Go back" of the Settings page).
+    pub(super) fn restart_on(&mut self, id: String, cx: &mut Cx) {
         if let Some(why) = self.busy() { self.toast(format!("Can't restart now: {why}"), cx); return; }
         cx.hand_over(HandOverAsk { id, answer: None, rest: Vec::new() });
     }
@@ -407,16 +445,17 @@ mod tests {
     }
     /// What the hooks answer and what they were asked, shared with the test.
     #[derive(Default)]
-    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, switched: Vec<String>, switch_fails: bool, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize }
+    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, previous: Option<(String, String)>, switched: Vec<String>, switch_fails: bool, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize }
     type Shared = Arc<Mutex<World>>;
     struct Rig { ui: Ui, cx: Cx, world: Shared, t0: Instant }
     fn mail_of(world: &Shared) -> Mail { let world = world.clone(); Arc::new(move |msg| world.lock().unwrap().mailbox.push_back(msg)) }
     fn hooks(world: &Shared, mode: Mode, own_id: &str) -> Hooks {
-        let (w_check, w_fetch, w_switch, w_current, w_spawn) = (world.clone(), world.clone(), world.clone(), world.clone(), world.clone());
+        let (w_check, w_fetch, w_switch, w_current, w_previous, w_spawn) = (world.clone(), world.clone(), world.clone(), world.clone(), world.clone(), world.clone());
         let id = own_id.to_owned();
         Hooks {
             probe: Arc::new(move || Probe { mode, id: (mode != Mode::Outside).then(|| id.clone()) }),
             current: Arc::new(move || w_current.lock().unwrap().current.clone()),
+            previous: Arc::new(move || w_previous.lock().unwrap().previous.clone()),
             check: Arc::new(move || { let mut w = w_check.lock().unwrap(); w.checks += 1; w.check.clone().expect("a check was not expected") }),
             fetch: Arc::new(move |release, progress| {
                 let (stages, result) = { let w = w_fetch.lock().unwrap(); (w.stages.clone(), w.fetch.clone().expect("a download was not expected")) };
@@ -437,6 +476,26 @@ mod tests {
         ui.update = Update::with(hooks(&world, mode, own_id), build("0.1.0", true));
         ui.update.start(mail_of(&world), t0);
         Rig { ui, cx, world, t0 }
+    }
+    #[test]
+    fn about_says_the_build_and_how_it_got_there_and_offers_the_previous_build_to_a_window_of_the_install() {
+        let label = |r: &Rig| r.ui.update.about();
+        let r = rig(Mode::Updating, "aaa");
+        r.world.lock().unwrap().previous = Some(("bbb".into(), "0.0.9 (1234567, 2026-10-01)".into()));
+        let about = label(&r);
+        assert_eq!(about.own, "rustam 0.1.0");
+        assert_eq!(about.line, "Installed from a release; it updates itself from the account menu.");
+        assert_eq!(about.back, Some(("bbb".to_owned(), "0.0.9 (1234567, 2026-10-01)".to_owned())));
+        let r = rig(Mode::Developer, "aaa");
+        r.world.lock().unwrap().previous = Some(("bbb".into(), "x".into()));
+        assert_eq!(label(&r).line, "A developer build installed by xtask (aaa).");
+        assert!(label(&r).back.is_some());
+        let r = rig(Mode::Outside, "aaa");
+        r.world.lock().unwrap().previous = Some(("bbb".into(), "x".into()));
+        assert!(label(&r).line.starts_with("Not installed: it runs from "));
+        assert_eq!(label(&r).back, None, "a build outside the install does not go back");
+        let r = rig(Mode::Updating, "aaa");
+        assert_eq!(label(&r).back, None, "no previous build");
     }
     impl Rig {
         /// The workers that were started run, in order, and what they said is taken by the window.

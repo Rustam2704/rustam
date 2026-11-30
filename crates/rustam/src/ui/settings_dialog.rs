@@ -29,6 +29,7 @@ use crate::wl::Win;
 use super::account::pipe;
 use super::dialog::{Dialog, DialogAct, Reaction, dialog_key};
 use rustam_proto::unit::MemoryLimits;
+use super::update::About;
 use super::settings::{MEMORY_TITLE, MIN_GB, Prompt, Prompts, Settings, limits_over, memory_note, memory_shown, parse_gb};
 use super::widgets::{MUTED, TEXT, fill, text};
 
@@ -173,6 +174,8 @@ pub enum State { Sample, Counting, Count(Sizes), Failed(String), Emptying }
 /// default" are the buttons 3 and 4.
 pub const FOCUS_FIELD: usize = 10;
 const FOCUS_RESET: usize = 3;
+/// The focus of "Go back to rustam …" of the group "About": the button after the last "Reset to default".
+pub const FOCUS_BACK: usize = FOCUS_RESET + Prompt::ALL.len();
 /// The fields of the section "Prompts": one editor per prompt (`Prompt::ALL`), filled from the settings when the page
 /// opens; the settings take their texts when it closes (`Ui::keep_prompts`).
 #[derive(Clone, Debug)]
@@ -193,6 +196,10 @@ impl PromptFields {
     pub fn split(&self) -> (Vec<String>, Vec<String>) { let mut all = self.texts(); let memory = all.split_off(MEMORY_AT); (all, memory) }
 }
 
+/// What the page asks over itself: "Empty the hub trash?" about the count it shows, or "Go back to rustam …?".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ask { Empty(Sizes), Back }
+
 /// The open window of settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
@@ -200,8 +207,8 @@ pub struct Page {
     /// 0 "Empty…", 1 "Close" (what Enter presses); while the question is asked: 0 Cancel, 1 Empty.
     pub focus: usize,
     denied: Option<&'static str>,
-    /// "Empty the hub trash?" is asked, about the count it shows.
-    pub asking: Option<Sizes>,
+    /// The question that is asked over the page, when one is.
+    pub asking: Option<Ask>,
     pub listing: Option<TrashList>,
     pub list_busy: bool,
     pub selected: Option<usize>,
@@ -212,12 +219,14 @@ pub struct Page {
     pub memory_opened: Vec<String>,
     /// The machine's own limits, for the notes under the memory fields.
     machine: MemoryLimits,
+    /// The group "About", as it was when the page opened.
+    pub about: About,
 }
 impl Page {
-    pub fn open(trash: &Trash, settings: &Settings) -> Self {
+    pub fn open(trash: &Trash, settings: &Settings, about: About) -> Self {
         let prompts = PromptFields::new(settings);
         let memory_opened = prompts.split().1;
-        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine }
+        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about }
     }
     /// What the memory field says of its text: why it is not a number (and what then stays), or `None`.
     pub fn memory_problem(&self) -> Option<&'static str> {
@@ -239,6 +248,7 @@ impl Page {
         let mut order = vec![0, 2, 1];
         order.push(FOCUS_FIELD + MEMORY_AT);
         for k in 0..MEMORY_AT { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
+        if self.about.back.is_some() { order.push(FOCUS_BACK); }
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
     }
@@ -260,7 +270,7 @@ impl Page {
         }
         match (self.asking.is_some(), self.focus) {
             (true, 0) => Reaction::Stay(self.cancel_question()),
-            (true, _) => Reaction::Run(DialogAct::EmptyTrash, None),
+            (true, _) => Reaction::Run(if self.asking == Some(Ask::Back) { DialogAct::GoBack } else { DialogAct::EmptyTrash }, None),
             (false, 0) if self.can_empty() => Reaction::Run(DialogAct::EmptyTrash, None),
             (false, 0) => Reaction::Stay(false),
             (false, 2) if self.can_restore() => Reaction::Run(DialogAct::ListTrash, None),
@@ -270,14 +280,17 @@ impl Page {
                 self.prompts.0[k - FOCUS_RESET].set_text(Prompt::ALL[k - FOCUS_RESET].default_text());
                 Reaction::Stay(true)
             }
+            // "Go back to rustam …": the question comes first; its "Go back" is the window's (`Ui::go_back_now`).
+            (false, FOCUS_BACK) if self.about.back.is_some() => { self.asking = Some(Ask::Back); self.focus = 0; Reaction::Stay(true) }
+            (false, FOCUS_BACK) => Reaction::Stay(false),
             (false, _) => Reaction::Close,
         }
     }
     /// Cancel of the question (its button, Esc): back to the page, "Empty…" focused. True when a question was asked.
     pub fn cancel_question(&mut self) -> bool {
         if self.listing.take().is_some() || self.list_busy { self.list_busy = false; self.selected = None; self.focus = 2; return true; }
-        if self.asking.take().is_none() { return false; }
-        self.focus = 0;
+        let Some(asked) = self.asking.take() else { return false };
+        self.focus = if asked == Ask::Back { FOCUS_BACK } else { 0 };
         true
     }
     pub fn caption(&self) -> String {
@@ -330,6 +343,17 @@ pub fn content(page: &Page) -> Vec<Node> {
         row.children.push(reset);
         out.push(row);
     }
+    // The group "About": which build runs, how it came here and, when the install keeps one, the way back to the previous.
+    out.push(text(key.child_text("group-about"), "About", MUTED, 12.0, false));
+    out.push(text(key.child_text("about-own"), page.about.own.as_str(), TEXT, 13.0, false));
+    out.push(wrapped(key.child_text("about-line"), &page.about.line, 12.0));
+    if let Some((_, label)) = &page.about.back {
+        let back = super::dialog::button_with(super::dialog::button_key(FOCUS_BACK), &format!("Go back to rustam {label}"), false, page.asking.is_none() && page.focus == FOCUS_BACK);
+        let mut row = rustam_tree::Node::new(key.child_text("about-back"), rustam_tree::Kind::Row);
+        row.size.w = super::widgets::fill(); row.size.h = super::widgets::fixed(32.0);
+        row.children.push(back);
+        out.push(row);
+    }
     out
 }
 /// The existing dialog's button rows form the restore chooser, four copies at a time.
@@ -362,17 +386,23 @@ pub fn question_button(key: Key) -> Option<usize> { (0..2).find(|k| question_but
 /// pointer while it is asked. `None` when the dialog is not a page that asks.
 pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120: u32) -> Option<Node> {
     let Dialog::Settings(page) = dialog else { return None };
-    let sizes = page.asking.as_ref()?;
+    let (title, body, go, danger) = match page.asking.as_ref()? {
+        Ask::Empty(sizes) => ("Empty the hub trash?".to_owned(), format!("{} copies ({}) are removed for good.", sizes.entries, human_size(sizes.bytes)), "Empty", true),
+        Ask::Back => {
+            let label = page.about.back.as_ref().map_or("", |(_, label)| label.as_str());
+            (format!("Go back to rustam {label}?"), "The window restarts; sessions keep running.".to_owned(), "Go back", false)
+        }
+    };
     let key = question_key();
     let mut col = super::dialog::card(key, super::dialog::WIDTH);
-    let mut body = text(key.child_text("body"), format!("{} copies ({}) are removed for good.", sizes.entries, human_size(sizes.bytes)), TEXT, 13.0, false);
+    let mut body = text(key.child_text("body"), body, TEXT, 13.0, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut body.kind { spec.wrap = true; }
     body.size.w = fill();
-    col.children.push(text(key.child_text("title"), "Empty the hub trash?", TEXT, 16.0, false));
+    col.children.push(text(key.child_text("title"), title, TEXT, 16.0, false));
     col.children.push(body);
     let buttons = vec![
         super::dialog::button_with(question_button_key(0), "Cancel", false, page.focus == 0),
-        super::dialog::button_with(question_button_key(1), "Empty", true, page.focus == 1),
+        super::dialog::button_with(question_button_key(1), go, danger, page.focus == 1),
     ];
     Some(super::dialog::finish(col, key, buttons, super::dialog::upper_third(super::dialog::WIDTH, viewport, scale120)))
 }
@@ -381,7 +411,7 @@ impl super::Ui {
     /// "Settings…": the page opens (the menus close) and the trash is counted.
     pub(super) fn open_settings(&mut self, cx: &mut crate::app::Cx) {
         self.close_chrome();
-        self.open_dialog(Dialog::Settings(Box::new(Page::open(&self.trash, &self.settings))), cx);
+        self.open_dialog(Dialog::Settings(Box::new(Page::open(&self.trash, &self.settings, self.update.about()))), cx);
         self.trash.ask(Job::Count);
         // A job that could not start has answered already.
         self.take_trash(cx);
@@ -462,10 +492,10 @@ impl super::Ui {
     /// emptying itself (`write::empty_trash`).
     pub(super) fn empty_trash_now(&mut self, cx: &mut crate::app::Cx) {
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
-        if !page.can_empty() { return; }
+        if !page.can_empty() || page.asking == Some(Ask::Back) { return; }
         if page.asking.is_none() {
             let State::Count(sizes) = &page.state else { return };
-            page.asking = Some(sizes.clone());
+            page.asking = Some(Ask::Empty(sizes.clone()));
             page.focus = 0; // Cancel: a stray Enter never empties
         } else {
             if !self.trash.ask(Job::Empty) { return; }
@@ -475,6 +505,17 @@ impl super::Ui {
         }
         self.rebuild(cx);
         self.take_trash(cx);
+    }
+    /// "Go back" of the question over the page: the window hands over to the previous build, unless something in it would
+    /// be lost (`Ui::restart_on`, the path of "Restart to update"). The question is closed either way.
+    pub(super) fn go_back_now(&mut self, cx: &mut crate::app::Cx) {
+        let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+        if page.asking != Some(Ask::Back) { return; }
+        let Some((id, _)) = page.about.back.clone() else { return };
+        page.asking = None;
+        page.focus = FOCUS_BACK;
+        self.rebuild(cx);
+        self.restart_on(id, cx);
     }
     pub(super) fn list_trash_now(&mut self, cx: &mut crate::app::Cx) {
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
@@ -677,6 +718,70 @@ mod tests {
         click(ui, cx, account::bar_key());
         click(ui, cx, account::item_key(0));
     }
+    fn about(back: bool) -> About {
+        About { own: "rustam 0.2.0 (9fd2ba5, 2026-11-29)".into(), line: "Installed from a release; it updates itself from the account menu.".into(), back: back.then(|| ("abc123".to_owned(), "0.1.0 (1234567, 2026-11-01)".to_owned())) }
+    }
+    fn open_about(ui: &mut Ui, cx: &mut Cx, about: About) {
+        let page = Page::open(&ui.trash, &ui.settings, about);
+        ui.open_dialog(Dialog::Settings(Box::new(page)), cx);
+    }
+    const BACK_LABEL: &str = "Go back to rustam 0.1.0 (1234567, 2026-11-01)";
+    #[test]
+    fn the_group_about_says_which_build_runs_and_offers_the_way_back_only_with_a_previous_build() {
+        let (mut ui, mut cx) = rig(None);
+        open_about(&mut ui, &mut cx, about(true));
+        assert!(has(&ui, "About") && has(&ui, "rustam 0.2.0 (9fd2ba5, 2026-11-29)"));
+        assert!(has(&ui, "Installed from a release; it updates itself from the account menu."));
+        assert!(has(&ui, BACK_LABEL));
+        open_about(&mut ui, &mut cx, about(false));
+        assert!(has(&ui, "rustam 0.2.0 (9fd2ba5, 2026-11-29)") && !has(&ui, BACK_LABEL), "no previous build: no button");
+        // the page that opens from the menu of a window outside the install says so and has no way back
+        ui.close_dialog(&mut cx);
+        ui.open_settings(&mut cx);
+        assert!(has(&ui, "About") && matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.about.back.is_none() && p.about.line.starts_with("Not installed: it runs from ")));
+    }
+    #[test]
+    fn go_back_asks_first_cancel_asks_nothing_and_go_back_hands_over_to_the_previous_build() {
+        let (mut ui, mut cx) = rig(None);
+        open_about(&mut ui, &mut cx, about(true));
+        assert!(ui.dialog_button(FOCUS_BACK, &mut cx));
+        assert!(has(&ui, "Go back to rustam 0.1.0 (1234567, 2026-11-01)?") && has(&ui, "The window restarts; sessions keep running."));
+        assert!(has(&ui, "Go back") && has(&ui, "Cancel"));
+        assert!(cx.take_hand_over().is_none(), "the question is not the answer");
+        click(&mut ui, &mut cx, question_button_key(0));
+        assert!(!has(&ui, "The window restarts; sessions keep running.") && cx.take_hand_over().is_none());
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_none() && p.focus == FOCUS_BACK), "Cancel: back on the button");
+        assert!(ui.dialog_button(FOCUS_BACK, &mut cx));
+        click(&mut ui, &mut cx, question_button_key(1));
+        assert_eq!(cx.take_hand_over().map(|ask| ask.id), Some("abc123".to_owned()));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_none()));
+    }
+    #[test]
+    fn go_back_is_refused_with_the_reason_while_the_window_holds_unsent_text() {
+        let (mut ui, mut cx) = rig(None);
+        open_about(&mut ui, &mut cx, about(true));
+        if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[0].set_text("typed"); }
+        assert!(ui.dialog_button(FOCUS_BACK, &mut cx));
+        click(&mut ui, &mut cx, question_button_key(1));
+        assert!(cx.take_hand_over().is_none());
+        assert_eq!(ui.toasts.current(), Some(("Can't restart now: a dialog with unsent text is open", false)));
+    }
+    #[test]
+    fn tab_reaches_go_back_after_the_last_reset_and_only_when_it_is_there() {
+        let walk = |back: bool| {
+            let mut page = Page::open(&Trash::default(), &Settings::default(), about(back));
+            let mut seen = Vec::new();
+            for _ in 0..12 { page.tab(false, 3); seen.push(page.focus); }
+            seen
+        };
+        let with = walk(true);
+        let at = with.iter().position(|f| *f == FOCUS_BACK).expect("Tab reaches the button");
+        assert_eq!(with[at - 1], FOCUS_RESET + Prompt::ALL.len() - 1, "after the last Reset to default");
+        assert!(!walk(false).contains(&FOCUS_BACK));
+        let mut page = Page::open(&Trash::default(), &Settings::default(), about(false));
+        page.focus = FOCUS_BACK;
+        assert_eq!(page.activate(), Reaction::Stay(false), "no previous build: the key does nothing, not even closes");
+    }
     fn found(entries: usize, bytes: u64) -> Sizes { Sizes { entries, bytes, root: PathBuf::from("/x/trash") } }
     fn entry() -> TrashEntry { TrashEntry { folder: PathBuf::from("/x/trash/copy"), id: "s1".into(), name: "Example".into(), project: PathBuf::from("/work/project"), time: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(), paths: vec![PathBuf::from("/x/projects/p/s1.jsonl")], moved_to: None } }
     fn feed(ui: &mut Ui, cx: &mut Cx, done: Done) { ui.trash.inbox.borrow_mut().push_back(done); ui.take_trash(cx); }
@@ -819,7 +924,7 @@ mod tests {
         ui.open_settings(&mut cx);
         feed(&mut ui, &mut cx, Done::Counted(Ok(found(3, 3 << 20))));
         click(&mut ui, &mut cx, button_key(0));
-        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.focus == 0 && p.asking == Some(found(3, 3 << 20))), "Cancel has the focus");
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.focus == 0 && p.asking == Some(Ask::Empty(found(3, 3 << 20)))), "Cancel has the focus");
         for line in ["Empty the hub trash?", "3 copies (3.0 MB) are removed for good.", "Cancel", "Empty"] { assert!(has(&ui, line), "{line}"); }
         // The question is a modal branch over the page: the page stays drawn under it, both dim what is under them, and
         // the page's own buttons take no click while it is asked.
@@ -977,7 +1082,7 @@ mod tests {
     /// Shift+Tab on the question and the restore chooser walks their buttons back, as GTK does; it went forward.
     #[test]
     fn shift_tab_walks_the_question_and_the_chooser_back() {
-        let mut page = Page::open(&Trash::default(), &Settings::default());
+        let mut page = Page::open(&Trash::default(), &Settings::default(), About::default());
         page.list_busy = true;
         page.focus = 0;
         page.tab(true, 8);

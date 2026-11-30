@@ -433,3 +433,16 @@ fn two_installs_at_once_the_second_one_does_not_collect_the_first() {
     assert_eq!(current(&dirs), Some(first_package.id.clone()));
     drop(a);
 }
+
+#[test]
+fn build_of_reads_the_recorded_build_and_is_none_when_it_does_not_read() {
+    let dir = TestDir::new("update", "build-of");
+    let dirs = Dirs::under(&dir);
+    let sealed = package(&dir, "src", "a", true);
+    let id = add(&dirs, &Lock::take(&dirs).unwrap(), &sealed).unwrap().id;
+    assert_eq!(build_of(&dirs, &id), Some(build(true)));
+    assert_eq!(build_of(&dirs, "0000000000000000"), None, "a build that is not installed");
+    assert_eq!(build_of(&dirs, "../x"), None, "not an id");
+    fs::write(dirs.version(&id).join(MANIFEST), "{").unwrap();
+    assert_eq!(build_of(&dirs, &id), None, "a BUILD.json that does not read");
+}

@@ -49,6 +49,8 @@ pub enum DialogAct {
     EmptyTrash,
     ListTrash,
     RestoreTrash,
+    /// "Go back" of the question of the settings page: the window restarts on the previous build (`settings_dialog.rs`).
+    GoBack,
     /// Make and register the project the form describes (`Ui::submit_new_project`; the dialog stays open on an error).
     NewProject,
     /// "Choose…" of a form's folder: the system's folder chooser (`Ui::dialog_choose`); the dialog stays.
@@ -194,7 +196,7 @@ impl Dialog {
             Dialog::Alert { buttons, focus, .. } => { if k >= buttons.len() { return Reaction::Stay(false); } *focus = k; }
             Dialog::Prompt { focus, .. } => { if k > 1 { return Reaction::Stay(false); } *focus = k + 1; }
             // 3 and 4: "Reset to default" of the section "Prompts".
-            Dialog::Settings(page) => { if k > if page.listing.is_some() { 7 } else { 4 } { return Reaction::Stay(false); } page.focus = k; }
+            Dialog::Settings(page) => { if k > if page.listing.is_some() { 7 } else { super::settings_dialog::FOCUS_BACK } { return Reaction::Stay(false); } page.focus = k; }
             Dialog::Form(form) => match k {
                 0 | 1 => form.focus = k + 3,
                 2 | 3 => { form.focus = 2; form.program = if k == 2 { Program::Claude } else { Program::Codex }; return Reaction::Stay(true); }
@@ -614,6 +616,7 @@ impl Ui {
             Reaction::Run(DialogAct::Choose, _) => self.dialog_choose(cx),
             // The settings page stays open: it shows the emptying and the new count.
             Reaction::Run(DialogAct::EmptyTrash, _) => self.empty_trash_now(cx),
+            Reaction::Run(DialogAct::GoBack, _) => self.go_back_now(cx),
             Reaction::Run(DialogAct::ListTrash, _) => self.list_trash_now(cx),
             Reaction::Run(DialogAct::RestoreTrash, _) => self.restore_trash_now(cx),
             Reaction::Run(act, answer) => { self.close_dialog(cx); self.run_dialog(act, answer, cx); self.rebuild(cx); }
@@ -621,7 +624,7 @@ impl Ui {
     }
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
         match act {
-            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose | DialogAct::ImportRetry => {}
+            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose | DialogAct::ImportRetry => {}
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
             DialogAct::DeleteProject(id) => self.delete_project_now(id, cx),
