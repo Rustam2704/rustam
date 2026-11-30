@@ -11,10 +11,12 @@
 //! the socket as standard input, writes `R` when its window is drawn and one of its sessions is attached (a window on the way
 //! back: when it is drawn), and, once the bus has given it the name, makes itself the installed build and writes `C` (`F`
 //! when it could not).
+use std::cell::RefCell;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use rustam_client::window_unit::{self, Bus};
@@ -37,14 +39,50 @@ pub const FAILED: &str = "RUSTAM_TAKE_OVER_FAILED";
 /// The variable that tells the new window which build the old one was (the JSON of its `Build::own()`), for the line it
 /// shows when it has come up (`arrival_line`).
 pub const FROM: &str = "RUSTAM_TAKE_OVER_FROM";
+/// The variable that tells a window started on the way back why the first attempt failed (the supervisor's one phrase).
+pub const WHY: &str = "RUSTAM_TAKE_OVER_WHY";
+/// The variable that tells a window started on the way back the unit the failed build ran in.
+pub const UNIT: &str = "RUSTAM_TAKE_OVER_UNIT";
 
 /// The variables that go to a new window besides the environment of this one: the token of the first start only (the
-/// compositor honours it once), and, on the way back, the id of the build that did not come up.
-fn extra_environment(token: Option<String>, failed: Option<&str>) -> Vec<(String, String)> {
+/// compositor honours it once), and, on the way back, the id of the build that did not come up with why and the unit it
+/// ran in (what the old window knows of the first attempt; each only when it is known).
+fn extra_environment(token: Option<String>, failed: Option<&str>, story: &Story) -> Vec<(String, String)> {
     let mut extra = Vec::new();
     if let Some(token) = token.filter(|token| !token.is_empty()) { extra.push((TOKEN.to_owned(), token)); }
-    if let Some(id) = failed { extra.push((FAILED.to_owned(), id.to_owned())); }
+    if let Some(id) = failed {
+        extra.push((FAILED.to_owned(), id.to_owned()));
+        if let Some(why) = &story.why { extra.push((WHY.to_owned(), why.clone())); }
+        if let Some(unit) = &story.unit { extra.push((UNIT.to_owned(), unit.clone())); }
+    }
     extra
+}
+
+/// What the old window learns of the first attempt of a hand-over, to tell the window of the way back: the unit the target
+/// ran in (`Units::start` sees it) and why it failed (the supervisor's line `<target>: <reason>`, said right after the failed
+/// attempt; the first such line is the reason).
+#[derive(Default)]
+struct Story { target: String, unit: Option<String>, why: Option<String> }
+
+impl Story {
+    fn said(&mut self, line: &str) {
+        if self.why.is_some() { return; }
+        if let Some(reason) = line.strip_prefix(self.target.as_str()).and_then(|rest| rest.strip_prefix(": ")) { self.why = Some(reason.to_owned()); }
+    }
+}
+
+/// The title and the body of "Details" of the toast of the way back: the reason as a sentence, the build that is running
+/// again, and where to read what the failed build printed (the line is left out when its unit is not known).
+pub fn failed_details(id: &str, own_label: &str, why: Option<&str>, unit: Option<&str>) -> (String, String) {
+    let mut lines = Vec::new();
+    if let Some(why) = why.map(|why| why.trim().trim_end_matches('.')).filter(|why| !why.is_empty()) {
+        let mut chars = why.chars();
+        let first: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
+        lines.push(format!("{first}{}.", chars.as_str()));
+    }
+    lines.push(format!("Still running rustam {own_label}."));
+    if let Some(unit) = unit { lines.push(format!("Its output: journalctl --user -u {unit}")); }
+    (format!("rustam {id} did not start"), lines.join("\n"))
 }
 
 /// The variable that names this window's own build to the next one (nothing when it cannot be written as JSON).
@@ -67,15 +105,17 @@ fn back_name(name: String, starts: u32) -> String {
 }
 
 /// Starts and stops windows as transient units of the user's systemd (`rustam_client::window_unit`).
-struct Units { connection: Bus, token: Option<String>, starts: u32 }
+struct Units { connection: Bus, token: Option<String>, starts: u32, story: Rc<RefCell<Story>> }
 
 impl Windows for Units {
     fn start(&mut self, exe: &Path, socket: OwnedFd, failed: Option<&str>) -> Result<String, String> {
-        let mut extra = extra_environment(self.token.take(), failed);
+        let mut extra = extra_environment(self.token.take(), failed, &self.story.borrow());
         extra.extend(from_variable(&rustam_proto::build::Build::own()));
         let name = unit_name(self.starts);
         self.starts += 1;
-        window_unit::start(&self.connection, &name, exe, &["--take-over"], &extra, socket).map(|unit| unit.name)
+        let started = window_unit::start(&self.connection, &name, exe, &["--take-over"], &extra, socket).map(|unit| unit.name)?;
+        if failed.is_none() { self.story.borrow_mut().unit = Some(started.clone()); }
+        Ok(started)
     }
     fn stop(&mut self, started: &str) {
         if let Err(error) = window_unit::stop(&self.connection, started) { eprintln!("rustam: hand-over: stopping {started}: {error}"); }
@@ -128,9 +168,13 @@ fn run(id: &str, token: Option<String>, release: &mut dyn FnMut() -> Result<(), 
     let own = layout::origin(&dirs, &own_exe);
     let own_id = match &own { Origin::Managed { id, .. } => Some(id.as_str()), Origin::Outside => None };
     let connection = window_unit::connect()?;
-    let mut windows = Units { connection, token, starts: 0 };
+    let story = Rc::new(RefCell::new(Story { target: id.to_owned(), ..Story::default() }));
+    let mut windows = Units { connection, token, starts: 0, story: story.clone() };
     let plan = Plan { dirs: &dirs, target: id, own_exe: &own_exe, own_id, deadline: READY_DEADLINE };
-    Ok(handover::supervise(&plan, &mut windows, release, &mut |line| eprintln!("rustam: hand-over: {line}")))
+    Ok(handover::supervise(&plan, &mut windows, release, &mut |line| {
+        story.borrow_mut().said(line);
+        eprintln!("rustam: hand-over: {line}");
+    }))
 }
 
 
@@ -140,6 +184,10 @@ pub struct Received {
     pub stream: UnixStream,
     /// `RUSTAM_TAKE_OVER_FAILED`: the build that did not come up.
     pub failed: Option<String>,
+    /// `RUSTAM_TAKE_OVER_WHY`: why the first attempt failed (the old window's phrase; none from an older build).
+    pub why: Option<String>,
+    /// `RUSTAM_TAKE_OVER_UNIT`: the unit the build that did not come up ran in.
+    pub unit: Option<String>,
     /// `RUSTAM_TAKE_OVER_FROM`: the build of the window that handed over (none from a window of an older build).
     pub from: Option<rustam_proto::build::Build>,
 }
@@ -157,10 +205,12 @@ pub fn receive() -> Result<Received, String> {
     // SAFETY: plain calls on descriptors this function owns; the file is closed on drop, descriptor 0 stays on /dev/null.
     if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 { return Err(format!("standard input: {}", io::Error::last_os_error())); }
     let failed = std::env::var(FAILED).ok().filter(|id| !id.is_empty());
+    let text = |name: &str| std::env::var(name).ok().filter(|text| !text.is_empty());
+    let (why, unit) = (text(WHY), text(UNIT));
     let from = std::env::var(FROM).ok().and_then(|json| serde_json::from_str(&json).ok());
     // SAFETY: called at the start of `start`, before this process has started any thread.
-    unsafe { std::env::remove_var(FAILED); std::env::remove_var(FROM); }
-    Ok(Received { stream, failed, from })
+    unsafe { std::env::remove_var(FAILED); std::env::remove_var(WHY); std::env::remove_var(UNIT); std::env::remove_var(FROM); }
+    Ok(Received { stream, failed, why, unit, from })
 }
 
 /// A copy of the socket on `fd` with close-on-exec set, on a descriptor above 2. Anything that is not a socket (a
@@ -307,11 +357,39 @@ mod tests {
 
     #[test]
     fn the_first_start_carries_the_token_and_the_way_back_names_the_build_that_failed() {
-        assert_eq!(extra_environment(Some("t0k".into()), None), [("XDG_ACTIVATION_TOKEN".to_owned(), "t0k".to_owned())]);
-        assert_eq!(extra_environment(None, Some("b-2")), [("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned())]);
-        assert_eq!(extra_environment(Some("t0k".into()), Some("b-2")).len(), 2);
-        assert!(extra_environment(None, None).is_empty());
-        assert!(extra_environment(Some(String::new()), None).is_empty(), "an empty token is none");
+        let none = Story::default();
+        assert_eq!(extra_environment(Some("t0k".into()), None, &none), [("XDG_ACTIVATION_TOKEN".to_owned(), "t0k".to_owned())]);
+        assert_eq!(extra_environment(None, Some("b-2"), &none), [("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned())]);
+        assert_eq!(extra_environment(Some("t0k".into()), Some("b-2"), &none).len(), 2);
+        assert!(extra_environment(None, None, &none).is_empty());
+        assert!(extra_environment(Some(String::new()), None, &none).is_empty(), "an empty token is none");
+    }
+
+    #[test]
+    fn the_way_back_carries_why_and_the_unit_of_the_first_attempt_and_a_first_start_carries_neither() {
+        let mut story = Story { target: "b-2".into(), ..Story::default() };
+        story.unit = Some("app-rustam-1-2.service".into());
+        for line in ["started app-rustam-1-2.service for /x/rustam", "app-rustam-1-2.service: ready after 5 ms", "b-2: exited before its window was ready", "returning to a-1", "b-2: a later line"] { story.said(line); }
+        assert_eq!(story.why.as_deref(), Some("exited before its window was ready"), "the first line of the target is the reason");
+        let back = extra_environment(None, Some("b-2"), &story);
+        assert_eq!(back, [
+            ("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned()),
+            ("RUSTAM_TAKE_OVER_WHY".to_owned(), "exited before its window was ready".to_owned()),
+            ("RUSTAM_TAKE_OVER_UNIT".to_owned(), "app-rustam-1-2.service".to_owned()),
+        ]);
+        assert!(extra_environment(Some("t".into()), None, &story).iter().all(|(name, _)| name == "XDG_ACTIVATION_TOKEN"), "a first start has no reason and no unit");
+        let only_unit = Story { unit: Some("u.service".into()), ..Story::default() };
+        assert_eq!(extra_environment(None, Some("b-2"), &only_unit).len(), 2, "what is not known is not passed");
+    }
+
+    #[test]
+    fn the_details_of_the_way_back_say_why_what_runs_and_where_the_output_is() {
+        let (title, body) = failed_details("b-2", "0.1.0", Some("was not ready within 30 s (the window did not draw)"), Some("app-rustam-1-2.service"));
+        assert_eq!(title, "rustam b-2 did not start");
+        assert_eq!(body, "Was not ready within 30 s (the window did not draw).\nStill running rustam 0.1.0.\nIts output: journalctl --user -u app-rustam-1-2.service");
+        let (_, body) = failed_details("b-2", "0.1.0", Some("exited before its window was ready."), None);
+        assert_eq!(body, "Exited before its window was ready.\nStill running rustam 0.1.0.", "no unit, no last line");
+        assert_eq!(failed_details("b-2", "0.1.0", None, None).1, "Still running rustam 0.1.0.");
     }
 
     #[test]

@@ -403,10 +403,10 @@ fn start() -> Result<(), Box<dyn Error>> {
         }
         ui.initial(&mut cx);
         // The window that came back because the build it was asked for did not come up says so.
-        if let Some(id) = received.as_ref().and_then(|r| r.failed.as_deref()) {
+        if let Some((id, r)) = received.as_ref().and_then(|r| r.failed.as_deref().map(|id| (id, r))) {
             let line = takeover::failed_line(id);
             eprintln!("rustam: {line}");
-            ui.toast_error(line, &mut cx);
+            ui.toast_start_failed(id, line, r.why.as_deref(), r.unit.as_deref(), &mut cx);
         } else if let Some(from) = received.as_ref().and_then(|r| r.from.as_ref()) {
             // A window that took over says which build it is now.
             ui.toast(takeover::arrival_line(from, &rustam_proto::build::Build::own()), &mut cx);

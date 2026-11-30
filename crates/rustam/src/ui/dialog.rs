@@ -55,6 +55,8 @@ pub enum DialogAct {
     NewProject,
     /// "Choose…" of a form's folder: the system's folder chooser (`Ui::dialog_choose`); the dialog stays.
     Choose,
+    /// "Update now" of the question before an update: the download starts (`update.rs`).
+    UpdateNow,
     /// "Retry" of the import-error window (`import_gate.rs` runs it; the dialog is not closed by it).
     ImportRetry,
 }
@@ -625,6 +627,7 @@ impl Ui {
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
         match act {
             DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose | DialogAct::ImportRetry => {}
+            DialogAct::UpdateNow => self.update_download_now(cx),
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
             DialogAct::DeleteProject(id) => self.delete_project_now(id, cx),

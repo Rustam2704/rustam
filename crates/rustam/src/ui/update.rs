@@ -35,6 +35,7 @@ use crate::wl::Win;
 use crate::wl::input::InputEvent;
 use super::Ui;
 use super::account::{Act, Row, pipe};
+use super::dialog::{Button, Dialog, DialogAct};
 use super::toast::ToastButton;
 
 /// A check is made at an opening of the menu when the last began more than this ago.
@@ -83,6 +84,7 @@ pub enum Msg {
 pub type Mail = Arc<dyn Fn(Msg) + Send + Sync>;
 type Job = Box<dyn FnOnce() + Send>;
 type FetchFn = dyn Fn(&Release, &mut dyn FnMut(Stage)) -> Result<Built, FetchError> + Send + Sync;
+type SessionsFn = dyn Fn(&Ui) -> Vec<Option<Build>> + Send + Sync;
 type SwitchFn = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 
 /// Everything the module asks of the outside, in one place.
@@ -102,6 +104,8 @@ pub struct Hooks {
     pub switch: Arc<SwitchFn>,
     /// Starts a worker.
     pub spawn: Arc<dyn Fn(Job) + Send + Sync>,
+    /// The builds that started the sessions this window is connected to now (`None`: a session from before builds were told).
+    pub sessions: Arc<SessionsFn>,
 }
 
 /// What the Settings page says of the build that runs, read when the page opens.
@@ -209,7 +213,11 @@ impl Update {
             layout::switch(dirs, &lock, id).map(|_| ()).map_err(|e| e.to_string())
         });
         let spawn = Arc::new(|job: Job| { std::thread::spawn(job); });
-        Self::with(Hooks { probe, current, previous, check, fetch, switch, spawn }, Build::own())
+        let sessions = Arc::new(|ui: &Ui| {
+            let Some(sessions) = ui.data.as_ref().and_then(|data| data.sessions()) else { return Vec::new() };
+            sessions.live_ids().iter().filter_map(|id| sessions.get(id)).map(|info| info.build).collect()
+        });
+        Self::with(Hooks { probe, current, previous, check, fetch, switch, spawn, sessions }, Build::own())
     }
 
     /// Joins the loop: what a worker says comes into the inbox and wakes the window; then `start`.
@@ -308,6 +316,21 @@ impl Update {
     }
 }
 
+/// The three numbers of `A.B.C` (a version without a suffix); none for anything else.
+fn numbers(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+    let found = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(found)
+}
+
+/// How many of these sessions were started by a build older than `from`: one from before builds were told is older than
+/// anything. A build whose version cannot be read as three numbers is counted too (it cannot be shown to attach). A `from`
+/// that is not three numbers counts none.
+fn older_than(builds: &[Option<Build>], from: &str) -> usize {
+    let Some(from) = numbers(from) else { return 0 };
+    builds.iter().filter(|build| build.as_ref().and_then(|build| numbers(&build.version)).is_none_or(|version| version < from)).count()
+}
+
 /// `<XDG cache>/rustam/update`: where a download is kept until it is installed.
 fn cache_dir(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
     let base = lookup("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
@@ -330,8 +353,29 @@ impl Ui {
     }
     /// "Check for updates": a check now, which answers with a toast.
     pub(super) fn update_check_now(&mut self, cx: &mut Cx) { self.update.begin_check(true, cx.now()); }
-    /// "Update to <version>": the download starts on a worker.
+    /// "Update to <version>": when the release says it attaches only the sessions of newer builds and some running ones
+    /// are older, the owner is asked once; otherwise (and at "Update now") the download starts.
     pub(super) fn update_download(&mut self, cx: &mut Cx) {
+        let State::Available(release) = self.update.state.clone() else { return };
+        let older = match (&release.attaches_sessions_from, &self.update.hooks) {
+            (Some(from), Some(hooks)) => older_than(&(hooks.sessions)(self), from),
+            _ => 0,
+        };
+        if older == 0 { self.update_download_now(cx); return; }
+        let version = &release.version;
+        let body = if older == 1 {
+            format!("1 running session was started by an older rustam and will not be shown by {version} until it is ended and resumed. It keeps running.")
+        } else {
+            format!("{older} running sessions were started by an older rustam and will not be shown by {version} until they are ended and resumed. They keep running.")
+        };
+        let buttons = vec![
+            Button { label: "Update now".into(), act: DialogAct::UpdateNow, danger: false },
+            Button { label: "Later".into(), act: DialogAct::Close, danger: false },
+        ];
+        self.open_dialog(Dialog::alert(format!("Update to {version}?"), body, buttons), cx);
+    }
+    /// The download starts on a worker (the click on "Update to <version>", or "Update now" of its question).
+    pub(super) fn update_download_now(&mut self, cx: &mut Cx) {
         let State::Available(release) = self.update.state.clone() else { return };
         let (Some(hooks), Some(mail)) = (self.update.hooks.clone(), self.update.mail.clone()) else { return };
         let _ = cx;
@@ -346,6 +390,16 @@ impl Ui {
             });
             mail(Msg::Fetched(built));
         }));
+    }
+    /// The toast of a window that came back because build `id` did not come up (`line` is what it says): its button
+    /// "Details" opens the reason, the running build and where the failed build's output is (`takeover::failed_details`).
+    pub fn toast_start_failed(&mut self, id: &str, line: String, why: Option<&str>, unit: Option<&str>, cx: &mut Cx) {
+        let (title, body) = crate::takeover::failed_details(id, &self.update.own.label(), why, unit);
+        let action = move |ui: &mut Ui, cx: &mut Cx| {
+            let close = Button { label: "Close".into(), act: DialogAct::Close, danger: false };
+            ui.open_dialog(Dialog::alert(title, body, vec![close]), cx);
+        };
+        self.toast_button_with(line, true, Some(ToastButton { label: "Details".into(), action: Box::new(action) }), cx);
     }
     /// "What's new in …": the page of the release notes opens in the browser.
     pub(super) fn update_notes(&mut self, cx: &mut Cx) {
@@ -450,12 +504,12 @@ mod tests {
     }
     /// What the hooks answer and what they were asked, shared with the test.
     #[derive(Default)]
-    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, previous: Option<(String, String)>, switched: Vec<String>, switch_fails: bool, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize }
+    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, previous: Option<(String, String)>, switched: Vec<String>, switch_fails: bool, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize, sessions: Vec<Option<Build>>, fetches: usize }
     type Shared = Arc<Mutex<World>>;
     struct Rig { ui: Ui, cx: Cx, world: Shared, t0: Instant }
     fn mail_of(world: &Shared) -> Mail { let world = world.clone(); Arc::new(move |msg| world.lock().unwrap().mailbox.push_back(msg)) }
     fn hooks(world: &Shared, mode: Mode, own_id: &str) -> Hooks {
-        let (w_check, w_fetch, w_switch, w_current, w_previous, w_spawn) = (world.clone(), world.clone(), world.clone(), world.clone(), world.clone(), world.clone());
+        let (w_check, w_fetch, w_switch, w_current, w_previous, w_spawn, w_sessions) = (world.clone(), world.clone(), world.clone(), world.clone(), world.clone(), world.clone(), world.clone());
         let id = own_id.to_owned();
         Hooks {
             probe: Arc::new(move || Probe { mode, id: (mode != Mode::Outside).then(|| id.clone()) }),
@@ -463,12 +517,13 @@ mod tests {
             previous: Arc::new(move || w_previous.lock().unwrap().previous.clone()),
             check: Arc::new(move || { let mut w = w_check.lock().unwrap(); w.checks += 1; w.check.clone().expect("a check was not expected") }),
             fetch: Arc::new(move |release, progress| {
-                let (stages, result) = { let w = w_fetch.lock().unwrap(); (w.stages.clone(), w.fetch.clone().expect("a download was not expected")) };
+                let (stages, result) = { let mut w = w_fetch.lock().unwrap(); w.fetches += 1; (w.stages.clone(), w.fetch.clone().expect("a download was not expected")) };
                 for stage in stages { progress(stage); }
                 result.map(|()| Built::new(release.version.clone(), ()))
             }),
             switch: Arc::new(move |id| { let mut w = w_switch.lock().unwrap(); w.switched.push(id.to_owned()); if w.switch_fails { Err("no lock".into()) } else { Ok(()) } }),
             spawn: Arc::new(move |job| w_spawn.lock().unwrap().jobs.push(job)),
+            sessions: Arc::new(move |_| w_sessions.lock().unwrap().sessions.clone()),
         }
     }
     /// A window of this mode; the first check, when it makes one, has begun but not run.
@@ -802,6 +857,95 @@ mod tests {
         r.ui.update_notes(&mut r.cx);
         assert_eq!(seen.lock().unwrap().len(), 1, "not a web address: nothing is started");
         assert!(r.toast().is_some_and(|(_, error)| error));
+    }
+
+    fn asking(from: Option<&str>) -> Rig {
+        let mut r = rig(Mode::Updating, "a");
+        r.answer(Check::Available(Release { attaches_sessions_from: from.map(str::to_owned), ..release("0.2.0") }));
+        r.world.lock().unwrap().fetch = Some(Ok(()));
+        r.open(START);
+        r
+    }
+    fn alert(r: &Rig) -> Option<(String, String, Vec<String>)> {
+        match &r.ui.dialog { Some(Dialog::Alert { title, body, buttons, .. }) => Some((title.clone(), body.clone(), buttons.iter().map(|b| b.label.clone()).collect())), _ => None }
+    }
+    fn downloading(r: &Rig) -> bool { matches!(r.state(), State::Downloading(..)) && !r.world.lock().unwrap().jobs.is_empty() }
+
+    #[test]
+    fn the_numbers_of_a_version_and_the_sessions_older_than_it() {
+        assert_eq!(numbers("0.2.10"), Some([0, 2, 10]));
+        assert_eq!((numbers("0.2"), numbers("0.2.x"), numbers("1.2.3.4"), numbers("")), (None, None, None, None));
+        let builds = [None, Some(build("0.1.9", true)), Some(build("0.2.0", true)), Some(build("0.10.0", true)), Some(build("", true))];
+        assert_eq!(older_than(&builds, "0.2.0"), 3, "no build, a lower version and an unreadable one; equal and higher are not counted");
+        assert_eq!(older_than(&builds, "x"), 0);
+    }
+
+    #[test]
+    fn no_question_without_the_field_or_without_older_sessions_and_the_download_begins() {
+        // No field: the sessions are not even looked at.
+        let mut r = asking(None);
+        r.world.lock().unwrap().sessions = vec![None, None];
+        r.item(0);
+        assert!(r.ui.dialog.is_none() && downloading(&r));
+        // The field and no older session (equal and higher are not older).
+        let mut r = asking(Some("0.2.0"));
+        r.world.lock().unwrap().sessions = vec![Some(build("0.2.0", true)), Some(build("0.3.0", true))];
+        r.item(0);
+        assert!(r.ui.dialog.is_none() && downloading(&r));
+        let mut r = asking(Some("0.2.0"));
+        r.item(0);
+        assert!(r.ui.dialog.is_none() && downloading(&r), "no sessions at all");
+    }
+
+    #[test]
+    fn older_sessions_are_asked_about_once_and_update_now_starts_the_download_and_later_does_not() {
+        let older = vec![None, Some(build("0.1.9", true)), Some(build("0.2.0", true)), Some(build("0.3.0", true))];
+        let mut r = asking(Some("0.2.0"));
+        r.world.lock().unwrap().sessions = older.clone();
+        r.item(0);
+        assert_eq!(alert(&r), Some((
+            "Update to 0.2.0?".to_owned(),
+            "2 running sessions were started by an older rustam and will not be shown by 0.2.0 until they are ended and resumed. They keep running.".to_owned(),
+            vec!["Update now".to_owned(), "Later".to_owned()],
+        )));
+        assert!(r.world.lock().unwrap().jobs.is_empty() && r.state() == State::Available(Release { attaches_sessions_from: Some("0.2.0".into()), ..release("0.2.0") }), "nothing begins before the answer");
+        assert!(r.ui.dialog_button(0, &mut r.cx));
+        assert!(r.ui.dialog.is_none() && downloading(&r) && r.labels()[0].0.starts_with("Downloading 0.2.0"), "Update now: as the click did without the question");
+        r.settle();
+        assert_eq!(r.world.lock().unwrap().fetches, 1);
+        // Later: nothing begins and the row stays.
+        let mut r = asking(Some("0.2.0"));
+        r.world.lock().unwrap().sessions = older;
+        r.item(0);
+        assert!(r.ui.dialog_button(1, &mut r.cx));
+        assert!(r.ui.dialog.is_none() && r.world.lock().unwrap().jobs.is_empty());
+        r.settle();
+        assert_eq!((r.world.lock().unwrap().fetches, r.labels()[0].clone()), (0, ("Update to 0.2.0".to_owned(), true)));
+        // One session is told in the singular.
+        let mut r = asking(Some("0.2.0"));
+        r.world.lock().unwrap().sessions = vec![None];
+        r.item(0);
+        assert_eq!(alert(&r).map(|a| a.1), Some("1 running session was started by an older rustam and will not be shown by 0.2.0 until it is ended and resumed. It keeps running.".to_owned()));
+    }
+
+    #[test]
+    fn the_toast_of_the_way_back_has_details_that_open_the_reason_the_build_and_the_output() {
+        let mut r = rig(Mode::Updating, "a");
+        r.ui.toast_start_failed("b-2", "rustam b-2 did not start".into(), Some("exited before its window was ready"), Some("app-rustam-1-2.service"), &mut r.cx);
+        assert_eq!(r.toast(), Some(("rustam b-2 did not start".to_owned(), true)));
+        assert_eq!(r.ui.toasts.button(), Some("Details"));
+        assert!(r.ui.toast_button(&mut r.cx));
+        assert_eq!(alert(&r), Some((
+            "rustam b-2 did not start".to_owned(),
+            "Exited before its window was ready.\nStill running rustam 0.1.0.\nIts output: journalctl --user -u app-rustam-1-2.service".to_owned(),
+            vec!["Close".to_owned()],
+        )));
+        assert!(r.ui.dialog_button(0, &mut r.cx) && r.ui.dialog.is_none());
+        // No unit: two lines.
+        let mut r = rig(Mode::Updating, "a");
+        r.ui.toast_start_failed("b-2", "x".into(), Some("exited after taking over"), None, &mut r.cx);
+        assert!(r.ui.toast_button(&mut r.cx));
+        assert_eq!(alert(&r).map(|a| a.1), Some("Exited after taking over.\nStill running rustam 0.1.0.".to_owned()));
     }
 
     #[test]
