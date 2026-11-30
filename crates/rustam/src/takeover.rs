@@ -26,8 +26,11 @@ use rustam_instance::{Command, Request};
 use crate::app::HandOverAsk;
 
 /// How long the old window waits for the new one's "ready" mark. It bounds only that wait; the supervisor prints the
-/// measured times (`hand-over: ... ready after N ms` in the journal of the window's unit), and the value is to be set from them.
-pub const READY_DEADLINE: Duration = Duration::from_secs(30);
+/// measured times (`hand-over: ... ready after N ms` in the journal of the window's unit). Measured: 50–100 ms on the
+/// stand, 82 ms on the owner's window with 65 tabs and 16 sessions (1.12.2026). Ten seconds is a hundred times that:
+/// room for a slow disk and a cold program, and short enough that a build which never shows a window gives the
+/// screen back before the owner starts looking for the reason.
+pub const READY_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How the outcome of a hand-over begins when the new build has the window and is not the installed one: the launch that
 /// asked tells this case from "it did not come up".
