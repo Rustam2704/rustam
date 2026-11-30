@@ -5,6 +5,7 @@ mod demo;
 mod fonts;
 mod kinetic;
 mod migrate;
+mod takeover;
 mod term;
 mod timing;
 mod ui;
@@ -127,6 +128,7 @@ fn take_activation_token() -> Option<String> {
 /// The one-window rule: take the bus name before the window exists, or give the commands to the window that has it.
 impl wl::Leaving for rustam_instance::Instance<'static, wl::Win> {
     fn closing(&mut self) { rustam_instance::Instance::closing(self); }
+    fn release(&mut self) -> Result<(), String> { rustam_instance::Instance::release(self) }
 }
 fn single_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> wl::BeforeWindow {
     Box::new(move |handle| {
@@ -146,6 +148,7 @@ impl wl::Leaving for ImportGuard {
         if self.end.borrow().is_some() { self.handover.imported(); }
         self.instance.closing();
     }
+    fn release(&mut self) -> Result<(), String> { self.instance.release() }
 }
 /// `single_instance` for the import-error window: the same name, but the calls that come are kept in `handover` and
 /// not answered until it is settled whether the main window takes them.

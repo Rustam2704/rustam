@@ -279,7 +279,8 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Install { dir, prefix } => {
             let dirs = install::dirs_for(prefix.as_deref(), &|key| env::var_os(key))?;
             let dir = match dir { Some(dir) => dir, None => install::own_dir()? };
-            install::install(&dirs, &dir, &mut std::io::stdout(), &mut std::io::stderr()).map(|()| 0)
+            let asker = install::asker_for(prefix.as_deref(), &install::ask_window);
+            install::install(&dirs, &dir, asker, &mut std::io::stdout(), &mut std::io::stderr()).map(|()| 0)
         }
     }
 }

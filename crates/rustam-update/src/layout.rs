@@ -47,7 +47,7 @@ fn wrap(path: &Path, doing: &str, error: io::Error) -> io::Error {
 }
 
 /// An id used as a path component: `[0-9A-Za-z][0-9A-Za-z._+-]*`, at most 64 bytes.
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     let mut bytes = id.bytes();
     id.len() <= 64
         && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())

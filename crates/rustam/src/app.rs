@@ -291,6 +291,13 @@ enum Shift {
     Whole,
 }
 
+/// The ask of a launch that wants the window to hand over to the installed build `id` (`rustam-ctl install`). The answer of
+/// that launch travels with it: it is given when the hand-over is over (`takeover::hand_over`), `None` when nobody waits.
+pub struct HandOverAsk {
+    pub id: String,
+    pub answer: Option<rustam_instance::Answer>,
+}
+
 /// What one pass of the loop (an event, a time, a frame signal, a wake-up) gives the content and takes back from it.
 /// `now` is the pass's one "now": the loop reads the clock once per pass and every part of the content reads the
 /// time from here, so two parts of one pass never see two different times.
@@ -310,6 +317,7 @@ pub struct Cx {
     deadline: Option<Instant>,
     timer: Option<Instant>,
     quit: bool,
+    hand_over: Option<HandOverAsk>,
     hide_pointer: Option<Rect>,
     cursor: Option<rustam_tree::Cursor>,
     text: Option<Rc<RefCell<Fonts>>>,
@@ -323,7 +331,7 @@ impl Default for Cx {
 impl Cx {
     /// A pass at `now`, without the text engine.
     pub fn new(now: Instant) -> Self {
-        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), shift: Shift::None, marked: (0, 0), deadline: None, timer: None, quit: false, hide_pointer: None, cursor: None, text: None, scale120: 0 }
+        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), shift: Shift::None, marked: (0, 0), deadline: None, timer: None, quit: false, hand_over: None, hide_pointer: None, cursor: None, text: None, scale120: 0 }
     }
     pub fn with_text(text: Rc<RefCell<Fonts>>, scale120: u32, now: Instant) -> Self {
         Self { text: Some(text), scale120, ..Self::new(now) }
@@ -362,6 +370,11 @@ impl Cx {
     }
     pub fn quit(&mut self) {
         self.quit = true;
+    }
+    /// The window is asked to hand over to an installed build (`Command::HandOver`): it leaves its loop, as for `quit`, and
+    /// the ask goes with it into `leave`.
+    pub fn hand_over(&mut self, ask: HandOverAsk) {
+        self.hand_over = Some(ask);
     }
     /// Become the owner of the selection with this text (call it while handling a key or button event).
     pub fn copy(&mut self, board: Board, text: String) {
@@ -431,6 +444,9 @@ impl Cx {
     }
     pub fn take_deadline(&mut self) -> Option<Instant> {
         self.deadline.take()
+    }
+    pub fn take_hand_over(&mut self) -> Option<HandOverAsk> {
+        self.hand_over.take()
     }
     pub fn take_quit(&mut self) -> bool {
         std::mem::take(&mut self.quit)

@@ -1739,6 +1739,7 @@ dependencies = [
  "libc",
  "rustam-client",
  "rustam-data",
+ "rustam-instance",
  "rustam-proto",
  "rustam-testdir",
  "rustam-update",

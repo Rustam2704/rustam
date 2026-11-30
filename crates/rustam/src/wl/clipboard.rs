@@ -216,6 +216,10 @@ impl Clipboard {
     pub fn note_serial(&mut self, serial: u32) {
         self.serial = serial;
     }
+    /// The serial of the last input the window had (a key, a press, a touch); `None` before any.
+    pub fn last_serial(&self) -> Option<u32> {
+        Some(self.serial).filter(|serial| *serial != 0)
+    }
     /// Become the owner of the selection with this text.
     pub fn copy(&mut self, board: Board, text: String, qh: &QueueHandle<Win>) {
         let text: Rc<str> = text.into();

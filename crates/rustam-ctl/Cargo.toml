@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 rustam-update = { path = "../rustam-update" }
+rustam-instance = { path = "../rustam-instance" }
 rustam-proto = { path = "../rustam-proto" }
 rustam-client = { path = "../rustam-client" }
 rustam-data = { path = "../rustam-data" }

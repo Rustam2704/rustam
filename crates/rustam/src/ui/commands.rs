@@ -18,7 +18,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use rustam_instance::{Answer, Command, Request};
 use super::Ui;
-use crate::app::Cx;
+use crate::app::{Cx, HandOverAsk};
+
+/// How the commands look up the environment (the install's folders): the process's own, or a test's.
+pub(super) type Env = Box<dyn Fn(&str) -> Option<std::ffi::OsString>>;
+pub(super) fn process_env() -> Env { Box::new(|name| std::env::var_os(name)) }
 
 /// Requests that the transport has taken and the window has not yet looked at, each with the answer its launch waits for.
 pub type Inbox = Rc<RefCell<Vec<(Request, Answer)>>>;
@@ -38,6 +42,13 @@ impl Waiting {
         // launch's `Run`) stands in the same count, and its refusal is not the next waiting launch's
         if let Some(held) = self.held.iter_mut().find(|held| held.from < command && command <= held.until) { held.refusal.get_or_insert(why); }
     }
+    /// The answer held for the request that carried the command at place `place` of the queue (0 = the front), taken out: it
+    /// is not given here, it travels with the hand-over. `None`: nobody waits for that request.
+    fn take_of(&mut self, place: usize) -> Option<Answer> {
+        let command = self.served + place as u64 + 1;
+        let at = self.held.iter().position(|held| held.from < command && command <= held.until)?;
+        self.held.remove(at).map(|held| held.answer)
+    }
     /// `count` commands left the queue: the answers whose commands are all gone are given.
     fn left(&mut self, count: usize) {
         self.served += count as u64;
@@ -55,11 +66,11 @@ impl Ui {
     #[cfg(test)]
     pub fn submit(&mut self, request: Request) { self.submit_answered(request, Answer::none()); }
     /// `submit` for a request whose launch waits for `answer`: it is let go here ("taken"), or held until the commands
-    /// are served when one of them is a `--close-tab`.
+    /// are served when one of them is a `--close-tab` or a `--hand-over`.
     pub fn submit_answered(&mut self, request: Request, answer: Answer) {
         let from = self.waiting.queued;
         self.waiting.queued += request.commands.len() as u64;
-        let holds = request.commands.iter().any(|c| matches!(c, Command::CloseTab(_)));
+        let holds = request.commands.iter().any(|c| matches!(c, Command::CloseTab(_) | Command::HandOver(_)));
         self.commands.extend(request.commands);
         if holds && answer.is_awaited() { self.waiting.held.push_back(Held { from, until: self.waiting.queued, refusal: None, answer }); }
         if request.activation_token.is_some() { self.activation = request.activation_token; }
@@ -71,6 +82,22 @@ impl Ui {
     }
     /// Serve the queue from its front, as far as it can go now. The window is rebuilt once at the end.
     pub fn run_commands(&mut self, cx: &mut Cx) {
+        // A `HandOver` is served at once, like a `Quit` (and before it: the window that hands over leaves anyway). The rest of
+        // the queue is dropped and answered as it is today; the answer of the request that carried the `HandOver` is not
+        // given here, it goes with the hand-over (`Cx::hand_over`) and is given when it is over. A build that is not
+        // installed is the launch's error and the window stays.
+        if let Some(place) = self.commands.iter().position(|c| matches!(c, Command::HandOver(_))) {
+            let Some(Command::HandOver(id)) = self.commands.get(place).cloned() else { return };
+            let answer = self.waiting.take_of(place);
+            let dropped = self.commands.len();
+            self.commands.clear();
+            self.waiting.left(dropped);
+            match self.installed(&id) {
+                Ok(()) => cx.hand_over(HandOverAsk { id, answer }),
+                Err(why) => if let Some(answer) = answer { answer.give(Err(why)) },
+            }
+            return;
+        }
         // A `Quit` anywhere in the queue is served at once, before the first load and before any unresolved start: the
         // window leaves (`cx.quit()`, as Ctrl+Q) and the rest of the queue is dropped, nobody is left to serve it.
         if self.commands.iter().any(|c| matches!(c, Command::Quit)) {
@@ -90,6 +117,13 @@ impl Ui {
         }
         if changed { self.sync_pane(false); self.rebuild(cx); }
     }
+    /// Whether `id` is an installed build: the folder `versions/<id>` of the install holds its `rustam`. `Err`: the text the
+    /// launch is told.
+    fn installed(&self, id: &str) -> Result<(), String> {
+        let dirs = rustam_update::layout::Dirs::from_env(&*self.env).map_err(|e| e.to_string())?;
+        let program = dirs.version(id).join("rustam");
+        if rustam_update::layout::valid_id(id) && program.is_file() { Ok(()) } else { Err(format!("build {id} is not installed")) }
+    }
     /// True when something changed on screen.
     /// As the old hub's `apply_actions`: `--select` empties the search of projects first, whether the project is known or
     /// not; `--open-new` makes its folder (with the folders above it) when there is none, and a folder that is no project
@@ -108,7 +142,7 @@ impl Ui {
             }
             // Served in `run_commands`, before any command waits; no queue of this window holds it here.
             Command::Quit => { cx.quit(); return false; }
-            // served by the step that follows (3c)
+            // Served in `run_commands`, before any command waits; no queue of this window holds it here.
             Command::HandOver(_) => { return false; }
         };
         let before = self.state.note.clone();
@@ -261,6 +295,81 @@ mod tests {
         ui.submit(Request { commands: vec![Command::CloseTab("x".into())], activation_token: None });
         ui.run_commands(&mut cx);
         assert!(!cx.take_quit() && ui.commands.len() == 1 && !ui.toasts.is_shown());
+    }
+    /// The install's folders of a test: `versions/<id>/rustam` for each id in `installed`, found through `Ui::env`.
+    fn install_in(ui: &mut Ui, tag: &str, installed: &[&str]) -> super::super::test_dir::TestDir {
+        let root = super::super::test_dir::TestDir::new("u-s3c1", tag);
+        let (home, data, bin) = (root.to_path_buf(), root.join("share"), root.join("bin"));
+        for id in installed {
+            let dir = data.join("rustam/versions").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("rustam"), "program").unwrap();
+        }
+        ui.env = Box::new(move |name| match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            "XDG_DATA_HOME" => Some(data.clone().into_os_string()),
+            "XDG_BIN_HOME" => Some(bin.clone().into_os_string()),
+            _ => None,
+        });
+        root
+    }
+    #[test]
+    fn a_hand_over_is_served_at_once_and_its_answer_goes_with_it() {
+        use rustam_instance::Answer;
+        let mut r = rig("life-hand-over");
+        r.ui.link.hooks.send = Some(Box::new(|_, _| Ok(())));
+        let _root = install_in(&mut r.ui, "hand-over", &["b-1"]);
+        let inbox: super::Inbox = Rc::default();
+        r.ui.set_inbox(inbox.clone());
+        let (before, before_told) = Answer::watched();
+        let (ask, ask_told) = Answer::watched();
+        let (after, after_told) = Answer::watched();
+        let request = |commands: Vec<Command>| Request { commands, activation_token: None };
+        let dir = r.ui.model.projects[0].dir.clone();
+        inbox.borrow_mut().push((request(vec![Command::CloseTab("nope".into())]), before));
+        inbox.borrow_mut().push((request(vec![Command::Select(dir), Command::HandOver("b-1".into())]), ask));
+        inbox.borrow_mut().push((request(vec![Command::CloseTab("s1".into())]), after));
+        // Before the first load: like a `Quit`, it does not wait.
+        r.ui.model.loading = true;
+        r.ui.take_inbox();
+        r.ui.run_commands(&mut r.cx);
+        assert!(r.ui.commands.is_empty(), "the queue is dropped");
+        assert!(!r.cx.take_quit(), "the window leaves by the hand-over, not as for a quit");
+        let ask_held = r.cx.take_hand_over().expect("the hand-over is asked");
+        assert_eq!(ask_held.id, "b-1");
+        let answer = ask_held.answer.expect("the answer travels with the ask");
+        assert!(answer.is_awaited());
+        assert_eq!(ask_told.get(), None, "nobody has answered it yet");
+        assert_eq!(before_told.get(), Some(Ok(())), "the other requests are answered as the queue is dropped");
+        assert_eq!(after_told.get(), Some(Ok(())));
+        answer.give(Err("did not come up".into()));
+        assert_eq!(ask_told.get(), Some(Err("did not come up".to_owned())));
+        assert!(r.cx.take_hand_over().is_none(), "taken once");
+    }
+    #[test]
+    fn a_hand_over_to_a_build_that_is_not_installed_is_refused_and_the_window_stays() {
+        use rustam_instance::Answer;
+        for id in ["nope", "../b-1", ""] {
+            let mut r = rig("life-hand-over-unknown");
+            let _root = install_in(&mut r.ui, "hand-over-unknown", &["b-1"]);
+            let inbox: super::Inbox = Rc::default();
+            r.ui.set_inbox(inbox.clone());
+            let (ask, told) = Answer::watched();
+            inbox.borrow_mut().push((Request { commands: vec![Command::HandOver(id.into())], activation_token: None }, ask));
+            r.ui.take_inbox();
+            r.ui.run_commands(&mut r.cx);
+            assert_eq!(told.get(), Some(Err(format!("build {id} is not installed"))));
+            assert!(r.cx.take_hand_over().is_none() && !r.cx.take_quit(), "the window stays");
+            assert!(r.ui.commands.is_empty());
+        }
+        // The folders cannot be told: that is the answer.
+        let mut r = rig("life-hand-over-no-home");
+        r.ui.env = Box::new(|_| None);
+        let (ask, told) = Answer::watched();
+        r.ui.submit_answered(Request { commands: vec![Command::HandOver("b-1".into())], activation_token: None }, ask);
+        r.ui.run_commands(&mut r.cx);
+        assert!(told.get().is_some_and(|told| told.is_err_and(|why| why.contains("HOME"))));
+        assert!(r.cx.take_hand_over().is_none());
     }
     #[test]
     fn close_tab_of_a_running_session_asks_who_is_alive_and_an_unknown_id_only_says_so() {

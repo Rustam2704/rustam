@@ -10,6 +10,14 @@ use zbus::zvariant::{Fd, OwnedObjectPath, OwnedValue, Value};
 const STOP_TIMEOUT_MICROS: u64 = 5_000_000;
 const STDIN_PROPERTY: &str = "StandardInputFileDescriptor";
 
+/// The connection `start` and `stop` take: the session bus, where systemd's user manager is.
+pub type Bus = zbus::blocking::Connection;
+
+/// A connection to the session bus for `start` and `stop`.
+pub fn connect() -> Result<Bus, String> {
+    Bus::session().map_err(|e| format!("the session bus: {e}"))
+}
+
 /// The transient unit a hand-over starts the next window in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowUnit { pub name: String }

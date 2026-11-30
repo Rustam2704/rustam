@@ -62,7 +62,7 @@ use super::clipboard::{self, Clipboard, Target};
 use super::clock::Clock;
 use super::input::{InputEvent, Modifiers as InputMods, TouchTable};
 use super::text_input::TextInput;
-use crate::app::{Canvas, Content, Cx, PasteAsk, Pasted, Rect, Size, device_size};
+use crate::app::{Canvas, Content, Cx, HandOverAsk, PasteAsk, Pasted, Rect, Size, device_size};
 use super::present::{Chain, Frame, NoBuffer, ShmBuffer};
 
 struct Plain;
@@ -185,6 +185,10 @@ pub struct Win {
     timer: Option<Instant>,
     content: Box<dyn Content>,
     exit: bool,
+    /// The launch that asked the window to hand over to another build (`Cx::hand_over`), and the activation token the
+    /// compositor gave for the new window once it came. It is the owner of "the window leaves for a hand-over": `leave`
+    /// takes it and runs the hand-over (`takeover::hand_over`).
+    hand_over: Option<(HandOverAsk, Option<String>)>,
     error: Option<String>,
     stats: Stats,
 }
@@ -206,6 +210,27 @@ impl Win {
         if let Some(activation) = &self.activation {
             activation.activate::<Win>(self.window.wl_surface(), token);
         }
+    }
+    /// The window was asked to hand over: it asks the compositor for a token the new window takes the focus with, and leaves
+    /// when `new_token` brings it (the protocol always answers with `done`: no timer here). Without the global it leaves
+    /// at once, with no token. A second ask while the first waits is refused: the first is under way.
+    fn begin_hand_over(&mut self, ask: HandOverAsk) {
+        if self.hand_over.is_some() {
+            if let Some(answer) = ask.answer { answer.give(Err("a hand-over is already under way".into())); }
+            return;
+        }
+        self.hand_over = Some((ask, None));
+        let Some(activation) = &self.activation else {
+            self.exit = true;
+            return;
+        };
+        let seat_and_serial = self.seat_state.seats().next().zip(self.clipboard.last_serial());
+        activation.request_token(&self.qh, RequestData {
+            app_id: Some("rustam".into()),
+            seat_and_serial,
+            surface: Some(self.window.wl_surface().clone()),
+            udata: (),
+        });
     }
     fn size_px(&self) -> Size {
         device_size(self.logical, self.scale120)
@@ -250,6 +275,9 @@ impl Win {
         self.timer = timer_slot(self.timer, self.content.dues(), asked);
         if cx.take_quit() {
             self.exit = true;
+        }
+        if let Some(ask) = cx.take_hand_over() {
+            self.begin_hand_over(ask);
         }
         for (board, text) in cx.take_copies() {
             self.clipboard.copy(board, text, &self.qh);
@@ -975,6 +1003,9 @@ mod pointer_tests {
 pub trait Leaving {
     /// The window is leaving: stop taking requests of other launches, but keep what is held (the bus name).
     fn closing(&mut self) {}
+    /// A hand-over lets the bus name go to the build queued for it, while the connection (and with it the answer still to
+    /// be given) stays. What holds no name has nothing to let go.
+    fn release(&mut self) -> Result<(), String> { Ok(()) }
 }
 impl Leaving for () {}
 impl Win {
@@ -1106,6 +1137,7 @@ pub fn run(
         timer: None,
         content,
         exit: false,
+        hand_over: None,
         error: None,
         stats: Stats::default(),
     };
@@ -1156,7 +1188,9 @@ pub fn run(
 /// 2. the window and its Wayland objects go (the screen is free first: the owner does not look at a frozen window);
 /// 3. the helpers the process still waits for are asked to go with their groups and given up to `GRACE` to remove
 ///    what they made, then killed (`stop_helpers`);
-/// 4. the single-instance claim goes last: the bus name is free for the next launch only when the helpers are gone.
+/// 4. a hand-over that was asked for runs (`takeover::hand_over`): the new build is started, the bus name is let go to it
+///    when it is ready, and the outcome is given to the launch that asked;
+/// 5. the single-instance claim goes last: the bus name is free for the next launch only when the helpers are gone.
 ///
 /// The loop goes last, when `run` returns: with it the channels of the workers close, and a worker that is still
 /// reading finds nobody to give its answer to.
@@ -1165,20 +1199,27 @@ pub fn run(
 /// and writes no state from a broken pass.
 fn leave(win: Win, helpers: rustam_data::sys::proc::StopHelpersOnDrop, mut guard: Guard, conn: &Connection) -> Stats {
     guard.closing();
-    let stats = {
+    let (stats, hand_over) = {
         let mut win = win;
+        // A hand-over that was asked for goes on whichever door the loop was left by: Quit and a signal do not cancel it.
+        let hand_over = win.hand_over.take();
         win.content.close();
         // the protocol wants the alpha object gone before its surface, which goes with the window below
         if let Some(alpha) = win.alpha.take() {
             alpha.destroy();
         }
-        win.stats
+        (win.stats, hand_over)
         // `win` goes here: the window and its surface
     };
     // The requests that destroy the window are only queued so far: they are sent now, so the window is off the screen
     // before the wait for the helpers (a flush that fails means the compositor is gone, and the window with it).
     let _ = conn.flush();
     drop(helpers);
+    // The new build is started and given the bus name while this process still holds it (`release` lets it go to the build
+    // that queued for it); the outcome goes to the launch that asked, and only then the claim goes.
+    if let Some((ask, token)) = hand_over {
+        crate::takeover::hand_over(ask, token, &mut || guard.release());
+    }
     drop(guard);
     stats
 }
@@ -1725,7 +1766,13 @@ impl ShmHandler for Win {
 }
 impl ActivationHandler for Win {
     type RequestUdata = ();
-    fn new_token(&mut self, _: String, _: &RequestData<()>) {}
+    /// The token for the new window of a hand-over came: the window leaves with it (`leave`).
+    fn new_token(&mut self, token: String, _: &RequestData<()>) {
+        if let Some((_, slot)) = &mut self.hand_over {
+            *slot = Some(token);
+            self.exit = true;
+        }
+    }
 }
 delegate_registry!(Win);
 impl ProvidesRegistryState for Win {

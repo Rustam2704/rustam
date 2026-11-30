@@ -669,7 +669,22 @@ fn send_on(bus: Bus<'_>, instance: Option<&str>, request: &Request) -> Result<Se
             Err(error) => return Err(error.to_string()),
         }
     };
-    if quit { wait_until_left(&mut changes, before.as_deref())?; }
+    // A `Quit` is done when the window that was asked has let the name go. If the name went to another window (a hand-over was
+    // under way: the owner was closing for it), the user's "the window goes" is about that one now, and it is sent the `Quit`
+    // too; the launch is done when the name is free.
+    let mut owner = before;
+    if quit {
+        while wait_until_left(&mut changes, owner.as_deref())? == Left::Taken {
+            let Some(next) = owner_of(&connection, name.as_str())? else { break };
+            match run_on_owner(&connection, bus, name.as_str(), Some(&next), &commands, request.activation_token.clone().unwrap_or_default(), false) {
+                Ok(()) => {}
+                // It left, or is leaving, already: the next wait sees where the name goes.
+                Err(error) if owner_leaving(&error) || no_reply(&error) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            owner = Some(next);
+        }
+    }
     Ok(Sent::Delivered)
 }
 
@@ -1539,6 +1554,39 @@ mod tests {
         assert_eq!(requests.recv_timeout(wait).expect("the launch's request").commands, [Command::Select("/a".into())], "the request arrived at the second");
         stop.send(()).unwrap();
         second.join().unwrap();
+    }
+
+    #[test]
+    fn a_quit_that_finds_the_owner_closing_for_a_hand_over_is_sent_to_the_build_that_takes_the_name() {
+        let wait = std::time::Duration::from_secs(20);
+        let bus = PrivateBus::start("quit_next");
+        let name = bus_name(Some("quit_next")).unwrap();
+        let (sender, receiver) = channel::channel();
+        drop(receiver);
+        let (told, came) = std::sync::mpsc::channel();
+        let owner = Builder::address(bus.address.as_str()).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None, outcomes: Outcomes::default() }, told }).unwrap()
+            .name(name.as_str()).unwrap().build().unwrap();
+        let (ready, up) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired) = std::sync::mpsc::channel();
+        let (requests_tx, requests) = std::sync::mpsc::channel();
+        let second = queued_window(bus.address.clone(), "quit_next", ready, acquired_tx, requests_tx);
+        let (owned, stop) = up.recv_timeout(wait).expect("the second never came up");
+        assert!(!owned);
+        requests.recv_timeout(wait).expect("the second's own request");
+        let (done, seen) = std::sync::mpsc::channel();
+        let address = bus.address.clone();
+        let quit = Request { commands: vec![Command::Quit], activation_token: None };
+        std::thread::spawn(move || { let _ = done.send(send_on(&at(&address), Some("quit_next"), &quit)); });
+        came.recv_timeout(wait).expect("the launch never called the owner");
+        owner.release_name(name.as_str()).unwrap();
+        acquired.recv_timeout(wait).expect("the second was never told it got the name");
+        assert_eq!(requests.recv_timeout(wait).expect("the quit").commands, [Command::Quit], "the quit arrived at the build that took the name");
+        // The launch is done only when that window has let the name go too.
+        assert!(seen.recv_timeout(std::time::Duration::from_millis(700)).is_err(), "the launch came back while the new window held the name");
+        stop.send(()).unwrap();
+        second.join().unwrap();
+        assert_eq!(seen.recv_timeout(wait), Ok(Ok(Sent::Delivered)));
     }
 
     #[test]
