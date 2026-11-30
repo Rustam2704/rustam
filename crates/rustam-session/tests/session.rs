@@ -24,6 +24,7 @@ fn view_hello() -> Message {
         colors: Default::default(),
         focused: true,
         take: false,
+        build: None,
     })
 }
 

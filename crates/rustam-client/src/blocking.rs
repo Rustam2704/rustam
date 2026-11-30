@@ -55,7 +55,8 @@ pub fn read_message(stream: &mut UnixStream, parser: &mut FrameParser, pending: 
 fn open_observer(stream: Result<UnixStream, RequestError>, deadline: Instant) -> Result<(UnixStream, FrameParser, VecDeque<Message>, Welcome), RequestError> {
     let mut stream = stream?;
     send(&mut stream, &Message::Hello(Hello { proto: PROTO, role: Role::Observer, cols: None, rows: None,
-        cell_w: None, cell_h: None, colors: BTreeMap::new(), focused: false, take: false }))?;
+        cell_w: None, cell_h: None, colors: BTreeMap::new(), focused: false, take: false,
+        build: Some(rustam_proto::build::Build::own()) }))?;
     let mut parser = FrameParser::default();
     let mut pending = VecDeque::new();
     let welcome = match read_message(&mut stream, &mut parser, &mut pending, deadline)? {

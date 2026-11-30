@@ -72,7 +72,7 @@ fn deliver(name: &str) -> Result<(), String> {
     stream.set_write_timeout(Some(REPLY_WITHIN)).map_err(|e| e.to_string())?;
     send(&mut stream, &Message::Hello(Hello {
         proto, role: Role::Event, cols: None, rows: None, cell_w: None, cell_h: None,
-        colors: Default::default(), focused: false, take: false,
+        colors: Default::default(), focused: false, take: false, build: Some(rustam_proto::build::Build::own()),
     }))?;
     send(&mut stream, &event)?;
     let mut parser = FrameParser::default();

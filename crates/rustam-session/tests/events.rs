@@ -81,7 +81,7 @@ fn deliver(name: &str) -> Result<(), String> {
     stream.set_read_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
     let hello = Message::Hello(Hello {
         proto: rustam_proto::PROTO, role: Role::Event, cols: None, rows: None, cell_w: None, cell_h: None,
-        colors: Default::default(), focused: false, take: false,
+        colors: Default::default(), focused: false, take: false, build: None,
     });
     for message in [hello, Message::HookEvent(HookEvent { name: name.to_owned(), payload })] {
         stream.write_all(&encode_frame(&message).map_err(|e| format!("{e:?}"))?).map_err(|e| e.to_string())?;
@@ -151,7 +151,7 @@ fn event_sender_must_be_a_child_of_the_program() {
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let hello = Message::Hello(Hello {
         proto: rustam_proto::PROTO, role: Role::Observer, cols: None, rows: None, cell_w: None, cell_h: None,
-        colors: Default::default(), focused: false, take: false,
+        colors: Default::default(), focused: false, take: false, build: None,
     });
     stream.write_all(&encode_frame(&hello).unwrap()).unwrap();
     let mut parser = FrameParser::default();

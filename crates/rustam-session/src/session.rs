@@ -97,6 +97,7 @@ impl Session {
             activity: self.activity.now(),
             cols: Some(core.size().cols),
             rows: Some(core.size().rows),
+            build: Some(rustam_proto::build::Build::own()),
         })
     }
     /// A view gets `Welcome`, the snapshot pieces and `SnapshotEnd`, in this order. The core follows the
@@ -486,7 +487,7 @@ mod tests {
         core.feed(b"\x1b[?2026hheld back");
         assert!(core.sync_deadline().is_some(), "the block is open");
         let hello = Hello { proto: rustam_proto::PROTO, role: Role::View, cols: Some(40), rows: Some(5),
-            cell_w: Some(10), cell_h: Some(20), colors: Default::default(), focused: true, take: false };
+            cell_w: Some(10), cell_h: Some(20), colors: Default::default(), focused: true, take: false, build: None };
         let mut s = Session::new("id".into(), "sh".into(), "/".into(), 100, false);
         let result = s.hello(1, &hello, &mut pty, &mut core, None).unwrap();
         let mut view = Core::new(size, 100, "cdd6f4".into(), "1e1e2e".into());

@@ -44,12 +44,14 @@ pub struct Conn<'l, D> {
 impl<'l, D: 'l> Conn<'l, D> {
     pub fn observer(handle: &LoopHandle<'l, D>, id: &str, on_event: impl FnMut(ConnEvent) + 'l) -> Result<Self, String> {
         let hello = Hello { proto: PROTO, role: Role::Observer, cols: None, rows: None, cell_w: None, cell_h: None,
-            colors: BTreeMap::new(), focused: false, take: false };
+            colors: BTreeMap::new(), focused: false, take: false,
+            build: Some(rustam_proto::build::Build::own()) };
         Self::connect(handle, id, hello, on_event)
     }
     pub fn view(handle: &LoopHandle<'l, D>, id: &str, view: ViewHello, take: bool, on_event: impl FnMut(ConnEvent) + 'l) -> Result<Self, String> {
         let hello = Hello { proto: PROTO, role: Role::View, cols: Some(view.size.cols), rows: Some(view.size.rows),
-            cell_w: Some(view.size.cell_w), cell_h: Some(view.size.cell_h), colors: view.colors, focused: view.focused, take };
+            cell_w: Some(view.size.cell_w), cell_h: Some(view.size.cell_h), colors: view.colors, focused: view.focused, take,
+            build: Some(rustam_proto::build::Build::own()) };
         Self::connect(handle, id, hello, on_event)
     }
     fn connect(handle: &LoopHandle<'l, D>, id: &str, hello: Hello, on_event: impl FnMut(ConnEvent) + 'l) -> Result<Self, String> {
@@ -163,7 +165,7 @@ mod tests {
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(matches!(events.borrow().first(), Some(ConnEvent::Message(Message::Bell))));
         let welcome = Welcome { proto: PROTO + 1, id: None, program_pid: None, program_name: None, cwd: None,
-            title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None };
+            title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None };
         peer.write_all(&encode_frame(&Message::Welcome(welcome)).unwrap()).unwrap();
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(events.borrow().iter().any(|e| matches!(e, ConnEvent::PeerNewer(n) if *n == PROTO + 1)));

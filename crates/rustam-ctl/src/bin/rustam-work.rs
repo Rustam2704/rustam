@@ -77,6 +77,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let rest: Vec<_> = args.collect();
+    if rest.is_empty() && command == "--version" {
+        println!("{}", rustam_proto::build::Build::own().line("rustam-work"));
+        return ExitCode::SUCCESS;
+    }
     let pid = std::process::id();
     let outcome = match command.to_str() {
         Some(text) => plan(text, pid, |name| std::env::var(name).ok()).and_then(|plan| enter_scope(&plan, pid)),

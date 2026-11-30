@@ -1047,6 +1047,10 @@ fn run(mut args: Args) -> io::Result<()> {
 }
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [only] if only == "--version" || only == "-V") {
+        println!("{}", rustam_proto::build::Build::own().line("rustam-session"));
+        return;
+    }
     match parse_args(&args).map_err(io::Error::other).and_then(run) {
         Ok(()) => (),
         Err(e) => {

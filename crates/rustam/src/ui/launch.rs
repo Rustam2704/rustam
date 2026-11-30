@@ -1470,7 +1470,7 @@ mod tests {
     fn names(ui: &Ui) -> Vec<String> { ui.model.sessions.iter().map(|s| s.name.clone()).collect() }
     fn welcome() -> Welcome {
         Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: Some(P.into()), title: None, state: None,
-            claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None }
+            claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None }
     }
     fn saved(path: &Path) -> WindowState { Store::open(path.to_path_buf()).0.state().clone() }
 
@@ -1932,7 +1932,7 @@ mod tests {
         ui.session_event(SessionEvent::Removed("x-other".into(), None), &mut cx);
         assert!(ui.state.held.is_none() && ui.link.dead_sessions().iter().all(|s| *s != "x-other"), "a session not shown here leaves nothing");
         let last = rustam_client::sessions::SessionInfo { program_state: None, stream_status: None, agents: Agents::default(), title: None,
-            program: Some("sh".into()), cwd: Some(P.into()), pid: Some(7), claude_session_id: None, activity: None };
+            program: Some("sh".into()), cwd: Some(P.into()), pid: Some(7), claude_session_id: None, activity: None, build: None };
         model.sessions.retain(|s| s.terminal.as_deref() != Some("x-run"));
         ui.session_news(Some(model), vec![SessionEvent::Removed("x-run".into(), Some(last))], &mut cx);
         assert!(ui.state.held.as_ref().is_some_and(|h| h.session == "x-run" && !h.can_resume), "{:?}", ui.state.held.as_ref().map(|h| &h.session));

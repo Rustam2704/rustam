@@ -115,7 +115,7 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
 /// `--version` or `-V` anywhere among the keys: the name and the version are printed and nothing else is done (as in
 /// the old hub, before any other key is read and before the display is reached).
 fn wants_version(args: &[String]) -> bool { args.iter().any(|arg| arg == "--version" || arg == "-V") }
-fn version() -> String { format!("rustam {}", env!("CARGO_PKG_VERSION")) }
+fn version() -> String { rustam_proto::build::Build::own().line("rustam") }
 /// The token that the launcher gave this process to ask for the focus. It is taken out of the environment, so the
 /// programs that this process starts do not inherit it.
 fn take_activation_token() -> Option<String> {
@@ -409,7 +409,8 @@ mod tests {
     fn version_keys_are_found_anywhere_and_unknown_keys_are_passed_over() {
         assert!(wants_version(&args(&["--version"])) && wants_version(&args(&["--select", "a", "-V"])));
         assert!(!wants_version(&args(&["--select", "a"])) && !wants_version(&args(&["-v"])));
-        assert_eq!(version(), format!("rustam {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(version(), rustam_proto::build::Build::own().line("rustam"));
+        assert!(version().starts_with(&format!("rustam {}", env!("CARGO_PKG_VERSION"))));
         let cwd = std::env::temp_dir();
         let options = parse(args(&["--wat", "--select", "rustam-no-such-folder-u-k1", "-x", "--sample"]), &cwd).unwrap().unwrap();
         assert!(options.sample && options.commands == vec![Command::Select(cwd.join("rustam-no-such-folder-u-k1"))]);

@@ -1,5 +1,6 @@
 //! Shared wire contract and pure launch metadata for rustam processes.
 
+pub mod build;
 pub mod claude_launch;
 pub mod frame;
 pub mod names;
@@ -60,6 +61,9 @@ pub struct Hello {
     pub focused: bool,
     #[serde(default)]
     pub take: bool,
+    /// What the sender is (version and commit); absent from a program older than this field.
+    #[serde(default)]
+    pub build: Option<build::Build>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +97,9 @@ pub struct Welcome {
     pub cols: Option<u16>,
     #[serde(default)]
     pub rows: Option<u16>,
+    /// What the session's program is (version and commit); absent from a session older than this field.
+    #[serde(default)]
+    pub build: Option<build::Build>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

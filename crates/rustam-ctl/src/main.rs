@@ -26,11 +26,13 @@ enum Command {
     Report { source: String, session: Option<String> },
     PluginDir,
     Help,
+    Version,
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
     let Some((command, rest)) = args.split_first() else { return Ok(Command::Help) };
     if matches!(command.as_str(), "--help" | "-h" | "help") { return Ok(Command::Help) }
+    if matches!(command.as_str(), "--version" | "-V") { return Ok(Command::Version) }
     match command.as_str() {
         "run" => {
             let (mut name, mut project, mut detach, mut nested, mut plugin_dirs) = (None, None, false, false, Vec::new());
@@ -129,7 +131,7 @@ pub(crate) mod exit {
 }
 
 fn help_text() -> String {
-    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n                                 the session is $RUSTAM_SESSION without --session; prints the report id on stdout\n  plugin-dir   create the Claude Code plugin and print its directory\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
+    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n                                 the session is $RUSTAM_SESSION without --session; prints the report id on stdout\n  plugin-dir   create the Claude Code plugin and print its directory\n  --version, -V   print the version and the commit this program was built from\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
         exit::BUSY);
     for (code, meaning) in exit::LIST { text.push_str(&format!("  {code:<6} {meaning}\n")) }
     text.push_str("  128+N  attach stopped by signal N (SIGHUP and SIGTERM leave the session running and give 0)\n");
@@ -240,6 +242,7 @@ fn read_source(command: &str, source: &str, input: &mut impl std::io::Read) -> R
 fn execute(command: Command) -> Result<i32, String> {
     match command {
         Command::Help => { print!("{}", help_text()); Ok(0) }
+        Command::Version => { println!("{}", rustam_proto::build::Build::own().line("rustam-ctl")); Ok(0) }
         Command::Run { name, project, detach, nested, plugin_dirs, program } => run(name, project, detach, nested, plugin_dirs, program),
         Command::Attach { id, options } => session::attach(&id, &options),
         Command::Ls { json } => systemd::list_sessions(json),
@@ -305,6 +308,8 @@ mod tests {
             Ok(Command::Run { name: None, project: None, detach: false, nested: false, plugin_dirs: vec!["/a".into(), "/b".into()], program: vec!["claude".into()] })
         );
         assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
+        assert_eq!(parse(&args(&["--version"])), Ok(Command::Version));
+        assert_eq!(parse(&args(&["-V"])), Ok(Command::Version));
     }
     #[test]
     fn program_name() {

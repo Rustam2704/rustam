@@ -19,7 +19,7 @@ fn live(cols: u32, rows: u32) -> (Pane, Cx) {
     let m = p.glyphs.metrics();
     let mut cx = Cx::default();
     p.set_rect(Rect::new(0, 0, (m.cell_w * cols) as i32 + scrollbar::width(120), (m.cell_h * rows) as i32), 120, &mut cx);
-    let welcome = Welcome { proto: rustam_proto::PROTO, id: None, program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None };
+    let welcome = Welcome { proto: rustam_proto::PROTO, id: None, program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None };
     for m in [Message::Welcome(welcome), Message::SnapshotEnd] {
         p.inbox.borrow_mut().push_back((p.generation, ConnEvent::Message(m)));
     }

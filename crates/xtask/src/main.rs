@@ -171,9 +171,42 @@ fn install_files(layout: &Layout) -> io::Result<Vec<Step>> {
     Ok(steps)
 }
 
+/// The compile-time variables that tell a binary what it was built from (`rustam_proto::build::Build::own`).
+const BUILD_VARIABLES: [&str; 4] =
+    ["RUSTAM_BUILD_RELEASE", "RUSTAM_BUILD_COMMIT", "RUSTAM_BUILD_COMMIT_TIME", "RUSTAM_BUILD_DIRTY"];
+
+/// The output of `git <args>` in `root`, trimmed; `None` when git is missing or the command fails.
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").current_dir(root).args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// What the build is told about its source: the commit, its committer time, and `RUSTAM_BUILD_DIRTY=1` when the
+/// files that make the binaries differ from the commit. Without git, outside a work tree or before the first commit
+/// nothing is told (one line on stderr) and the build is a plain developer build.
+fn identity(root: &Path) -> Vec<(&'static str, String)> {
+    let (Some(commit), Some(time)) = (git(root, &["rev-parse", "HEAD"]), git(root, &["log", "-1", "--format=%ct"])) else {
+        eprintln!("xtask: the commit is unknown (git is missing, {} is not a work tree, or it has no commit)", root.display());
+        return Vec::new();
+    };
+    let mut told = vec![("RUSTAM_BUILD_COMMIT", commit), ("RUSTAM_BUILD_COMMIT_TIME", time)];
+    let changes = git(root, &["status", "--porcelain", "--", "crates", "vendor", "Cargo.toml", "Cargo.lock", ".cargo", "dist"]);
+    if changes.is_some_and(|text| !text.is_empty()) {
+        told.push(("RUSTAM_BUILD_DIRTY", "1".to_string()));
+    }
+    told
+}
+
 fn build(root: &Path) -> io::Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
+    let told = identity(root);
+    let mut command = Command::new(cargo);
+    // A variable of the caller's shell that this build does not set must not reach the binaries.
+    for name in BUILD_VARIABLES.iter().filter(|name| !told.iter().any(|(set, _)| set == *name)) {
+        command.env_remove(name);
+    }
+    command.envs(told.iter().map(|(name, value)| (*name, value)));
+    let status = command
         .current_dir(root)
         .args(["build", "--release", "--locked", "-p", "rustam", "-p", "rustam-ctl"])
         .args(["-p", "rustam-session", "--target-dir"])
@@ -252,6 +285,53 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// `git <args>` in `dir` with the author and the committer fixed, so a commit has the same time on every run.
+    fn run_git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_DATE", "2026-11-29T12:00:00+0000")
+            .env("GIT_COMMITTER_DATE", "2026-11-29T12:00:00+0000")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn the_identity_is_the_commit_its_time_and_whether_the_tree_differs() {
+        let tmp = Tmp::new("identity");
+        let repo = tmp.0.join("repo");
+        fs::create_dir_all(repo.join("crates/a")).unwrap();
+        fs::write(repo.join("crates/a/lib.rs"), "one").unwrap();
+        fs::write(repo.join("notes.txt"), "not part of a build").unwrap();
+        // no commit yet: nothing is told
+        run_git(&repo, &["init", "-q"]);
+        assert!(identity(&repo).is_empty());
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "first"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let clean = identity(&repo);
+        assert_eq!(clean, [("RUSTAM_BUILD_COMMIT", head.clone()), ("RUSTAM_BUILD_COMMIT_TIME", "1795953600".to_string())]);
+        // a file outside the build's directories is not a change to the binaries
+        fs::write(repo.join("notes.txt"), "changed").unwrap();
+        assert_eq!(identity(&repo), clean);
+        fs::write(repo.join("crates/a/lib.rs"), "two").unwrap();
+        let dirty = identity(&repo);
+        assert_eq!(dirty.len(), 3);
+        assert_eq!(dirty[2], ("RUSTAM_BUILD_DIRTY", "1".to_string()));
+        // a new file under crates/ is a change too
+        run_git(&repo, &["checkout", "-q", "--", "crates/a/lib.rs"]);
+        assert_eq!(identity(&repo), clean);
+        fs::write(repo.join("crates/a/new.rs"), "x").unwrap();
+        assert_eq!(identity(&repo).len(), 3);
+        // not a repository
+        let plain = tmp.0.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        assert!(identity(&plain).is_empty());
     }
 
     fn fixture(tmp: &Tmp) -> Layout {

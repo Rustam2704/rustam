@@ -39,6 +39,7 @@ fn welcome() -> Message {
         stream_status: None,
         activity: None, cols: None,
         rows: None,
+        build: None,
     })
 }
 

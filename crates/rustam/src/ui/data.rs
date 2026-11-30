@@ -1241,7 +1241,7 @@ mod registry_tests {
         let (mut data, _receiver, _root) = data();
         data.world.replace(super::tests::loaded(Vec::new(), None));
         let welcome = |cwd: &str| rustam_proto::Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("sh".into()), cwd: Some(cwd.into()), title: None, state: None,
-            claude_session_id: None, agents: rustam_proto::Agents::default(), stream_status: None, activity: None, cols: None, rows: None };
+            claude_session_id: None, agents: rustam_proto::Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None };
         data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::Added("inside".into(), welcome("/w/plain/sub")))));
         data.pump();
         assert_eq!(loads(&data), 0, "a session in a known project asks for no load");
@@ -1420,7 +1420,7 @@ mod ui_tests {
 
     fn welcome(cwd: &str, claude: Option<&str>, title: Option<&str>, state: Option<ProgramState>) -> Welcome {
         Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("sh".into()), cwd: Some(cwd.into()), title: title.map(String::from), state,
-            claude_session_id: claude.map(String::from), agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None }
+            claude_session_id: claude.map(String::from), agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None }
     }
     fn working() -> StreamStatus {
         StreamStatus { state: StreamState::Working, kind: None, app: None, id: None, progress: None, title: None, msg: None, extra: Default::default() }

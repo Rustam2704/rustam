@@ -21,6 +21,7 @@ fn hello(role: Role, take: bool) -> Message {
         cols: (role == Role::View).then_some(size.cols), rows: (role == Role::View).then_some(size.rows),
         cell_w: (role == Role::View).then_some(size.cell_w), cell_h: (role == Role::View).then_some(size.cell_h),
         colors: BTreeMap::new(), focused: role == Role::View, take,
+        build: Some(rustam_proto::build::Build::own()),
     })
 }
 
