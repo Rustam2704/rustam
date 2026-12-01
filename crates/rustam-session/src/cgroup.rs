@@ -29,6 +29,27 @@ pub fn unit_path(text: &str) -> io::Result<PathBuf> {
     Ok(Path::new("/sys/fs/cgroup").join(unit.strip_prefix("/").unwrap_or(unit)))
 }
 
+/// Whether the process whose `/proc/<pid>/cgroup` text is `text` sits in the unit's own cgroup and not in its `main/`.
+/// That is a unit of a systemd older than 254, which does not know `DelegateSubgroup=main`: the cgroup then holds the
+/// process itself, so no controller can be enabled below it and `job/` would be a sibling of a busy cgroup. The process
+/// first goes into a `main/` of its own making (`enter_main`); where systemd made `main/` it is already in it.
+pub fn must_enter_main(text: &str) -> bool {
+    text.lines().find_map(|line| line.strip_prefix("0::"))
+        .and_then(|line| line.rsplit('/').next())
+        .is_some_and(|last| last.ends_with(".service"))
+}
+
+/// Makes `<unit>/main` and moves this whole process into it. A `main/` that is there already is used.
+fn enter_main(unit: &Path) -> io::Result<()> {
+    let main = unit.join("main");
+    match fs::create_dir(&main) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    fs::write(main.join("cgroup.procs"), std::process::id().to_string())
+}
+
 /// Whether `name` is `user@<digits>.service`, the user manager's unit.
 fn user_manager_unit(name: &str) -> bool {
     name.strip_prefix("user@")
@@ -167,6 +188,9 @@ impl Job {
         }
         let text = fs::read_to_string("/proc/self/cgroup")?;
         let unit = unit_path(&text)?;
+        if must_enter_main(&text) {
+            enter_main(&unit)?;
+        }
         let path = unit.join("job");
         fs::create_dir(&path)?;
         // The memory controller for `main/` and `job/`: systemd delegates the unit's cgroup but enables nothing below it, so
@@ -434,6 +458,28 @@ mod tests {
             PathBuf::from("/sys/fs/cgroup/user.slice/u.service")
         );
         assert!(unit_path("0::/user.slice/bad name.service/main\n").is_err());
+    }
+
+    #[test]
+    fn a_session_in_the_root_of_its_unit_moves_to_main() {
+        // systemd before 254: the process is in the unit's cgroup itself.
+        assert!(must_enter_main("0::/user.slice/user@1000.service/app.slice/rustam-s-abc.service\n"));
+        // systemd 254 and later made `main/` (`DelegateSubgroup=main`): nothing to do.
+        assert!(!must_enter_main(REAL));
+        assert!(!must_enter_main("0::/user.slice/u.service/main\n"));
+        assert!(!must_enter_main("0::/user.slice/u.service/job\n"));
+        assert!(!must_enter_main("1:name=x:/a.service\n"));
+        // The directory it works in is the unit's, in both cases.
+        assert_eq!(unit_path("0::/user.slice/u.service\n").unwrap(), unit_path("0::/user.slice/u.service/main\n").unwrap());
+    }
+
+    #[test]
+    fn entering_main_makes_it_once() {
+        let tmp = TestDir::new("cgroup", "enter-main");
+        let unit = tmp.root().to_path_buf();
+        enter_main(&unit).unwrap();
+        assert_eq!(fs::read_to_string(unit.join("main/cgroup.procs")).unwrap(), std::process::id().to_string());
+        enter_main(&unit).unwrap();
     }
 
     #[test]
