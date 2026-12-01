@@ -29,7 +29,6 @@ use rustam_tree::{Align, AxisRule, Anchor, Behave, Color, Cursor, Edges, Fills, 
 use super::Ui;
 use super::keyboard::Holder;
 use super::lines::{LinesField, PAD_X};
-use super::text::TextMeasure;
 use super::widgets::{ACCENT, BUTTON_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, TEXT, fill, fixed, text, text_button};
 use crate::app::{Board, Content, Cx, Pasted};
 use crate::wl::input::InputEvent;
@@ -202,9 +201,9 @@ impl Ui {
         let box_h = (height - EDGE_H - HEAD_H - FOOT_H).max(1.0);
         let text_w = (logical_px(width - 2.0 * PAD, scale) - 2 * logical_px(PAD_X, scale)).max(1);
         self.draft_field(&target.session);
-        let measure = TextMeasure::new(cx, &self.measures);
+        let measure = |s: &str, st: &crate::panel_render::text::TextStyle| cx.measure_text(s, st);
         if let Some(field) = self.drafts.fields.get_mut(&target.session) {
-            field.fit_in(field_key(), text_w, box_h, scale, TEXT_SIZE, &mut self.state.tree.scroll, &measure);
+            field.fit_in(field_key(), text_w, box_h, scale, TEXT_SIZE, &mut self.state.tree.scroll, measure);
         }
     }
     /// The height the panel has now: the owner's, within the window (it always leaves the notice lane and a little of the

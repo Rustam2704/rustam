@@ -153,11 +153,23 @@ fn edit_spans(editor: &Editor, size: f32) -> (Vec<Span>, Option<Caret>) { let (s
 /// keyboard keeps its caret in view from the editor's scroll (`Caret::scroll`; a one-line field scrolls, a wrapped one does not
 /// use it); one without shows its text from the start, shortened as before.
 pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) -> (Vec<Span>, Caret) {
-    let scroll = (caret_color.a > 0).then(|| editor.scroll());
-    let lines = editor.lines();
+    edit_spans_in(editor, 0..=editor.lines().len().saturating_sub(1), size, caret_color)
+}
+/// `edit_spans_with` for the editor's lines `shown` only (a field of lines draws the lines in its view, `lines.rs`): the
+/// selection within them; the caret and the preview when the caret's line is one of them, else a caret of no colour after
+/// the last (the selection's boxes still come with it).
+pub(super) fn edit_spans_in(editor: &Editor, shown: std::ops::RangeInclusive<usize>, size: f32, caret_color: Color) -> (Vec<Span>, Caret) {
+    let (first, last) = (*shown.start(), (*shown.end()).min(editor.lines().len().saturating_sub(1)));
+    let lines = &editor.lines()[first.min(last)..=last];
     let full = lines.join("\n");
-    let caret = offset(lines, editor.caret()).min(full.len());
-    let selection = editor.selection().map(|(a, b)| { let (x, y) = (offset(lines, a).min(full.len()), offset(lines, b).min(full.len())); (x.min(y), x.max(y)) }).filter(|(a, b)| b > a);
+    // A place of the editor as a byte of the shown text (a place before the shown lines is their start, after them their end).
+    let at = |p: Pos| if p.line < first { 0 } else if p.line > last { full.len() } else { offset(lines, Pos { line: p.line - first, col: p.col }).min(full.len()) };
+    let caret_shown = shown.contains(&editor.caret().line);
+    let lit = caret_color.a > 0;
+    let caret_color = if caret_shown { caret_color } else { super::reader::CLEAR };
+    let scroll = (caret_color.a > 0).then(|| editor.scroll());
+    let caret = if caret_shown { at(editor.caret()) } else { full.len() };
+    let selection = editor.selection().map(|(a, b)| (at(a), at(b))).filter(|(a, b)| b > a);
     let span = |text: &str, color: Color| Span { text: text.to_string(), color, size, weight: 400, italic: false, image: None, family: None };
     let mut cuts = vec![0, full.len(), caret];
     if let Some((a, b)) = selection { cuts.extend([a, b]); }
@@ -166,7 +178,7 @@ pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) ->
     let mut placed = None;
     // The preview, and the caret at the start of what follows it.
     let put_caret = |out: &mut Vec<Span>| {
-        if let Some((preview, _)) = editor.preedit() { out.push(span(preview, ACCENT)); }
+        if let Some((preview, _)) = editor.preedit().filter(|_| caret_shown) { out.push(span(preview, ACCENT)); }
         Caret { span: out.len(), at: 0, color: caret_color, size, scroll, selection: None }
     };
     // The selected spans: one cut piece, the preview never inside it (an edit with a preview has no selection).
@@ -178,7 +190,7 @@ pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) ->
         out.push(span(&full[a..b], TEXT));
     }
     let mut caret = match placed { Some(c) => c, None => put_caret(&mut out) };
-    let ground = if caret_color.a > 0 { super::widgets::SELECTION_BG } else { super::widgets::SELECTION_BG_BACKDROP };
+    let ground = if lit { super::widgets::SELECTION_BG } else { super::widgets::SELECTION_BG_BACKDROP };
     caret.selection = selected_spans.map(|(from, to)| (from, to, ground));
     (out, caret)
 }

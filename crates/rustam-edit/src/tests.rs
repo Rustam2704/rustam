@@ -666,3 +666,43 @@ fn random_actions_match_a_naive_model() {
         assert_eq!(e.text(), m.text());
     }
 }
+
+/// A view that keeps something per line follows the text by the splices: replaying them on a copy of the old line count
+/// gives the new one, line for line where the text did not change; a whole new text, or a view too far behind, gets none.
+#[test]
+fn splices_lead_from_an_old_revision_to_the_lines_now() {
+    let mut e = ed("one\ntwo\nthree");
+    let at = e.revision();
+    assert_eq!(e.splices_since(at), Some(Vec::new()), "nothing changed");
+    // The view's copy: each line by its text.
+    let mut view: Vec<Option<String>> = e.lines().iter().cloned().map(Some).collect();
+    e.set_caret(p(1, 3), false);
+    e.insert("x\ny\nz");
+    e.set_caret(p(0, 0), false);
+    e.delete();
+    e.set_caret(p(2, 1), false);
+    e.backspace();
+    e.undo();
+    let splices = e.splices_since(at).expect("remembered");
+    assert_eq!(splices.len(), 4, "one per change, the undo too");
+    for s in splices {
+        view.splice(s.at..s.at + s.removed, std::iter::repeat_n(None, s.inserted));
+    }
+    assert_eq!(view.len(), e.lines().len());
+    for (kept, line) in view.iter().zip(e.lines()) {
+        if let Some(kept) = kept {
+            assert_eq!(kept, line, "a line no splice touched is the same line");
+        }
+    }
+    assert_eq!(view.last(), Some(&Some("three".to_string())), "the untouched last line is kept");
+    assert_eq!(e.splices_since(e.revision() + 1), None, "a revision from the future");
+    let before = e.revision();
+    e.set_text("new");
+    assert_eq!(e.splices_since(before), None, "a whole new text");
+    let before = e.revision();
+    for _ in 0..=MAX_SPLICES {
+        e.insert("a");
+    }
+    assert_eq!(e.splices_since(before), None, "more changes than are remembered");
+    assert_eq!(e.splices_since(e.revision() - 1).map(|s| s.len()), Some(1));
+}
