@@ -7,12 +7,13 @@
 //!    columns fold to their rails for it, then leaves the side of the work area and lies over it, under the tab's bar
 //!    whose button closes it as beside (`over`);
 //! 3. the columns fold to their rails, the project column first (`room_with`);
-//! 4. the bar over the terminal shows its panel buttons as icons (`BarFit::Icons`);
+//! 4. the bar over the terminal gives way in its own order (`BarLadder`): its name is cut with "…" down to its first
+//!    letters kept readable (`bar::NAME_KEPT`), then its secondary buttons (copy, file, folder, rename) go into its «⋯»
+//!    list one by one from the last (`BarFit::Out`), the panel buttons keeping their words; only then do the panel
+//!    buttons become icons (`BarFit::Icons`) and the name is cut on to its first letters;
 //! 5. the columns hide behind one handle at the window's left edge, which opens them over the work area (`hidden`);
-//! 6. the bar's secondary buttons (copy, file, folder, rename) go into its «⋯» list one by one from the last, the name
-//!    still whole (`BarFit::Out`), and only then is the name cut to its first letters;
-//! 7. the bar keeps the name and puts every button into its «⋯» list (`BarFit::More`).
-//!    The bar's own steps (4, 6, 7) are one ladder of widths measured from the bar's nodes, `BarLadder`.
+//! 6. the bar keeps the name and puts every button into its «⋯» list (`BarFit::More`).
+//!    The bar's own steps (4, 6) are one ladder of widths measured from the bar's nodes, `BarLadder`.
 //!
 //! The notice lane over the window and the draft strip under it cut their words with "…" at any width.
 use rustam_tree::{Align, Behave, Color, Edges, Fills, Key, Kind, Node};
@@ -26,47 +27,47 @@ pub enum BarFit {
     /// Every button with its words.
     #[default]
     Labels,
-    /// The right panels' buttons as icons («Questions» is «?» with its count), the rest as before.
-    Icons,
     /// The last `n` (1 to `bar::Tool::ICONS.len()`) of the four secondary buttons (copy, file, folder, rename) are items of
-    /// the list «⋯» opens, the rest of the bar as `Icons`. The name is cut only once all four are out.
+    /// the list «⋯» opens; the right panels' buttons keep their words.
     Out(u8),
+    /// The right panels' buttons as icons («Questions» is «?» with its count), every secondary button in the list «⋯»
+    /// (a bar that has them); the name is cut on to its first letters before the next step.
+    Icons,
     /// The name and «⋯»: every button is an item of the list «⋯» opens.
     More,
 }
 impl BarFit {
     /// The bar shows «⋯» (some of its buttons are in its list).
-    pub fn has_more(self) -> bool { matches!(self, BarFit::Out(_) | BarFit::More) }
+    pub fn has_more(self) -> bool { self != BarFit::Labels }
     /// How many of the secondary buttons the bar still shows of `all`.
     pub fn tools_shown(self, all: usize) -> usize {
-        match self { BarFit::Labels | BarFit::Icons => all, BarFit::Out(n) => all.saturating_sub(usize::from(n)), BarFit::More => 0 }
+        match self { BarFit::Labels => all, BarFit::Out(n) => all.saturating_sub(usize::from(n)), BarFit::Icons | BarFit::More => 0 }
     }
 }
 
 /// What the bar over the terminal needs, in logical px, for each step of its shrink (`BarFit`), measured once from the
 /// bar's own nodes (`Ui::right_least`); `ViewState::bar_fit` is a pure function of it and of the work area's width. The
-/// order of the steps is the order the bar gives way in: the panel buttons' words, then the secondary buttons from the
-/// last, then the name (down to its first letters), then everything but the name and «⋯».
+/// order of the steps is the order the bar gives way in: the name down to its first `bar::NAME_KEPT` letters, then the
+/// secondary buttons from the last, the panel buttons keeping their words while there is any of those to give; then the
+/// panel buttons' words and the name on to its first letters; then everything but the name and «⋯».
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BarLadder {
-    /// Everything with its words, the name whole.
+    /// Everything with its words, the name cut to its kept letters (`bar::NAME_KEPT`) at most.
     pub labels: f32,
-    /// The panel buttons as icons, the name whole.
-    pub icons: f32,
-    /// One, two, three secondary buttons in the list «⋯», the name whole.
-    pub out: [f32; 3],
-    /// All four in the list, the name cut to its first letters: the least the bar keeps its panel buttons and Close in.
+    /// One, two, three, four secondary buttons in the list «⋯», the panel buttons with their words, the name as at `labels`.
+    pub out: [f32; 4],
+    /// The panel buttons as icons, all four secondary buttons in the list, the name cut to its first letters: the least the
+    /// bar keeps its panel buttons and Close in.
     pub cut: f32,
 }
 impl BarLadder {
     /// A bar that only has two steps, words and icons, and below them «⋯» (the reader's bar, a tab with no bar).
-    pub fn flat(labels: f32, icons: f32) -> Self { Self { labels, icons, out: [icons; 3], cut: icons } }
+    pub fn flat(labels: f32, icons: f32) -> Self { Self { labels, out: [labels; 4], cut: icons } }
     /// The step the bar takes in a work area `work` wide: the first of the steps in the order it gives way in that fits.
     pub fn fit(&self, work: f32) -> BarFit {
         if work >= self.labels { return BarFit::Labels; }
-        if work >= self.icons { return BarFit::Icons; }
         for (i, need) in self.out.iter().enumerate() { if work >= *need { return BarFit::Out(i as u8 + 1); } }
-        if work >= self.cut { BarFit::Out(self.out.len() as u8 + 1) } else { BarFit::More }
+        if work >= self.cut { BarFit::Icons } else { BarFit::More }
     }
 }
 
@@ -227,29 +228,31 @@ mod tests {
     use super::*;
     use rustam_tree::SizePx;
 
-    /// The steps of the bar of the tests below: its words need 420 whole, its icons 330, then 300, 270 and 240 with one,
-    /// two and three secondary buttons in «⋯», and 180 with all four there and the name cut.
-    const LADDER: BarLadder = BarLadder { labels: 420.0, icons: 330.0, out: [300.0, 270.0, 240.0], cut: 180.0 };
+    /// The steps of the bar of the tests below: its words need 420 with the name at its kept letters, then 420 (the first
+    /// one out frees nothing: «⋯» takes its place), 390, 360 and 330 with one to four secondary buttons in «⋯» and the
+    /// words kept, and 180 with the panel buttons as icons and the name cut to its first letters.
+    const LADDER: BarLadder = BarLadder { labels: 420.0, out: [420.0, 390.0, 360.0, 330.0], cut: 180.0 };
     /// A window `w` points wide with a live bar whose words need 420 and its icons 330 (`LADDER`); `ask_open`: a panel
     /// the owner asked for is open.
     fn at(w: i32, ask_open: bool) -> ViewState {
         ViewState { viewport: SizePx { w, h: 800 }, bar_least: 420.0, bar_icons: 330.0, bar_ladder: LADDER, column_least: [150.0, 120.0], ask_open, ask_insist: ask_open, ..ViewState::default() }
     }
 
-    /// The bar over the terminal gives way in its own order as its room shrinks: the panel buttons lose their words, then
-    /// the secondary buttons go one by one into «⋯» (the name whole), then the name is cut, then only the name and «⋯»
-    /// stay; each step is taken at one width and never goes back as the room shrinks on.
+    /// The bar over the terminal gives way in its own order as its room shrinks: the name down to its kept letters, then
+    /// the secondary buttons one by one into «⋯» with the panel buttons' words kept, then the words (and the name on to its
+    /// first letters), then only the name and «⋯» stay; each step is taken at one width and never goes back as the room
+    /// shrinks on.
     #[test]
-    fn the_bar_gives_way_words_then_icons_then_the_secondary_buttons_one_by_one_then_the_name_then_the_rest() {
-        let steps = [(500.0, BarFit::Labels), (420.0, BarFit::Labels), (419.0, BarFit::Icons), (330.0, BarFit::Icons), (329.0, BarFit::Out(1)), (300.0, BarFit::Out(1)),
-            (299.0, BarFit::Out(2)), (270.0, BarFit::Out(2)), (269.0, BarFit::Out(3)), (240.0, BarFit::Out(3)), (239.0, BarFit::Out(4)), (180.0, BarFit::Out(4)), (179.0, BarFit::More), (0.0, BarFit::More)];
+    fn the_bar_gives_way_name_then_the_secondary_buttons_one_by_one_then_the_words_then_the_rest() {
+        let steps = [(500.0, BarFit::Labels), (420.0, BarFit::Labels), (419.0, BarFit::Out(2)), (390.0, BarFit::Out(2)), (389.0, BarFit::Out(3)), (360.0, BarFit::Out(3)),
+            (359.0, BarFit::Out(4)), (330.0, BarFit::Out(4)), (329.0, BarFit::Icons), (180.0, BarFit::Icons), (179.0, BarFit::More), (0.0, BarFit::More)];
         for (work, fit) in steps { assert_eq!(LADDER.fit(work), fit, "{work} points of room"); }
         let mut last = BarFit::Labels;
         for work in (0..=600).rev() { let fit = LADDER.fit(work as f32); assert!(fit >= last, "{work}: {fit:?} after {last:?}"); last = fit; }
-        // The secondary buttons the bar still shows (of four), by step; none is left in the bar before the name is cut.
-        let shown: Vec<_> = [BarFit::Labels, BarFit::Icons, BarFit::Out(1), BarFit::Out(2), BarFit::Out(3), BarFit::Out(4), BarFit::More].map(|f| f.tools_shown(4)).into();
-        assert_eq!(shown, [4, 4, 3, 2, 1, 0, 0]);
-        assert!(BarFit::Out(1).has_more() && BarFit::More.has_more() && !BarFit::Icons.has_more());
+        // The secondary buttons the bar still shows (of four), by step; none is left in the bar once the words go.
+        let shown: Vec<_> = [BarFit::Labels, BarFit::Out(1), BarFit::Out(2), BarFit::Out(3), BarFit::Out(4), BarFit::Icons, BarFit::More].map(|f| f.tools_shown(4)).into();
+        assert_eq!(shown, [4, 3, 2, 1, 0, 0, 0]);
+        assert!(BarFit::Out(1).has_more() && BarFit::Icons.has_more() && BarFit::More.has_more() && !BarFit::Labels.has_more());
         // A bar with the two steps only (the reader's) goes from icons straight to «⋯».
         let flat = BarLadder::flat(300.0, 200.0);
         assert_eq!((flat.fit(300.0), flat.fit(250.0), flat.fit(199.0)), (BarFit::Labels, BarFit::Icons, BarFit::More));
@@ -265,12 +268,12 @@ mod tests {
         // The panel the owner asked for keeps its place beside: the project column folds for it…
         let room = at(900, true).room();
         assert!(!room.over && room.ask == crate::ui::ask::MIN_WIDTH && room.projects.folded && !room.sessions.folded && room.bar == BarFit::Labels, "{room:?}");
-        // …then the session column, the bar showing the panels' buttons as icons…
+        // …then the session column, the bar putting its secondary buttons into «⋯» and keeping its words…
         let room = at(700, true).room();
-        assert!(!room.over && room.ask == crate::ui::ask::MIN_WIDTH && room.projects.folded && room.sessions.folded && room.bar == BarFit::Icons, "{room:?}");
+        assert!(!room.over && room.ask == crate::ui::ask::MIN_WIDTH && room.projects.folded && room.sessions.folded && room.bar == BarFit::Out(4), "{room:?}");
         // …then it lies over the work area, as wide as it.
         let room = at(500, true).room();
-        assert!(room.over && !room.hidden && room.bar == BarFit::Icons, "{room:?}");
+        assert!(room.over && !room.hidden && matches!(room.bar, BarFit::Out(_)), "{room:?}");
         assert_eq!(room.ask, work(&at(500, true)), "the panel over the work area is as wide as it");
         // A panel that opened by itself does not stand where it has no room; the columns keep their widths.
         let room = ViewState { ask_insist: false, ..at(900, true) }.room();
@@ -278,12 +281,12 @@ mod tests {
         // Without a panel the columns fold to rails, the bar keeping its words while it can…
         let room = at(560, false).room();
         assert!(room.projects.folded && room.sessions.folded && !room.hidden && room.bar == BarFit::Labels, "{room:?}");
-        // …then the bar's panel buttons become icons…
+        // …then the bar's secondary buttons go into «⋯», its words kept…
         let room = at(470, false).room();
-        assert!(!room.hidden && room.bar == BarFit::Icons, "{room:?}");
+        assert!(!room.hidden && matches!(room.bar, BarFit::Out(_)), "{room:?}");
         // …then the columns hide behind the handle.
         let room = at(400, false).room();
-        assert!(room.hidden && room.bar == BarFit::Icons, "{room:?}");
+        assert!(room.hidden && room.bar == BarFit::Out(3), "{room:?}");
         assert_eq!(work(&at(400, false)), 400.0 - HANDLE - DIVIDER);
         // At the narrowest the bar keeps its name and «⋯».
         let room = at(200, true).room();
@@ -305,7 +308,7 @@ mod tests {
             if (room.over, room.hidden) == (last.0, last.1) { assert!(room.bar >= last.2, "{w}: {room:?} after {last:?}"); }
             last = (room.over, room.hidden, room.bar);
             // What the bar shows fits the work area it is in.
-            let need = match room.bar { BarFit::Labels => 420.0, BarFit::Icons => 330.0, BarFit::Out(n) => LADDER.out.get(usize::from(n) - 1).copied().unwrap_or(LADDER.cut), BarFit::More => 0.0 };
+            let need = match room.bar { BarFit::Labels => 420.0, BarFit::Out(n) => LADDER.out[usize::from(n) - 1], BarFit::Icons => LADDER.cut, BarFit::More => 0.0 };
             assert!(work as f32 >= need, "{w}: {room:?} in {work}");
             // The columns over the work area fit right of the handle.
             if room.hidden {

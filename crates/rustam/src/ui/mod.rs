@@ -649,7 +649,7 @@ impl Ui {
         let more = self.more_branch(ask_button.clone());
         // The reader of a conversation whose session has reports: «Reports» stands in the reader's own bar, as an icon
         // where the terminal's bar would show its icons (`fold.rs`).
-        let icons = self.state.room().bar != fold::BarFit::Labels;
+        let icons = self.state.room().bar >= fold::BarFit::Icons;
         let head = self.reader_head().map(|mut head| { if self.reader_session().is_some() { head.buttons = std::mem::take(&mut ask_button); if icons { head.buttons = head.buttons.into_iter().map(bar::iconified).collect(); } } head });
         // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
         let projects_folded = self.state.shown_columns().0.folded;
