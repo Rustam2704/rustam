@@ -161,9 +161,15 @@ impl std::error::Error for Unfinished {}
 pub fn run_bounded(mut command: Command, input: Option<&[u8]>, timeout: Duration, cap: usize) -> io::Result<Finished> {
     use std::os::unix::process::CommandExt;
     command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-    let mut child = command.spawn()?;
+    // The helper is put in the list under the lock it is started under: `stop_helpers` either runs before it exists or
+    // finds it listed, never a helper that has started and is not yet listed.
+    let mut child = {
+        let mut list = running();
+        let child = command.spawn()?;
+        list.push((child.id() as i32, None));
+        child
+    };
     let group = child.id() as i32;
-    running().push((group, None));
     if let (Some(mut stdin), Some(bytes)) = (child.stdin.take(), input) { let _ = stdin.write_all(bytes); }
     let mut pipes = [Pipe::new(child.stdout.take()), Pipe::new(child.stderr.take())];
     let stop = |signal: i32| unsafe { libc::killpg(group, signal); }; // SAFETY: plain syscall; the group is the helper's own
@@ -361,9 +367,14 @@ mod tests {
     fn what_a_stopped_helper_started_goes_with_it_even_if_it_ignores_sigterm() {
         let dir = crate::test_dir::TestDir::new("proc", "stopped-helper-children");
         let note = dir.join("child.pid");
-        // the background sleep inherits "ignore SIGTERM"; the helper itself obeys it
+        // The helper ignores SIGTERM from its start, so a timeout that comes before it has written the note (a loaded
+        // machine) cannot end it first: the note is always written. The background sleep inherits "ignore SIGTERM"; the
+        // helper then obeys it (`env --default-signal`) — or, if the timeout came earlier, is killed after the grace.
+        // Either way what it started must go with it.
         let mut helper = Command::new("sh");
-        helper.arg("-c").arg(format!("trap '' TERM; sleep 30 & echo $! > '{}'; trap - TERM; sleep 30", note.display()));
+        helper.arg("-c").arg(format!("sleep 30 & echo $! > '{}'; exec env --default-signal=TERM sleep 30", note.display()));
+        // SAFETY: only `signal`, async-signal-safe, runs between fork and exec.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut helper, || { libc::signal(libc::SIGTERM, libc::SIG_IGN); Ok(()) }); }
         assert_eq!(run_bounded(helper, None, Duration::from_millis(300), 10).unwrap_err().kind(), io::ErrorKind::TimedOut);
         let left: u32 = std::fs::read_to_string(&note).unwrap().trim().parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
