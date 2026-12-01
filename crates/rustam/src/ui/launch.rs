@@ -206,6 +206,16 @@ pub struct Absorbed { changed: bool, came_up: bool, up: Option<String>, back: Op
 /// A tab to select as soon as its row exists. `by_owner`: the owner asked for it (the "+" button), so the
 /// terminal takes the focus; otherwise it is the tab of the last run, returned without taking anything.
 struct Want { session: String, by_owner: bool, project_id: Option<u64> }
+/// Where a project lands when it is opened or comes back at the start (`Ui::landing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Landing {
+    /// This row of the project's column is chosen.
+    Row(u64),
+    /// The rows of the start are not all in yet: the project's page waits for them (`Link::landing`).
+    Wait,
+    /// The project's overview.
+    Overview,
+}
 #[derive(Default)]
 struct Notes { open: Option<String>, write: Option<String>, launch: Option<String>, command: Option<String> }
 
@@ -215,6 +225,9 @@ pub struct Link {
     pub hooks: Hooks,
     waiting: Option<Waiting>,
     want: Option<Want>,
+    /// The project shown (the one of the last run, or one the owner opened) whose page waits for the rows of the start
+    /// to say where it lands (`Ui::landing`): it lands once they are in, unless the owner chose something since.
+    landing: Option<u64>,
     size: Option<(u16, u16, u16, u16)>,
     notes: Notes,
     dead: Vec<Dead>,
@@ -247,12 +260,21 @@ pub struct Link {
     /// A test's hold on the hooks' answers: kept here instead of taken at once, to be given as news when the test likes.
     #[cfg(test)]
     pub deferred: Option<Vec<SessionEvent>>,
+    /// A test's window that hears sessions as a real one does: the rows of its start are in only once `Attaching` says
+    /// so (`Ui::start_known`).
+    #[cfg(test)]
+    pub hears_sessions: bool,
 }
 impl Link {
     /// The size of the last terminal node, for the next session to start with.
     pub fn remember_size(&mut self, size: &Resize) { self.size = Some((size.cols, size.rows, size.cell_w, size.cell_h)); }
     /// The owner chose something himself: the tab of the last run no longer applies.
-    pub fn cancel_restore(&mut self) { if self.want.as_ref().is_some_and(|w| !w.by_owner) { self.want = None; } }
+    pub fn cancel_restore(&mut self) {
+        if self.want.as_ref().is_some_and(|w| !w.by_owner) { self.want = None; }
+        self.landing = None;
+    }
+    /// The project just opened lands once the rows of the start are in (`Ui::resolve_landing`).
+    pub(super) fn wait_landing(&mut self, project: u64) { self.landing = Some(project); }
     #[cfg(test)]
     pub fn store(&self) -> Option<&Store> { self.store.as_ref() }
     #[cfg(test)]
@@ -670,14 +692,39 @@ impl Ui {
             self.model.sessions.iter().find(|s| s.terminal.is_none() && s.card.is_none() && s.transcript.is_some() && s.claude.as_deref() == Some(conversation) && !made_by_dead_list(s))
         })
     }
-    /// At the first load: the project of the last run, when it is still there; its tab is waited for, unless the
-    /// overview was shown.
+    /// At the first load: the project of the last run, when it is still there; it lands (`landing`) once the rows of the
+    /// start are in, unless the overview was shown.
     pub fn restored_project(&mut self) -> Option<u64> {
         let state = self.link.store.as_ref()?.state();
         let dir = state.selected_project.clone()?;
+        let overview = state.overview_active;
         let id = self.model.projects.iter().find(|p| p.dir == dir)?.id;
-        self.link.want = state.selected_tab.get(&dir).filter(|_| !state.overview_active).map(|session| Want { session: session.clone(), by_owner: false, project_id: None });
+        self.link.landing = (!overview).then_some(id);
         Some(id)
+    }
+    /// Where the project `project` lands when it is opened (the owner's word, 2.12), one rule for the start and for every
+    /// opening: (1) its remembered tab (`persist_tab`; the overview shown since keeps it) while a row still stands for it
+    /// (`wanted_row`: its terminal, the card or reader of a tab whose session ended); (2) else the top row of its column
+    /// whose session runs, in the column's order (`view::column_groups`: the open rows as the model, put in the order of
+    /// the file, holds them); (3) else its overview. A closed tab is judged only once the rows of the start are in
+    /// (`start_known`): until then the remembered tab may still come, and so may a row that runs (`Landing::Wait`).
+    pub(super) fn landing(&self, project: u64) -> Landing {
+        let remembered = self.model.projects.iter().find(|p| p.id == project).and_then(|p| self.link.store.as_ref()?.state().selected_tab.get(&p.dir));
+        if let Some(row) = remembered.and_then(|session| self.wanted_row(session)).filter(|row| row.project_id == project) { return Landing::Row(row.id); }
+        if !self.start_known() { return Landing::Wait; }
+        let runs = |s: &&SessionRow| s.project_id == project && super::view::is_open(s) && s.terminal.is_some() && !super::view::ended(s);
+        self.model.sessions.iter().find(runs).map_or(Landing::Overview, |s| Landing::Row(s.id))
+    }
+    /// The rows of the start are all in: the first load came and every session found at the start has come or failed
+    /// (`Attaching::settled`); a window without sessions to hear (the sample, tests) waits for the load alone.
+    fn start_known(&self) -> bool {
+        !self.model.loading && (self.attaching.settled() || !self.hears_sessions())
+    }
+    /// The window has the sessions' client (none in the sample, nor after the bus could not be reached).
+    fn hears_sessions(&self) -> bool {
+        #[cfg(test)]
+        if self.link.hears_sessions { return true; }
+        self.data.as_ref().and_then(super::data::Data::sessions).is_some()
     }
     /// The owner chose something himself (a row, the overview, a search result): the tab of the last run no longer
     /// applies, and neither does a start of his that still waits for its project — it would come later, whenever the
@@ -687,15 +734,35 @@ impl Ui {
         if waits_for_project { self.link.want = None; } else { self.link.cancel_restore(); }
     }
     /// Select the wanted tab when its row exists. `Some(by_owner)` when it did; the caller connects the node.
+    /// The project that waits for its landing (`Link::landing`) lands while the owner still looks at its page and the rows
+    /// say where (`landing`); his choice of anything else ends the wait. `Some(false)` when a row was chosen: the caller
+    /// connects its node, as for the tab of the last run.
+    fn resolve_landing(&mut self, cx: &mut Cx) -> Option<bool> {
+        let project = self.link.landing?;
+        if self.state.selected_project != project || self.state.selected_session.is_some() { self.link.landing = None; return None; }
+        match self.landing(project) {
+            Landing::Wait => None,
+            Landing::Overview => { self.link.landing = None; None }
+            Landing::Row(row) => {
+                self.link.landing = None;
+                self.reselect(cx, |s| s.session = Some(row));
+                Some(false)
+            }
+        }
+    }
+    /// The batch of session news that brought the last row of the start may bring no new model (`apply_model` then does
+    /// not look): the project waiting for those rows lands here, its tab with the keyboard as at the start.
+    fn land_when_known(&mut self, cx: &mut Cx) {
+        if self.link.landing.is_none() { return; }
+        let Some(by_owner) = self.resolve_landing(cx) else { return };
+        self.sync_pane(by_owner);
+        if self.keys == super::keyboard::Holder::Window && self.dialog.is_none() { self.give_keys(super::keyboard::Holder::Terminal); }
+        self.rebuild(cx);
+    }
     pub fn resolve_want(&mut self, cx: &mut Cx) -> Option<bool> {
+        if let Some(landed) = self.resolve_landing(cx) { return Some(landed); }
         let want = self.link.want.as_ref()?;
-        let Some(row) = self.wanted_row(&want.session) else {
-            // The saved conversation of the last run is no longer in the store (the store's rows come whole with the
-            // first load): nothing is selected, the project's overview shows — the want is not kept for a row that cannot come.
-            let plain = want.session.starts_with(&reader_session("")) && !self.link.dead.iter().any(|d| d.tab.session == want.session);
-            if plain && !want.by_owner && !self.model.loading { self.link.want = None; }
-            return None;
-        };
+        let row = self.wanted_row(&want.session)?;
         let (row_id, row_project, by_owner, project_id) = (row.id, row.project_id, want.by_owner, want.project_id);
         let project = if by_owner { project_id.unwrap_or(row_project) } else if self.state.selected_project != row_project || self.state.selected_session.is_some() {
             // The owner already looks at something else: nothing is taken from him.
@@ -1169,6 +1236,7 @@ impl Ui {
             None => {}
         }
         for a in absorbed { self.settle(a, cx, &before); }
+        self.land_when_known(cx);
         // A session that ended while its conversation waited for that to be deleted (`delete.rs`).
         self.after_close_news(&events, cx);
         // The sessions' answers to the texts this window asked them to paste: a message each (`conversation.rs`).
@@ -1467,7 +1535,10 @@ mod tests {
     /// A window over a file that holds four tabs (one live, three dead) and a model of one project: the live tab's row
     /// and the stored conversations `c-a`, `c-b`, `c-z`. Starts are recorded and answered `n1`, `n2`… The file's folder
     /// (the transcripts are there too) goes when the test drops the file.
-    fn window(name: &str, change: impl FnOnce(&mut WindowState)) -> (Ui, Cx, Starts, TestDir) {
+    fn window(name: &str, change: impl FnOnce(&mut WindowState)) -> (Ui, Cx, Starts, TestDir) { window_at(name, false, |_| {}, change) }
+    /// The same, `hears`: the window hears sessions (its start's rows are in once `Attaching` says so); `first` changes
+    /// the first model before it comes.
+    fn window_at(name: &str, hears: bool, first: impl FnOnce(&mut Model), change: impl FnOnce(&mut WindowState)) -> (Ui, Cx, Starts, TestDir) {
         let path = dir(name).file("window.json");
         let d = path.parent().unwrap().to_path_buf();
         let (mut store, _) = Store::open(path.clone());
@@ -1489,9 +1560,103 @@ mod tests {
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         ui.open_state(path.clone());
         ui.sessions_up(Some(vec!["t-live".into()]));
-        let model = Model { projects: vec![project()], sessions: vec![live_row("t-live", "c-live"), stored_row("c-z", &d), stored_row("c-b", &d), stored_row("c-a", &d)], ..Model::default() };
+        ui.link.hears_sessions = hears;
+        let mut model = Model { projects: vec![project()], sessions: vec![live_row("t-live", "c-live"), stored_row("c-z", &d), stored_row("c-b", &d), stored_row("c-a", &d)], ..Model::default() };
+        first(&mut model);
         ui.apply_model(model, &mut cx);
         (ui, cx, starts, path)
+    }
+    const Q: &str = "/w/q";
+    /// The second project's row and a live rustam session's row in it (`ended`: its program exited, the tab stays).
+    fn project_q() -> ProjectRow { ProjectRow { id: stable_id(Q), name: "q".into(), path: Q.into(), dir: Q.into(), ..project() } }
+    fn q_row(session: &str, ended: bool) -> SessionRow {
+        let state = if ended { ProgramState::Exited { code: Some(0), signal: None } } else { ProgramState::Running };
+        SessionRow { project_id: stable_id(Q), own: Some(super::super::model::OwnState { state: Some(state), agents: 0, tasks: 0, shell: None }), ..live_row(session, &format!("c-{session}")) }
+    }
+    /// `window` with a second project whose column holds `q` (its tabs `q-…`, not in the file), the first project chosen.
+    fn two_projects(name: &str, q: Vec<SessionRow>, change: impl FnOnce(&mut WindowState)) -> (Ui, Cx, TestDir) {
+        let (ui, cx, _, path) = window_at(name, false, |m| { m.projects.push(project_q()); m.sessions.extend(q); }, change);
+        (ui, cx, path)
+    }
+    /// The project at `n` in the list opened as the owner's click opens it (the script's `select-project`).
+    fn open(ui: &mut Ui, cx: &mut Cx, n: u64) { ui.run_script(super::super::ScriptAction::SelectProject(n), cx); }
+    fn shown(ui: &Ui) -> (u64, Option<u64>, Option<String>) { (ui.state.selected_project, ui.state.selected_session, ui.pane.as_ref().map(|o| o.session.clone())) }
+
+    /// The owner's word 2.12: a project opened comes back to its remembered tab (A's tab → B → A again = that tab), the
+    /// terminal shown with the keyboard; a project with no remembered tab lands on the top running row of its column.
+    #[test]
+    fn an_opened_project_comes_back_to_its_remembered_tab() {
+        let (mut ui, mut cx, path) = two_projects("land-back", vec![q_row("q-1", false), q_row("q-2", false)], |w| { w.selected_tab.insert(P.into(), "t-live".into()); });
+        assert_eq!(shown(&ui), (stable_id(P), Some(stable_id("t-live")), Some("t-live".into())), "the start: the tab of the last run");
+        open(&mut ui, &mut cx, 1);
+        assert_eq!(shown(&ui), (stable_id(Q), Some(stable_id("q-1")), Some("q-1".into())), "nothing remembered: the top running row");
+        ui.run_script(super::super::ScriptAction::SelectSession(1), &mut cx);
+        assert_eq!(ui.state.selected_session, Some(stable_id("q-2")));
+        open(&mut ui, &mut cx, 0);
+        assert_eq!(shown(&ui), (stable_id(P), Some(stable_id("t-live")), Some("t-live".into())), "back to the first project: its tab");
+        assert!(ui.term_keys(), "the keyboard is in its terminal: the owner types without a click");
+        open(&mut ui, &mut cx, 1);
+        assert_eq!(shown(&ui), (stable_id(Q), Some(stable_id("q-2")), Some("q-2".into())), "back to the second: the tab chosen in it");
+        assert!(ui.term_keys());
+        ui.flush_state();
+        assert_eq!((saved(&path).overview_active, saved(&path).selected_tab.get(Path::new(Q)).cloned()), (false, Some("q-2".into())), "the next start comes back to it");
+    }
+    /// The remembered tab is closed: the top row whose session runs (an ended tab is passed over); none runs: the overview.
+    /// The overview the owner chose keeps the tab: leaving the project and coming back shows that tab again.
+    #[test]
+    fn a_closed_remembered_tab_gives_the_top_running_row_then_the_overview() {
+        let (mut ui, mut cx, _path) = two_projects("land-closed", vec![q_row("q-1", true), q_row("q-2", false)], |w| { w.selected_tab.insert(Q.into(), "q-gone".into()); });
+        open(&mut ui, &mut cx, 1);
+        assert_eq!(shown(&ui), (stable_id(Q), Some(stable_id("q-2")), Some("q-2".into())), "the ended q-1 does not run: q-2");
+        let (mut ui, mut cx, _path) = two_projects("land-none", vec![q_row("q-1", true)], |w| { w.selected_tab.insert(Q.into(), "q-gone".into()); });
+        open(&mut ui, &mut cx, 1);
+        assert_eq!(shown(&ui), (stable_id(Q), None, None), "nothing runs: the overview");
+        let (mut ui, mut cx, path) = two_projects("land-overview", vec![q_row("q-1", false), q_row("q-2", false)], |_| {});
+        assert_eq!(ui.state.selected_session, Some(stable_id("t-live")), "nothing remembered at the start: the top running row");
+        ui.click_fixed(super::super::Fixed::Overview, &mut cx);
+        ui.sync_pane(false);
+        assert_eq!(shown(&ui), (stable_id(P), None, None), "the overview the owner asked for");
+        open(&mut ui, &mut cx, 1);
+        open(&mut ui, &mut cx, 0);
+        assert_eq!(shown(&ui), (stable_id(P), Some(stable_id("t-live")), Some("t-live".into())), "away and back: the tab the overview kept");
+        ui.flush_state();
+        assert_eq!(saved(&path).selected_tab.get(Path::new(P)).map(String::as_str), Some("t-live"));
+    }
+    /// The moves that choose a row of another project right after its page (a session of the script, a toast's Show) go
+    /// to the page alone first: the project's remembered tab is not chosen on the way.
+    #[test]
+    fn a_session_opened_in_another_project_is_not_preceded_by_its_remembered_tab() {
+        let (mut ui, mut cx, _path) = two_projects("land-open-session", vec![q_row("q-1", false), q_row("q-2", false)], |w| { w.selected_tab.insert(Q.into(), "q-2".into()); });
+        assert!(ui.select_project(stable_id(Q), &mut cx));
+        assert_eq!(ui.state.selected_session, None, "the move to the page alone");
+        assert!(ui.select_project(stable_id(P), &mut cx));
+        ui.run_script(super::super::ScriptAction::OpenSession("q-1".into()), &mut cx);
+        assert_eq!(shown(&ui), (stable_id(Q), Some(stable_id("q-1")), Some("q-1".into())));
+    }
+    /// The start lands as an opening does: a remembered tab that is closed gives the top running row; the rows of a window
+    /// that hears sessions come only as its sessions do, so the page waits for them (none is judged closed before).
+    #[test]
+    fn the_start_with_a_closed_remembered_tab_lands_once_its_rows_are_in() {
+        let (ui, _, _, _path) = window("land-start", |w| { w.selected_tab.insert(P.into(), "t-gone".into()); });
+        assert_eq!(shown(&ui), (stable_id(P), Some(stable_id("t-live")), Some("t-live".into())), "closed: the top running row");
+        let (mut ui, mut cx, _, _path) = window_at("land-start-late", true, |m| m.sessions.retain(|s| s.terminal.is_none()), |w| { w.selected_tab.insert(P.into(), "t-gone".into()); });
+        assert_eq!(shown(&ui), (stable_id(P), None, None), "the sessions are not in: the page waits");
+        ui.session_news(None, vec![SessionEvent::UnitsReady(Ok(vec!["t-live".into()]))], &mut cx);
+        assert_eq!(ui.state.selected_session, None, "listed, not come yet");
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| !made_by_dead_list(s));
+        model.sessions.insert(0, live_row("t-live", "c-live"));
+        ui.session_news(Some(model), vec![SessionEvent::Added("t-live".into(), welcome())], &mut cx);
+        assert_eq!(shown(&ui), (stable_id(P), Some(stable_id("t-live")), Some("t-live".into())), "in: the top running row");
+        assert!(ui.term_keys(), "with the keyboard, as the tab of the last run");
+        // The remembered tab itself comes late: it is the one chosen, not the first running row before it.
+        let (mut ui, mut cx, _, _path) = window_at("land-start-own", true, |m| m.sessions.retain(|s| s.terminal.is_none()), |w| { w.selected_tab.insert(P.into(), "t-live".into()); });
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| !made_by_dead_list(s));
+        model.sessions.insert(0, live_row("t-other", "c-other"));
+        model.sessions.push(live_row("t-live", "c-live"));
+        ui.session_news(Some(model), vec![SessionEvent::UnitsReady(Ok(vec!["t-live".into(), "t-other".into()])), SessionEvent::Added("t-other".into(), welcome()), SessionEvent::Added("t-live".into(), welcome())], &mut cx);
+        assert_eq!(shown(&ui), (stable_id(P), Some(stable_id("t-live")), Some("t-live".into())));
     }
     fn names(ui: &Ui) -> Vec<String> { ui.model.sessions.iter().map(|s| s.name.clone()).collect() }
     fn welcome() -> Welcome {
@@ -1567,9 +1732,10 @@ mod tests {
         assert_eq!(next.state.selected_session, None);
     }
     /// A chosen saved conversation that is no tab is written as the old hub wrote it (the selected reader tab of that
-    /// conversation) and comes back chosen at the next start; one the store no longer has leaves the project's overview.
+    /// conversation) and comes back chosen at the next start; one the store no longer has is a closed tab: the top running
+    /// row is chosen (`landing`), nothing is waited for.
     #[test]
-    fn a_chosen_saved_conversation_comes_back_and_a_gone_one_leaves_the_overview() {
+    fn a_chosen_saved_conversation_comes_back_and_a_gone_one_gives_the_top_running_row() {
         let (mut ui, _, _, path) = window("plain-save", |_| {});
         ui.state.selected_session = Some(stable_id("c-z"));
         assert!(ui.persist_tab());
@@ -1579,8 +1745,8 @@ mod tests {
         assert_eq!(ui.state.selected_session, Some(stable_id("c-z")), "the saved conversation is chosen again");
         assert!(ui.link.want.is_none());
         let (ui, _, _, _state) = window("plain-gone", |w| { w.selected_tab.insert(P.into(), reader_session("c-gone")); });
-        assert_eq!((ui.state.selected_session, ui.link.want.is_none()), (None, true), "gone: nothing chosen, nothing waited for");
-        assert_eq!(ui.state.selected_project, stable_id(P), "the project of the last run stays, on its overview");
+        assert_eq!((ui.state.selected_session, ui.link.want.is_none(), ui.link.landing), (Some(stable_id("t-live")), true, None), "gone: the top running row, nothing waited for");
+        assert_eq!(ui.state.selected_project, stable_id(P), "the project of the last run stays");
     }
     /// The old hub's dedupe by `bg_id`: Attach of a job whose dead tab is in the file starts it in a new tab that replaces
     /// the dead one; Attach of a job attached in a live tab selects that tab and starts nothing.

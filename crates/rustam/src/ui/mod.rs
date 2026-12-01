@@ -194,11 +194,13 @@ impl Ui {
     fn click_project(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let (id, in_all) = view::project_of_key(&self.model, key)?;
         self.owner_chose();
-        let moved = self.select_project(id, cx);
-        if moved { self.persist_project(); }
+        // The project lands on its remembered tab, the top running one or its overview (`open_project`); a tab it lands on
+        // is the owner's choice as a clicked row is: its terminal takes the keyboard and the view (`sync_pane`).
+        let opened = self.open_project(id, cx);
+        if opened.is_some() { self.persist_project(); self.persist_tab(); }
         // The owner's pick between the project's two rows is the one marked (a new project starts unpicked: first row).
         let picked = std::mem::replace(&mut self.state.project_in_all, in_all) != in_all;
-        Some(Clicked::changed(moved || picked))
+        Some(Clicked { changed: opened.is_some() || picked, by_owner: opened == Some(true), refocus: false })
     }
     fn click_session(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let (id, has_terminal) = self.model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| (s.id, s.terminal.is_some()))?;
@@ -780,6 +782,20 @@ impl Ui {
     fn select_project(&mut self, id: u64, cx: &mut Cx) -> bool {
         if self.state.selected_project == id || !self.model.projects.iter().any(|p| p.id == id) { return false; }
         self.reselect(cx, |s| *s = selection::Selection { project: id, session: None, reading: None })
+    }
+    /// The owner opens the project `id` (a click on its row, the script's `select-project`, a project of the search, a
+    /// command that only opens it): it lands where `landing` says, in one move of the selection — its remembered tab, the
+    /// top running one or its overview; a page that waits for the rows of the start lands later (`Link::landing`).
+    /// `select_project` stays the move to the project's page alone, for the callers that choose a row of it right after.
+    /// `None`: nothing moved; `Some(true)`: a row is chosen (the caller connects its node as the owner's choice).
+    fn open_project(&mut self, id: u64, cx: &mut Cx) -> Option<bool> {
+        if self.state.selected_project == id || !self.model.projects.iter().any(|p| p.id == id) { return None; }
+        let landing = self.landing(id);
+        let to = match landing { launch::Landing::Row(row) => Some(row), launch::Landing::Wait | launch::Landing::Overview => None };
+        if !self.reselect(cx, |s| *s = selection::Selection { project: id, session: to, reading: None }) { return None; }
+        if landing == launch::Landing::Wait { self.link.wait_landing(id); }
+        if let Some(row) = to { self.scroll_to_row(view::session_key(row)); }
+        Some(to.is_some())
     }
     /// The script's `open-session ID`: the row whose terminal is the session ID is selected (its project first). A window
     /// without data behind it (the sample) has no row for a session started beside it: the row comes in the selected
