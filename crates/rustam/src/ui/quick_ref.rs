@@ -73,7 +73,7 @@ impl QuickRef {
 fn row(k: usize, hit: &Hit, chosen: bool) -> Node {
     let key = row_key(k);
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fixed(INNER); n.size.h = fixed(ROW);
+    n.size.w = fill(); n.size.h = fixed(ROW);
     n.flex.align = rustam_tree::Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
@@ -89,7 +89,7 @@ fn branch(p: &Popup, model: &Model) -> Node {
     let mut col = popup_frame(popup_key(), WIDTH, HEIGHT, p.at);
     col.children.push(search_field(search_key(), INNER, &p.search, true, PLACEHOLDER));
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
-    content.size.w = fixed(INNER);
+    content.size.w = fill();
     content.flex.gap = 2.0;
     // The list may have shrunk under the cursor (a new model, the same text): the chosen row is then the last one.
     let found = hits(model, &p.search.text());
@@ -97,7 +97,7 @@ fn branch(p: &Popup, model: &Model) -> Node {
     content.children = found.iter().enumerate().map(|(k, h)| row(k, h, k == chosen)).collect();
     if content.children.is_empty() { content.children.push(nothing_found(list_key(), INNER)); }
     let mut scroll = Node::new(list_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
-    scroll.size.w = fixed(INNER); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
+    scroll.size.w = fill(); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
     scroll.children.push(content);
     col.children.push(scroll);
     col

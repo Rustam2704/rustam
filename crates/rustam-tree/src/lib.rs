@@ -658,7 +658,10 @@ impl Context<'_> {
     fn intrinsic(&self, node: &Node, width: Option<i32>) -> SizePx {
         // A node of a fixed width is that wide whatever its parent offers (an overlay is asked with no width at all):
         // its children, a wrapped text among them, are measured in that width, or their height is one line's.
+        // An overlay is never wider than the window (`place`), so its children are measured in that width, not in a fixed
+        // one past it: a hint that wraps in the narrow window is its real lines tall, not one line.
         let width = match node.size.w.rule {
+            SizeRule::Fixed(_) if node.overlay.is_some() => Some(self.resolved(node.size.w, 0, 0).min(self.window.w)),
             SizeRule::Fixed(_) => Some(self.resolved(node.size.w, 0, 0)),
             _ => width,
         };
@@ -1254,6 +1257,8 @@ impl Context<'_> {
             // A clip is the old hub's `Clip` (`clip.rs`): it asks for its child's width and needs none (`min_width`), so a
             // row short of room narrows it and it cuts its child at its edge.
             Kind::Clip => true,
+            // A scroll area gives up the room its content wants: a column too short for it scrolls it.
+            Kind::Scroll(_) => true,
             _ => node.children.iter().any(Self::shrinkable),
         }
     }

@@ -89,7 +89,7 @@ fn line(key: Key, text: &str, color: Color, size: f32) -> Node {
 fn row(c: &Choice, chosen: bool) -> Node {
     let key = row_key(c.project);
     let mut n = Node::new(key, Kind::Col);
-    n.size.w = fixed(INNER); n.size.h = fixed(ROW);
+    n.size.w = super::widgets::fill(); n.size.h = fixed(ROW);
     n.flex = Flex { justify: Justify::Center, gap: 2.0, ..Flex::default() };
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
@@ -116,7 +116,7 @@ pub(super) fn popup_frame(key: Key, width: f32, height: f32, at: Point) -> Node 
 /// (`search::rows`), so an empty box is not taken for a list still coming. `key` is the list's key.
 pub(super) fn nothing_found(key: Key, width: f32) -> Node {
     let mut n = super::widgets::text(key.child_text("none"), NOTHING_FOUND, MUTED, 11.0, true);
-    n.size.w = fixed(width); n.size.h = fixed(30.0);
+    n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(width) }; n.size.h = fixed(30.0);
     n.style.padding = Edges { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 };
     n
 }
@@ -140,12 +140,12 @@ fn branch(p: &Popup, model: &Model) -> Node {
     let mut col = popup_frame(popup_key(), WIDTH, HEIGHT, p.at);
     col.children.push(search_field(search_key(), INNER, &p.search, true, SEARCH_PLACEHOLDER));
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
-    content.size.w = fixed(INNER);
+    content.size.w = super::widgets::fill();
     content.flex.gap = 2.0;
     content.children = choices(model, &p.own, &p.search.text()).iter().enumerate().map(|(k, c)| row(c, p.cursor == Some(k))).collect();
     if content.children.is_empty() { content.children.push(nothing_found(list_key(), INNER)); }
     let mut scroll = Node::new(list_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
-    scroll.size.w = fixed(INNER); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
+    scroll.size.w = super::widgets::fill(); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
     scroll.children.push(content);
     col.children.push(scroll);
     col
