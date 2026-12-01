@@ -46,6 +46,18 @@ pub struct Product<'a> {
     pub sources: &'a [&'a str],
     /// Trusted public keys, relative to the tree root.
     pub keys_file: &'a str,
+    /// Which address of an archive `publish` signs into the update list.
+    pub addresses: Addresses,
+}
+
+/// Where a release's archives are downloaded from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Addresses {
+    /// `https://github.com/<repo>/releases/download/v<V>/<file>`: a public repository.
+    Download,
+    /// The asset's address in GitHub's API (`https://api.github.com/repos/<repo>/releases/assets/<id>`), which a
+    /// program reads with its access token: a private repository, whose download address answers nobody.
+    Api,
 }
 
 /// The tree a release is made from.
@@ -457,6 +469,9 @@ struct Request {
     notes_url: String,
     attaches_from: Option<String>,
     base_url: String,
+    /// The address of every archive by its file name, when the addresses are not `<base_url>/<file>`: an archive
+    /// that is not named here is then an error.
+    urls: Option<BTreeMap<String, String>>,
 }
 
 /// The most the decompressed stream of an archive may hold, and the most `BUILD.json` may hold.
@@ -544,7 +559,11 @@ fn listed_artifacts(product: &Product<'_>, request: &Request) -> Result<Vec<List
         if found_size != size { return Err(format!("{}: it has {found_size} bytes but {shown} says {size}", archive.display())) }
         if found_sha256 != sha256 { return Err(format!("{}: its SHA-256 is {found_sha256} but {shown} says {sha256}", archive.display())) }
         inspect_archive(&archive, &request.version, unpacked, ARCHIVE_LIMIT, BUILD_JSON_LIMIT)?;
-        listed.push(Listed { platform, url: format!("{}/{file}", request.base_url.trim_end_matches('/')), size, sha256, unpacked });
+        let url = match &request.urls {
+            None => format!("{}/{file}", request.base_url.trim_end_matches('/')),
+            Some(urls) => urls.get(&file).cloned().ok_or_else(|| format!("{}: the release on GitHub has no address for it", archive.display()))?,
+        };
+        listed.push(Listed { platform, url, size, sha256, unpacked });
     }
     Ok(listed)
 }
@@ -618,8 +637,12 @@ fn manifest(product: &Product<'_>, tree: &Tree<'_>, args: &[String]) -> Result<(
         notes_url: match found.get("notes-url") { Some(url) => url.clone(), None => format!("{}/releases/tag/v{version}", (tree.repository)()?) },
         base_url: match found.get("base-url") { Some(url) => url.clone(), None => format!("{}/releases/download/v{version}", (tree.repository)()?) },
         attaches_from: found.get("attaches-from").cloned(),
+        urls: None,
         version,
     };
+    if product.addresses == Addresses::Api && !found.contains_key("base-url") {
+        return Err("this program's archives are addressed through GitHub's API, which only a release on GitHub gives: use publish, or name --base-url for a stand".into());
+    }
     let password = release_password()?;
     let keys = fs::read_to_string(root.join(product.keys_file)).map_err(|e| format!("{}: {e}", product.keys_file))?;
     let (path, listed) = sign_update(product, &request, &password, &keys, &date_of(unix_now()?))?;
@@ -707,6 +730,24 @@ fn check_draft(product: &Product<'_>, view: &str, version: &str) -> Result<(), S
     Ok(())
 }
 
+/// The API address of every archive of the draft (`apiUrl` of `gh release view --json assets`), by file name. An
+/// archive without one, or with one that is not an asset of this repository, is an error: it would be signed into the
+/// update list and then be an address no program can read.
+fn api_addresses(product: &Product<'_>, view: &str, repo: &str, version: &str) -> Result<BTreeMap<String, String>, String> {
+    let tag = format!("v{version}");
+    let value: serde_json::Value = serde_json::from_str(view).map_err(|e| format!("gh release view {tag}: its answer is not JSON: {e}"))?;
+    let (prefix, expected) = (format!("{}-{version}-", product.name), format!("https://api.github.com/repos/{repo}/releases/assets/"));
+    let mut found = BTreeMap::new();
+    for asset in value.get("assets").and_then(|v| v.as_array()).into_iter().flatten() {
+        let Some(name) = asset.get("name").and_then(|n| n.as_str()).filter(|name| name.starts_with(&prefix) && name.ends_with(".tar.gz")) else { continue };
+        let url = asset.get("apiUrl").and_then(|u| u.as_str()).ok_or_else(|| format!("gh release view {tag}: the asset {name} has no \"apiUrl\""))?;
+        let id = url.strip_prefix(&expected).ok_or_else(|| format!("gh release view {tag}: the asset {name} is at {url}, not under {expected}"))?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { return Err(format!("gh release view {tag}: the asset {name} is at {url}, which names no asset number")) }
+        found.insert(name.to_string(), url.to_string());
+    }
+    Ok(found)
+}
+
 /// Takes the draft `v<version>` to a published release: sign, gate, upload, publish (see the top of this file). A
 /// failing step stops there, and its error says what is on GitHub.
 fn publish_release(product: &Product<'_>, request: &Publish, gh: Gh, gate: Gate) -> Result<(), String> {
@@ -729,6 +770,10 @@ fn publish_release(product: &Product<'_>, request: &Publish, gh: Gh, gate: Gate)
         notes_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
         attaches_from: request.attaches_from.clone(),
         base_url: format!("https://github.com/{repo}/releases/download/{tag}"),
+        urls: match product.addresses {
+            Addresses::Download => None,
+            Addresses::Api => Some(api_addresses(product, &view, repo, version)?),
+        },
     };
     let (update, listed) = sign_update(product, &sign, &request.password, &request.keys, &request.date).map_err(|e| format!("signing failed: {e}\nOn GitHub: the draft is as it was; nothing was changed"))?;
     print_signed(&update, listed);
@@ -837,6 +882,7 @@ mod tests {
         desktop: true,
         icon_sizes: &[16, 24, 32, 48, 64, 128, 256, 512],
         files: &[],
+        addresses: Addresses::Download,
         sources: &["crates", "vendor", "Cargo.toml", "Cargo.lock", ".cargo", "dist"],
         keys_file: "crates/rustam-update/src/keys.txt",
     };
@@ -1141,6 +1187,7 @@ mod tests {
             notes_url: "https://example.test/notes".into(),
             attaches_from: Some("0.2.0".into()),
             base_url: "https://example.test/dl/".into(),
+            urls: None,
         }
     }
 
@@ -1438,6 +1485,44 @@ mod tests {
 
     fn no_gate(_: &str, _: &Path, _: &str) -> Result<i32, String> {
         panic!("no gate was asked for")
+    }
+
+    /// A private repository: the update list names each archive by its address in GitHub's API.
+    #[test]
+    fn a_product_addressed_through_the_api_signs_the_assets_api_addresses() {
+        const PRIVATE: Product<'static> = Product { addresses: Addresses::Api, ..RUSTAM };
+        let asset = |name: &str, url: &str| format!(r#"{{"name":"{name}","apiUrl":"{url}"}}"#);
+        let view = |assets: &[String]| format!(r#"{{"isDraft":true,"assets":[{}]}}"#, assets.join(","));
+        let good = "https://api.github.com/repos/O/R/releases/assets/123";
+        let run = |view: String| {
+            let stand = stand("publish-api");
+            let mut fake = FakeGh::new();
+            fake.view = Ok(view);
+            let result = publish_release(&PRIVATE, &stand.request, &|a| fake.call(a), &no_gate);
+            let manifest = fs::read_to_string(stand.request.dir.join("update.json")).ok().map(|text| {
+                let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+                serde_json::from_str::<serde_json::Value>(file["manifest"].as_str().unwrap()).unwrap()
+            });
+            (result, manifest, fake.verbs())
+        };
+        let (result, manifest, verbs) = run(view(&[asset("install.sh", "https://api.github.com/repos/O/R/releases/assets/1"), asset("rustam-9.9.9-p.tar.gz", good), asset("rustam-9.9.9-p.json", "https://api.github.com/repos/O/R/releases/assets/124")]));
+        result.unwrap();
+        let manifest = manifest.unwrap();
+        assert_eq!(manifest["artifacts"]["p"]["url"], good);
+        assert_eq!(manifest["notes_url"], "https://github.com/O/R/releases/tag/v9.9.9");
+        assert_eq!(verbs, ["release view", "release download", "release upload", "release edit"]);
+        // an address that is not an asset of this repository, or no address at all: nothing is signed or uploaded
+        for bad in [
+            asset("rustam-9.9.9-p.tar.gz", "https://api.github.com/repos/O/OTHER/releases/assets/123"),
+            asset("rustam-9.9.9-p.tar.gz", "https://api.github.com/repos/O/R/releases/assets/12x"),
+            asset("rustam-9.9.9-p.tar.gz", "https://api.github.com/repos/O/R/releases/assets/"),
+            r#"{"name":"rustam-9.9.9-p.tar.gz"}"#.to_string(),
+        ] {
+            let (result, manifest, verbs) = run(view(std::slice::from_ref(&bad)));
+            assert!(result.is_err(), "{bad}");
+            assert!(manifest.is_none(), "{bad}: nothing is signed");
+            assert!(!verbs.contains(&"release upload".to_string()), "{bad}");
+        }
     }
 
     #[test]

@@ -36,6 +36,7 @@ const RUSTAM: Product<'static> = Product {
     desktop: true,
     icon_sizes: &[16, 24, 32, 48, 64, 128, 256, 512],
     files: &[],
+    addresses: rustam_release::Addresses::Download,
     sources: &["crates", "vendor", "Cargo.toml", "Cargo.lock", ".cargo", "dist"],
     keys_file: "crates/rustam-update/src/keys.txt",
 };
