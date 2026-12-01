@@ -120,7 +120,7 @@ impl<W: Write> Progress<'_, W> {
 
 /// The label of the installed build `id`, or the id itself when its manifest does not read.
 fn label_of(dirs: &Dirs, id: &str) -> String {
-    Package::open(&dirs.version(id)).map(|p| p.build.label()).unwrap_or_else(|_| id.to_owned())
+    Package::open(&rustam_update::app::RUSTAM, &dirs.version(id)).map(|p| p.build.label()).unwrap_or_else(|_| id.to_owned())
 }
 
 /// Makes `id` the running build, one line per step on `out`.
@@ -336,13 +336,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = parent.join(format!("src-{version}-{release}"));
         fs::create_dir_all(dir.join("share/applications")).unwrap();
-        for name in layout::BINARIES {
+        for &name in rustam_update::app::RUSTAM.binaries {
             let script = if name == "rustam-ctl" { ctl.to_string() } else { format!("#!/bin/sh\nexit 0 # {name}\n") };
             fs::write(dir.join(name), script).unwrap();
             fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(dir.join("share/applications/rustam.desktop"), "[Desktop Entry]\n").unwrap();
-        Package::seal(&dir, &build(version, release)).unwrap()
+        Package::seal(&rustam_update::app::RUSTAM, &dir, &build(version, release)).unwrap()
     }
 
     /// The release that offers `package`, and its archive made by the system's `tar` and `sha256sum`.
@@ -378,7 +378,7 @@ mod tests {
 
     fn stand(name: &str) -> Stand {
         let td = TestDir::new("ctl-update", name);
-        let dirs = Dirs::under(&td.join("prefix"));
+        let dirs = Dirs::under(&rustam_update::app::RUSTAM, &td.join("prefix"));
         let old = package(&td, "1.0.0", true, GOOD_CTL);
         let lock = Lock::take(&dirs).unwrap();
         layout::add(&dirs, &lock, &old).unwrap();

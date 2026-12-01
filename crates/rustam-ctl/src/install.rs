@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// `package DIR`: writes `BUILD.json` for the files in `DIR` as the build of this very program; prints the id.
 pub fn package(dir: &Path, out: &mut impl Write) -> Result<(), String> {
-    let package = Package::seal(dir, &Build::own()).map_err(|e| e.to_string())?;
+    let package = Package::seal(&rustam_update::app::RUSTAM, dir, &Build::own()).map_err(|e| e.to_string())?;
     writeln!(out, "{}", package.id).map_err(|e| e.to_string())
 }
 
@@ -18,9 +18,9 @@ pub fn dirs_for(prefix: Option<&Path>, env: &dyn Fn(&str) -> Option<std::ffi::Os
     match prefix {
         Some(prefix) => {
             let prefix = if prefix.is_absolute() { prefix.to_path_buf() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(prefix) };
-            Ok(Dirs::under(&prefix))
+            Ok(Dirs::under(&rustam_update::app::RUSTAM, &prefix))
         }
-        None => Dirs::from_env(env).map_err(|e| e.to_string()),
+        None => Dirs::from_env(&rustam_update::app::RUSTAM, env).map_err(|e| e.to_string()),
     }
 }
 
@@ -148,7 +148,7 @@ pub enum Went {
 pub fn install(dirs: &Dirs, dir: &Path, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> Result<(), String> {
     let say = |e: std::io::Error| e.to_string();
     let lock = Lock::take(dirs).map_err(say)?;
-    let package = Package::open(dir).map_err(say)?;
+    let package = Package::open(&rustam_update::app::RUSTAM, dir).map_err(say)?;
     // the hold is taken before the add and kept until the install has ended every way: another process's `collect`
     // leaves a build that is added and not yet current alone
     let _hold = layout::hold(dirs, &lock, &package.id).map_err(say)?;
@@ -228,7 +228,7 @@ mod tests {
     fn files(parent: &Path, name: &str, seed: &str) -> PathBuf {
         let dir = parent.join(name);
         fs::create_dir_all(dir.join("share/applications")).unwrap();
-        for binary in layout::BINARIES { fs::write(dir.join(binary), format!("{seed}-{binary}")).unwrap() }
+        for &binary in rustam_update::app::RUSTAM.binaries { fs::write(dir.join(binary), format!("{seed}-{binary}")).unwrap() }
         fs::write(dir.join("share/applications/rustam.desktop"), format!("Exec=@BIN@/rustam # {seed}\n")).unwrap();
         dir
     }
@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn package_prints_the_id_and_install_tells_each_step() {
         let td = TestDir::new("ctl-install", "steps");
-        let dirs = Dirs::under(&td.join("prefix"));
+        let dirs = Dirs::under(&rustam_update::app::RUSTAM, &td.join("prefix"));
         let one = files(&td, "one", "a");
         let mut out = Vec::new();
         package(&one, &mut out).unwrap();
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn a_second_build_names_the_first_as_previous_and_the_two_swap() {
         let td = TestDir::new("ctl-install", "swap");
-        let dirs = Dirs::under(&td.join("prefix"));
+        let dirs = Dirs::under(&rustam_update::app::RUSTAM, &td.join("prefix"));
         let (one, two) = (files(&td, "one", "a"), files(&td, "two", "b"));
         let id_of = |dir: &Path| { let mut out = Vec::new(); package(dir, &mut out).unwrap(); String::from_utf8(out).unwrap().trim().to_string() };
         let (first, second) = (id_of(&one), id_of(&two));
@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn a_package_that_is_not_intact_installs_nothing() {
         let td = TestDir::new("ctl-install", "broken");
-        let dirs = Dirs::under(&td.join("prefix"));
+        let dirs = Dirs::under(&rustam_update::app::RUSTAM, &td.join("prefix"));
         let one = files(&td, "one", "a");
         package(&one, &mut Vec::new()).unwrap();
         fs::write(one.join("rustam"), "changed after sealing").unwrap();
@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn the_folders_are_under_the_prefix_or_the_users_own() {
         let env = |name: &str| (name == "HOME").then(|| "/home/u".into());
-        assert_eq!(dirs_for(Some(Path::new("/p")), &env).unwrap(), Dirs::under(Path::new("/p")));
+        assert_eq!(dirs_for(Some(Path::new("/p")), &env).unwrap(), Dirs::under(&rustam_update::app::RUSTAM, Path::new("/p")));
         assert_eq!(dirs_for(None, &env).unwrap().bin, Path::new("/home/u/.local/bin"));
         assert!(dirs_for(None, &|_| None).is_err());
     }
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn a_running_window_is_asked_to_hand_over_and_the_install_switches_only_when_nobody_can() {
         let td = TestDir::new("ctl-install", "asked");
-        let dirs = Dirs::under(&td.join("prefix"));
+        let dirs = Dirs::under(&rustam_update::app::RUSTAM, &td.join("prefix"));
         let (one, two) = (files(&td, "one", "a"), files(&td, "two", "b"));
         let (first, second) = (id_of(&one), id_of(&two));
         run(&dirs, &one).0.unwrap();
@@ -431,7 +431,7 @@ mod tests {
         );
 
         let td = TestDir::new("ctl-install", "older");
-        let dirs = Dirs::under(&td.join("prefix"));
+        let dirs = Dirs::under(&rustam_update::app::RUSTAM, &td.join("prefix"));
         let (one, two) = (files(&td, "one", "a"), files(&td, "two", "b"));
         let (first, second) = (id_of(&one), id_of(&two));
         run(&dirs, &one).0.unwrap();

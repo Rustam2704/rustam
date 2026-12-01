@@ -57,7 +57,7 @@ const WHY: &str = "closed unexpectedly after it had started";
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let [id, unit] = args else { return Err("--guard is how a new build is watched on trial; it is not a command".into()) };
     let mut stream = crate::takeover::dup_socket(0).map_err(|_| "--guard is how a new build is watched on trial; it is not a command")?;
-    let dirs = Dirs::from_env(&|name| std::env::var_os(name))?;
+    let dirs = Dirs::from_env(&rustam_update::app::RUSTAM, &|name| std::env::var_os(name))?;
     match listen(&mut stream) {
         Heard::Unarmed => Ok(()),
         Heard::Confirmed => {

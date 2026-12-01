@@ -165,7 +165,7 @@ impl Ui {
     /// Whether `id` is an installed build: the folder `versions/<id>` of the install holds its `rustam`. `Err`: the text the
     /// launch is told.
     fn installed(&self, id: &str) -> Result<(), String> {
-        let dirs = rustam_update::layout::Dirs::from_env(&*self.env).map_err(|e| e.to_string())?;
+        let dirs = rustam_update::layout::Dirs::from_env(&rustam_update::app::RUSTAM, &*self.env).map_err(|e| e.to_string())?;
         let program = dirs.version(id).join("rustam");
         if rustam_update::layout::valid_id(id) && program.is_file() { Ok(()) } else { Err(format!("build {id} is not installed")) }
     }

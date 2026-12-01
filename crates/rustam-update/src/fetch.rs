@@ -482,17 +482,17 @@ impl<R: Read> Read for Capped<'_, R> {
 }
 
 /// Unpacks `archive` (the descriptor the download was hashed through) into the new folder `into`, entry by entry.
-fn unpack(mut archive: &File, into: &Path, limit: u64) -> Result<(), FetchError> {
+fn unpack(app: &crate::app::App, mut archive: &File, into: &Path, limit: u64) -> Result<(), FetchError> {
     archive.seek(SeekFrom::Start(0)).map_err(|e| FetchError::Io(format!("reading the download: {e}")))?;
     let over = Cell::new(false);
     let capped = Capped { inner: GzDecoder::new(archive), left: limit.saturating_add(STREAM_SLACK), over: &over };
-    match unpack_entries(capped, into, limit) {
+    match unpack_entries(app, capped, into, limit) {
         Err(_) if over.get() => Err(FetchError::BadArchive("larger than the update list says".into())),
         other => other,
     }
 }
 
-fn unpack_entries(reader: impl Read, into: &Path, limit: u64) -> Result<(), FetchError> {
+fn unpack_entries(app: &crate::app::App, reader: impl Read, into: &Path, limit: u64) -> Result<(), FetchError> {
     let bad = |why: &dyn std::fmt::Display| FetchError::BadArchive(why.to_string());
     fs::DirBuilder::new().mode(0o755).create(into).map_err(|e| io_error("creating", into, e))?;
     let mut archive = tar::Archive::new(reader);
@@ -512,12 +512,12 @@ fn unpack_entries(reader: impl Read, into: &Path, limit: u64) -> Result<(), Fetc
             EntryType::Directory => make_dirs(&into.join(path)).map_err(|e| placing(path, e))?,
             EntryType::Regular => {
                 if name.ends_with('/') { return Err(bad(&format!("{:?} is a file named like a directory", shown(name)))) }
-                if path != MANIFEST && !layout::path_ok(path) { return Err(bad(&format!("{} is not a part of a package", shown(path)))) }
+                if path != MANIFEST && !app.path_ok(path) { return Err(bad(&format!("{} is not a part of a package", shown(path)))) }
                 // the declared size first, so that a bomb is stopped before a byte of it is written
                 if total.saturating_add(entry.header().size().unwrap_or(u64::MAX)) > limit {
                     return Err(bad(&format!("more than the {limit} bytes the update list says (at {})", shown(path))));
                 }
-                let mode = if path == MANIFEST { 0o644 } else { layout::mode_of(path) };
+                let mode = if path == MANIFEST { 0o644 } else { app.mode_of(path) };
                 write_entry(&mut entry, &into.join(path), path, mode, &mut total, limit)?;
             }
             other => return Err(bad(&format!("{} is {} (only files and directories are accepted)", shown(path), kind_name(other)))),
@@ -656,10 +656,10 @@ fn fetch_bounded(
         return Err(error);
     }
     progress(Stage::Unpacking);
-    unpack(&file, &folder, release.artifact.unpacked)?;
+    unpack(dirs.app, &file, &folder, release.artifact.unpacked)?;
 
     progress(Stage::Adding);
-    let package = Package::open(&folder).map_err(|e| FetchError::BadPackage(e.to_string()))?;
+    let package = Package::open(dirs.app, &folder).map_err(|e| FetchError::BadPackage(e.to_string()))?;
     if !package.build.release || package.build.version != release.version {
         let kind = if package.build.release { "a release" } else { "a developer build" };
         return Err(FetchError::WrongBuild(format!("it is {kind} of version {}, the update list names {}", package.build.version, release.version)));
@@ -731,14 +731,14 @@ mod tests {
         let dir = parent.join(format!("src-{version}-{release}"));
         fs::create_dir_all(dir.join("share/applications")).unwrap();
         fs::create_dir_all(dir.join("share/icons/hicolor/48x48/apps")).unwrap();
-        for name in layout::BINARIES {
+        for &name in crate::app::RUSTAM.binaries {
             let script = if name == "rustam-ctl" { ctl.to_string() } else { format!("#!/bin/sh\nexit 0 # {name}\n") };
             fs::write(dir.join(name), script).unwrap();
         }
         fs::write(dir.join("share/applications/rustam.desktop"), "[Desktop Entry]\n").unwrap();
         fs::write(dir.join("share/icons/hicolor/48x48/apps/rustam.png"), "png").unwrap();
         let build = Build { version: version.into(), release, commit: None, commit_time: None, dirty: false };
-        Package::seal(&dir, &build).unwrap()
+        Package::seal(&crate::app::RUSTAM, &dir, &build).unwrap()
     }
 
     /// The entries of a package folder: its directories, its files and `BUILD.json`.
@@ -795,7 +795,7 @@ mod tests {
 
     fn stand(name: &str) -> Stand {
         let td = TestDir::new("fetch", name);
-        let dirs = Dirs::under(&td.join("prefix"));
+        let dirs = Dirs::under(&crate::app::RUSTAM, &td.join("prefix"));
         let cache = td.join("cache/update");
         Stand { td, dirs, cache }
     }
@@ -821,7 +821,7 @@ mod tests {
         let (result, stages) = run(&stand, &release, archive);
         assert_eq!(result, Ok("0.3.0".to_string()));
         let there = stand.dirs.version("0.3.0");
-        assert_eq!(Package::open(&there).unwrap().files, made.files);
+        assert_eq!(Package::open(&crate::app::RUSTAM, &there).unwrap().files, made.files);
         assert_eq!(fs::metadata(there.join("rustam-ctl")).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::metadata(there.join("share/applications/rustam.desktop")).unwrap().permissions().mode() & 0o777, 0o644);
         assert_eq!(layout::current(&stand.dirs), None);
@@ -884,7 +884,7 @@ mod tests {
             (state >> 24) as u8
         }).collect();
         fs::write(made.dir.join("share/applications/rustam.desktop"), noise).unwrap();
-        let made = Package::seal(&made.dir, &made.build).unwrap();
+        let made = Package::seal(&crate::app::RUSTAM, &made.dir, &made.build).unwrap();
         let list = entries(&made);
         let archive = pack(&list);
         let release = release_of("0.3.0", &archive, &list);

@@ -320,7 +320,7 @@ fn make_layout_true() -> std::io::Result<()> {
     use rustam_update::layout::{self, Dirs, Lock, Origin};
     // The folders cannot be told from this environment (a stand with a data folder of its own): nothing here is this
     // window's to keep true.
-    let dirs = match Dirs::from_env(&|name| std::env::var_os(name)) {
+    let dirs = match Dirs::from_env(&rustam_update::app::RUSTAM, &|name| std::env::var_os(name)) {
         Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
         dirs => dirs?,
     };

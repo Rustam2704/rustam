@@ -38,7 +38,7 @@ pub trait Windows {
 
 pub struct Plan<'a> {
     pub dirs: &'a Dirs,
-    /// The id to hand over to (its program is `<versions>/<target>/rustam`).
+    /// The id to hand over to (its program is `<versions>/<target>/<window>`).
     pub target: &'a str,
     /// The running window's executable, started again when the target does not come up.
     pub own_exe: &'a Path,
@@ -161,7 +161,7 @@ fn undo(dirs: &Dirs, target: &str, say: &mut dyn FnMut(&str)) -> Option<String> 
 /// name go to the queued window. `say`: one line per step for the journal (what was started, how many ms until `READY`,
 /// until `COMMITTED`, every failure).
 pub fn supervise(plan: &Plan, windows: &mut dyn Windows, release: &mut dyn FnMut() -> Result<(), String>, say: &mut dyn FnMut(&str)) -> Verdict {
-    let target_exe = plan.dirs.version(plan.target).join("rustam");
+    let target_exe = plan.dirs.version(plan.target).join(plan.dirs.app.window);
     // The target was the installed build before the attempt (the same build restarted): its failure is not a switch
     // there is to take back.
     let was_current = layout::current(plan.dirs).as_deref() == Some(plan.target);
@@ -221,7 +221,7 @@ pub fn restore(dirs: &Dirs, failed: &str, deadline: Duration, windows: &mut dyn 
     };
     let Some(back) = back else { return lost(format!("Build {failed} closed unexpectedly, and no build is current after taking it back.")) };
     say(&format!("{failed} closed unexpectedly: current is {back} again; starting its window"));
-    let exe = dirs.version(&back).join("rustam");
+    let exe = dirs.version(&back).join(dirs.app.window);
     let plan = Plan { dirs, target: failed, own_exe: &exe, own_id: Some(&back), deadline };
     // Nothing holds the name: the window that had it is gone.
     match attempt(&plan, windows, &exe, Some(failed), &mut || Ok(()), say) {
@@ -328,7 +328,7 @@ mod tests {
 
     /// Two installed builds, `old` current.
     fn layout_with(td: &TestDir) -> Dirs {
-        let dirs = Dirs::under(td.root());
+        let dirs = Dirs::under(&crate::app::RUSTAM, td.root());
         for id in ["old", "new"] { std::fs::create_dir_all(dirs.version(id)).unwrap(); }
         let lock = Lock::take(&dirs).unwrap();
         layout::switch(&dirs, &lock, "old").unwrap();

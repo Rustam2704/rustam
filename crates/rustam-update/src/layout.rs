@@ -1,24 +1,25 @@
 //! The one owner of what is installed.
 //!
-//! Every installed build lives in its own directory under `<data>/rustam/versions/<id>/` that is never changed after
+//! Every installed build lives in its own directory under `<data>/<name>/versions/<id>/` that is never changed after
 //! it appears. The link `current` names the build that is installed, `previous` the one to go back to; the links in
 //! the user's bin folder point through `current`. Whoever changes any of this holds the `lock`.
 //!
 //! ```text
-//! <data>/rustam/versions/<id>/   rustam  rustam-session  rustam-ctl  rustam-work  share/…  BUILD.json
-//! <data>/rustam/current  -> versions/<id>        (relative link)
-//! <data>/rustam/previous -> versions/<id>        (relative link; absent = none)
-//! <data>/rustam/lock                              flock'ed by whoever changes anything above
-//! <data>/rustam/versions/.hold-<id>               flock'ed by the process that is installing build <id>
-//! <data>/rustam/failed                            the build that closed unexpectedly on trial (JSON; absent = none)
-//! <bin>/<name> -> <data>/rustam/current/<name>   (absolute links)
+//! <data>/<name>/versions/<id>/   <programs>  share/…  BUILD.json
+//! <data>/<name>/current  -> versions/<id>        (relative link)
+//! <data>/<name>/previous -> versions/<id>        (relative link; absent = none)
+//! <data>/<name>/lock                              flock'ed by whoever changes anything above
+//! <data>/<name>/versions/.hold-<id>               flock'ed by the process that is installing build <id>
+//! <data>/<name>/failed                            the build that closed unexpectedly on trial (JSON; absent = none)
+//! <bin>/<binary> -> <data>/<name>/current/<binary>   (absolute links)
 //! <data>/applications/…, <data>/icons/…          copies of current's share/
 //! ```
 //!
 //!
-//! `<data>/rustam/` holds other things of the program too (`mods/`, `trash/`): only `versions/`, `current`,
+//! `<data>/<name>/` holds other things of the program too (`mods/`, `trash/`): only `versions/`, `current`,
 //! `previous`, `failed` and `lock` are ever listed, touched or removed here.
 
+use crate::app::App;
 use rustam_build::Build;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,9 +29,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-
-/// The programs of a package, at the top of its directory.
-pub const BINARIES: [&str; 4] = ["rustam", "rustam-ctl", "rustam-session", "rustam-work"];
 
 pub(crate) const MANIFEST: &str = "BUILD.json";
 /// No `BUILD.json` is bigger than this.
@@ -72,6 +70,8 @@ fn check_id(id: &str) -> io::Result<()> {
 /// The two folders the install lives in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dirs {
+    /// The program installed here.
+    pub app: &'static App,
     /// The XDG data home.
     pub data: PathBuf,
     /// The user's bin folder.
@@ -83,7 +83,7 @@ impl Dirs {
     /// absolute path, else `$HOME/.local/bin`. A data folder that is not the default one with no bin folder named is
     /// an error (`Unsupported`): a stand that gives the window its own data folder would otherwise point the user's
     /// own links at the stand's build.
-    pub fn from_env(lookup: &dyn Fn(&str) -> Option<OsString>) -> io::Result<Dirs> {
+    pub fn from_env(app: &'static App, lookup: &dyn Fn(&str) -> Option<OsString>) -> io::Result<Dirs> {
         let home = lookup("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "HOME is not set to an absolute path, so the install folders cannot be found")
         })?;
@@ -96,19 +96,19 @@ impl Dirs {
             return Err(io::Error::new(io::ErrorKind::Unsupported, format!(
                 "XDG_DATA_HOME names {} and XDG_BIN_HOME is not set: the folder of the program links cannot be told (set XDG_BIN_HOME, or install with --prefix)", data.display())));
         }
-        Ok(Dirs { data, bin: bin.unwrap_or_else(|| home.join(".local/bin")) })
+        Ok(Dirs { app, data, bin: bin.unwrap_or_else(|| home.join(".local/bin")) })
     }
 
     /// `<prefix>/share` and `<prefix>/bin`: tests, `--prefix`.
-    pub fn under(prefix: &Path) -> Dirs { Dirs { data: prefix.join("share"), bin: prefix.join("bin") } }
+    pub fn under(app: &'static App, prefix: &Path) -> Dirs { Dirs { app, data: prefix.join("share"), bin: prefix.join("bin") } }
 
-    /// `<data>/rustam`.
-    pub fn root(&self) -> PathBuf { self.data.join("rustam") }
+    /// `<data>/<name>`.
+    pub fn root(&self) -> PathBuf { self.data.join(self.app.name) }
 
-    /// `<data>/rustam/versions`.
+    /// `<data>/<name>/versions`.
     pub fn versions(&self) -> PathBuf { self.root().join("versions") }
 
-    /// `<data>/rustam/versions/<id>`.
+    /// `<data>/<name>/versions/<id>`.
     pub fn version(&self, id: &str) -> PathBuf { self.versions().join(id) }
 }
 
@@ -230,7 +230,7 @@ struct Manifest {
 /// The hand-over contract this code writes into the packages it seals.
 pub const HAND_OVER: u32 = 1;
 
-/// A directory with the four programs, files under `share/` and a `BUILD.json` that tells what is in it.
+/// A directory with the programs, files under `share/` and a `BUILD.json` that tells what is in it.
 #[derive(Debug, Clone)]
 pub struct Package {
     pub dir: PathBuf,
@@ -238,16 +238,6 @@ pub struct Package {
     pub files: Vec<FileEntry>,
     /// The name of its directory under `versions/`.
     pub id: String,
-}
-
-/// A path of a package: one of the programs, the desktop entry, or an icon of the hicolor theme. Nothing else: what is
-/// under `share/` is copied into the user's data folder (`make_true`), where the install itself (`rustam/current`),
-/// services of the bus and units of systemd also live — a package names none of those.
-pub(crate) fn path_ok(path: &str) -> bool {
-    if BINARIES.contains(&path) || path == "share/applications/rustam.desktop" { return true }
-    let Some(size) = path.strip_prefix("share/icons/hicolor/").and_then(|rest| rest.strip_suffix("/apps/rustam.png")) else { return false };
-    let number = |text: &str| !text.is_empty() && text.len() <= 4 && text.bytes().all(|b| b.is_ascii_digit());
-    size.split_once('x').is_some_and(|(w, h)| number(w) && w == h)
 }
 
 /// Every file (relative path) and directory under `dir`, links and other non-regular things as errors that name them.
@@ -309,19 +299,19 @@ fn id_of(build: &Build, files: &[FileEntry]) -> io::Result<String> {
 
 impl Package {
     /// Writes `BUILD.json` for the files that are in `dir` (used by the build tool), then opens it.
-    pub fn seal(dir: &Path, build: &Build) -> io::Result<Package> {
+    pub fn seal(app: &App, dir: &Path, build: &Build) -> io::Result<Package> {
         let (mut found, mut found_dirs) = (BTreeSet::new(), BTreeSet::new());
         scan(dir, "", &mut found, &mut found_dirs)?;
         found.remove(MANIFEST);
         let mut files = Vec::new();
         for path in &found {
-            if !path_ok(path) {
-                return Err(bad(&dir.join(path), "not a part of a package (expected one of the four programs or a file under share/)"));
+            if !app.path_ok(path) {
+                return Err(bad(&dir.join(path), format!("not a part of a package ({})", app.may_hold.0)));
             }
             let (size, sha256) = sha256_of(&dir.join(path))?;
             files.push(FileEntry { path: path.clone(), size, sha256 });
         }
-        for name in BINARIES {
+        for &name in app.binaries {
             if !found.contains(name) { return Err(bad(&dir.join(name), "the program is missing from the package")) }
         }
         check_dirs(dir, &found.iter().map(String::as_str).collect::<Vec<_>>(), &found_dirs)?;
@@ -329,18 +319,18 @@ impl Package {
         let mut text = serde_json::to_string_pretty(&Manifest { schema: SCHEMA, build: build.clone(), files, hand_over: HAND_OVER }).map_err(io::Error::other)?;
         text.push('\n');
         write_over(&dir.join(MANIFEST), text.as_bytes(), 0o644)?;
-        Package::open(dir)
+        Package::open(app, dir)
     }
 
     /// Reads `BUILD.json` and checks the directory against it: every listed file is a regular file of that size and
-    /// hash, all four programs are listed, nothing else is in the directory, the schema is 1.
-    pub fn open(dir: &Path) -> io::Result<Package> {
+    /// hash, all programs are listed, nothing else is in the directory, the schema is 1.
+    pub fn open(app: &App, dir: &Path) -> io::Result<Package> {
         let manifest_path = dir.join(MANIFEST);
         let manifest = Self::read_manifest(&manifest_path)?;
         let mut previous: Option<&str> = None;
         for file in &manifest.files {
-            if !path_ok(&file.path) {
-                return Err(bad(&manifest_path, format!("the path {:?} is not allowed (expected one of the four programs, share/applications/rustam.desktop or share/icons/hicolor/<N>x<N>/apps/rustam.png)", file.path)));
+            if !app.path_ok(&file.path) {
+                return Err(bad(&manifest_path, format!("the path {:?} is not allowed ({})", file.path, app.may_hold.1)));
             }
             if previous.is_some_and(|p| p >= file.path.as_str()) {
                 return Err(bad(&manifest_path, format!("the files are not sorted by path, or {:?} is listed twice", file.path)));
@@ -351,7 +341,7 @@ impl Package {
             }
         }
         let listed: BTreeSet<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
-        for name in BINARIES {
+        for &name in app.binaries {
             if !listed.contains(name) { return Err(bad(&manifest_path, format!("the program {name:?} is not listed"))) }
         }
         let (mut found, mut found_dirs) = (BTreeSet::new(), BTreeSet::new());
@@ -384,8 +374,6 @@ impl Package {
     }
 }
 
-pub(crate) fn mode_of(path: &str) -> u32 { if BINARIES.contains(&path) { 0o755 } else { 0o644 } }
-
 // ---- the folder of builds ----
 
 /// What `add` did.
@@ -410,25 +398,25 @@ fn make_dir(path: &Path) -> io::Result<()> {
 }
 
 /// Copies the package into `tmp`, directories and files synced; checks the copy against the package's list.
-fn copy_package(package: &Package, tmp: &Path) -> io::Result<()> {
+fn copy_package(dirs: &Dirs, package: &Package, tmp: &Path) -> io::Result<()> {
     make_dir(tmp)?;
-    let mut dirs = BTreeSet::new();
+    let mut made_dirs = BTreeSet::new();
     for file in &package.files {
         let relative = Path::new(&file.path);
         if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
             let mut at = PathBuf::new();
             for part in parent.components() {
                 at.push(part);
-                if dirs.insert(at.clone()) { make_dir(&tmp.join(&at))? }
+                if made_dirs.insert(at.clone()) { make_dir(&tmp.join(&at))? }
             }
         }
-        copy_file(&package.dir.join(relative), &tmp.join(relative), mode_of(&file.path))?;
+        copy_file(&package.dir.join(relative), &tmp.join(relative), dirs.app.mode_of(&file.path))?;
     }
     copy_file(&package.dir.join(MANIFEST), &tmp.join(MANIFEST), 0o644)?;
     // the copy is checked, so a source that changed while it was read cannot be installed
-    let copy = Package::open(tmp)?;
+    let copy = Package::open(dirs.app, tmp)?;
     if copy.files != package.files { return Err(bad(&package.dir, "changed while it was being copied")) }
-    for dir in dirs.iter().rev() { sync_dir(&tmp.join(dir))? }
+    for dir in made_dirs.iter().rev() { sync_dir(&tmp.join(dir))? }
     sync_dir(tmp)
 }
 
@@ -440,7 +428,7 @@ pub fn add(dirs: &Dirs, _lock: &Lock, package: &Package) -> io::Result<Added> {
     fs::create_dir_all(&versions).map_err(|e| wrap(&versions, "creating", e))?;
     let target = dirs.version(&package.id);
     if fs::symlink_metadata(&target).is_ok() {
-        return match Package::open(&target) {
+        return match Package::open(dirs.app, &target) {
             Ok(there) if there.files == package.files => Ok(Added { id: package.id.clone(), dir: target, fresh: false }),
             Ok(_) => Err(bad(&target, format!("another build is already installed under the id {}", package.id))),
             Err(e) => Err(bad(&target, format!("something that is not an intact copy of this build is already under the id {} ({e})", package.id))),
@@ -448,7 +436,7 @@ pub fn add(dirs: &Dirs, _lock: &Lock, package: &Package) -> io::Result<Added> {
     }
     let tmp = versions.join(format!("{TEMP}{}-{}", package.id, std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
-    if let Err(e) = copy_package(package, &tmp) {
+    if let Err(e) = copy_package(dirs, package, &tmp) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(e);
     }
@@ -654,9 +642,9 @@ fn remove_any(path: &Path) -> io::Result<()> {
 pub fn make_true(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<Step>> {
     let root = dirs.root();
     let current_id = current(dirs).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{}: no build is current (expected a link to versions/<id>)", root.join("current").display())))?;
-    let package = Package::open(&dirs.version(&current_id))?;
+    let package = Package::open(dirs.app, &dirs.version(&current_id))?;
     // nothing is changed when a program's place is a directory
-    for name in BINARIES {
+    for &name in dirs.app.binaries {
         let link = dirs.bin.join(name);
         if fs::symlink_metadata(&link).is_ok_and(|m| m.is_dir()) {
             return Err(bad(&link, "expected a link, a file or nothing, found a directory"));
@@ -677,7 +665,7 @@ pub fn make_true(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<Step>> {
     }
     // (2) the links in bin
     fs::create_dir_all(&dirs.bin).map_err(|e| wrap(&dirs.bin, "creating", e))?;
-    for name in BINARIES {
+    for &name in dirs.app.binaries {
         let link = dirs.bin.join(name);
         let want = root.join("current").join(name);
         let changed = fs::read_link(&link).ok().as_deref() != Some(want.as_path());
@@ -833,7 +821,7 @@ pub enum Origin {
     Outside,
 }
 
-/// `Managed` when the canonical path of `exe` is `<canonical versions>/<id>/<one of BINARIES>` and that directory's
+/// `Managed` when the canonical path of `exe` is `<canonical versions>/<id>/<one of app.binaries>` and that directory's
 /// `BUILD.json` reads; else `Outside`.
 pub fn origin(dirs: &Dirs, exe: &Path) -> Origin {
     let (Ok(exe), Ok(versions)) = (fs::canonicalize(exe), fs::canonicalize(dirs.versions())) else { return Origin::Outside };
@@ -841,7 +829,7 @@ pub fn origin(dirs: &Dirs, exe: &Path) -> Origin {
     let mut parts = rest.components();
     let (Some(Component::Normal(id)), Some(Component::Normal(leaf)), None) = (parts.next(), parts.next(), parts.next()) else { return Origin::Outside };
     let Some(id) = id.to_str().filter(|id| valid_id(id)) else { return Origin::Outside };
-    if !leaf.to_str().is_some_and(|l| BINARIES.contains(&l)) { return Origin::Outside }
+    if !leaf.to_str().is_some_and(|l| dirs.app.binaries.contains(&l)) { return Origin::Outside }
     match Package::read_manifest(&versions.join(id).join(MANIFEST)) {
         Ok(manifest) => Origin::Managed { id: id.to_string(), release: manifest.build.release },
         Err(_) => Origin::Outside,

@@ -174,7 +174,7 @@ pub(crate) fn way_back_windows(failed: &str, unit: Option<String>, why: String) 
 
 /// The supervisor's verdict, or why it could not start.
 fn run(id: &str, token: Option<String>, release: &mut dyn FnMut() -> Result<(), String>) -> Result<Verdict, String> {
-    let dirs = Dirs::from_env(&|name| std::env::var_os(name)).map_err(|e| e.to_string())?;
+    let dirs = Dirs::from_env(&rustam_update::app::RUSTAM, &|name| std::env::var_os(name)).map_err(|e| e.to_string())?;
     let own_exe = std::env::current_exe().map_err(|e| format!("this program: {e}"))?;
     let own = layout::origin(&dirs, &own_exe);
     let own_id = match &own { Origin::Managed { id, .. } => Some(id.as_str()), Origin::Outside => None };
@@ -258,7 +258,7 @@ pub fn arrival_line(from: &rustam_proto::build::Build, own: &rustam_proto::build
 /// install that holds it). A build that runs from elsewhere has nothing to make true. `Err`: `switch` or `make_true` failed
 /// (the build is not the installed one); a failing `collect` only prints a warning.
 pub fn commit_layout() -> Result<(), String> {
-    let dirs = match Dirs::from_env(&|name| std::env::var_os(name)) {
+    let dirs = match Dirs::from_env(&rustam_update::app::RUSTAM, &|name| std::env::var_os(name)) {
         Err(error) if error.kind() == io::ErrorKind::Unsupported => return Ok(()),
         dirs => dirs.map_err(|e| e.to_string())?,
     };
@@ -294,7 +294,7 @@ enum Guarding {
 /// gets the other end of the socket as its standard input (`crate::guard`). `None`: nothing to guard, or the guard could
 /// not be started (said in the journal).
 pub fn start_guard() -> Option<UnixStream> {
-    let dirs = Dirs::from_env(&|name| std::env::var_os(name)).ok()?;
+    let dirs = Dirs::from_env(&rustam_update::app::RUSTAM, &|name| std::env::var_os(name)).ok()?;
     let exe = std::env::current_exe().ok()?;
     let Origin::Managed { id, .. } = layout::origin(&dirs, &exe) else { return None };
     if layout::current(&dirs).as_deref() != Some(id.as_str()) { return None }

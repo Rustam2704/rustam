@@ -195,7 +195,7 @@ impl Update {
     /// The program's own hooks: the install of the environment, the network, threads.
     pub fn live() -> Self {
         let lookup = |name: &str| std::env::var_os(name);
-        let dirs = Dirs::from_env(&lookup).ok();
+        let dirs = Dirs::from_env(&rustam_update::app::RUSTAM, &lookup).ok();
         // The one place of a download (`fetch::cache_dir`); without it nothing is fetched and the reason is told.
         let cache = fetch::cache_dir(&lookup).map_err(|e| e.to_string());
         let address = feed::address(&lookup);

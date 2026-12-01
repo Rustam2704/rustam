@@ -6,6 +6,7 @@
 //! `feed` reads the signed release manifest and says whether a newer build exists. `net` is the network behind it
 //! (`ureq` over rustls); `fetch` downloads the build a release names, checks and unpacks it and adds it to the install.
 
+pub mod app;
 pub mod layout;
 pub mod handover;
 pub mod feed;
