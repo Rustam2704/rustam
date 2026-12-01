@@ -34,6 +34,7 @@ use crate::wl::input::InputEvent;
 
 mod picture;
 mod voice;
+pub(in crate::ui) use voice::Target as VoiceTarget;
 
 /// The panel's width when the owner has not set one (logical points), and the least it is made.
 pub const WIDTH: f32 = 380.0;
@@ -174,6 +175,8 @@ impl Questions {
     pub(super) fn dictating(&self) -> bool { self.voice.is_running() }
     #[cfg(test)]
     pub(super) fn pretend_dictating(&mut self) { self.voice.pretend_running(); }
+    /// A field that takes dictation as drawn: with the level line while Space is held in it (`Voice::with_meter`).
+    pub(super) fn voice_meter(&self, session: &str, target: &VoiceTarget, field: Node) -> Node { self.voice.with_meter(session, target, field) }
     pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
     /// The session whose terminal the work area showed at the last layout: the one the right panel is for.
     pub(super) fn shown_session(&self) -> Option<&str> { self.shown.as_deref() }
@@ -1129,8 +1132,7 @@ impl Ui {
             Step::VoiceHold(i) => {
                 let (Some(session), Some(n)) = (self.questions.shown.clone(), self.own_number(i)) else { return (0, 0) };
                 self.ask_focus(Some(Spot::Own(n)));
-                self.questions.voice.inert();
-                self.voice_begin(&session, Spot::Own(n), cx);
+                self.voice_hold_inert(&session, voice::Target::Own(n), cx);
                 true
             }
             Step::VoiceHeard(level, text) => {

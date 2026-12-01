@@ -27,6 +27,7 @@
 use std::collections::HashMap;
 use rustam_tree::{Align, AxisRule, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Node, Overlay, Point, Side, SizeRule, Stroke, logical_px};
 use super::Ui;
+use super::ask::VoiceTarget;
 use super::keyboard::Holder;
 use super::lines::{LinesField, PAD_X};
 use super::widgets::{ACCENT, BUTTON_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, TEXT, fill, fixed, text, text_button};
@@ -157,7 +158,7 @@ impl Ui {
         self.saved_draft(session).unwrap_or_default()
     }
     /// The editor of `session`'s draft, made from the state file's text the first time.
-    fn draft_field(&mut self, session: &str) -> &mut LinesField {
+    pub(super) fn draft_field(&mut self, session: &str) -> &mut LinesField {
         if !self.drafts.fields.contains_key(session) {
             let text = self.draft_text(session);
             self.drafts.fields.insert(session.to_owned(), LinesField::new(&text));
@@ -165,7 +166,7 @@ impl Ui {
         self.drafts.fields.get_mut(session).expect("made above")
     }
     /// The editor's text goes to the state file (the save time writes it).
-    fn draft_save(&mut self, session: &str) {
+    pub(super) fn draft_save(&mut self, session: &str) {
         let Some(text) = self.drafts.fields.get(session).map(LinesField::text) else { return };
         self.write(|w| w.set_draft(session, &text));
     }
@@ -246,7 +247,10 @@ impl Ui {
         body.size.w = fill(); body.size.h = fill();
         body.style.padding = Edges { left: PAD, top: 0.0, right: PAD, bottom: 0.0 };
         match target.as_ref().and_then(|t| self.drafts.fields.get(&t.session).map(|f| (t, f))) {
-            Some((t, field)) => body.children.push(field.node(field_key(), focused, &format!("Write your reply to «{}» here. Enter makes a new line; Ctrl+Enter sends it.", t.name), TEXT_SIZE)),
+            Some((t, field)) => {
+                let node = field.node(field_key(), focused, &format!("Write your reply to «{}» here. Enter makes a new line; Ctrl+Enter sends it; hold Space to dictate.", t.name), TEXT_SIZE);
+                body.children.push(self.questions.voice_meter(&t.session, &VoiceTarget::Draft, node));
+            }
             None => {
                 let mut none = text(panel_key().child_text("none"), "No session is selected: choose a session in the list to write a draft for it.", MUTED, 13.0, false);
                 if let Kind::Leaf(Leaf::Text(spec)) = &mut none.kind { spec.wrap = true; }
@@ -298,6 +302,8 @@ impl Ui {
         if !self.drafts.open { return false; }
         let session = self.draft_target().map(|t| t.session);
         let held = session.as_deref().is_some_and(|s| self.drafts.fields.get(s).is_some_and(|f| f.pointer.held()));
+        // Space held in the editor speaks into it, by the window's one code of dictation (`ask/voice.rs`).
+        if self.draft_keys() && matches!(ev, InputEvent::Key { .. }) && let Some(s) = session.as_deref() && self.voice_key(s, VoiceTarget::Draft, ev, cx) { return true; }
         match ev {
             InputEvent::PointerButton { x, y, button: 0x110..=0x112, pressed: true } => {
                 let p = self.point(*x, *y);
@@ -468,6 +474,13 @@ impl Ui {
             Step::Send => self.draft_send(true, cx),
             Step::Insert => self.draft_send(false, cx),
             Step::Height(h) => { self.drafts.height = h.max(MIN_H); let h = self.drafts.height; self.write(|w| w.draft_height = Some(h)); true }
+            Step::VoiceHold => {
+                if !self.drafts.open { self.drafts.open = true; }
+                self.give_keys(Holder::Draft);
+                let Some(target) = self.draft_target() else { return (0, 0) };
+                self.voice_hold_inert(&target.session, VoiceTarget::Draft, cx);
+                true
+            }
         };
         if changed { self.rebuild(cx) } else { (0, 0) }
     }
@@ -475,13 +488,15 @@ impl Ui {
 
 /// The steps of `--script`: `draft-toggle` (the strip's click), `draft TEXT` (the panel opens, the editor takes the keyboard
 /// and the text is put at the caret, `\n` a new line), `draft-lines N` (N long lines pasted), `draft-send`, `draft-insert`,
-/// `draft-height H` (logical points).
+/// `draft-height H` (logical points), `draft-voice-hold` (Space held in the editor with no microphone and no connection: what
+/// it hears comes from `ask-voice-heard`).
 #[derive(Clone, Debug, PartialEq)]
-pub enum Step { Toggle, Type(String), Paste(String), Lines(usize), Send, Insert, Height(f32) }
+pub enum Step { Toggle, Type(String), Paste(String), Lines(usize), Send, Insert, Height(f32), VoiceHold }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
     match part {
         "draft-toggle" => return Some(Ok(Step::Toggle)),
+        "draft-voice-hold" => return Some(Ok(Step::VoiceHold)),
         "draft-send" => return Some(Ok(Step::Send)),
         "draft-insert" => return Some(Ok(Step::Insert)),
         _ => {}
@@ -678,8 +693,46 @@ mod tests {
 
     #[test]
     fn the_script_steps_parse() {
-        let list = crate::ui::parse_script("draft-toggle;draft two\\nlines;draft-lines 3000;draft-send;draft-insert;draft-height 400").unwrap();
+        let list = crate::ui::parse_script("draft-toggle;draft two\\nlines;draft-lines 3000;draft-send;draft-insert;draft-height 400;draft-voice-hold").unwrap();
         let steps: Vec<Step> = list.into_iter().map(|a| match a { ScriptAction::Draft(step) => step, other => panic!("{other:?}") }).collect();
-        assert_eq!(steps, vec![Step::Toggle, Step::Type("two\nlines".into()), Step::Lines(3000), Step::Send, Step::Insert, Step::Height(400.0)]);
+        assert_eq!(steps, vec![Step::Toggle, Step::Type("two\nlines".into()), Step::Lines(3000), Step::Send, Step::Insert, Step::Height(400.0), Step::VoiceHold]);
+    }
+
+    /// Space in the draft editor, by the window's one code of dictation (the questions panel's): a tap types a space; held
+    /// (the compositor's repeat), it starts a hold that shows "…" at the caret, then what is heard, and the final words go
+    /// in at the caret (with a space before them after a word) and into the state file when the key is up; the editor
+    /// losing the keyboard ends a hold and nothing goes in.
+    #[test]
+    fn space_held_in_the_draft_editor_dictates_at_the_caret_and_a_tap_is_a_space() {
+        let (mut r, _) = window("draft-voice");
+        let log = r.ui.voice_mut().fake();
+        click(&mut r, strip_key());
+        type_in(&mut r, "hello");
+        key(&mut r, 0x20, Some(" "), Modifiers::default());
+        assert_eq!(saved(&r, "s1").as_deref(), Some("hello "), "a tap is a space");
+        key(&mut r, 0xff08, None, Modifiers::default());
+        let space = |r: &mut Rig, pressed: bool, repeat: bool| r.ui.event(InputEvent::Key { raw: 65, keysym: 0x20, unshifted: 0x20, base: 0x20, keypad: false, text: pressed.then(|| " ".to_string()), mods: Modifiers::default(), pressed, repeat }, &mut r.cx);
+        let preview = |r: &Rig| r.ui.drafts.fields.get("s1").and_then(|f| f.editor.preedit().map(|(p, _)| p.to_owned()));
+        space(&mut r, true, false);
+        assert!(log.borrow().is_empty() && preview(&r).is_none(), "a press alone starts nothing");
+        space(&mut r, true, true);
+        assert!(log.borrow().first().is_some_and(|l| l.starts_with("start")), "{:?}", log.borrow());
+        assert_eq!(preview(&r).as_deref(), Some("…"), "listening");
+        r.ui.voice_mut().push(rustam_voice::Event::Interim("big world".into()), false);
+        r.ui.take_voice(&mut r.cx);
+        assert_eq!(preview(&r).as_deref(), Some(" big world"));
+        space(&mut r, false, false);
+        assert!(log.borrow().contains(&"release".to_string()));
+        r.ui.voice_mut().push(rustam_voice::Event::Done(Some("big world".into())), false);
+        r.ui.take_voice(&mut r.cx);
+        assert_eq!((saved(&r, "s1").as_deref(), preview(&r)), (Some("hello big world"), None), "the words at the caret, kept");
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        assert_eq!(preview(&r).as_deref(), Some("…"));
+        click(&mut r, strip_key());
+        assert_eq!(preview(&r), None, "the panel closed with the keyboard: the hold is gone");
+        r.ui.voice_mut().push(rustam_voice::Event::Done(Some("lost".into())), false);
+        r.ui.take_voice(&mut r.cx);
+        assert_eq!(saved(&r, "s1").as_deref(), Some("hello big world"), "its late words go nowhere");
     }
 }
