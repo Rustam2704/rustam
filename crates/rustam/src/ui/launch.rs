@@ -334,6 +334,7 @@ impl Ui {
         self.state.set_sessions_column(Column::restored(saved.session_width, saved.session_folded, defaults.session_width));
         self.state.ask_width = saved.ask_width.filter(|w| w.is_finite() && *w >= super::ask::MIN_WIDTH).unwrap_or(super::ask::WIDTH);
         self.drafts.restore(saved.draft_height);
+        self.questions.restore_closed(&saved.ask_closed);
         self.state.projects_hidden = saved.projects_hidden;
         self.chat.set_kinds(saved.chat_kinds.as_deref());
         self.link.store = Some(store);
