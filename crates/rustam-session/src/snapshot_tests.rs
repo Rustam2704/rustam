@@ -491,3 +491,41 @@ fn the_screen_stream_of_the_alternate_screen_is_the_alternate_screen() {
     same_screen("alt", src.term.grid(), dst.term.grid());
     assert!(!dst.term.mode().contains(TermMode::ALT_SCREEN), "the receiver shows its one screen");
 }
+
+#[test]
+fn the_cursors_pending_wrap_survives_the_snapshot_whatever_mode_it_ends_in() {
+    // The cursor itself is rebuilt with the wrap pending (`Cursor::input_needs_wrap` is compared by `assert_same`).
+    for (name, bytes) in [
+        ("pending", "\x1b[2;1Habcdefghij".as_bytes()),
+        ("pending then wrap off", "\x1b[2;1Habcdefghij\x1b[?7l".as_bytes()),
+        ("pending wide then wrap off", "\x1b[2;1Habcdefgh\u{6f22}\x1b[?7l".as_bytes()),
+        ("saved pending then wrap off", "\x1b[2;1Habcdefghij\x1b7\x1b[?7l\x1b[5;3H".as_bytes()),
+    ] {
+        let mut src = rig(10, 6, 20);
+        src.feed(bytes);
+        assert!(src.term.grid().cursor.input_needs_wrap || src.term.grid().saved_cursor.input_needs_wrap, "{name}: setup");
+        let mut dst = roundtrip(name, &src);
+        tail_check(name, &mut src, &mut dst, b"\x1b[?7hxyz\r\n");
+    }
+}
+
+#[test]
+fn the_primary_screen_under_the_alternate_one_keeps_the_wrap_flag_of_its_waiting_cursor() {
+    // The primary cursor waits to wrap at the end of row 1, which wraps; the alternate screen is shown. The row below
+    // starts with a wide character, a coloured cell and a tab in turn: writing the flag must not change it.
+    for (name, below) in [("plain", "klm"), ("wide", "\u{6f22}lm"), ("coloured", "\x1b[1;31mk\x1b[0mlm"), ("tab", "\tlm")] {
+        let setup = format!("\x1b[2;1Habcdefghij\x1b7{below}\x1b8\x1b[?1049h\x1b[2Jalt");
+        let mut src = rig(10, 6, 20);
+        src.feed(setup.as_bytes());
+        assert!(src.term.mode().contains(TermMode::ALT_SCREEN), "{name}");
+        let primary = src.term.inactive_grid();
+        assert!(primary.cursor.input_needs_wrap && primary[Line(1)][Column(9)].flags.contains(Flags::WRAPLINE), "{name}: setup");
+        let mut dst = roundtrip(name, &src);
+        tail_check(name, &mut src, &mut dst, b"\x1b[?1049lxyz\r\n");
+    }
+    // On the last row nothing can wrap without scrolling: no flag is made, the rest still matches.
+    let mut src = rig(10, 6, 20);
+    src.feed(b"\x1b[6;1Habcdefghij\x1b[?1049h\x1b[2Jalt");
+    let mut dst = roundtrip("last row", &src);
+    tail_check("last row", &mut src, &mut dst, b"\x1b[?1049lxyz\r\n");
+}
