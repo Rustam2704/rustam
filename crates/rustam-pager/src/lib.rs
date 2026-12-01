@@ -238,7 +238,10 @@ impl Pager {
             self.items.push(item);
         }
         if stick {
+            // The new paragraphs are only estimated: the next `window` puts the view at their measured end (a view that
+            // stood at 0 over a short text, too).
             self.offset = self.max_offset(self.viewport);
+            self.keep = Some(Keep::End);
         }
         self.find_in(from);
     }
@@ -346,9 +349,11 @@ impl Pager {
         self.clamp_offset(viewport);
     }
 
+    /// The view goes to the end, and the next `window` keeps it at the end of what it measures: the end placed now is
+    /// the one of the estimates, which a text shorter than the view by its estimates (offset 0) would otherwise keep.
     pub fn scroll_to_end(&mut self, viewport: i32) {
         self.viewport = viewport;
-        self.keep = None;
+        self.keep = Some(Keep::End);
         self.offset = self.max_offset(viewport);
     }
 

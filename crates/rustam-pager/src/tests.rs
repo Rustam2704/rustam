@@ -492,6 +492,27 @@ fn few_tall_at_end(viewport: i32) -> Pager {
     p
 }
 
+/// A text that fits the view by its estimates (the end placed is 0) but not by its measures: the view sent to the end goes
+/// to the measured end, and so does a view at the end that a paragraph is appended under.
+#[test]
+fn the_end_placed_by_estimates_is_the_measured_end_after_the_window() {
+    let mut p = Pager::new(20, 4);
+    p.set_width(50);
+    p.set_items((0..5).map(|i| text_item(i, "tall")).collect());
+    p.scroll_to_end(600);
+    assert_eq!(p.offset(), 0, "five estimates fit the view");
+    let w = p.window(600, 100, &mut |_: &Item, _: i32| 400);
+    assert_eq!(w.offset, w.total - 600, "the measured end");
+    assert_eq!(w.items.last().map(|it| it.index), Some(4));
+    let mut short = Pager::new(20, 4);
+    short.set_width(50);
+    short.set_items(vec![text_item(0, "one")]);
+    short.window(600, 100, &mut |_: &Item, _: i32| 100);
+    short.append((1..4).map(|i| text_item(i, "tall")).collect());
+    let w = short.window(600, 100, &mut |_: &Item, _: i32| 400);
+    assert_eq!(w.offset, w.total - 600, "the appended paragraphs' measured end");
+}
+
 #[test]
 fn a_short_conversation_at_its_end_stays_at_the_end_after_another_width() {
     let mut p = few_tall_at_end(600);
