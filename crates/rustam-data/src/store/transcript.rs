@@ -89,6 +89,21 @@ fn tool_summary(input: &Value) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
 }
 pub fn read(path: &Path, max_blocks: usize) -> io::Result<Transcript> { read_from(BufReader::new(File::open(path)?), max_blocks) }
+/// The records of the last `bytes` of a file longer than that, from its first whole line: the newest messages of a long
+/// conversation, read in a moment while the whole file is read after them. `None`: the file is not longer than `bytes`
+/// (its whole read is as quick). A record that needs one before it to be read (none does today) reads as it can.
+pub fn read_end(path: &Path, bytes: u64) -> io::Result<Option<Transcript>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len <= bytes { return Ok(None); }
+    file.seek(SeekFrom::Start(len - bytes))?;
+    let mut reader = BufReader::new(file);
+    // The cut lands inside a record: its rest is passed over.
+    let mut skipped = Vec::new();
+    reader.read_until(b'\n', &mut skipped)?;
+    read_from(reader, usize::MAX).map(Some)
+}
 /// `read` of records that are not in a file (the sample conversation of `--sample` is made of them).
 pub fn read_from(mut reader: impl BufRead, max_blocks: usize) -> io::Result<Transcript> {
     let mut parse = Parse::new(max_blocks);

@@ -716,6 +716,8 @@ impl Pane {
     /// Move the view; positive = towards older lines.
     pub(super) fn scroll_view(&mut self, lines: i32) {
         self.drop_box_selection();
+        // The owner moves the view himself: the chat panel's mark has done its work.
+        self.core.clear_mark();
         self.core.scroll(lines);
         self.unconsumed = true;
     }

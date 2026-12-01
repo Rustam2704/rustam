@@ -274,6 +274,10 @@ pub struct Term<T> {
 
     pub selection: Option<Selection>,
 
+    /// rustam addition (see vendor/PATCH.md): lines marked by the window (the place a chat message was drawn). Not a
+    /// selection: nothing copies it. The core moves and drops it exactly as it does `selection`.
+    pub mark: Option<Selection>,
+
     /// Currently active grid.
     ///
     /// Tracks the screen buffer currently in use. While the alternate screen buffer is active,
@@ -444,6 +448,7 @@ impl<T> Term<T> {
             title_stack: Default::default(),
             is_focused: Default::default(),
             selection: Default::default(),
+            mark: Default::default(),
             title: Default::default(),
             mode: Default::default(),
         }
@@ -685,13 +690,19 @@ impl<T> Term<T> {
         // Invalidate selection and tabs only when necessary.
         if old_cols != num_cols {
             self.selection = None;
+            self.mark = None;
 
             // Recreate tabs list.
             self.tabs.resize(num_cols);
-        } else if let Some(selection) = self.selection.take() {
+        } else {
             let max_lines = cmp::max(num_lines, old_lines) as i32;
             let range = Line(0)..Line(max_lines);
-            self.selection = selection.rotate(self, &range, -delta);
+            if let Some(selection) = self.selection.take() {
+                self.selection = selection.rotate(self, &range, -delta);
+            }
+            if let Some(mark) = self.mark.take() {
+                self.mark = mark.rotate(self, &range, -delta);
+            }
         }
 
         // Clamp vi cursor to viewport.
@@ -773,6 +784,7 @@ impl<T> Term<T> {
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.mode ^= TermMode::ALT_SCREEN;
         self.selection = None;
+        self.mark = None;
         self.mark_fully_damaged();
     }
 
@@ -792,6 +804,7 @@ impl<T> Term<T> {
         // Scroll selection.
         self.selection =
             self.selection.take().and_then(|s| s.rotate(self, &region, -(lines as i32)));
+        self.mark = self.mark.take().and_then(|s| s.rotate(self, &region, -(lines as i32)));
 
         // Scroll vi mode cursor.
         let line = &mut self.vi_mode_cursor.point.line;
@@ -818,6 +831,7 @@ impl<T> Term<T> {
 
         // Scroll selection.
         self.selection = self.selection.take().and_then(|s| s.rotate(self, &region, lines as i32));
+        self.mark = self.mark.take().and_then(|s| s.rotate(self, &region, lines as i32));
 
         self.grid.scroll_up(&region, lines);
 
@@ -1724,7 +1738,8 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         let range = self.grid.cursor.point.line..=self.grid.cursor.point.line;
-        self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+        self.selection = self.selection.take().filter(|s| !s.intersects_range(range.clone()));
+        self.mark = self.mark.take().filter(|s| !s.intersects_range(range));
     }
 
     /// Set the indexed color value.
@@ -1840,7 +1855,8 @@ impl<T: EventListener> Handler for Term<T> {
                 }
 
                 let range = Line(0)..=cursor.line;
-                self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+                self.selection = self.selection.take().filter(|s| !s.intersects_range(range.clone()));
+                self.mark = self.mark.take().filter(|s| !s.intersects_range(range));
             },
             ansi::ClearMode::Below => {
                 let cursor = self.grid.cursor.point;
@@ -1853,7 +1869,8 @@ impl<T: EventListener> Handler for Term<T> {
                 }
 
                 let range = cursor.line..Line(screen_lines as i32);
-                self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+                self.selection = self.selection.take().filter(|s| !s.intersects_range(range.clone()));
+                self.mark = self.mark.take().filter(|s| !s.intersects_range(range));
             },
             ansi::ClearMode::All => {
                 if self.mode.contains(TermMode::ALT_SCREEN) {
@@ -1871,6 +1888,7 @@ impl<T: EventListener> Handler for Term<T> {
                 }
 
                 self.selection = None;
+                self.mark = None;
             },
             ansi::ClearMode::Saved if self.history_size() > 0 => {
                 self.grid.clear_history();
@@ -1879,6 +1897,7 @@ impl<T: EventListener> Handler for Term<T> {
                     self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Cursor);
 
                 self.selection = self.selection.take().filter(|s| !s.intersects_range(..Line(0)));
+                self.mark = self.mark.take().filter(|s| !s.intersects_range(..Line(0)));
             },
             // We have no history to clear.
             ansi::ClearMode::Saved => (),
@@ -1915,6 +1934,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.title_stack = Vec::new();
         self.title = None;
         self.selection = None;
+        self.mark = None;
         self.vi_mode_cursor = Default::default();
         self.keyboard_mode_stack = Default::default();
         self.inactive_keyboard_mode_stack = Default::default();

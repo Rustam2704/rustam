@@ -14,7 +14,7 @@ fn piece_starts(full: &str, pieces: &[text::Piece]) -> Vec<usize> {
 }
 /// The boxes under the byte ranges `ranges` of the joined text of `spec`, device pixels inside the paragraph, each with the
 /// number of its range; from the same layout the painter makes.
-pub(super) fn range_boxes(spec: &TextSpec, (width, scale): (i32, u32), cx: &Cx, ranges: &[(usize, usize)]) -> Vec<(usize, i32, i32, i32, i32)> {
+pub(in crate::ui) fn range_boxes(spec: &TextSpec, (width, scale): (i32, u32), cx: &Cx, ranges: &[(usize, usize)]) -> Vec<(usize, i32, i32, i32, i32)> {
     let measure = |s: &str, st: &TextStyle| cx.measure_text(s, st);
     let lines = text::layout(spec, Some(width), scale, measure);
     let full: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
@@ -181,16 +181,18 @@ impl Ready {
         (false, self.selected_text())
     }
     /// The selected text, taken from the conversation (not from the screen): as the old hub's text view gives it, each paragraph is
-    /// its label line and its text followed by an empty line; the paragraphs the "Tool output" switch hides are left out.
+    /// its label line and its text followed by an empty line; the paragraphs the "Tool output" switch hides are left out. The
+    /// places count in the text shown (its Markdown rendered); the copy is the text as written (`copy_of`).
     pub(super) fn selected_text(&self) -> Option<String> {
         let (a, b) = self.ordered()?;
         let mut out = String::new();
         for block in a.block..=b.block {
             if !self.shown_block(block) { continue; }
-            let full = full_of(&self.blocks[block]);
-            let from = if block == a.block { a.at.min(full.len()) } else { 0 };
-            let to = if block == b.block { b.at.min(full.len()) } else { full.len() };
-            out.push_str(full.get(from..to.max(from)).unwrap_or_default());
+            let (label, doc) = shown_parts(&self.blocks[block]);
+            let len = label.len() + doc.text().len();
+            let from = if block == a.block { a.at.min(len) } else { 0 };
+            let to = if block == b.block { b.at.min(len) } else { len };
+            if to > from { out.push_str(&crate::ui::markdown::copy_with_label(&label, &doc, &self.blocks[block].text, from, to)); }
             if block != b.block { out.push_str("\n\n"); }
         }
         (!out.is_empty()).then_some(out)

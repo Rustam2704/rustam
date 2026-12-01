@@ -588,9 +588,17 @@ impl Pane {
     /// The text of every line the terminal holds, its history first (`TermCore::all_lines`): where the chat panel looks
     /// for a message of the conversation.
     pub fn all_lines(&self) -> Vec<(String, bool)> { self.core.all_lines() }
-    /// The selected text and how far the view is scrolled up (tests of the chat panel's jump).
+    /// The marked lines' text (`show_lines`), the selected text and how far the view is scrolled up (tests of the chat
+    /// panel's jump).
     #[cfg(test)]
-    pub(crate) fn marked_for_tests(&self) -> (Option<String>, usize) { (self.core.selection_text(), self.core.display_offset()) }
+    pub(crate) fn marked_for_tests(&self) -> (Option<String>, Option<String>, usize) {
+        let lines = self.core.all_lines();
+        let marked = self.core.marked_lines().map(|(a, b)| lines[a..=b].iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n"));
+        (marked, self.core.selection_text(), self.core.display_offset())
+    }
+    /// The owner selects all the terminal holds (tests of the chat panel's mark).
+    #[cfg(test)]
+    pub(crate) fn select_all_for_tests(&mut self) { self.core.select_all(); }
     /// Lines `first..=last` of `all_lines` brought into the view and marked (`TermCore::show_lines`), drawn at once.
     /// False when there is no such line.
     pub fn show_lines(&mut self, first: usize, last: usize, cx: &mut Cx) -> bool {
@@ -602,6 +610,13 @@ impl Pane {
             self.settle(cx);
         }
         shown
+    }
+    /// The mark of `show_lines` goes (the chat panel's click found no place this time), drawn at once.
+    pub fn clear_mark(&mut self, cx: &mut Cx) {
+        if self.core.clear_mark() {
+            self.unconsumed = true;
+            self.settle(cx);
+        }
     }
 
     pub(crate) fn size_message(&self) -> Resize {
@@ -871,8 +886,19 @@ impl Pane {
     }
 
     /// Input for the program: encoded by the core's modes and sent when live, kept as it is until the snapshot ends
-    /// while connecting, dropped in the other states.
+    /// while connecting, dropped in the other states. The owner's input ends the chat panel's mark of lines (it has
+    /// moved on); a report of the pointer to the program (`send_report`) does not.
     fn send_pending(&mut self, pending: Pending, cx: &mut Cx) {
+        if self.core.clear_mark() { self.unconsumed = true; }
+        self.deliver(pending, cx);
+    }
+
+    /// The pointer's report to a program that asked for the mouse: input, but not the owner's typing.
+    fn send_report(&mut self, bytes: Vec<u8>, cx: &mut Cx) {
+        self.deliver(Pending::Bytes(bytes), cx);
+    }
+
+    fn deliver(&mut self, pending: Pending, cx: &mut Cx) {
         match self.state {
             PaneState::Live => {
                 let bytes = match pending {
@@ -963,7 +989,7 @@ impl Pane {
         }
         let bytes = encode_mouse(event, &modes);
         if !bytes.is_empty() {
-            self.send_input(bytes, cx);
+            self.send_report(bytes, cx);
         }
     }
 
@@ -1018,7 +1044,7 @@ impl Pane {
         for _ in 0..count {
             let bytes = encode_mouse(event, modes);
             if !bytes.is_empty() {
-                self.send_input(bytes, cx);
+                self.send_report(bytes, cx);
             }
         }
     }

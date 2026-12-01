@@ -139,6 +139,7 @@ struct FingerprintView {
     cursor: Option<Cursor>,
     caret: Option<(u16, u16)>,
     range: Option<SelectionRange>,
+    mark: Option<SelectionRange>,
     plain_bg: bool,
 }
 
@@ -233,6 +234,15 @@ impl Screen {
         let before = self.selected_text_if_any();
         self.parser.advance(&mut self.term, bytes);
         self.drop_selection_if_text_changed(before);
+        self.drop_mark_out_of_history();
+    }
+
+    /// The core keeps the mark on its lines as they scroll, and when they go out of the top of a full history it
+    /// keeps a mark of nothing: lines that left the history leave no mark behind.
+    fn drop_mark_out_of_history(&mut self) {
+        if self.term.mark.is_some() && self.mark_range().is_none() {
+            self.term.mark = None;
+        }
     }
 
     /// Text under the selection, `None` when nothing is selected.
@@ -267,6 +277,7 @@ impl Screen {
             let before = self.selected_text_if_any();
             self.parser.stop_sync(&mut self.term);
             self.drop_selection_if_text_changed(before);
+            self.drop_mark_out_of_history();
         }
     }
 
@@ -440,7 +451,9 @@ impl Screen {
         }
     }
 
-    fn cell<'a>(&self, col: u16, source: &'a TermCell, selected: bool) -> Option<CellView<'a>> {
+    /// `marked`: the cell is on the lines of the mark (`show_lines`): its background is tinted, its text keeps its
+    /// colours, so it does not read as a selection.
+    fn cell<'a>(&self, col: u16, source: &'a TermCell, selected: bool, marked: bool) -> Option<CellView<'a>> {
         let flags = source.flags;
         if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
             return None;
@@ -459,6 +472,8 @@ impl Screen {
         if selected {
             fg = self.palette.selection_fg;
             bg = self.palette.selection_bg;
+        } else if marked {
+            bg = mark_tint(bg);
         }
         let underline = if flags.contains(Flags::DOUBLE_UNDERLINE) {
             Underline::Double
@@ -475,6 +490,7 @@ impl Screen {
         };
         let extra = source.zerowidth().unwrap_or_default();
         let visible = selected
+            || marked
             || source.c != ' ' && source.c != '\t'
             || !extra.is_empty()
             || bg != self.palette.bg
@@ -501,11 +517,13 @@ impl Screen {
         let line = Line(i32::from(row) - self.display_offset() as i32);
         let grid = self.term.grid();
         let range = self.selection_range();
+        let mark = self.mark_range();
         (0..self.cols)
             .filter_map(|col| {
                 let source = &grid[line][Column(usize::from(col))];
                 let selected = in_selection(range.as_ref(), line, col, source);
-                self.cell(col, source, selected).map(|cell| cell.owned())
+                let marked = in_selection(mark.as_ref(), line, col, source);
+                self.cell(col, source, selected, marked).map(|cell| cell.owned())
             })
             .collect()
     }
@@ -515,6 +533,13 @@ impl Screen {
             .selection
             .as_ref()
             .and_then(|selection| selection.to_range(&self.term))
+    }
+
+    fn mark_range(&self) -> Option<SelectionRange> {
+        self.term
+            .mark
+            .as_ref()
+            .and_then(|mark| mark.to_range(&self.term))
     }
 
     /// One fingerprint per visible row, from everything `row` and the picture draw it from: the cells as the core
@@ -537,7 +562,8 @@ impl Screen {
             // it leaves.
             caret: self.caret_drawn.then(|| self.cursor_cell()).flatten(),
             range: self.selection_range(),
-            plain_bg: self.term.colors()[NamedColor::Background].is_none(),
+            mark: self.mark_range(),
+            plain_bg:self.term.colors()[NamedColor::Background].is_none(),
         }
     }
 
@@ -549,6 +575,7 @@ impl Screen {
         for (col, source) in self.term.grid()[line][..cols].iter().enumerate() {
             let col = col as u16;
             let selected = in_selection(view.range.as_ref(), line, col, source);
+            let marked = in_selection(view.mark.as_ref(), line, col, source);
             let extra = source.zerowidth();
             hasher.write_u64(
                 u64::from(source.c)
@@ -556,7 +583,10 @@ impl Screen {
                     | color_bits(source.fg) << 37,
             );
             hasher.write_u64(
-                color_bits(source.bg) | u64::from(selected) << 26 | u64::from(extra.is_some()) << 27,
+                color_bits(source.bg)
+                    | u64::from(selected) << 26
+                    | u64::from(extra.is_some()) << 27
+                    | u64::from(marked) << 28,
             );
             if let Some(extra) = extra {
                 hasher.write_usize(extra.len());
@@ -565,7 +595,7 @@ impl Screen {
                 }
             }
             if !occupied {
-                occupied = self.occupies(col, source, selected, view.plain_bg);
+                occupied = marked || self.occupies(col, source, selected, view.plain_bg);
             }
         }
         if let Some((_, col)) = view.caret.filter(|&(r, _)| r == row) {
@@ -612,7 +642,7 @@ impl Screen {
         {
             return false;
         }
-        self.cell(col, source, selected).is_some()
+        self.cell(col, source, selected, false).is_some()
     }
 
     fn visible_point(&self, row: u16, col: u16) -> Point {
@@ -701,9 +731,10 @@ impl Screen {
     }
 
     /// Lines `first..=last` of `all_lines` are brought into the view, the first of them a quarter of the view down from
-    /// its top (as near as the history allows), and selected whole (a selection by rows), so they stand out until the
-    /// next selection or click takes it away. The selection is the core's: it stays on these lines as output scrolls
-    /// them. False when there is no such line.
+    /// its top (as near as the history allows), and marked whole (`Term::mark`, a tint under them: not a selection, so
+    /// nothing copies it and the owner's own selection stays). The core keeps the mark on these lines as output scrolls
+    /// them and drops it when they are erased or leave the history; the window drops it at the next input, a scroll by
+    /// the owner or another mark (`clear_mark`). False when there is no such line.
     pub fn show_lines(&mut self, first: usize, last: usize) -> bool {
         let grid = self.term.grid();
         let history = grid.history_size();
@@ -716,10 +747,28 @@ impl Screen {
         let now = self.display_offset();
         self.term.scroll_display(Scroll::Delta(wanted as i32 - now as i32));
         let at = |k: usize| Line(k as i32 - history as i32);
-        let mut selection = Selection::new(SelectionType::Lines, Point::new(at(first), Column(0)), Side::Left);
-        selection.update(Point::new(at(last), self.term.grid().last_column()), Side::Right);
-        self.term.selection = Some(selection);
+        let mut mark = Selection::new(SelectionType::Lines, Point::new(at(first), Column(0)), Side::Left);
+        mark.update(Point::new(at(last), self.term.grid().last_column()), Side::Right);
+        self.term.mark = Some(mark);
         true
+    }
+
+    /// The mark of `show_lines` goes. True when there was one.
+    pub fn clear_mark(&mut self) -> bool {
+        self.term.mark.take().is_some()
+    }
+
+    /// Whether lines are marked (`show_lines`) and still held.
+    pub fn has_mark(&self) -> bool {
+        self.mark_range().is_some()
+    }
+
+    /// The marked lines as indices of `all_lines` (first, last), where output has moved them to.
+    pub fn marked_lines(&self) -> Option<(usize, usize)> {
+        let range = self.mark_range()?;
+        let history = self.term.grid().history_size() as i32;
+        let at = |line: Line| usize::try_from(line.0 + history).unwrap_or(0);
+        Some((at(range.start.line), at(range.end.line)))
     }
 
     pub fn has_selection(&self) -> bool {
@@ -1220,6 +1269,18 @@ impl TermCore {
     pub fn show_lines(&mut self, first: usize, last: usize) -> bool {
         self.run(|s| s.show_lines(first, last))
     }
+    /// See `Screen::clear_mark`.
+    pub fn clear_mark(&mut self) -> bool {
+        self.run(Screen::clear_mark)
+    }
+    /// See `Screen::has_mark`.
+    pub fn has_mark(&self) -> bool {
+        self.read(Screen::has_mark)
+    }
+    /// See `Screen::marked_lines`.
+    pub fn marked_lines(&self) -> Option<(usize, usize)> {
+        self.read(Screen::marked_lines)
+    }
     /// See `Screen::row_cells`.
     pub fn row_cells(&self, row: u16) -> Vec<RowChar> {
         self.read(|s| s.row_cells(row))
@@ -1249,6 +1310,13 @@ fn color_bits(color: Color) -> u64 {
         Color::Indexed(index) => 1 << 24 | u64::from(index),
         Color::Named(named) => 2 << 24 | named as u64,
     }
+}
+
+/// The background of a marked cell (`Screen::show_lines`): its own background turned towards a steel blue, so the
+/// marked lines stand out in any theme while their text keeps the program's colours (a selection repaints both).
+fn mark_tint(bg: [u8; 3]) -> [u8; 3] {
+    const TINT: [u8; 3] = [64, 112, 168];
+    [0, 1, 2].map(|i| ((u16::from(bg[i]) * 9 + u16::from(TINT[i]) * 7) / 16) as u8)
 }
 
 fn in_selection(range: Option<&SelectionRange>, line: Line, col: u16, source: &TermCell) -> bool {
@@ -1375,12 +1443,45 @@ mod tests {
         assert_eq!(wrapped[at + 1], ("uvwxyz".to_owned(), false));
         assert!(term.show_lines(10, 11));
         assert_eq!(term.row_text(2), "line 10", "a quarter of 8 rows down");
-        assert_eq!(term.selection_text().as_deref(), Some("line 10\nline 11\n"));
-        term.feed(b"more\r\n");
-        assert_eq!(term.selection_text().as_deref(), Some("line 10\nline 11\n"), "the mark keeps its text");
+        assert!(term.has_mark());
         assert!(term.show_lines(0, 0), "the oldest line: the view stands at the top of the history");
         assert_eq!(term.row_text(0), "line 0");
         assert!(!term.show_lines(5, lines.len() + 3), "no such line");
+    }
+
+    /// The lines `show_lines` marks are tinted, not selected: nothing copies them, a selection the owner had stays, the
+    /// mark rides on its lines as output scrolls them and goes when they leave the history or the window drops it.
+    #[test]
+    fn a_mark_is_not_a_selection_and_moves_with_its_lines() {
+        let mut term = core(20, 8);
+        for i in 0..40 {
+            term.feed(format!("line {i}\r\n").as_bytes());
+        }
+        term.select_start(6, 0, false, SelectKind::Cell);
+        term.select_update(6, 3, true);
+        let owned = term.selection_text();
+        assert!(owned.is_some());
+        assert!(term.show_lines(10, 11));
+        assert_eq!(term.selection_text(), owned, "the owner's selection is not taken");
+        term.select_clear();
+        assert!(!term.has_selection(), "the mark is no selection: Ctrl+C has nothing to copy");
+        assert!(term.has_mark());
+        let tinted = |term: &TermCore, row: u16| term.row(row).first().map(|c| c.bg);
+        assert_eq!(tinted(&term, 2), Some(mark_tint(palette().bg)), "the marked line's background is tinted");
+        assert_ne!(Some(mark_tint(palette().bg)), Some(palette().selection_bg));
+        assert_ne!(tinted(&term, 1), Some(mark_tint(palette().bg)), "the line above is not marked");
+        // Output scrolls the history under a view held up: the view and the mark stay on «line 10».
+        term.feed(b"more\r\nand more\r\n");
+        let row = (0..8).find(|&r| term.row_text(r) == "line 10").expect("line 10 still in the view");
+        assert_eq!(tinted(&term, row), Some(mark_tint(palette().bg)), "the mark moved with its line");
+        assert!(term.clear_mark());
+        assert!(!term.has_mark() && !term.clear_mark());
+        // Marked lines that leave the history take the mark with them.
+        assert!(term.show_lines(0, 0));
+        for i in 0..200 {
+            term.feed(format!("flood {i}\r\n").as_bytes());
+        }
+        assert!(!term.has_mark(), "the line left the history: no mark is left");
     }
 
     #[test]

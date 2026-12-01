@@ -11,6 +11,9 @@ use crate::store::transcript::{Block, More, Tail, Transcript};
 /// What the thread read.
 #[derive(Debug)]
 pub enum News {
+    /// The newest records of a long file (`transcript::read_end`), sent before its whole read: the panel shows them while
+    /// the rest is read. The `Read` that follows replaces them.
+    Preview(Transcript),
     /// The file read from its start (the first read, or the file written anew).
     Read(Transcript),
     /// The blocks the file grew by.
@@ -19,7 +22,10 @@ pub enum News {
     Failed(String),
 }
 
-const MASK: u32 = libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+/// A file longer than this is previewed by its last this many bytes (`News::Preview`): a few dozen messages.
+const PREVIEW: u64 = 512 * 1024;
+
+const MASK: u32 =libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 
 /// A follow running; dropping it ends it.
 pub struct Follow { fd: Arc<OwnedFd>, wd: i32, thread: Option<JoinHandle<()>> }
@@ -47,6 +53,11 @@ impl Follow {
                     Err(e) => Some(News::Failed(format!("{}: {e}", tail.path().display()))),
                 }
             };
+            // A long file: its end first, so the newest messages show at once (the whole read of a conversation of
+            // thousands of records takes a while).
+            if let Ok(Some(end)) = crate::store::transcript::read_end(tail.path(), PREVIEW) {
+                if !send(News::Preview(end)) { return; }
+            }
             let mut news = read(&mut tail);
             let mut buf = [0u8; 4096];
             loop {
@@ -126,6 +137,28 @@ mod tests {
         // The emptied file may be read before the new text is in it: an empty read is a read from the start too.
         let read = loop { match next(&rx) { News::Read(t) if !t.blocks.is_empty() => break t, News::Read(_) => {} other => panic!("{other:?}") } };
         assert_eq!(texts(&read.blocks), [(Role::User, "anew".to_owned())]);
+        follow.finish();
+    }
+
+    /// A long file: its newest records come first (from a whole line on), then the whole read.
+    #[test]
+    fn a_long_file_is_previewed_by_its_end_before_its_whole_read() {
+        let dir = crate::test_dir::TestDir::new("follow", "preview");
+        let path = dir.join("c.jsonl");
+        let filler = "x".repeat(4000);
+        let text: String = (0..300).map(|i| user(&format!("message {i} {filler}"))).collect();
+        assert!(text.len() as u64 > PREVIEW);
+        std::fs::write(&path, &text).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let follow = Follow::start(path.clone(), move |n| tx.send(n).is_ok()).unwrap();
+        let News::Preview(end) = next(&rx) else { panic!("a long file is previewed first") };
+        assert!(!end.blocks.is_empty() && end.blocks.len() < 300);
+        assert!(end.blocks.iter().all(|b| b.text.starts_with("message ")), "only whole records");
+        assert!(end.blocks.last().unwrap().text.starts_with("message 299 "));
+        let News::Read(whole) = next(&rx) else { panic!("then the whole read") };
+        assert_eq!(whole.blocks.len(), 300);
+        // A short file has no preview.
+        assert!(crate::store::transcript::read_end(&path, text.len() as u64).unwrap().is_none());
         follow.finish();
     }
 
