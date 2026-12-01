@@ -5,7 +5,10 @@
 
 use crate::install::{self, Asker, Went};
 use rustam_proto::build::Build;
-use rustam_update::feed::{self, Check, Release, Transport};
+use rustam_update::command::{self, Newer, NotHere};
+use rustam_update::feed::{self, Check, Transport};
+#[cfg(test)]
+use rustam_update::feed::Release;
 use rustam_update::fetch::{self, Stage};
 use rustam_update::layout::{self, Dirs, Lock, Origin, Package};
 use std::ffi::OsString;
@@ -76,12 +79,6 @@ pub fn check_only(setup: &Setup<'_>, check: &Check, platform: &str, out: &mut im
     0
 }
 
-/// One update at a time, the window's and the command line's alike: the lock of the cache folder, which `fetch` asks
-/// for (`rustam_update::fetch::UpdateLock`). `Ok(None)`: another update holds it.
-fn one_at_a_time(cache: &Path) -> Result<Option<fetch::UpdateLock>, String> {
-    fetch::UpdateLock::try_take(cache).map_err(|e| e.to_string())
-}
-
 /// The progress of a fetch on `out`: one line rewritten in place on a terminal, else a line per stage and per 10 %.
 struct Progress<'a, W: Write> {
     out: &'a mut W,
@@ -150,34 +147,36 @@ pub fn update(
     err: &mut impl Write,
 ) -> i32 {
     let label = setup.own.label();
-    let why = match setup.origin {
-        Origin::Managed { release: true, .. } => None,
-        Origin::Managed { release: false, .. } => Some("it is a developer build — install the new one with xtask".to_owned()),
-        Origin::Outside => Some(format!("it does not run from {}", setup.dirs.versions().display())),
-    };
-    if let Some(why) = why {
-        tell(err, setup, &format!("this rustam ({label}) was not installed from a release, so it does not update itself: {why}"));
-        return NOT_HERE;
+    let version = std::cell::OnceCell::<String>::new();
+    let (mut open, mut told) = (false, None);
+    let result = command::newer(
+        setup.dirs, setup.cache, setup.origin, check, transport,
+        &mut |release| { let _ = version.set(release.version.clone()); },
+        &mut |stage| {
+            let mut progress = Progress { out: &mut *out, tty: setup.tty, version: version.get().map_or("", String::as_str), open, told };
+            progress.stage(stage);
+            open = progress.open;
+            told = progress.told;
+        },
+    );
+    match result {
+        Newer::NotHere(why) => {
+            let why = match why {
+                NotHere::Developer => "it is a developer build — install the new one with xtask".to_owned(),
+                NotHere::Outside => format!("it does not run from {}", setup.dirs.versions().display()),
+            };
+            tell(err, setup, &format!("this rustam ({label}) was not installed from a release, so it does not update itself: {why}"));
+            NOT_HERE
+        }
+        Newer::Busy => { tell(err, setup, "another update is running"); FAILED }
+        Newer::NoLock(why) => { tell(err, setup, &why); FAILED }
+        Newer::UpToDate => say_check(setup, &Check::UpToDate, platform, out, err).unwrap_or(0),
+        Newer::NoBuildForThisPlatform { version } => say_check(setup, &Check::NoBuildForThisPlatform { version }, platform, out, err).unwrap_or(0),
+        Newer::CheckFailed(why) => say_check(setup, &Check::Failed(why), platform, out, err).unwrap_or(FAILED),
+        Newer::FetchFailed(why) => { tell(err, setup, &why.text()); FAILED }
+        // The fetched build is held until it is current or given up: through `activate`.
+        Newer::Fetched { fetched, one: _one, .. } => make_running_told(setup, &fetched.id, asker, out, err),
     }
-    let one = match one_at_a_time(setup.cache) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => { tell(err, setup, "another update is running"); return FAILED }
-        Err(why) => { tell(err, setup, &why); return FAILED }
-    };
-    let checked = check();
-    if let Some(code) = say_check(setup, &checked, platform, out, err) { return code }
-    let Check::Available(release) = checked else { return 0 };
-    // the fetched build is held (`Fetched::hold`) until it is current or given up: through `activate`
-    let fetched = match download(setup, transport, &release, &one, out) {
-        Ok(fetched) => fetched,
-        Err(why) => { tell(err, setup, &why); return FAILED }
-    };
-    make_running_told(setup, &fetched.id, asker, out, err)
-}
-
-fn download(setup: &Setup<'_>, transport: &dyn Transport, release: &Release, one: &fetch::UpdateLock, out: &mut impl Write) -> Result<fetch::Fetched, String> {
-    let mut progress = Progress { out, tty: setup.tty, version: &release.version, open: false, told: None };
-    fetch::fetch(transport, release, setup.dirs, setup.cache, one, &mut |stage| progress.stage(stage)).map_err(|e| e.text())
 }
 
 /// How `update --back` ended, before it is told to anyone.
@@ -192,12 +191,12 @@ enum Back {
 
 /// `update --back` without telling: no network, no release guard.
 fn go_back(setup: &Setup<'_>, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> Back {
-    let _one = match one_at_a_time(setup.cache) {
-        Ok(Some(file)) => file,
-        Ok(None) => return Back::Failed("another update is running".into()),
-        Err(why) => return Back::Failed(why),
+    let (previous, _one) = match command::back(setup.dirs, setup.cache) {
+        command::Back::Previous { id, one } => (id, one),
+        command::Back::Busy => return Back::Failed("another update is running".into()),
+        command::Back::NoLock(why) => return Back::Failed(why),
+        command::Back::NoPrevious => return Back::NoPrevious,
     };
-    let Some(previous) = layout::previous(setup.dirs) else { return Back::NoPrevious };
     let label = label_of(setup.dirs, &previous);
     match make_running(setup, &previous, asker, out, err) {
         Ok(went) => Back::Went { label, went },

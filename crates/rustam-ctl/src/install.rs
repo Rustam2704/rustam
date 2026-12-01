@@ -3,6 +3,7 @@
 
 use rustam_instance::{BUSY, Command, OLDER_BUILD, Request, Sent};
 use rustam_proto::build::Build;
+use rustam_update::command;
 use rustam_update::layout::{self, Dirs, Lock, Package};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -148,13 +149,12 @@ pub enum Went {
 pub fn install(dirs: &Dirs, dir: &Path, asker: Option<Asker<'_>>, out: &mut impl Write, err: &mut impl Write) -> Result<(), String> {
     let say = |e: std::io::Error| e.to_string();
     let lock = Lock::take(dirs).map_err(say)?;
-    let package = Package::open(&rustam_update::app::RUSTAM, dir).map_err(say)?;
     // the hold is taken before the add and kept until the install has ended every way: another process's `collect`
     // leaves a build that is added and not yet current alone
-    let _hold = layout::hold(dirs, &lock, &package.id).map_err(say)?;
-    let added = layout::add(dirs, &lock, &package).map_err(say)?;
-    let lead = vec![word(added.fresh, &added.dir)];
-    activate(dirs, lock, &package.id, &package.build.label(), asker, lead, out, err).map(|_| ()).map_err(|why| format!("install: {why}"))
+    let placed = command::place(dirs, &lock, dir).map_err(say)?;
+    let _hold = placed.hold;
+    let lead = vec![word(placed.fresh, &placed.dir)];
+    activate(dirs, lock, &placed.id, &placed.label, asker, lead, out, err).map(|_| ()).map_err(|why| format!("install: {why}"))
 }
 
 /// Makes the installed build `id` (named `label` for the user) the running one, and tells what was done: with an `asker`
@@ -205,14 +205,12 @@ pub fn activate(
             Next::Failed(why) => return Err(why),
         }
     }
-    let switched = layout::switch(dirs, &lock, id).map_err(say)?;
-    for step in layout::make_true(dirs, &lock).map_err(say)? { lines.push(word(step.changed, &step.path)) }
-    match layout::collect(dirs, &lock) {
-        Ok(removed) => lines.extend(removed.into_iter().map(|id| format!("removed {id}"))),
-        Err(e) => { writeln!(err, "rustam-ctl: install: the install is done, but the builds nothing uses were not removed: {e}").map_err(|e| e.to_string())?; }
-    }
+    let current = command::make_current(dirs, &lock, id).map_err(say)?;
+    for step in current.steps { lines.push(word(step.changed, &step.path)) }
+    lines.extend(current.removed.into_iter().map(|id| format!("removed {id}")));
+    if let Some(e) = current.not_collected { writeln!(err, "rustam-ctl: install: the install is done, but the builds nothing uses were not removed: {e}").map_err(|e| e.to_string())?; }
     lines.push(format!("rustam {label} is installed ({id})"));
-    if let Some(from) = switched.from.filter(|_| switched.changed) { lines.push(format!("the previous build is {from}")) }
+    if let Some(from) = current.from.filter(|_| current.changed) { lines.push(format!("the previous build is {from}")) }
     lines.extend(note.clone());
     for line in lines { writeln!(out, "{line}").map_err(|e| e.to_string())? }
     Ok(Went::Switched { note, no_window })
