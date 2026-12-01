@@ -9,7 +9,10 @@
 //! 3. the columns fold to their rails, the project column first (`room_with`);
 //! 4. the bar over the terminal shows its panel buttons as icons (`BarFit::Icons`);
 //! 5. the columns hide behind one handle at the window's left edge, which opens them over the work area (`hidden`);
-//! 6. the bar keeps the name and puts every button into its «⋯» list (`BarFit::More`).
+//! 6. the bar's secondary buttons (copy, file, folder, rename) go into its «⋯» list one by one from the last, the name
+//!    still whole (`BarFit::Out`), and only then is the name cut to its first letters;
+//! 7. the bar keeps the name and puts every button into its «⋯» list (`BarFit::More`).
+//!    The bar's own steps (4, 6, 7) are one ladder of widths measured from the bar's nodes, `BarLadder`.
 //!
 //! The notice lane over the window and the draft strip under it cut their words with "…" at any width.
 use rustam_tree::{Align, Behave, Color, Edges, Fills, Key, Kind, Node};
@@ -25,8 +28,46 @@ pub enum BarFit {
     Labels,
     /// The right panels' buttons as icons («Questions» is «?» with its count), the rest as before.
     Icons,
+    /// The last `n` (1 to `bar::Tool::ICONS.len()`) of the four secondary buttons (copy, file, folder, rename) are items of
+    /// the list «⋯» opens, the rest of the bar as `Icons`. The name is cut only once all four are out.
+    Out(u8),
     /// The name and «⋯»: every button is an item of the list «⋯» opens.
     More,
+}
+impl BarFit {
+    /// The bar shows «⋯» (some of its buttons are in its list).
+    pub fn has_more(self) -> bool { matches!(self, BarFit::Out(_) | BarFit::More) }
+    /// How many of the secondary buttons the bar still shows of `all`.
+    pub fn tools_shown(self, all: usize) -> usize {
+        match self { BarFit::Labels | BarFit::Icons => all, BarFit::Out(n) => all.saturating_sub(usize::from(n)), BarFit::More => 0 }
+    }
+}
+
+/// What the bar over the terminal needs, in logical px, for each step of its shrink (`BarFit`), measured once from the
+/// bar's own nodes (`Ui::right_least`); `ViewState::bar_fit` is a pure function of it and of the work area's width. The
+/// order of the steps is the order the bar gives way in: the panel buttons' words, then the secondary buttons from the
+/// last, then the name (down to its first letters), then everything but the name and «⋯».
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BarLadder {
+    /// Everything with its words, the name whole.
+    pub labels: f32,
+    /// The panel buttons as icons, the name whole.
+    pub icons: f32,
+    /// One, two, three secondary buttons in the list «⋯», the name whole.
+    pub out: [f32; 3],
+    /// All four in the list, the name cut to its first letters: the least the bar keeps its panel buttons and Close in.
+    pub cut: f32,
+}
+impl BarLadder {
+    /// A bar that only has two steps, words and icons, and below them «⋯» (the reader's bar, a tab with no bar).
+    pub fn flat(labels: f32, icons: f32) -> Self { Self { labels, icons, out: [icons; 3], cut: icons } }
+    /// The step the bar takes in a work area `work` wide: the first of the steps in the order it gives way in that fits.
+    pub fn fit(&self, work: f32) -> BarFit {
+        if work >= self.labels { return BarFit::Labels; }
+        if work >= self.icons { return BarFit::Icons; }
+        for (i, need) in self.out.iter().enumerate() { if work >= *need { return BarFit::Out(i as u8 + 1); } }
+        if work >= self.cut { BarFit::Out(self.out.len() as u8 + 1) } else { BarFit::More }
+    }
 }
 
 impl ViewState {
@@ -46,7 +87,7 @@ impl ViewState {
             (room.projects, room.sessions) = self.over_columns(column_least);
             work = self.logical_width() - HANDLE - DIVIDER;
         }
-        room.bar = if work >= self.bar_least { BarFit::Labels } else if work >= icons.min(self.bar_least) { BarFit::Icons } else { BarFit::More };
+        room.bar = self.bar_ladder.fit(work);
         if room.over { room.ask = work.max(0.0); }
         room
     }
@@ -146,7 +187,14 @@ impl super::Ui {
     pub(super) fn fold_prepare(&mut self) {
         let room = self.state.room();
         if !room.hidden { self.state.columns_over = false; }
-        if room.bar != BarFit::More { self.state.bar_more = false; }
+        if !room.bar.has_more() { self.state.bar_more = false; }
+    }
+    /// Escape: the columns over the work area and the list «⋯» close, the first of everything Escape does there. The state
+    /// each key resets is the one the handle and «⋯» set (`fold_click`, `bar_click`). True when something closed.
+    pub(super) fn fold_escape(&mut self) -> bool {
+        let over = std::mem::take(&mut self.state.columns_over);
+        let more = std::mem::take(&mut self.state.bar_more);
+        over || more
     }
     /// The handle's button and the dimmed rest beside the open columns. `None`: not their key.
     pub(super) fn fold_click(&mut self, key: Key) -> Option<bool> {
@@ -170,7 +218,7 @@ impl super::Ui {
         let row = super::view::selected_row(&self.model, &self.state)?;
         let live = super::view::selected_terminal(&self.model, &self.state).is_some();
         let entry = row.terminal.as_deref().and_then(|id| self.state.bars.get(id));
-        Some(super::bar::more_branch(row, entry, ask, live))
+        Some(super::bar::more_branch(row, entry, ask, live, self.state.room().bar))
     }
 }
 
@@ -179,10 +227,32 @@ mod tests {
     use super::*;
     use rustam_tree::SizePx;
 
-    /// A window `w` points wide with a live bar whose words need 420 and its icons 330; `ask_open`: a panel the owner
-    /// asked for is open.
+    /// The steps of the bar of the tests below: its words need 420 whole, its icons 330, then 300, 270 and 240 with one,
+    /// two and three secondary buttons in «⋯», and 180 with all four there and the name cut.
+    const LADDER: BarLadder = BarLadder { labels: 420.0, icons: 330.0, out: [300.0, 270.0, 240.0], cut: 180.0 };
+    /// A window `w` points wide with a live bar whose words need 420 and its icons 330 (`LADDER`); `ask_open`: a panel
+    /// the owner asked for is open.
     fn at(w: i32, ask_open: bool) -> ViewState {
-        ViewState { viewport: SizePx { w, h: 800 }, bar_least: 420.0, bar_icons: 330.0, column_least: [150.0, 120.0], ask_open, ask_insist: ask_open, ..ViewState::default() }
+        ViewState { viewport: SizePx { w, h: 800 }, bar_least: 420.0, bar_icons: 330.0, bar_ladder: LADDER, column_least: [150.0, 120.0], ask_open, ask_insist: ask_open, ..ViewState::default() }
+    }
+
+    /// The bar over the terminal gives way in its own order as its room shrinks: the panel buttons lose their words, then
+    /// the secondary buttons go one by one into «⋯» (the name whole), then the name is cut, then only the name and «⋯»
+    /// stay; each step is taken at one width and never goes back as the room shrinks on.
+    #[test]
+    fn the_bar_gives_way_words_then_icons_then_the_secondary_buttons_one_by_one_then_the_name_then_the_rest() {
+        let steps = [(500.0, BarFit::Labels), (420.0, BarFit::Labels), (419.0, BarFit::Icons), (330.0, BarFit::Icons), (329.0, BarFit::Out(1)), (300.0, BarFit::Out(1)),
+            (299.0, BarFit::Out(2)), (270.0, BarFit::Out(2)), (269.0, BarFit::Out(3)), (240.0, BarFit::Out(3)), (239.0, BarFit::Out(4)), (180.0, BarFit::Out(4)), (179.0, BarFit::More), (0.0, BarFit::More)];
+        for (work, fit) in steps { assert_eq!(LADDER.fit(work), fit, "{work} points of room"); }
+        let mut last = BarFit::Labels;
+        for work in (0..=600).rev() { let fit = LADDER.fit(work as f32); assert!(fit >= last, "{work}: {fit:?} after {last:?}"); last = fit; }
+        // The secondary buttons the bar still shows (of four), by step; none is left in the bar before the name is cut.
+        let shown: Vec<_> = [BarFit::Labels, BarFit::Icons, BarFit::Out(1), BarFit::Out(2), BarFit::Out(3), BarFit::Out(4), BarFit::More].map(|f| f.tools_shown(4)).into();
+        assert_eq!(shown, [4, 4, 3, 2, 1, 0, 0]);
+        assert!(BarFit::Out(1).has_more() && BarFit::More.has_more() && !BarFit::Icons.has_more());
+        // A bar with the two steps only (the reader's) goes from icons straight to «⋯».
+        let flat = BarLadder::flat(300.0, 200.0);
+        assert_eq!((flat.fit(300.0), flat.fit(250.0), flat.fit(199.0)), (BarFit::Labels, BarFit::Icons, BarFit::More));
     }
     fn work(state: &ViewState) -> f32 { state.work_width_px() as f32 }
 
@@ -235,7 +305,7 @@ mod tests {
             if (room.over, room.hidden) == (last.0, last.1) { assert!(room.bar >= last.2, "{w}: {room:?} after {last:?}"); }
             last = (room.over, room.hidden, room.bar);
             // What the bar shows fits the work area it is in.
-            let need = match room.bar { BarFit::Labels => 420.0, BarFit::Icons => 330.0, BarFit::More => 0.0 };
+            let need = match room.bar { BarFit::Labels => 420.0, BarFit::Icons => 330.0, BarFit::Out(n) => LADDER.out.get(usize::from(n) - 1).copied().unwrap_or(LADDER.cut), BarFit::More => 0.0 };
             assert!(work as f32 >= need, "{w}: {room:?} in {work}");
             // The columns over the work area fit right of the handle.
             if room.hidden {
@@ -298,6 +368,40 @@ mod tests {
         assert!(!ui.state.bar_more && ui.laid.get(bar::more_branch_key()).is_none(), "a click on an item is its button's and closes the list: {} {:?}", ui.state.bar_more, ui.dialog.is_some());
         ui.resize(Size { w: 1405, h: 800 }, 120, &mut cx);
         assert!(ui.laid.get(handle_key()).is_none() && ui.laid.get(row).is_some() && ui.laid.get(bar::more_key()).is_none(), "wide again: the columns beside, the bar whole");
+    }
+
+    /// Escape closes what the fold opened over the work area, the columns behind the handle and the bar's list «⋯», before
+    /// anything else it does there; the state the handle and «⋯» set is the one it resets.
+    #[test]
+    fn escape_closes_the_columns_over_the_work_area_and_the_more_list() {
+        use crate::app::{Content, Cx, Size};
+        use crate::wl::input::{InputEvent, Modifiers};
+        use super::super::{Ui, UiStats, bar, model::Model};
+        fn escape(ui: &mut Ui, cx: &mut Cx) {
+            let key = |pressed| InputEvent::Key { raw: 9, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Modifiers::default(), pressed, repeat: false };
+            ui.event(key(true), cx);
+            ui.event(key(false), cx);
+        }
+        let mut ui = Ui::new(Model::sample(), std::sync::Arc::new(UiStats::default()), std::sync::Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 200, h: 800 }, 120, &mut cx);
+        assert!(!ui.fold_escape(), "nothing open: nothing to close");
+        ui.state.columns_over = true;
+        ui.rebuild(&mut cx);
+        assert!(ui.laid.get(Key::from_text("columns-over")).is_some(), "the columns stand over the work area");
+        escape(&mut ui, &mut cx);
+        assert!(!ui.state.columns_over && ui.laid.get(Key::from_text("columns-over")).is_none(), "Escape closed the columns");
+        // The tab of the sample's live session: «⋯» opens its list, Escape closes it.
+        ui.select_session(13, &mut cx);
+        ui.rebuild(&mut cx);
+        ui.state.bar_more = true;
+        ui.rebuild(&mut cx);
+        assert!(ui.laid.get(bar::more_branch_key()).is_some(), "the list stands");
+        escape(&mut ui, &mut cx);
+        assert!(!ui.state.bar_more && ui.laid.get(bar::more_branch_key()).is_none(), "Escape closed the list");
+        // Both open: the first Escape closes the columns and the list in one; the state each is reset by is its own owner's.
+        ui.state.columns_over = true; ui.state.bar_more = true;
+        assert!(ui.fold_escape() && !ui.state.columns_over && !ui.state.bar_more);
     }
 
     #[test]

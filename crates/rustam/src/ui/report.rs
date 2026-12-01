@@ -22,6 +22,7 @@ use calloop::LoopHandle;
 use rustam_data::report::{self as store, Job, Origin, Report, ReportChange, ReportWatch, Scanner, Section, Worker};
 use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Stroke, Wrap};
 use super::Ui;
+use super::fold::BarLadder;
 use super::gallery::Gallery;
 use super::read_select::{Join, ReadSelect};
 use crate::app::Board;
@@ -757,7 +758,9 @@ impl Ui {
         let row = session.and_then(|s| self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(s)));
         let node = row.zip(session).and_then(|(row, session)| {
             let ask = super::ask::button(self.questions.count(session), self.questions.showing);
-            super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask)))
+            let own = row.own.as_ref()?;
+            let strip = super::view::ended(row).then_some(row.claude.is_some());
+            Some(super::bar::ladder_row(row, Some((own, self.state.bars.get(session))), self.right_buttons(session, Some(ask)), strip))
         }).or_else(|| self.ended_least())
             .or_else(|| self.reader.row().map(|_| super::reader::bar_least_row(self.reader_session().map(|s| self.held_buttons(s)).unwrap_or_default())));
         // No bar of a live session, an ended tab or a reader (none shown): the work area keeps its plain least, not
@@ -765,6 +768,7 @@ impl Ui {
         let Some(node) = node else {
             self.state.bar_least = 0.0;
             self.state.bar_icons = 0.0;
+            self.state.bar_ladder = BarLadder::default();
             self.state.measured.bar = None;
             return;
         };
@@ -773,14 +777,7 @@ impl Ui {
         if self.state.measured.bar.as_ref().is_some_and(|(last, at)| *at == scale && *last == node) { return; }
         self.state.measured.bar = Some((node.clone(), scale));
         let measure = super::text::TextMeasure::new(cx, &self.measures);
-        // The layout's own least (`rustam_tree::least_width`): the bar's name at its first characters and "…" as the
-        // bar cuts it, every button whole.
-        let least = rustam_tree::least_width(&node, scale, &measure);
-        self.state.bar_least = (least as f32 * 120.0 / scale as f32).ceil();
-        // The same bar with its right panels' buttons as icons (`fold::BarFit::Icons`); never more than with their words
-        // (a font whose words are narrower than an icon: the words stay).
-        let icons = rustam_tree::least_width(&super::bar::iconified(node), scale, &measure).min(least);
-        self.state.bar_icons = (icons as f32 * 120.0 / scale as f32).ceil();
+        (self.state.bar_least, self.state.bar_icons, self.state.bar_ladder) = super::bar::measure_steps(&node, scale, &measure);
     }
     /// The least of the work area of an ended tab: its held last screen (bar and strip «Session ended») or its card (bar),
     /// as the view shows them (`view.rs`: a screen before the reader, the reader before the card).
@@ -790,7 +787,7 @@ impl Ui {
         let held = self.state.held.as_ref().filter(|_| super::view::holds(&self.state, row));
         if held.is_none() && (self.reader.row().is_some() || row.card.is_none()) { return None; }
         let session = held.map(|h| h.session.as_str()).or_else(|| row.card.as_ref().map(|c| c.session.as_str()))?;
-        Some(super::bar::ended_least_row(row, self.held_buttons(session), held.map(|h| h.can_resume)))
+        Some(super::bar::ladder_row(row, None, self.held_buttons(session), held.map(|h| h.can_resume)))
     }
     /// The pictures the panel shows now (the unfolded sections of the shown reports), for the gallery's prepare.
     pub(super) fn report_images(&self) -> Vec<PathBuf> {

@@ -88,6 +88,9 @@ pub struct ViewState {
     pub bar_least: f32,
     /// What the same bar needs with its right panels' buttons as icons (`fold::BarFit::Icons`), measured with `bar_least`.
     pub bar_icons: f32,
+    /// What the bar needs at each step of its own shrink (`fold::BarLadder`), measured with `bar_least`; it alone decides
+    /// `Room::bar`, `bar_least` and `bar_icons` decide the columns' folding.
+    pub bar_ladder: super::fold::BarLadder,
     /// The hidden columns (`Room::hidden`) stand over the work area: the owner opened them by the handle. In memory; closed
     /// by the handle, a click beside them, a session chosen, and whenever the columns are not hidden (`Ui::fold_prepare`).
     pub columns_over: bool,
@@ -133,7 +136,7 @@ impl Room {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, bar_icons: 0.0, columns_over: false, bar_more: false, column_least: [0.0; 2], kept_open: None, measured: Measured::default(), draft_h: 0 } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, bar_icons: 0.0, bar_ladder: Default::default(), columns_over: false, bar_more: false, column_least: [0.0; 2], kept_open: None, measured: Measured::default(), draft_h: 0 } }
 }
 impl ViewState {
     /// The height the columns have: the window's less the notice lane over them.

@@ -86,13 +86,35 @@ const GRID_W: f32 = 390.0;
 const GRID_H: f32 = 310.0;
 const COLS: usize = 8;
 const CELL_GAP: f32 = 4.0;
-const CELL: f32 = (GRID_W - CELL_GAP * (COLS as f32 - 1.0)) / COLS as f32;
 const ICON_PX: f32 = 34.0;
 const EMOJI_PX: f32 = 24.0;
 const LINE: f32 = 30.0;
 const TAB_W: f32 = 80.0;
 const WIDTH: f32 = GRID_W + 2.0 * PAD;
-const HEIGHT: f32 = 2.0 * PAD + 4.0 * LINE + GRID_H + 4.0 * GAP;
+/// The least a button of the grid is wide: a window narrower than the popover takes fewer to a line.
+const CELL_LEAST: f32 = 40.0;
+/// The width of a button of the actions row (`Image file…`, `Reset to initials`) and the gap between them.
+const ACTION_W: f32 = 150.0;
+const ACTION_GAP: f32 = 6.0;
+
+/// The sizes of the popover in a window `window` points wide: never wider than the window. The grid takes as many buttons
+/// to a line as its width gives (8 of the old hub's in its own 390, fewer in a narrow window, the buttons at least
+/// `CELL_LEAST`), and the two action buttons stand under each other where they do not fit side by side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Metrics { width: f32, grid: f32, cols: usize, cell: f32, stacked: bool }
+impl Metrics {
+    fn of(window: f32) -> Self {
+        let width = WIDTH.min(window.max(0.0));
+        let grid = (width - 2.0 * PAD).max(0.0);
+        let cols = (((grid + CELL_GAP) / (CELL_LEAST + CELL_GAP)).floor() as usize).clamp(1, COLS);
+        let cell = (grid - CELL_GAP * (cols as f32 - 1.0)) / cols as f32;
+        Self { width, grid, cols, cell, stacked: grid < 2.0 * ACTION_W + ACTION_GAP }
+    }
+    /// The popover's height: the actions are two lines where the buttons are stacked.
+    fn height(&self) -> f32 {
+        2.0 * PAD + 4.0 * LINE + GRID_H + 4.0 * GAP + if self.stacked { LINE + ACTION_GAP } else { 0.0 }
+    }
+}
 
 /// The two pages of the grid (the old hub's stack and its switcher).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -162,7 +184,7 @@ pub fn copy_picture(dir: &Path, project: &Path, source: &Path, ext: &str, stamp:
 }
 
 /// A field of the popup: the label while it is empty and has no keyboard, the text and the caret otherwise.
-fn field(key: Key, editor: &Editor, focused: bool, placeholder: &str) -> Node { text_field(key, GRID_W, editor, focused, placeholder) }
+fn field(key: Key, editor: &Editor, focused: bool, placeholder: &str, width: f32) -> Node { text_field(key, width, editor, focused, placeholder) }
 /// The same field `width` wide: the search field of the other choosers of a row ("Move to project…").
 pub(super) fn text_field(key: Key, width: f32, editor: &Editor, focused: bool, placeholder: &str) -> Node {
     let mut n = Node::new(key, Kind::Row);
@@ -217,10 +239,10 @@ fn tab(page: Page, label: &str, shown: Page) -> Node {
     n.children.push(super::widgets::text(key.child_text("label"), label, super::widgets::TEXT, 13.0, false));
     n
 }
-fn cell(page: Page, choice: &Choice) -> Node {
+fn cell(page: Page, choice: &Choice, cell: f32) -> Node {
     let key = cell_key(page, choice.index);
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fixed(CELL); n.size.h = fixed(CELL);
+    n.size.w = fixed(cell); n.size.h = fixed(cell);
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     n.style.radius = 5.0;
     n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
@@ -231,47 +253,49 @@ fn cell(page: Page, choice: &Choice) -> Node {
     n.children.push(image);
     n
 }
-fn grid(page: Page, query: &str) -> Node {
+fn grid(page: Page, query: &str, m: Metrics) -> Node {
     let mut content = Node::new(grid_key().child_text("content"), Kind::Col);
-    content.size.w = fixed(GRID_W);
+    content.size.w = fixed(m.grid);
     content.flex.gap = CELL_GAP;
-    for (i, line) in choices(page, query).chunks(COLS).enumerate() {
+    for (i, line) in choices(page, query).chunks(m.cols).enumerate() {
         let mut row = Node::new(grid_key().child_text("line").child_number(i as u64), Kind::Row);
-        row.size.w = fixed(GRID_W); row.size.h = fixed(CELL);
+        row.size.w = fixed(m.grid); row.size.h = fixed(m.cell);
         row.flex.gap = CELL_GAP;
-        row.children = line.iter().map(|c| cell(page, c)).collect();
+        row.children = line.iter().map(|c| cell(page, c, m.cell)).collect();
         content.children.push(row);
     }
-    if content.children.is_empty() { content.children.push(super::move_picker::nothing_found(grid_key(), GRID_W)); }
+    if content.children.is_empty() { content.children.push(super::move_picker::nothing_found(grid_key(), m.grid)); }
     let mut scroll = Node::new(grid_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
-    scroll.size.w = fixed(GRID_W); scroll.size.h = fixed(GRID_H);
+    scroll.size.w = fixed(m.grid); scroll.size.h = fixed(GRID_H);
     scroll.children.push(content);
     scroll
 }
 /// The popup over the window, under the project's row (the old hub's popover at the row).
-fn branch(p: &Popup) -> Node {
+fn branch(p: &Popup, window: f32) -> Node {
+    let m = Metrics::of(window);
     let mut col = Node::new(popup_key(), Kind::Col);
-    col.size.w = fixed(WIDTH); col.size.h = fixed(HEIGHT);
+    col.size.w = fixed(m.width); col.size.h = fixed(m.height());
     col.flex.gap = GAP;
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
     col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(p.at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
-    col.children.push(search_field(search_key(), GRID_W, &p.search, p.field == Field::Search, SEARCH_PLACEHOLDER));
+    col.children.push(search_field(search_key(), m.grid, &p.search, p.field == Field::Search, SEARCH_PLACEHOLDER));
     let mut tabs = Node::new(Key::from_text("icon-tabs"), Kind::Row);
-    tabs.size.w = fixed(GRID_W); tabs.size.h = fixed(LINE);
+    tabs.size.w = fixed(m.grid); tabs.size.h = fixed(LINE);
     tabs.flex = Flex { justify: Justify::Center, ..Flex::default() };
     tabs.children = vec![tab(Page::Icons, "Icons", p.page), tab(Page::Emoji, "Emoji", p.page)];
     col.children.push(tabs);
-    col.children.push(grid(p.page, &p.search.text()));
-    col.children.push(field(custom_key(), &p.custom, p.field == Field::Custom, CUSTOM_PLACEHOLDER));
-    let mut actions = Node::new(Key::from_text("icon-actions"), Kind::Row);
-    actions.size.w = fixed(GRID_W); actions.size.h = fixed(LINE);
-    actions.flex.gap = 6.0;
+    col.children.push(grid(p.page, &p.search.text(), m));
+    col.children.push(field(custom_key(), &p.custom, p.field == Field::Custom, CUSTOM_PLACEHOLDER, m.grid));
+    // Side by side as the old hub's two buttons; one under the other, each as wide as the popover, where they do not fit.
+    let mut actions = Node::new(Key::from_text("icon-actions"), if m.stacked { Kind::Col } else { Kind::Row });
+    actions.size.w = fixed(m.grid); actions.size.h = fixed(if m.stacked { 2.0 * LINE + ACTION_GAP } else { LINE });
+    actions.flex.gap = ACTION_GAP;
     for (key, label) in [(file_key(), "Image file…"), (reset_key(), "Reset to initials")] {
         let mut b = text_button(key, label);
-        b.size.w = fixed(150.0); b.size.h = fixed(LINE);
+        b.size.w = fixed(if m.stacked { m.grid } else { ACTION_W }); b.size.h = fixed(LINE);
         actions.children.push(b);
     }
     col.children.push(actions);
@@ -347,7 +371,7 @@ impl Ui {
         true
     }
     /// For `compose`: the popup when it is open.
-    pub(super) fn icon_branch(&self) -> Option<Node> { self.icon_picker.open.as_ref().map(branch) }
+    pub(super) fn icon_branch(&self) -> Option<Node> { self.icon_picker.open.as_ref().map(|p| branch(p, self.state.logical_width())) }
     /// The badge `icon` written for the project in `dir`; written, the chooser closes. An error is the old hub's
     /// message "Could not set icon: …" and the chooser stays.
     fn icon_apply(&mut self, dir: &Path, icon: Option<String>, cx: &mut Cx) -> bool {
@@ -705,6 +729,35 @@ mod tests {
         let mut cancelled = rig("icon-cancel");
         cancelled.ui.icon_file(&PathBuf::from("/p"), Answer::Cancelled, &mut cancelled.cx);
         assert_eq!(toast(&mut cancelled), None, "a cancel says nothing");
+    }
+    /// The chooser is never wider than the window: the grid takes as many buttons to a line as its width gives (8 in the
+    /// old hub's 390, 4 at 200 points), the action buttons stand under each other where they do not fit side by side, and
+    /// nothing of it, the grid's lines and the buttons, passes the window's edge.
+    #[test]
+    fn the_chooser_is_never_wider_than_the_window_and_the_grid_takes_the_columns_its_width_gives() {
+        assert_eq!([1500.0, 414.0, 350.0, 300.0, 200.0].map(|w| Metrics::of(w).cols), [8, 8, 7, 6, 4]);
+        assert_eq!([1500.0, 414.0, 350.0, 300.0, 200.0].map(|w| Metrics::of(w).stacked), [false, false, false, true, true]);
+        assert!(Metrics::of(200.0).cell >= CELL_LEAST && Metrics::of(200.0).width <= 200.0);
+        let (mut r, _, _) = writable("icon-narrow");
+        for w in [1500, 500, 350, 200] {
+            r.ui.resize(crate::app::Size { w, h: 900 }, 120, &mut r.cx);
+            run(&mut r, "icon-open 0");
+            let m = Metrics::of(w as f32);
+            let at = r.ui.laid.index[&popup_key()];
+            let under = |mut i: usize| loop { if i == at { break true; } match r.ui.laid.items[i].parent { Some(p) => i = p, None => break false } };
+            let popup = r.ui.laid.items[at].rect;
+            assert!(popup.w <= w as i32 && popup.x >= 0 && popup.right() <= w as i32, "at {w}: the chooser {popup:?} is inside the window");
+            let outside: Vec<_> = r.ui.laid.items.iter().enumerate().filter(|(n, i)| under(*n) && i.rect.w > 0 && (i.rect.x < 0 || i.rect.right() > w as i32)).map(|(_, i)| (i.key, i.rect)).collect();
+            assert!(outside.is_empty(), "at {w}: past the window's edge: {outside:?}");
+            let line = r.ui.laid.get(grid_key().child_text("line").child_number(0)).expect("the grid's first line").rect;
+            let first = r.ui.laid.items.iter().filter(|i| i.rect.y == line.y && i.key != grid_key().child_text("line").child_number(0) && i.rect.h == line.h && i.rect.w > 0 && i.rect.x >= line.x && i.rect.right() <= line.right()).count();
+            assert!(first >= m.cols, "at {w}: {} buttons stand on the first line of the grid, {} to a line", first, m.cols);
+            assert_eq!(r.ui.laid.get(cell_key(Page::Icons, m.cols)).map(|i| i.rect.y > line.y), Some(true), "at {w}: the next button is on the next line");
+            // The two buttons of the actions row: side by side where they fit, one under the other where they do not.
+            let (file, reset) = (r.ui.laid.get(file_key()).unwrap().rect, r.ui.laid.get(reset_key()).unwrap().rect);
+            assert_eq!(file.y == reset.y, !m.stacked, "at {w}: {file:?} {reset:?}");
+            run(&mut r, "icon-close");
+        }
     }
     #[test]
     fn the_names_of_the_copies_follow_the_old_rule() {

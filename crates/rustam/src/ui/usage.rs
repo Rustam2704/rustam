@@ -56,6 +56,28 @@ const BAR_GAP: f32 = 2.0;
 /// as "Claude+GPT …" and is not told from the 5-hour one. In DejaVu Sans, the window's default interface font, the name is
 /// 112.2 px (measured by the test), so 112 cut it by a fraction of a pixel.
 const SHORT: f32 = 116.0;
+/// The widths of the row's parts that give way when the popup is narrower than `WIDTH` (a window as narrow as 200 points):
+/// the name's column and the week's bar share what is left after the percent, the gaps, the padding and the least the reset
+/// text keeps, in the proportion of their full widths; the popup is never wider than the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Columns { name: f32, bar: f32 }
+impl Columns {
+    const FULL: Columns = Columns { name: SHORT, bar: BAR };
+    /// What the reset text keeps before the name and the bar give way, and the least of those two together.
+    const RESET_LEAST: f32 = 36.0;
+    const PARTS_LEAST: f32 = 48.0;
+    /// The row's width taken by what does not give way: the popup's padding, the row's, the percent, and the gaps.
+    const FIXED: f32 = 2.0 * PAD + 20.0 + 40.0 + 3.0 * 8.0;
+    /// The popup's width in a window `window` points wide.
+    fn popup(window: f32) -> f32 { WIDTH.min(window.max(0.0)) }
+    /// The parts of a row of a popup `width` points wide.
+    fn of(width: f32) -> Columns {
+        let free = width - Self::FIXED;
+        if free >= SHORT + BAR + Self::RESET_LEAST { return Self::FULL; }
+        let both = (free - Self::RESET_LEAST).max(Self::PARTS_LEAST);
+        Columns { name: both * SHORT / (SHORT + BAR), bar: both * BAR / (SHORT + BAR) }
+    }
+}
 /// The footer under the list ("Updated HH:MM" and "Refresh") and the space over it.
 const FOOTER: f32 = 30.0;
 const FOOTER_GAP: f32 = 6.0;
@@ -459,7 +481,7 @@ impl Usage {
     /// one model took first, in the light colour of that model's own level (`model_level`), then a gap and the rest in the
     /// week's colour; the model's own row is drawn in the same light colour, the legend of that part.
     /// `wall`: the wall-clock time the reset column is written for.
-    fn row(key: Key, pool: &Pool, pools: &[Pool], wall: DateTime<Local>) -> (f32, Node) {
+    fn row(key: Key, pool: &Pool, pools: &[Pool], wall: DateTime<Local>, columns: Columns) -> (f32, Node) {
         let mut row = Node::new(key, Kind::Row);
         row.size.w = fill(); row.size.h = fixed(24.0);
         row.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
@@ -473,7 +495,7 @@ impl Usage {
         }
         row.behave.tooltip = Some(tip);
         let mut short = text(key.child_text("short"), pool.short.as_str(), TEXT, 12.0, true);
-        short.size.w = fixed(SHORT);
+        short.size.w = fixed(columns.name);
         row.children.push(short);
         if pool.used_percent.is_none() {
             // no number to draw: a limit that is switched off, or a row the source prints without saying what it counts
@@ -482,7 +504,7 @@ impl Usage {
             return (24.0, row);
         }
         let mut track = Node::new(key.child_text("track"), Kind::Row);
-        track.size.w = fixed(BAR); track.size.h = fixed(6.0); track.style.radius = 3.0;
+        track.size.w = fixed(columns.bar); track.size.h = fixed(6.0); track.style.radius = 3.0;
         if let Some(percent) = pool.used_percent {
             track.style.fill = Some(Fills { normal: rgba(42, 42, 42), hover: None, pressed: None, disabled: None, selected: None });
             track.flex.gap = BAR_GAP;
@@ -494,7 +516,7 @@ impl Usage {
             };
             for (i, (name, part, [r, g, b])) in parts.into_iter().enumerate() {
                 // the gap stands before every part but the first, out of that part's length
-                let width = BAR * (part / 100.0) as f32 - if i > 0 { BAR_GAP } else { 0.0 };
+                let width = columns.bar * (part / 100.0) as f32 - if i > 0 { BAR_GAP } else { 0.0 };
                 if width <= 0.0 { continue; }
                 let mut bar = Node::new(key.child_text(name), Kind::Col);
                 bar.size.w = fixed(width); bar.size.h = fixed(6.0); bar.style.radius = 3.0;
@@ -513,7 +535,7 @@ impl Usage {
     }
     /// The sections of the window: one for each source that has answered (the rows of its limits, or its error), as the
     /// old hub's `render`; while none has, the line "Open to load usage".
-    fn entries(&self) -> Vec<(f32, Node)> {
+    fn entries(&self, columns: Columns) -> Vec<(f32, Node)> {
         let mut out = Vec::new();
         if !self.slots.iter().any(|s| s.answered) {
             out.push(Self::message(Key::from_text("usage-empty"), "Open to load usage", MUTED));
@@ -535,7 +557,7 @@ impl Usage {
             }
             out.push((26.0, head));
             let wall = self.labels_at.unwrap_or_else(Local::now);
-            if !source.one_line() { for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool, &slot.pools, wall)); } }
+            if !source.one_line() { for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool, &slot.pools, wall, columns)); } }
             let note = key.child_text("note");
             if let Some(error) = &slot.error {
                 let line = if slot.pools.is_empty() { error.clone() } else { format!("Not updated — the last read failed: {error}") };
@@ -546,15 +568,17 @@ impl Usage {
         }
         out
     }
-    /// The window of limits as a branch over the root, under the ring; `None` when it is closed.
-    pub fn popup(&self, offset_px: i32, scale120: u32) -> Option<Node> {
+    /// The window of limits as a branch over the root, under the ring; `None` when it is closed. `window`: the window's
+    /// logical width, which the popup is never wider than (its name and reset text are cut with "…" in a narrow one).
+    pub fn popup(&self, offset_px: i32, scale120: u32, window: f32) -> Option<Node> {
         if !self.open { return None; }
-        let entries = self.entries();
+        let width = Columns::popup(window);
+        let entries = self.entries(Columns::of(width));
         // the list scrolls up to 600; the footer stays under it
         let list = entries.iter().map(|e| e.0).sum::<f32>().min(MAX_HEIGHT);
         let height = list + FOOTER_GAP + FOOTER + 2.0 * PAD;
         let mut col = Node::new(popup_key(), Kind::Col);
-        col.size.w = fixed(WIDTH); col.size.h = fixed(height);
+        col.size.w = fixed(width); col.size.h = fixed(height);
         col.flex.gap = FOOTER_GAP;
         col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
         col.style.radius = 8.0;
@@ -637,13 +661,13 @@ mod tests {
     fn the_week_bar_shows_fables_part_in_the_light_colour_of_its_own_level_and_the_rest_in_the_weeks() {
         let pools = [limit(CLAUDE_WEEK, "Week", 67.0, None), limit("Claude — Fable week", "Fable", 82.0, Some(41.0))];
         let key = Key::from_text("week");
-        let (_, week) = Usage::row(key, &pools[0], &pools, Local::now());
+        let (_, week) = Usage::row(key, &pools[0], &pools, Local::now(), Columns::FULL);
         assert_eq!(parts(&week, key), [("model", 41.0, light(82.0)), ("fill", 24.0, colour(67.0))], "Fable's 41 of the week light red (82% of its own limit), the other 26 yellow less the gap");
         assert_eq!((colour(82.0), colour(67.0)), (rgba(229, 72, 77), rgba(232, 197, 71)));
         assert_eq!(light(82.0), rgba(240, 154, 157), "red lightened 45% towards white");
         let line = "Week 67% · Fable 82% of its limit (41% of the week)";
         assert_eq!(week.behave.tooltip.as_deref(), Some(format!("{CLAUDE_WEEK}\n{line}\nresets Thu 03:00 · 33% remaining").as_str()));
-        let (_, fable) = Usage::row(key, &pools[1], &pools, Local::now());
+        let (_, fable) = Usage::row(key, &pools[1], &pools, Local::now(), Columns::FULL);
         assert_eq!(parts(&fable, key), [("fill", 82.0, light(82.0))], "Fable's own row: its own limit, one bar in the light colour of its part of the week (the legend)");
         assert!(fable.behave.tooltip.as_deref().is_some_and(|t| t.contains(line)));
         let mut usage = Usage::default();
@@ -667,7 +691,7 @@ mod tests {
             usage.slots[0].pools = pools.clone();
             assert_eq!(usage.tooltip(), "Claude\nWeek 40%\nresets Thu 03:00", "no 5-hour words in the ring's tooltip");
             let key = Key::from_text("week");
-            let (_, row) = Usage::row(key, pools.last().unwrap(), &pools, Local::now());
+            let (_, row) = Usage::row(key, pools.last().unwrap(), &pools, Local::now(), Columns::FULL);
             assert_eq!(parts(&row, key), [("fill", 40.0, colour(40.0))]);
         }
         assert!(arcs_of(&[limit("Claude — 5 hours", "5h", 90.0, None)]).is_empty(), "a 5-hour window alone draws no ring");
@@ -679,13 +703,39 @@ mod tests {
         assert_eq!(arcs_of(&pools), [Arc { start: 0, len: 445, color: model_level(89.0) }, Arc { start: 475, len: 325, color: level(77.0) }]);
         assert_ne!(model_level(89.0), level(77.0), "the two red parts differ");
     }
+    /// The popup is never wider than the window: at 200 points its name column and bar give way, the names and the reset
+    /// texts are cut with "…", and no part of it (a row, the bar, the percent, Refresh) passes the window's edge.
+    #[test]
+    fn the_popup_is_never_wider_than_the_window_and_nothing_of_it_passes_the_edge() {
+        use crate::app::{Content, Cx, Size};
+        use super::super::{Ui, UiStats, model::Model};
+        assert_eq!([1500.0, 420.0, 400.0, 300.0, 200.0].map(Columns::popup), [420.0, 420.0, 400.0, 300.0, 200.0]);
+        assert_eq!(Columns::of(420.0), Columns::FULL, "wide: the owner's widths stand");
+        let narrow = Columns::of(Columns::popup(200.0));
+        assert!(narrow.name < SHORT && narrow.bar < BAR && narrow.name + narrow.bar >= Columns::PARTS_LEAST, "{narrow:?}");
+        let mut ui = Ui::new(Model::sample(), std::sync::Arc::new(UiStats::default()), std::sync::Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        for w in [1500, 420, 300, 200] {
+            ui.resize(Size { w, h: 800 }, 120, &mut cx);
+            ui.run_script(super::super::script::ScriptAction::UsageOpen, &mut cx);
+            let at = ui.laid.index[&popup_key()];
+            let under = |mut i: usize| loop { if i == at { break true; } match ui.laid.items[i].parent { Some(p) => i = p, None => break false } };
+            let popup = ui.laid.items[at].rect;
+            assert!(popup.w <= w as i32 && popup.x >= 0 && popup.right() <= w as i32, "at {w}: the popup {popup:?} is inside the window");
+            let outside: Vec<_> = ui.laid.items.iter().enumerate().filter(|(n, i)| under(*n) && i.rect.w > 0 && (i.rect.x < 0 || i.rect.right() > w as i32)).map(|(_, i)| (i.key, i.rect)).collect();
+            assert!(outside.is_empty(), "at {w}: past the window's edge: {outside:?}");
+            let refresh = ui.laid.get(refresh_key()).expect("Refresh stands").rect;
+            assert!(refresh.right() <= popup.right(), "at {w}: Refresh {refresh:?} is inside the popup {popup:?}");
+            ui.run_script(super::super::script::ScriptAction::UsageClose, &mut cx);
+        }
+    }
     #[test]
     fn the_short_name_column_holds_the_longest_pool_name_whole() {
         // The column is a fixed width (the layout of a test has no fonts), and the names are measured with the font: the
         // widest short name, shaped at the row's 12 px, is not wider than the column. DejaVu Sans is wider than the usual
         // interface fonts, so a name that fits it fits them.
         let pool = Pool { name: "Claude+GPT week".into(), short: "Claude+GPT Week".into(), used_percent: Some(10.0), detail: String::new(), resets_at: None, week_share: None };
-        let (_, row) = Usage::row(Key::from_text("pool"), &pool, &[], Local::now());
+        let (_, row) = Usage::row(Key::from_text("pool"), &pool, &[], Local::now(), Columns::FULL);
         let short = row.children.iter().find(|c| c.key == Key::from_text("pool").child_text("short")).unwrap();
         assert_eq!(short.size.w.rule, rustam_tree::SizeRule::Fixed(SHORT));
         if !std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
