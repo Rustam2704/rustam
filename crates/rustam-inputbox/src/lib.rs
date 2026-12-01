@@ -424,14 +424,26 @@ pub const KILL_TO_LINE_END: &str = "\x1b[107;5u";
 pub const KILL_TO_LINE_START: &str = "\x1b[117;5u";
 
 /// The bytes that delete the whole typed text of the input box (the box highlighted by Ctrl+Shift+A, then Backspace,
-/// Delete, a typed character or a paste), whatever its length and wherever the caret is: Claude Code's own line
-/// removal, forward from the caret and then back. A line takes two presses (its text, its break) and has at least
-/// one row of the box, so twice the box's rows each way reaches both ends; a press more removes nothing.
+/// Delete, a typed character or a paste). `caret` is the terminal cursor's cell, `cols` the terminal width.
+///
+/// While the caret is in the box and the draft is within `MAX_ARROWS` characters: the arrows to the end of the draft
+/// and one `DEL` per character, as a selection of all of it (`delete_selection`). Claude Code keeps nothing of what
+/// `DEL` removes, so Ctrl+Y afterwards brings nothing of the draft back (RU-130(4); checked on 2.1.322, 01.12).
+/// Blanks at the end of a row other than the caret's cannot be seen and so are not counted: they stay.
+///
+/// Else (a longer draft, the caret out of view), whatever its length and wherever the caret is: Claude Code's own
+/// line removal, forward from the caret and then back. A line takes two presses (its text, its break) and has at
+/// least one row of the box, so twice the box's rows each way reaches both ends; a press more removes nothing. Claude
+/// Code puts what these remove in its kill ring, so Ctrl+Y brings it back.
 /// `None`: no input box on screen, nothing typed, or a menu is up.
-pub fn delete_draft<R: ScreenRow>(rows: &[R]) -> Option<Vec<u8>> {
+pub fn delete_draft<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<Cell>) -> Option<Vec<u8>> {
     let (first, end) = input_box_rows(rows)?;
     if looks_like_menu(rows, first) || draft_from_rows(rows)?.2.is_empty() {
         return None;
+    }
+    // all of the draft: from the start of the ❯ row to the bottom rule under it
+    if let Some(keys) = caret.and_then(|caret| arrows_and_dels(rows, (first, end), caret, ((first, 0), (end, 0)), cols, false)) {
+        return Some(keys);
     }
     let presses = 2 * (end - first);
     Some([KILL_TO_LINE_END.repeat(presses), KILL_TO_LINE_START.repeat(presses)].concat().into_bytes())
@@ -442,7 +454,13 @@ fn delete_span<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<Cell>, span:
     if looks_like_menu(rows, box_rows.0) {
         return None;
     }
-    let (steps, selected) = selection_in_box(rows, box_rows, caret?, span?, cols, whole_rows)?;
+    arrows_and_dels(rows, box_rows, caret?, span?, cols, whole_rows)
+}
+
+/// The arrows to the end of the part of `span` in the draft and one `DEL` per character of it (`selection_in_box`);
+/// `None` past `MAX_ARROWS` either way.
+fn arrows_and_dels<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), caret: Cell, span: (Cell, Cell), cols: usize, whole_rows: bool) -> Option<Vec<u8>> {
+    let (steps, selected) = selection_in_box(rows, box_rows, caret, span, cols, whole_rows)?;
     let count = steps.unsigned_abs() as usize;
     if count > MAX_ARROWS || selected > MAX_ARROWS {
         return None;
@@ -822,20 +840,24 @@ mod tests {
         assert_eq!(selection_in_box(&r, b, (3, 13), ((3, 0), (3, 79)), 80, true), Some((0, 11)));
     }
     /// Owner 27.11: the box highlighted by Ctrl+Shift+A is emptied by Backspace — every character of the draft.
+    /// RU-130(4): by arrows and DEL, which Claude Code keeps no copy of (Ctrl+Y brought back what Ctrl+K/Ctrl+U took).
     #[test]
     fn delete_draft_removes_all_that_is_typed() {
         let kills = |rows: usize| [KILL_TO_LINE_END.repeat(2 * rows), KILL_TO_LINE_START.repeat(2 * rows)].concat().into_bytes();
         let (r, _) = screen(&["\u{276F} hello world"]);
-        assert_eq!(delete_draft(&r), Some(kills(1)));
+        assert_eq!(delete_draft(&r, 80, Some((3, 13))), Some(keys(0, 0, 11)), "the caret at the end: 11 DEL");
+        assert_eq!(delete_draft(&r, 80, Some((3, 5))), Some(keys(0, 8, 11)), "the caret inside: to the end first");
         let (r, _) = screen(&["\u{276F} one", "  two"]);
-        assert_eq!(delete_draft(&r), Some(kills(2)), "two presses a row, each way");
+        assert_eq!(delete_draft(&r, 80, Some((3, 3))), Some(keys(0, 6, 7)), "both rows and the break between them");
+        assert_eq!(delete_draft(&r, 80, None), Some(kills(2)), "the caret out of view: two presses a row, each way");
+        assert_eq!(delete_draft(&r, 80, Some((0, 3))), Some(kills(2)), "the caret not in the box: the same");
         let long = "w".repeat(78);
         let many: Vec<&str> = std::iter::once("\u{276F} start").chain(std::iter::repeat_n(long.as_str(), 70)).collect();
-        let (r, _) = screen(&many);
-        assert_eq!(delete_draft(&r), Some(kills(71)), "more than 4000 characters: the length is not counted");
+        let (r, b) = screen(&many);
+        assert_eq!(delete_draft(&r, 80, Some((b.1 - 1, 80))), Some(kills(71)), "more than 4000 characters: the length is not counted");
         let (r, _) = screen(&["\u{276F} "]);
-        assert_eq!(delete_draft(&r), None, "nothing is typed");
-        assert_eq!(delete_draft(&question()), None, "a question is up");
+        assert_eq!(delete_draft(&r, 80, Some((3, 2))), None, "nothing is typed");
+        assert_eq!(delete_draft(&question(), 80, Some((5, 5))), None, "a question is up");
     }
     #[test]
     fn delete_selection_leaves_the_key_alone() {

@@ -2605,6 +2605,9 @@ mod ui_tests {
         ui.link.hooks.plugin = std::sync::Arc::new(|| None);
         ui.link.plugin_there = None;
         assert!(!ui.redo_for("c1"), "no plugin folder: no redo");
+        // the keys of the input box go by the program alone, plugin or not (RU-130(1))
+        assert!(ui.runs_claude("c1") && ui.runs_claude("c2"));
+        assert!(!ui.runs_claude("s1") && !ui.runs_claude("unknown"), "a shell and a session without a tab have no input box");
     }
     #[test]
     fn the_config_of_a_load_reaches_the_settings_once_and_its_error_a_toast_once() {
