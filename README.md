@@ -34,3 +34,8 @@ cargo run --release -p xtask -- install
 `xtask install` builds the four programs (`rustam`, `rustam-session`, `rustam-ctl`, `rustam-work`), installs them as
 a build of their own next to the one before, and hands the running window over to it. On x86-64 the build targets
 `x86-64-v3` (`.cargo/config.toml`).
+
+`cargo test --workspace` starts nothing on your systemd. The tests that start real transient units and slices in your
+user session (named `qf7-live-*`, `pmem*`; each stops its own units when it ends) are ignored by default; run them on
+purpose after `cargo build --workspace` with `cargo test -p rustam-client live -- --ignored` and
+`cargo test -p rustam-ctl --test work_live -- --ignored`.
