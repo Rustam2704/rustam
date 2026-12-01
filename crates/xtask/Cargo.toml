@@ -7,11 +7,4 @@ edition = "2024"
 workspace = true
 
 [dependencies]
-flate2.workspace = true
-minisign = "0.10"
-minisign-verify = "0.3"
-rpassword = "7.5"
-ring = "0.17"
-serde_json.workspace = true
-tar = { version = "0.4", default-features = false }
-toml.workspace = true
+rustam-release = { path = "../rustam-release" }
