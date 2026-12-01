@@ -532,3 +532,107 @@ fn the_failure_record_of_a_developer_build_goes_with_its_folder_and_a_releases_s
     assert!(collect(&dirs, &lock).unwrap().is_empty());
     assert!(failed(&dirs).is_some());
 }
+
+/// An install of `base` (current) with `waiting` added beside it and recorded as the build that waits.
+fn with_waiting(td: &Path) -> (Dirs, Lock, String, String) {
+    let dirs = Dirs::under(&RUSTAM, &td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let base = add(&dirs, &lock, &package(td, "base", "base", false)).unwrap().id;
+    switch(&dirs, &lock, &base).unwrap();
+    let waiting = add(&dirs, &lock, &package(td, "new", "new", true)).unwrap().id;
+    mark_pending(&dirs, &lock, &waiting).unwrap();
+    (dirs, lock, base, waiting)
+}
+
+#[test]
+fn the_waiting_record_names_the_build_and_a_start_of_the_current_build_takes_it() {
+    let td = TestDir::new("update", "pending-take");
+    let (dirs, lock, base, waiting) = with_waiting(&td);
+    assert_eq!(pending(&dirs), Some(Pending { id: waiting.clone(), version: "0.3.0".into(), release: true }));
+    // the record is the same form as the failure record
+    assert_eq!(fs::read_to_string(dirs.root().join("pending")).unwrap(), format!(r#"{{"id":"{waiting}","version":"0.3.0","release":true}}"#));
+    // only a start of the current build goes over; the record stays for it
+    assert_eq!(take_pending(&dirs, &lock, &waiting).unwrap(), None);
+    assert!(pending(&dirs).is_some());
+    assert_eq!(take_pending(&dirs, &lock, &base).unwrap().as_deref(), Some(waiting.as_str()));
+    // a build that is not installed cannot be recorded
+    assert!(mark_pending(&dirs, &lock, "0.9.9").is_err());
+}
+
+#[test]
+fn any_switch_removes_the_waiting_record() {
+    let td = TestDir::new("update", "pending-switch");
+    // to the waiting build itself
+    let (dirs, lock, _base, waiting) = with_waiting(&td.join("a"));
+    switch(&dirs, &lock, &waiting).unwrap();
+    assert_eq!(pending(&dirs), None);
+    // to another one (go back, a developer install of an older commit)
+    let (dirs, lock, base, _waiting) = with_waiting(&td.join("b"));
+    let older = add(&dirs, &lock, &package(&td.join("b"), "older", "older", false)).unwrap().id;
+    switch(&dirs, &lock, &older).unwrap();
+    assert_eq!(pending(&dirs), None);
+    // and to the build that is current already
+    mark_pending(&dirs, &lock, &base).unwrap();
+    switch(&dirs, &lock, &older).unwrap();
+    assert_eq!(pending(&dirs), None);
+    assert!(!clear_pending(&dirs, &lock, None).unwrap(), "removing nothing is no error");
+}
+
+#[test]
+fn the_waiting_record_goes_when_its_build_fails_and_stays_when_another_does() {
+    let td = TestDir::new("update", "pending-failed");
+    let (dirs, lock, base, waiting) = with_waiting(&td);
+    mark_failed(&dirs, &lock, &base).unwrap();
+    assert!(pending(&dirs).is_some(), "another build's failure leaves the wait as it was");
+    mark_failed(&dirs, &lock, &waiting).unwrap();
+    assert_eq!(pending(&dirs), None);
+    // confirmed: the guard removes the record that names the confirmed build only
+    mark_pending(&dirs, &lock, &waiting).unwrap();
+    assert!(!clear_pending(&dirs, &lock, Some(&base)).unwrap());
+    assert!(clear_pending(&dirs, &lock, Some(&waiting)).unwrap());
+}
+
+#[test]
+fn a_start_removes_a_record_whose_build_is_missing_broken_failed_or_cannot_take_over() {
+    let td = TestDir::new("update", "pending-stale");
+    let (dirs, lock, base, waiting) = with_waiting(&td);
+    // failed (as an older record says)
+    write_over(&dirs.root().join("failed"), format!(r#"{{"id":"{waiting}","version":"0.3.0","release":true}}"#).as_bytes(), 0o644).unwrap();
+    assert_eq!(take_pending(&dirs, &lock, &base).unwrap(), None);
+    assert_eq!(pending(&dirs), None);
+    clear_failed(&dirs, &lock).unwrap();
+    // not whole
+    mark_pending(&dirs, &lock, &waiting).unwrap();
+    fs::write(dirs.version(&waiting).join("rustam-work"), "changed").unwrap();
+    assert_eq!(take_pending(&dirs, &lock, &base).unwrap(), None);
+    assert_eq!(pending(&dirs), None);
+    // sealed before the hand-over existed
+    let stale = add(&dirs, &lock, &package(&td, "stale", "stale", false)).unwrap().id;
+    mark_pending(&dirs, &lock, &stale).unwrap();
+    edit_manifest(&dirs.version(&stale), |value| { value.as_object_mut().unwrap().remove("hand_over"); });
+    assert_eq!(take_pending(&dirs, &lock, &base).unwrap(), None);
+    assert_eq!(pending(&dirs), None);
+    // gone
+    write_over(&dirs.root().join("pending"), br#"{"id":"0.9.9","version":"0.9.9","release":true}"#, 0o644).unwrap();
+    assert_eq!(take_pending(&dirs, &lock, &base).unwrap(), None);
+    assert_eq!(pending(&dirs), None);
+    // the current build itself
+    mark_pending(&dirs, &lock, &base).unwrap();
+    assert_eq!(take_pending(&dirs, &lock, &base).unwrap(), None);
+    assert_eq!(pending(&dirs), None);
+    // a record that does not read
+    fs::write(dirs.root().join("pending"), "{").unwrap();
+    assert_eq!(take_pending(&dirs, &lock, &base).unwrap(), None);
+    assert!(!dirs.root().join("pending").exists());
+}
+
+#[test]
+fn collect_keeps_the_waiting_build_and_a_record_whose_folder_is_gone_goes() {
+    let td = TestDir::new("update", "pending-collect");
+    let (dirs, lock, _base, waiting) = with_waiting(&td);
+    assert!(collect(&dirs, &lock).unwrap().is_empty(), "nobody holds it, the record keeps it");
+    assert!(dirs.version(&waiting).is_dir());
+    fs::remove_dir_all(dirs.version(&waiting)).unwrap();
+    collect(&dirs, &lock).unwrap();
+    assert_eq!(pending(&dirs), None);
+}

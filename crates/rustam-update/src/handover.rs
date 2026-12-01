@@ -148,13 +148,26 @@ fn attempt(plan: &Plan, windows: &mut dyn Windows, exe: &Path, failed: Option<&s
 
 /// After a failed attempt of the target: a build that made itself current and then died is not left as the installed
 /// one. Said in the journal; an error is also returned for the reason of the failure.
-fn undo(dirs: &Dirs, target: &str, say: &mut dyn FnMut(&str)) -> Option<String> {
-    let result = Lock::take(dirs).and_then(|lock| layout::undo_switch(dirs, &lock, target));
-    match result {
+fn undo(dirs: &Dirs, lock: &Lock, target: &str, say: &mut dyn FnMut(&str)) -> Option<String> {
+    match layout::undo_switch(dirs, lock, target) {
         Ok(true) => { say(&format!("{target} had made itself current: current is back on the previous build")); None }
         Ok(false) => { say(&format!("{target} is not current: nothing to undo")); None }
         Err(e) => { say(&format!("undoing the switch to {target} failed: {e}")); Some(e.to_string()) }
     }
+}
+
+/// A target that did not come up (it died, never showed its window or was not ready in time) is taken back (`undo`) and
+/// recorded as failed, under one lock, as the guard does with a build that closed on trial (`restore`): the menu then
+/// says it failed and does not press it, and the record of a downloaded build waiting for a start goes with it, so no
+/// later start tries it again. `Some`: the trouble, when the switch could not be undone or the lock taken.
+fn fail(dirs: &Dirs, target: &str, say: &mut dyn FnMut(&str)) -> Option<String> {
+    let lock = match Lock::take(dirs) {
+        Ok(lock) => lock,
+        Err(e) => { say(&format!("the install lock: {e}")); return Some(e.to_string()) }
+    };
+    let trouble = undo(dirs, &lock, target, say);
+    if let Err(e) = layout::mark_failed(dirs, &lock, target) { say(&format!("recording {target} as failed: {e}")) }
+    trouble
 }
 
 /// Hands the window to `plan.target` and watches it come up. `release`: called once per attempt at `READY`; lets the bus
@@ -173,13 +186,18 @@ pub fn supervise(plan: &Plan, windows: &mut dyn Windows, release: &mut dyn FnMut
         Ok(true) => return Verdict::TookOver,
         Ok(false) => return Verdict::TookOverNotInstalled,
         Err(Failure::Closed) => {
-            if !was_current { undo(plan.dirs, plan.target, say); }
+            if !was_current {
+                match Lock::take(plan.dirs) {
+                    Ok(lock) => { undo(plan.dirs, &lock, plan.target, say); }
+                    Err(e) => say(&format!("the install lock: {e}")),
+                }
+            }
             return Verdict::Closed;
         }
         Err(Failure::Failed(reason)) => reason,
     };
     say(&format!("{}: {first}", plan.target));
-    let trouble = if was_current { None } else { undo(plan.dirs, plan.target, say) };
+    let trouble = if was_current { None } else { fail(plan.dirs, plan.target, say) };
     let first = match trouble {
         Some(trouble) => format!("{first} (and the switch could not be undone: {trouble})"),
         None => first,
@@ -509,6 +527,49 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Closed);
         assert_eq!(r.stand.started.len(), 1, "no window is started again: the user closed it");
         assert_eq!(layout::current(&dirs).as_deref(), Some("old"));
+        r.stand.join();
+    }
+
+    /// `new` recorded as the downloaded build that waits for a start (its folder has no BUILD.json here).
+    fn waiting(dirs: &Dirs) { std::fs::write(dirs.root().join("pending"), r#"{"id":"new","version":"new","release":true}"#).unwrap(); }
+
+    #[test]
+    fn a_target_that_never_came_up_is_recorded_as_failed_and_waits_no_more() {
+        for (name, child, deadline) in [
+            ("dies", Child::Dies, LONG),
+            ("silent", Child::Silent, Duration::from_millis(200)),
+            ("ready-then-dies", Child::ReadyThenDies, LONG),
+        ] {
+            let td = TestDir::new("handover", &format!("failed-{name}"));
+            let dirs = layout_with(&td);
+            waiting(&dirs);
+            let r = run(&dirs, vec![child, Child::Comes], deadline);
+            assert!(matches!(r.verdict, Verdict::Returned { .. }), "{name}: {:?}", r.verdict);
+            assert_eq!(layout::failed(&dirs).map(|record| record.id).as_deref(), Some("new"), "{name}: as the guard records a build that closed on trial");
+            assert_eq!(layout::pending(&dirs), None, "{name}: no later start tries it again");
+            assert_eq!(layout::current(&dirs).as_deref(), Some("old"), "{name}");
+            r.stand.join();
+        }
+    }
+
+    #[test]
+    fn a_restart_of_the_same_build_or_a_window_closed_at_the_users_word_is_no_failure() {
+        let td = TestDir::new("handover", "no-failure-same");
+        let dirs = layout_with(&td);
+        let lock = Lock::take(&dirs).unwrap();
+        layout::switch(&dirs, &lock, "new").unwrap();
+        drop(lock);
+        let r = run(&dirs, vec![Child::Dies, Child::Comes], LONG);
+        assert!(matches!(r.verdict, Verdict::Returned { .. }));
+        assert_eq!(layout::failed(&dirs), None);
+        r.stand.join();
+        let td = TestDir::new("handover", "no-failure-closed");
+        let dirs = layout_with(&td);
+        waiting(&dirs);
+        let r = run(&dirs, vec![Child::Leaves], LONG);
+        assert_eq!(r.verdict, Verdict::Closed);
+        assert_eq!(layout::failed(&dirs), None);
+        assert!(layout::pending(&dirs).is_some(), "the owner closed it: it still waits for the next start");
         r.stand.join();
     }
 

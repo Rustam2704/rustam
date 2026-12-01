@@ -146,10 +146,72 @@ pub fn hand_over(ask: HandOverAsk, token: Option<String>, release: &mut dyn FnMu
         }
     };
     if let Some(answer) = answer { answer.give(outcome); }
-    pass_on(&verdict, rest, &mut |request| match rustam_instance::send(None, &request)? {
+    pass_on(&verdict, rest, &mut send_to_window);
+}
+
+/// One request to the window that has the name now.
+fn send_to_window(request: Request) -> Result<(), String> {
+    match rustam_instance::send(None, &request)? {
         rustam_instance::Sent::Delivered => Ok(()),
         rustam_instance::Sent::NoWindow => Err("no window has the name".to_owned()),
-    });
+    }
+}
+
+/// The downloaded build a plain start goes over to (`layout::take_pending`), held (`layout::Hold`) while this value
+/// lives, so no clean-up removes it and no second start goes over to it at the same time.
+struct Waiting { id: String, _hold: layout::Hold }
+
+/// The waiting build of a plain start of `own`, the install's current build: only when nobody holds the install's lock (an
+/// install under way decides itself) or the build's hold.
+fn take_waiting(dirs: &Dirs, own: &str) -> Option<Waiting> {
+    let lock = Lock::try_take(dirs).ok()??;
+    let id = layout::take_pending(dirs, &lock, own).inspect_err(|e| eprintln!("rustam: the downloaded build that waits: {e}")).ok()??;
+    let hold = layout::hold(dirs, &lock, &id).ok()?;
+    Some(Waiting { id, _hold: hold })
+}
+
+/// A plain start of the install's current build (not `--take-over`, not `--instance`) with a downloaded build waiting
+/// (`<root>/pending`, written by whoever downloaded it and removed by any switch) goes over to it before it shows anything:
+/// the same guarded hand-over as "Restart now" (`run`). As "Restart now" keeps the name in the window that leaves, this
+/// start claims the bus name before it looks at the record and holds it, closed to requests, until the waiting build says
+/// it is ready: a second launch meanwhile is told the owner is closing, waits for the name to change hands and then goes
+/// to whichever window got it. `Ok`: a window has the name (the waiting build, or this build on the way back; or another
+/// window had it already and took `commands`), and `commands` went to it. `Err`: nothing waits, or nothing came up;
+/// this start goes on with its own window and keeps its commands.
+pub fn start_waiting(token: Option<String>, commands: Vec<Command>) -> Result<(), Vec<Command>> {
+    let Ok(dirs) = Dirs::from_env(&rustam_update::app::RUSTAM, &|name| std::env::var_os(name)) else { return Err(commands) };
+    let Ok(exe) = std::env::current_exe() else { return Err(commands) };
+    let Origin::Managed { id: own, .. } = layout::origin(&dirs, &exe) else { return Err(commands) };
+    // The usual start reads one missing file and goes on.
+    if layout::pending(&dirs).is_none() { return Err(commands) }
+    let event_loop = match calloop::EventLoop::<()>::try_new() {
+        Ok(event_loop) => event_loop,
+        Err(e) => { eprintln!("rustam: start on the waiting build: {e}"); return Err(commands) }
+    };
+    let own_request = Request { commands: commands.clone(), activation_token: token.clone() };
+    let mut instance = match rustam_instance::claim(&event_loop.handle(), None, own_request, |_, _| {}, |_: &mut ()| {}) {
+        Ok(rustam_instance::Claim::First(instance)) => instance,
+        // A window took the name meanwhile, and this launch's commands with it.
+        Ok(rustam_instance::Claim::Forwarded) => return Ok(()),
+        Err(e) => { eprintln!("rustam: start on the waiting build: {e}"); return Err(commands) }
+    };
+    // No request is taken here: a launch that comes is told this owner is closing, and asks the window that gets the name.
+    instance.closing();
+    let Some(waiting) = take_waiting(&dirs, &own) else { return Err(commands) };
+    eprintln!("rustam: build {} was downloaded and waits: going over to it", waiting.id);
+    let verdict = run(&waiting.id, token, &mut || instance.release());
+    drop(waiting);
+    match &verdict {
+        Ok(Verdict::Lost { why }) | Err(why) => {
+            eprintln!("rustam: start on the waiting build: {why}");
+            return Err(commands);
+        }
+        Ok(Verdict::TookOverNotInstalled) => eprintln!("rustam: start on the waiting build: it has the window but could not make itself the installed build"),
+        Ok(Verdict::Returned { why }) => eprintln!("rustam: start on the waiting build: {why}"),
+        Ok(Verdict::TookOver | Verdict::Closed) => {}
+    }
+    pass_on(&verdict, commands, &mut send_to_window);
+    Ok(())
 }
 
 /// The commands that were queued behind the ask go to the window that has the name now: the new build, or the old one that

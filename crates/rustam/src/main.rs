@@ -387,6 +387,12 @@ fn start() -> Result<(), Box<dyn Error>> {
                     Import::Done(carried) => options.commands.extend(carried),
                     Import::Quit => return Ok(()),
                 }
+                // A build that was downloaded and never switched to (its window ended without "Restart now") is what this
+                // start opens: it goes over to it by the guarded hand-over before it shows a window of its own.
+                match takeover::start_waiting(token.clone(), std::mem::take(&mut options.commands)) {
+                    Ok(()) => return Ok(()),
+                    Err(commands) => options.commands = commands,
+                }
             }
         }
         let mut ui = Ui::with_places(places.clone(), Model::sample(), ui_stats.clone(), render_stats.clone(), script);
