@@ -560,6 +560,16 @@ impl Ui {
         self.rebuild(cx);
         true
     }
+    /// Escape folds the open list of the selected session even while the terminal has the keyboard (a press on the bar's
+    /// button no longer takes it from the terminal, so the list is folded by the key before the terminal sees it, and the
+    /// release is the window's too). False when no list is shown, or the key is no plain Escape.
+    pub(super) fn bar_escape(&mut self, ev: &crate::wl::input::InputEvent, cx: &mut Cx) -> bool {
+        let crate::wl::input::InputEvent::Key { raw, keysym: 0xff1b, pressed: true, mods, .. } = ev else { return false };
+        if !self.term_keys() || mods.shift || mods.ctrl || mods.alt || mods.logo || !self.bar_fold() { return false; }
+        if !self.swallowed.contains(raw) { self.swallowed.push(*raw); }
+        self.rebuild(cx);
+        true
+    }
     /// Escape outside the terminal folds the list of the selected session; false when none is shown.
     pub(super) fn bar_fold(&mut self) -> bool {
         let Some((id, _)) = self.bar_target() else { return false };
@@ -978,6 +988,24 @@ mod tests {
         let esc = InputEvent::Key { raw: 0, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: crate::wl::input::Modifiers::default(), pressed: true, repeat: false };
         ui.event(esc, &mut cx);
         assert_eq!(line_count(&ui), 0);
+    }
+    #[test]
+    fn escape_folds_an_open_list_while_the_terminal_keeps_the_keyboard() {
+        let (mut ui, mut cx, _, _) = live(ProgramState::Running);
+        click(&mut ui, &mut cx, Act::Close.key());
+        answer(&mut ui, &mut cx, two());
+        assert!(line_count(&ui) > 0);
+        // This window has no node (a row of the model only, so every layout drops the holder): the holder is set as the
+        // node's presence would have it, after the press, which no longer takes it.
+        ui.keys = crate::ui::Holder::Terminal;
+        let esc = |pressed| InputEvent::Key { raw: 7, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: crate::wl::input::Modifiers::default(), pressed, repeat: false };
+        ui.event(esc(true), &mut cx);
+        assert_eq!(line_count(&ui), 0, "Esc folds the list");
+        assert!(ui.term_keys() && ui.swallowed == vec![7], "the key was the window's, not the session's");
+        ui.event(esc(false), &mut cx);
+        assert!(ui.swallowed.is_empty());
+        ui.event(esc(true), &mut cx);
+        assert!(ui.swallowed.is_empty(), "no list: Esc goes to the session");
     }
     #[test]
     fn close_with_only_the_program_alive_asks_first_and_then_closes_at_once() {

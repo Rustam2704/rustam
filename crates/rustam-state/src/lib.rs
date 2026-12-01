@@ -75,6 +75,14 @@ pub struct WindowState {
     /// for every session; none means the default (`you`, `claude`). Written only once chosen, as `ask_width`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_kinds: Option<Vec<String>>,
+    /// The height of the draft panel over the bottom of the window, logical points, once the owner has dragged its edge;
+    /// none means the default. Written only when set (a window that does not know the field reads the file as before).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_height: Option<f32>,
+    /// The draft the owner writes for each session (by its id) in the draft panel; a session with an empty draft has no
+    /// entry. A draft goes with its tab (`remove_tab`). Written only when there is one.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub drafts: BTreeMap<String, String>,
 }
 
 impl WindowState {
@@ -93,6 +101,15 @@ impl WindowState {
     pub fn remove_tab(&mut self, session: &str) {
         self.tabs.retain(|t| t.session != session);
         self.selected_tab.retain(|_, s| s != session);
+        self.drafts.remove(session);
+    }
+    /// The draft of `session` is `text` now; an empty one is no entry.
+    pub fn set_draft(&mut self, session: &str, text: &str) {
+        if text.is_empty() { self.drafts.remove(session); } else { self.drafts.insert(session.to_owned(), text.to_owned()); }
+    }
+    /// The session `to` continues `from` (a resumed tab in its place): the draft goes over to it, unless `to` has one.
+    pub fn carry_draft(&mut self, from: &str, to: &str) {
+        if let Some(text) = self.drafts.remove(from) { self.drafts.entry(to.to_owned()).or_insert(text); }
     }
     /// Tabs by position (tabs from an old file have no position: all are 0, and the file order stays).
     pub fn tabs_in_order(&self) -> Vec<&Tab> {
@@ -124,6 +141,8 @@ impl Default for WindowState {
             overview_active: false,
             ask_width: None,
             chat_kinds: None,
+            draft_height: None,
+            drafts: BTreeMap::new(),
         }
     }
 }
@@ -865,6 +884,34 @@ mod tests {
         assert_eq!(third.state().tabs.len(), 2);
         let refused = third.update(|w| w.project_width = 300.0).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "the late owner holds the lock: {refused}");
+    }
+
+    /// The drafts and the draft panel's height: kept per session, read back, gone with the tab, carried to the session
+    /// that resumes it; a file without them reads as before and a state without them writes neither key (an older window
+    /// reads the file as it always did).
+    #[test]
+    fn drafts_are_kept_by_session_go_with_their_tab_and_are_written_only_when_there_are_some() {
+        let d = dir("drafts");
+        let path = d.join("window.json");
+        let (mut store, _) = Store::open(path.clone());
+        store.put_tab(tab("s1", "claude")).unwrap();
+        store.flush().unwrap();
+        let bare = fs::read_to_string(&path).unwrap();
+        assert!(!bare.contains("drafts") && !bare.contains("draft_height"), "{bare}");
+        store.update(|w| { w.set_draft("s1", "line one\nline two"); w.set_draft("s2", "other"); w.draft_height = Some(320.0); }).unwrap();
+        drop(store);
+        let (mut store, _) = Store::open(path.clone());
+        assert_eq!(store.state().drafts.get("s1").map(String::as_str), Some("line one\nline two"));
+        assert_eq!(store.state().draft_height, Some(320.0));
+        store.update(|w| w.carry_draft("s2", "s3")).unwrap();
+        assert_eq!((store.state().drafts.get("s2"), store.state().drafts.get("s3").map(String::as_str)), (None, Some("other")));
+        store.update(|w| w.remove_tab("s1")).unwrap();
+        assert!(!store.state().drafts.contains_key("s1"), "the draft went with its tab");
+        store.update(|w| w.set_draft("s3", "")).unwrap();
+        assert!(store.state().drafts.is_empty(), "an empty draft is no entry");
+        // A file of an older window: no keys, the defaults.
+        let old: WindowState = serde_json::from_str(r#"{"version":1,"project_width":200.0}"#).unwrap();
+        assert!(old.drafts.is_empty() && old.draft_height.is_none());
     }
 
     #[test]

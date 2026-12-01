@@ -367,7 +367,7 @@ mod tests {
             ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 1.0, horizontal_pixels: 0.0, vertical_pixels: 15.0 }, &mut cx);
             assert_eq!(offset(&ui), 2 * terminal, "a touchpad's 15 px are a step, a column {} px high", l.h);
         }
-        assert!(heights[0] > 800 && heights[1] < 300, "{heights:?}");
+        assert!(heights[0] > 750 && heights[1] < 300, "{heights:?}");
     }
     /// A touchpad's scroll moves the list while its moves come and stops with them, as the terminal's does: after the last
     /// move there is no glide, no tick of one, and the list stays where the moves left it.

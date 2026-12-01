@@ -1699,8 +1699,8 @@ mod ui_tests {
         let term = ui.laid.get(TERM_VIEW).expect("the terminal leaf").rect;
         let divider = ui.laid.get(Key::from_text("session-divider")).unwrap().rect;
         // The notice lane (28 high) and under it the bar of a live rustam session (28 high) are over the terminal; the
-        // terminal has the rest.
-        assert_eq!((term.x, term.y, term.right(), term.bottom()), (divider.right(), 56, ui.state.viewport.w, ui.state.viewport.h));
+        // terminal has the rest, down to the draft strip (28 high) at the window's bottom.
+        assert_eq!((term.x, term.y, term.right(), term.bottom()), (divider.right(), 56, ui.state.viewport.w, ui.state.viewport.h - 28));
         assert_eq!(ui.laid.get(Key::from_text("bar")).unwrap().rect.h, 28);
         assert!(ui.laid.get(super::super::overview::title_key()).is_none());
         assert_eq!(ui.pane.as_ref().map(|o| o.tree_id), Some(stable_id("r1")));
@@ -2605,6 +2605,9 @@ mod ui_tests {
         ui.link.hooks.plugin = std::sync::Arc::new(|| None);
         ui.link.plugin_there = None;
         assert!(!ui.redo_for("c1"), "no plugin folder: no redo");
+        // the keys of the input box go by the program alone, plugin or not (RU-130(1))
+        assert!(ui.runs_claude("c1") && ui.runs_claude("c2"));
+        assert!(!ui.runs_claude("s1") && !ui.runs_claude("unknown"), "a shell and a session without a tab have no input box");
     }
     #[test]
     fn the_config_of_a_load_reaches_the_settings_once_and_its_error_a_toast_once() {

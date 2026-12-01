@@ -158,6 +158,10 @@ pub struct Pane {
     font_scale: f64,
     /// The claude of this node takes the redo key (the input-redo plugin).
     redo: bool,
+    /// The program of this node is Claude Code, as the window knows it from the tab (`set_claude`): only then is a
+    /// `❯` row over a `─` rule its input box, and only then does the node send it the keys of the box (a click's
+    /// arrows, a selection's arrows and DEL, the draft's removal). Not known (the `--attach` window): no box.
+    claude: bool,
     /// The window around the node shows the end of the program itself (the hub's strip "Session ended"): the node does
     /// not say it again in its status line. The `--attach` window has nothing else to say it.
     end_shown_outside: bool,
@@ -316,6 +320,7 @@ impl Pane {
             scale120,
             font_scale: 1.0,
             redo: false,
+            claude: false,
             end_shown_outside: false,
             core: TermCore::new(cols, rows, look.scrollback, palette::palette()),
             look,
@@ -705,7 +710,7 @@ impl Pane {
     fn feed(&mut self, bytes: &[u8], cx: &mut Cx) {
         self.stats.bump(&self.stats.0.bytes, bytes.len() as u64);
         self.core.feed(bytes);
-        self.drop_box_selection();
+        self.box_after_output();
         self.unconsumed = true;
         if self.core.sync_deadline().is_some() {
             self.request_timer(cx);
@@ -909,6 +914,15 @@ impl Pane {
         } else {
             Pending::Key(key)
         };
+        // a key typed into the program ends the selection, as in other terminals: what it highlighted is no target of
+        // the key (a selection the key edits in the input box was taken by `chord_key` before it came here)
+        if let InputEvent::Key { keysym, pressed: true, .. } = ev
+            && !is_modifier_key(*keysym)
+            && self.core.has_selection()
+        {
+            self.core.select_clear();
+            self.unconsumed = true;
+        }
         self.scroll_to_bottom();
         self.send_pending(pending, cx);
     }
