@@ -469,6 +469,8 @@ impl Pane {
     /// call its owner back while the owner is inside it, so it keeps the fault until the owner, at the end of the same
     /// call, takes it; nothing waits or asks for it otherwise. A fault in the second round is taken at the next call.
     fn settle(&mut self, cx: &mut Cx) {
+        // the hover mark goes when output, a scroll or a reset put another text under it (`hover_sync`)
+        self.hover_sync(false);
         self.mark_box_rows(cx);
         self.frame_step(cx);
         self.sync_ime(cx);
@@ -1067,6 +1069,18 @@ impl Pane {
         if let Some(sel) = self.local.box_sel.as_ref() {
             canvas.fill_rect(self.box_rect(sel.first, sel.last).intersect(image), palette::BOX_HIGHLIGHT);
         }
+        // Ctrl over what a click opens: a line under its cells in each cell's text colour, as VTE underlines a match
+        if let Some(hover) = self.local.hover.as_ref().filter(|h| h.found) {
+            let (cw, ch, t) = (self.image.cell_w as i32, self.image.cell_h as i32, edge_px(1, scale).max(1) as i32);
+            for &(row, from, to) in &hover.spans {
+                let y = image.y0 + (i32::from(row) + 1) * ch - t;
+                for cell in self.core.row(row).iter().filter(|c| c.col >= from && c.col < to) {
+                    let x = image.x0 + i32::from(cell.col) * cw;
+                    let w = if cell.wide { 2 * cw } else { cw };
+                    canvas.fill_rect(Rect::new(x, y, x + w, y + t).intersect(image), [cell.fg[0], cell.fg[1], cell.fg[2], 255]);
+                }
+            }
+        }
         scrollbar::paint(canvas, strip, self.bar, scale);
         if let Some(text) = status {
             let bar = Rect::new(rect.x0, (rect.y1 - edge_px(24, scale) as i32).max(rect.y0), rect.x1, rect.y1);
@@ -1169,6 +1183,7 @@ impl Content for Pane {
             InputEvent::PasteAnswer { board, content, .. } => self.pasted(content.clone(), *board == crate::app::Board::Clipboard, cx),
             InputEvent::Touch { id, phase, x, y, time_ms } => self.touch_event(*id, *phase, *x, *y, *time_ms, cx),
         }
+        self.hover_event(&ev);
         self.settle(cx);
     }
 

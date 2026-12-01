@@ -52,6 +52,9 @@ pub(crate) enum Job {
     /// What the first of these texts that resolves names, for the context menu opened at `at` (`serial`: the number of
     /// the request; only the node's last one counts).
     Menu { at: (i32, i32), serial: u64, texts: Vec<PathText> },
+    /// Whether one of these texts names something, for the word under the pointer while Ctrl is held (`serial`: the
+    /// number of the request; only the node's last one counts). Nothing is opened.
+    Hover { serial: u64, texts: Vec<PathText> },
 }
 
 /// The worker's answer.
@@ -61,6 +64,8 @@ pub(crate) enum Answer {
     Say(String),
     /// The target the texts of the menu request `serial`, opened at `at`, resolved to (`None`: nothing).
     Menu { at: (i32, i32), serial: u64, target: Option<Target> },
+    /// Whether the texts of the hover request `serial` name something a Ctrl+click would open.
+    Hover { serial: u64, found: bool },
 }
 
 /// Run one job (on the worker): `out` is the world outside, `place` where the request looks for a relative name,
@@ -85,6 +90,7 @@ pub(crate) fn run(job: Job, out: &dyn act::Outside, place: &Place, open_at_line:
             None
         }
         Job::Menu { at, serial, texts } => Some(Answer::Menu { at, serial, target: texts.iter().find_map(|t| t.resolve(place)) }),
+        Job::Hover { serial, texts } => Some(Answer::Hover { serial, found: texts.iter().any(|t| t.resolve(place).is_some()) }),
     }
 }
 
@@ -251,5 +257,49 @@ mod tests {
         let rooted = Search { cwd: Some(cwd), roots: vec![root.clone()], open_at_line: None };
         let at = Some(Target { path: root.join("tool/docs/guide.md").display().to_string(), line: None });
         assert_eq!(run(Job::Menu { at: (1, 1), serial: 5, texts: vec![text()] }, &seen, &rooted.place(&home)), Some(Answer::Menu { at: (1, 1), serial: 5, target: at }));
+    }
+
+    /// A hover asks only whether the texts name something: the worker opens nothing and shows nothing.
+    #[test]
+    fn a_hover_says_whether_the_text_names_something_and_opens_nothing() {
+        let dir = rustam_testdir::TestDir::new("term", "open-hover");
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let seen = Seen::default();
+        let place = Place::new(dir.path(), dir.path());
+        let texts = vec![PathText::plain("nothing".into()), PathText::plain("a.txt".into())];
+        assert_eq!(run(Job::Hover { serial: 3, texts }, &seen, &place), Some(Answer::Hover { serial: 3, found: true }));
+        assert_eq!(run(Job::Hover { serial: 4, texts: vec![PathText::plain("nothing".into())] }, &seen, &place), Some(Answer::Hover { serial: 4, found: false }));
+        assert!(seen.calls.take().is_empty());
+    }
+
+    /// The time of one request (a new `Place`, as each job builds one, and one resolve) on real folders, read only:
+    /// `RUSTAM_BENCH_ROOTS` (colon-separated) are the search roots, `RUSTAM_BENCH_CWD` the session's folder (else the
+    /// test's own). Without the roots it does nothing. `cargo test -p rustam bench_resolve -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_resolve() {
+        let Ok(roots) = std::env::var("RUSTAM_BENCH_ROOTS") else { return };
+        let roots: Vec<PathBuf> = roots.split(':').filter(|r| !r.is_empty()).map(PathBuf::from).collect();
+        let cwd = std::env::var("RUSTAM_BENCH_CWD").map(PathBuf::from).unwrap_or_else(|_| std::env::current_dir().unwrap());
+        let home = openpath::home();
+        let words = ["see", "the", "notes", "no-such-name-xyz/file.rs", "for", "more"];
+        let k: usize = 3;
+        let mut spaced: Vec<String> = Vec::new();
+        for len in (2..=words.len()).rev() {
+            for from in k.saturating_sub(len - 1)..=k {
+                if from + len <= words.len() {
+                    spaced.push(words[from..from + len].join(" "));
+                }
+            }
+        }
+        let cases = [("word", PathText::plain(words[k].into())), ("spaced run of 6 words", PathText { text: words[k].into(), glued: Vec::new(), spaced })];
+        for (name, text) in cases {
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                let place = Place::new(&cwd, &home).with_roots(roots.clone());
+                let found = text.resolve(&place);
+                println!("bench_resolve {name}: {:.1} ms, folders {}, found {found:?}", started.elapsed().as_secs_f64() * 1000.0, place.dirs().len());
+            }
+        }
     }
 }
