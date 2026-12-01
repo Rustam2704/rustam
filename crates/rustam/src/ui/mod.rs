@@ -2,6 +2,7 @@ pub mod data;
 mod account;
 mod ask;
 mod report;
+mod chat;
 mod gallery;
 mod attached;
 pub use self::attached::Attached;
@@ -336,6 +337,8 @@ pub struct Ui {
     /// The sessions' questions to the owner and the panel that answers them (see `ask.rs`).
     questions: ask::Questions,
     reports: report::Reports,
+    /// The conversation of the shown session as messages, right of its terminal (see `chat.rs`).
+    chat: chat::Chat,
     /// The batch of "Generate missing summaries" while it runs (see `header_menu.rs`).
     batch: Option<header_menu::Batch>,
     /// What the window takes from the hub's config (see `settings.rs`): the last load's, until the next one.
@@ -420,7 +423,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -805,6 +808,7 @@ impl Ui {
                 Action::Scrolled(key, _) => {
                     if key == READER_SCROLL { self.reader.scrolled(&self.state); }
                     if key == reader::compose_scroll_key() { self.reader.compose_scrolled(&self.state); }
+                    if key == chat::scroll_key() { self.chat_scrolled(); }
                     changed = true;
                 }
                 _ => {}
@@ -942,6 +946,8 @@ impl Ui {
         self.tip_event(&ev, cx);
         // A press elsewhere takes the Reports panel's selection away, before any part takes the press (`report.rs`).
         self.report_select_elsewhere(&ev, cx);
+        // A press on the chat panel or its button: the terminal keeps its keyboard (`chat.rs`).
+        self.chat_press(&ev);
         // Any other input ends the glide of the finger on the lists.
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
         // The left button in a one-line field (its caret, its selection) is seen before anything takes it (`field_mouse.rs`).
@@ -1130,6 +1136,7 @@ impl Content for Ui {
         self.ask_attach(handle);
         self.start_alerts(handle);
         self.report_attach(handle);
+        self.chat_attach(handle);
         self.gallery.attach(handle);
         if self.data.is_some() {
             if let Some(why) = self.account.ask(&self.places) { self.toast_error(format!("Could not read the account: {why}"), cx); }
@@ -1170,6 +1177,7 @@ impl Content for Ui {
         self.take_registry(cx);
         self.take_questions(cx);
         self.take_reports(cx);
+        self.take_chat(cx);
         self.take_voice(cx);
         self.take_ask_pictures(cx);
         self.run_commands(cx);

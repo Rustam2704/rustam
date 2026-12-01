@@ -331,6 +331,7 @@ impl Ui {
         self.state.set_sessions_column(Column::restored(saved.session_width, saved.session_folded, defaults.session_width));
         self.state.ask_width = saved.ask_width.filter(|w| w.is_finite() && *w >= super::ask::MIN_WIDTH).unwrap_or(super::ask::WIDTH);
         self.state.projects_hidden = saved.projects_hidden;
+        self.chat.set_kinds(saved.chat_kinds.as_deref());
         self.link.store = Some(store);
         self.link.notes.open = error;
         self.refresh_note();
@@ -618,6 +619,8 @@ impl Ui {
             if w.ask_width.is_some() || ask != super::ask::WIDTH { w.ask_width = Some(ask); }
         })
     }
+    /// The kinds of messages the chat panel shows go to the file (the owner changed them).
+    pub(super) fn persist_chat_kinds(&mut self, kinds: Vec<String>) -> bool { self.write(|w| w.chat_kinds = Some(kinds)) }
     /// The chosen tab of the project and whether the project's overview is shown go to the file. The overview keeps the
     /// project's tab (as the old hub keeps `selected` beside `overview_active`); a row that is no tab clears it.
     /// A saved conversation that is no tab (its row only) is kept as the old hub kept it: its reader tab was the selected

@@ -580,7 +580,7 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
 
 /// Which panel stands right of the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Right { Questions, Reports }
+pub(super) enum Right { Questions, Reports, Chat }
 
 impl Ui {
     /// Where the reports are (`<state>/rustam/report`, from `main`); without it the window has no reports.
@@ -632,9 +632,11 @@ impl Ui {
         }
         self.rebuild(cx);
     }
-    /// Which panel stands for the shown session: the questions while open for it, else the reports while open.
+    /// Which panel stands for the shown session: the questions while open for it, else the reports while open, else the
+    /// chat while open (`chat.rs`).
     pub(super) fn right_panel(&self, session: &str) -> Option<Right> {
-        if self.questions.open_for(session) { Some(Right::Questions) } else if self.reports.open_for(session) { Some(Right::Reports) } else { None }
+        if self.questions.open_for(session) { Some(Right::Questions) } else if self.reports.open_for(session) { Some(Right::Reports) }
+        else if self.chat.open_for(session) { Some(Right::Chat) } else { None }
     }
     /// Before each layout, after the questions' own (`ask_prepare`): the reports panel stands when the questions do not,
     /// and what it shows is read once the window has room for it (`ask_prepare`).
@@ -651,7 +653,7 @@ impl Ui {
         // it has reports; so has the reader of the conversation a session with reports ran. An open panel the window had no
         // room for keeps its buttons as they are: a click on one is the owner's asking, and it stands.
         if self.ended_session() == Some(session) || self.reader_session() == Some(session) { return (reports, self.held_buttons(session)); }
-        (questions.or(reports), self.right_buttons(session, ask_button))
+        (questions.or(reports).or_else(|| self.chat_panel()), self.right_buttons(session, ask_button))
     }
     /// The reports of the closed tabs of the shown session's project, newest first: written in a session that ran no
     /// Claude Code (by their origin, or the journal for an old one) in this project's folder, whose tab is gone (no live
@@ -742,6 +744,8 @@ impl Ui {
     fn right_buttons(&self, session: &str, ask_button: Option<Node>) -> Vec<Node> {
         let mut buttons: Vec<Node> = ask_button.into_iter().collect();
         buttons.push(button(self.reports.unread(session), self.reports.showing));
+        // «Chat» for a session with a conversation (`chat.rs`).
+        buttons.extend(self.chat_button());
         buttons
     }
     /// The least the work area keeps, the right panel open or not, is what the bar over the shown live terminal needs for
@@ -803,6 +807,7 @@ impl Ui {
         } else {
             // Opened, or open where the window had no room for it: the click is the owner's asking, it stands.
             self.ask_close_for_reports(&session);
+            self.chat_close(&session);
             self.ask_insist(&session);
             self.reports.opened.insert(session);
         }
