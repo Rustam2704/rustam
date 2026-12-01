@@ -320,6 +320,14 @@ impl Ui {
     /// The project, and a conversation in it, chosen from the results. True when the selection moved.
     fn search_choose(&mut self, project: u64, row: Option<u64>, cx: &mut Cx) -> bool {
         self.owner_chose();
+        // A project picked alone is opened (`open_project`: its remembered tab, the top running one or its overview); one
+        // picked with a conversation moves to its page alone, and the conversation is chosen right after.
+        if row.is_none() {
+            let opened = self.open_project(project, cx);
+            if opened.is_some() { self.persist_project(); self.persist_tab(); }
+            self.sync_pane(opened == Some(true));
+            return opened.is_some();
+        }
         let mut changed = self.select_project(project, cx);
         if changed { self.persist_project(); }
         let moved = row.is_some_and(|row| self.select_session(row, cx));

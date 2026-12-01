@@ -1989,6 +1989,8 @@ mod ui_tests {
             let stats = Arc::new(UiStats::default());
             let mut ui = Ui::new(Model::loading(), stats, Arc::default(), Vec::new());
             ui.open_state(path.clone());
+            // A window of the owner hears its sessions: the rows of the start come as they do (`Ui::start_known`).
+            ui.link.hears_sessions = true;
             let mut cx = Cx::default();
             ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
             (ui, cx)

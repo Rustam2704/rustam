@@ -226,9 +226,11 @@ impl Ui {
             self.resolve_new_project(cx);
         } else {
             let from = self.selection();
-            changed |= self.select_project(id, cx);
-            if changed { self.persist_project(); self.tell_moved(from, &self.model, "a command of another launch chose the project"); }
-        }
+            // A command that only opens the project lands it as the owner's opening does (`open_project`); one that starts
+            // a session in it moves to its page alone, and the start's tab is chosen next (no other tab is shown on the way).
+            let opened = if start.is_some() { self.select_project(id, cx).then_some(false) } else { self.open_project(id, cx) };
+            changed |= opened.is_some();
+            if opened.is_some() { self.persist_project(); self.persist_tab(); self.tell_moved(from, &self.model, "a command of another launch chose the project"); }        }
         if let Some(resume) = start { changed |= self.begin(path, id, None, resume, None, cx); }
         changed || self.state.note != before
     }

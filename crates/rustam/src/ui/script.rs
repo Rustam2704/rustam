@@ -375,7 +375,10 @@ impl Ui {
             ScriptAction::SelectProject(n) => {
                 let id = usize::try_from(n).ok().and_then(|n| self.model.projects.get(n)).map(|p| p.id);
                 self.owner_chose();
-                if id.is_some_and(|id| self.select_project(id, cx)) { self.persist_project(); self.sync_pane(false); self.rebuild(cx) } else { (0, 0) }
+                match id.and_then(|id| self.open_project(id, cx)) {
+                    Some(on_row) => { self.persist_project(); self.persist_tab(); self.sync_pane(on_row); self.rebuild(cx) }
+                    None => (0, 0),
+                }
             }
             ScriptAction::SelectSession(n) => {
                 let selected = self.state.selected_project;
