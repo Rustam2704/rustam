@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use rustam_proto::{Agents, Welcome};
 
 use super::*;
+use super::open::{Answer, Job, PathText};
 use crate::app::Board;
+use rustam_openpath::Target;
 use crate::wl::input::TouchPhase;
 
 const RIGHT: u32 = 0x111;
@@ -78,68 +80,107 @@ fn labels(items: &[(&'static str, MenuAct, bool)]) -> Vec<(&'static str, bool)> 
     items.iter().map(|(l, _, w)| (*l, *w)).collect()
 }
 
-fn launched(p: &mut Pane) -> Vec<(String, Vec<String>)> {
-    std::mem::take(&mut p.local.launched)
+fn jobs(p: &mut Pane) -> Vec<Job> {
+    std::mem::take(&mut p.local.jobs)
 }
 
-fn args(list: &[&str]) -> Vec<String> {
-    list.iter().map(|a| (*a).to_owned()).collect()
+fn target(path: &str) -> Target {
+    Target { path: path.to_owned(), line: None }
+}
+
+/// The menu the node asked its worker to resolve for: the texts it gave, after the worker's answer `found` came back
+/// (the menu opens on it).
+fn answer_menu(p: &mut Pane, found: Option<Target>) -> Vec<PathText> {
+    assert!(p.take_asks().is_empty(), "no menu before the worker's answer");
+    let Some(Job::Menu { at, serial, texts }) = jobs(p).pop() else { panic!("no menu job") };
+    p.opened(Answer::Menu { at, serial, target: found });
+    texts
 }
 
 #[test]
-fn the_right_button_on_a_path_word_offers_show_location_and_open_with_that_word() {
+fn the_right_button_on_a_path_word_offers_open_reveal_and_copy_of_what_it_resolved_to() {
     let (mut p, mut cx) = live(30, 4);
     out(&mut p, &mut cx, b"see /tmp/a.rs now");
     let at = pt(&p, 6, 0);
     right(&mut p, &mut cx, (6, 0));
+    let texts = answer_menu(&mut p, Some(target("/tmp/a.rs")));
+    assert_eq!(texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["/tmp/a.rs"]);
     let (point, items) = menu(&mut p);
     assert_eq!(point, (at.0 as i32, at.1 as i32), "at the press (device pixels at scale 1)");
     assert_eq!(
         labels(&items),
-        [("Show location", true), ("Open", true), ("Copy", false), ("Paste", true), ("Open selection…", false), ("Select all", true)]
+        [("Open", true), ("Show in file manager", true), ("Copy path", true), ("Copy", false), ("Paste", true), ("Select all", true)]
     );
     p.menu_act(MenuAct::Open, &mut cx);
     p.menu_act(MenuAct::ShowLocation, &mut cx);
-    assert_eq!(launched(&mut p), [(open_path().to_owned(), args(&["/tmp/a.rs"])), (open_path().to_owned(), args(&["--reveal", "/tmp/a.rs"]))]);
+    assert_eq!(jobs(&mut p), [Job::OpenTarget(target("/tmp/a.rs")), Job::RevealTarget(target("/tmp/a.rs"))]);
+    p.menu_act(MenuAct::CopyPath, &mut cx);
+    assert_eq!(cx.take_copies(), [(Board::Clipboard, "/tmp/a.rs".to_owned())], "the window's own clipboard");
     assert_eq!(inputs(&mut p), 0, "nothing went to the program");
 }
 
+/// RU-132: the items act on the path as it was resolved — a name with a blank is not read again and cut.
 #[test]
-fn a_web_address_is_no_target_and_an_osc8_file_link_gives_its_path_whatever_its_host() {
-    let (mut p, mut cx) = live(40, 4);
-    out(&mut p, &mut cx, b"https://example.org/x\r\n\x1b]8;;file://box/tmp/a%20b.txt\x1b\\a b.txt\x1b]8;;\x1b\\\r\n\x1b]8;;https://e.org/\x1b\\site\x1b]8;;\x1b\\");
-    right(&mut p, &mut cx, (3, 0));
-    assert_eq!(menu(&mut p).1[0].0, "Copy", "an address of the web: no target");
-    right(&mut p, &mut cx, (1, 1));
-    assert_eq!(menu(&mut p).1[1].0, "Open");
-    p.menu_act(MenuAct::Open, &mut cx);
-    assert_eq!(launched(&mut p), [(open_path().to_owned(), args(&["/tmp/a b.txt"]))]);
-    // a link to the web is not a file: no target, and its text is not taken as a word either
-    right(&mut p, &mut cx, (1, 2));
-    assert_eq!(menu(&mut p).1[0].0, "Copy");
+fn the_items_get_the_resolved_path_as_it_is_and_a_late_answer_opens_no_menu() {
+    let (mut p, mut cx) = live(30, 4);
+    out(&mut p, &mut cx, b"cat /w/my notes.txt");
+    right(&mut p, &mut cx, (6, 0));
+    let texts = answer_menu(&mut p, Some(target("/w/my notes.txt")));
+    assert_eq!(texts[0].spaced, ["cat /w/my notes.txt", "cat /w/my", "/w/my notes.txt"]);
+    menu(&mut p);
+    p.menu_act(MenuAct::ShowLocation, &mut cx);
+    assert_eq!(jobs(&mut p), [Job::RevealTarget(target("/w/my notes.txt"))]);
+    // two presses: only the answer to the second opens a menu
+    right(&mut p, &mut cx, (6, 0));
+    let first = jobs(&mut p).pop();
+    right(&mut p, &mut cx, (6, 0));
+    let Some(Job::Menu { at, serial, .. }) = first else { panic!("no menu job") };
+    p.opened(Answer::Menu { at, serial, target: None });
+    assert!(p.take_asks().is_empty(), "the first menu's answer is late");
+    answer_menu(&mut p, None);
+    menu(&mut p);
 }
 
 #[test]
-fn with_a_selection_and_no_target_show_location_takes_the_selected_text() {
+fn a_web_address_gives_open_and_copy_link_and_an_osc8_file_link_gives_its_path_whatever_its_host() {
+    let (mut p, mut cx) = live(40, 4);
+    out(&mut p, &mut cx, b"https://example.org/x\r\n\x1b]8;;file://box/tmp/a%20b.txt\x1b\\a b.txt\x1b]8;;\x1b\\\r\n\x1b]8;;https://e.org/\x1b\\site\x1b]8;;\x1b\\");
+    right(&mut p, &mut cx, (3, 0));
+    answer_menu(&mut p, Some(target("https://example.org/x")));
+    assert_eq!(labels(&menu(&mut p).1)[..2], [("Open", true), ("Copy link", true)], "no file manager for an address");
+    right(&mut p, &mut cx, (1, 1));
+    let texts = answer_menu(&mut p, Some(target("/tmp/a b.txt")));
+    assert_eq!(texts, [PathText::plain("/tmp/a b.txt".into())], "the link's path, whole");
+    assert_eq!(menu(&mut p).1[1].0, "Show in file manager");
+    // a link to the web: its address, not the text it shows
+    right(&mut p, &mut cx, (1, 2));
+    assert_eq!(answer_menu(&mut p, None), [PathText::plain("https://e.org/".into())]);
+}
+
+#[test]
+fn with_a_selection_the_menu_resolves_it_after_the_text_under_the_pointer() {
     let (mut p, mut cx) = live(30, 4);
     out(&mut p, &mut cx, b"  my notes  \r\n");
     p.core.select_start(0, 0, false, rustam_term::SelectKind::Line);
     assert!(p.core.has_selection());
     right(&mut p, &mut cx, (20, 2));
+    assert_eq!(answer_menu(&mut p, Some(target("/w/my notes"))), [PathText::plain("my notes".into())], "trimmed");
     let items = menu(&mut p).1;
-    assert_eq!(
-        labels(&items),
-        [("Show location", true), ("Copy", true), ("Paste", true), ("Open selection…", true), ("Select all", true)]
-    );
+    assert_eq!(labels(&items)[3..], [("Copy", true), ("Paste", true), ("Select all", true)]);
     p.menu_act(MenuAct::ShowLocation, &mut cx);
-    assert_eq!(launched(&mut p), [(open_path().to_owned(), args(&["--reveal", "my notes"]))], "trimmed");
-    // no target and no selection: the four items, Copy and Open selection… off
+    assert_eq!(jobs(&mut p), [Job::RevealTarget(target("/w/my notes"))]);
+    // no text and no selection: the menu opens at once, without the path's items
     p.core.select_clear();
     right(&mut p, &mut cx, (20, 2));
     let items = menu(&mut p).1;
-    assert_eq!(labels(&items), [("Copy", false), ("Paste", true), ("Open selection…", false), ("Select all", true)]);
+    assert_eq!(labels(&items), [("Copy", false), ("Paste", true), ("Select all", true)]);
     p.menu_act(MenuAct::ShowLocation, &mut cx);
-    assert!(launched(&mut p).is_empty(), "the target of the earlier menu is not kept");
+    assert!(jobs(&mut p).is_empty(), "the target of the earlier menu is not kept");
+    // nothing resolved: no path's items either
+    out(&mut p, &mut cx, b"word");
+    right(&mut p, &mut cx, (3, 1));
+    answer_menu(&mut p, None);
+    assert_eq!(labels(&menu(&mut p).1), [("Copy", false), ("Paste", true), ("Select all", true)]);
 }
 
 #[test]
@@ -167,8 +208,6 @@ fn the_other_items_run_the_nodes_own_actions() {
     p.core.select_update(0, 8, true);
     p.menu_act(MenuAct::Copy, &mut cx);
     assert_eq!(cx.take_copies(), [(Board::Clipboard, "/tmp/a.rs".to_owned())], "as Ctrl+Shift+C");
-    p.menu_act(MenuAct::OpenSelection, &mut cx);
-    assert_eq!(launched(&mut p), [(open_path().to_owned(), args(&["--menu", "/tmp/a.rs"]))], "as Ctrl+Shift+Alt+O");
     p.menu_act(MenuAct::Paste, &mut cx);
     assert_eq!(cx.take_picture_pastes(), [Board::Clipboard], "as Ctrl+Shift+V");
     p.menu_act(MenuAct::SelectAll, &mut cx);
@@ -191,9 +230,10 @@ fn a_long_touch_opens_the_menu_and_its_lift_is_no_click() {
     assert!(p.take_asks().is_empty(), "not yet");
     assert_eq!(cx.take_timer(), Some(due), "and asked for again");
     p.timer(due, &mut cx);
+    assert_eq!(answer_menu(&mut p, Some(target("/tmp/a.rs")))[0].text, "/tmp/a.rs", "the same menu as the right button there");
     let (point, items) = menu(&mut p);
     assert_eq!(point, (at.0 as i32, at.1 as i32));
-    assert_eq!(items[1].0, "Open", "the same menu as the right button there");
+    assert_eq!(items[0].0, "Open");
     assert!(cx.take_timer().is_none(), "the time is spent");
     p.event(finger(TouchPhase::Move, (at.0 + 30.0, at.1 + 30.0), 1600), &mut cx);
     p.event(finger(TouchPhase::Up, (at.0 + 30.0, at.1 + 30.0), 1700), &mut cx);

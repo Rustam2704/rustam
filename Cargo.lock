@@ -1870,6 +1870,7 @@ dependencies = [
  "rustam-inputbox",
  "rustam-instance",
  "rustam-keys",
+ "rustam-openpath",
  "rustam-pager",
  "rustam-panel",
  "rustam-proto",

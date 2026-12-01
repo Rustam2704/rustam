@@ -8,6 +8,7 @@ mod image;
 mod input;
 // Called by the card of an ended session (another section); until it is wired the items are unused.
 pub mod last_screen;
+pub(crate) mod open;
 pub(crate) mod palette;
 mod scrollbar;
 mod state;
@@ -44,7 +45,6 @@ pub use input::wheel_step_px;
 pub use state::{Ev, PaneState, enter_action, next, status_text};
 pub use behave::{Ask, MenuAct, PICTURE_UNREADABLE, files_path_text, picture_path_text};
 pub use touch::LONG_PRESS;
-pub(crate) use behave::open_path;
 
 /// What the owner's config says about a terminal node: the font, the lines of history. A node keeps the look it was
 /// made with (a changed config reaches the nodes made after it).
@@ -1185,6 +1185,7 @@ impl Content for Pane {
             }
         }
         self.take_loaded(cx);
+        self.take_opened();
         let fed = started.elapsed();
         self.settle(cx);
         if crate::timing::on() && (state != self.state || started.elapsed().as_micros() > 2000) {

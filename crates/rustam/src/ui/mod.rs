@@ -1171,6 +1171,7 @@ impl Content for Ui {
         self.take_questions(cx);
         self.take_reports(cx);
         self.take_voice(cx);
+        self.take_reader_opened(cx);
         self.take_ask_pictures(cx);
         self.run_commands(cx);
         self.sync_keys(cx);

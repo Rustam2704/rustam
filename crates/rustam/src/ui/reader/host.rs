@@ -93,6 +93,12 @@ pub struct Head { pub(super) title: String, /// Claude Code's title of a convers
 #[derive(Default)]
 pub struct Host {
     pub(super) open: Option<Reader>,
+    /// The way to the worker that resolves and opens a path the reader's Ctrl+Shift+O names (`term::open`), made at
+    /// its first job.
+    pub(in crate::ui) opener: Option<crate::term::open::Opener>,
+    /// The jobs a test window would have given that worker.
+    #[cfg(test)]
+    pub(in crate::ui) open_jobs: Vec<crate::term::open::Job>,
     /// The reader tabs whose rows are not shown, by row.
     kept: HashMap<u64, Kept>,
     /// The number of the last reading asked for.

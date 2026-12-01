@@ -1049,17 +1049,17 @@ fn shift_scroll_keys_are_the_programs_on_the_alternate_screen() {
 }
 
 #[test]
-fn ctrl_shift_o_opens_the_selection_with_open_path() {
+fn ctrl_shift_o_opens_the_selection_and_with_alt_asks_for_its_menu() {
+    use super::open::{Job, PathText};
     let (mut p, mut cx) = pane_sized(20, 5);
     out(&mut p, &mut cx, b"/tmp/a.rs rest");
     drag(&mut p, &mut cx, (0, 0), (8, 0));
     p.event(letter('o', true, true, false), &mut cx);
     p.event(letter('o', true, true, true), &mut cx);
-    let open = open_path().to_owned();
-    assert_eq!(
-        p.local.launched,
-        vec![(open.clone(), vec!["/tmp/a.rs".to_owned()]), (open, vec!["--menu".to_owned(), "/tmp/a.rs".to_owned()])]
-    );
+    let jobs = std::mem::take(&mut p.local.jobs);
+    assert_eq!(jobs[0], Job::Open(PathText::plain("/tmp/a.rs".into())));
+    assert!(matches!(&jobs[1], Job::Menu { texts, .. } if *texts == [PathText::plain("/tmp/a.rs".into())]), "{jobs:?}");
+    assert_eq!(jobs.len(), 2);
 }
 
 /// Owner 29.11: a selection over a path Claude Code wrapped carries the indent of its second row; open-path joins the
@@ -1071,33 +1071,32 @@ fn ctrl_shift_o_on_a_selection_over_a_wrapped_path_hands_its_lines_without_their
     drag(&mut p, &mut cx, (3, 0), (10, 1));
     assert_eq!(p.core.selection_text().as_deref(), Some("/w/work/2026-11\n  -16-hinge"));
     p.event(letter('o', true, true, false), &mut cx);
-    assert_eq!(
-        p.local.launched,
-        vec![(open_path().to_owned(), vec!["/w/work/2026-11\n-16-hinge".to_owned()])]
-    );
+    assert_eq!(p.local.jobs, [super::open::Job::Open(super::open::PathText::plain("/w/work/2026-11\n-16-hinge".into()))]);
 }
 
+/// RU-132: an OSC 8 link opens its address as it is, before any reading of its text, whatever the text shows (also the
+/// address itself); a `file://` link opens the path it names; an address written in the text is a word.
 #[test]
-fn ctrl_click_opens_a_link_with_xdg_open_and_a_path_word_with_open_path() {
-    let (mut p, mut cx) = pane_sized(40, 5);
-    out(&mut p, &mut cx, b"\x1b]8;;https://example.org/\x1b\\click me\x1b]8;;\x1b\\ see /tmp/a.rs: ok\r\nhttps://example.org/x end");
+fn ctrl_click_opens_an_osc8_link_as_it_is_and_a_path_word_with_its_readings() {
+    use super::open::Job;
+    use rustam_openpath::Target;
+    let (mut p, mut cx) = pane_sized(60, 5);
+    out(&mut p, &mut cx, b"\x1b]8;;https://example.org/\x1b\\click me\x1b]8;;\x1b\\ see /tmp/a.rs: ok\r\nhttps://example.org/x end \x1b]8;;https://e.org/q?a=1\x1b\\https://e.org/q?a=1\x1b]8;;\x1b\\\r\n\x1b]8;;file:///tmp/%D0%BF%20b\x1b\\name\x1b]8;;\x1b\\");
     p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
-    let open = open_path().to_owned();
-    for (col, row) in [(2, 0), (16, 0), (3, 1)] {
+    for (col, row) in [(2, 0), (16, 0), (3, 1), (30, 1), (1, 2)] {
         p.local.clicks = None;
         let at = pt(&p, col, row, false);
         press(&mut p, &mut cx, at, 0x110, true);
         press(&mut p, &mut cx, at, 0x110, false);
     }
-    assert_eq!(
-        p.local.launched,
-        vec![
-            ("xdg-open".to_owned(), vec!["https://example.org/".to_owned()]),
-            (open.clone(), vec!["/tmp/a.rs:".to_owned()]),
-            // an address written in the text is a path word for the original: only OSC 8 goes to xdg-open
-            (open, vec!["https://example.org/x".to_owned()]),
-        ]
-    );
+    let jobs = std::mem::take(&mut p.local.jobs);
+    let target = |path: &str| Job::OpenTarget(Target { path: path.into(), line: None });
+    assert_eq!(jobs[0], target("https://example.org/"));
+    assert!(matches!(&jobs[1], Job::Open(t) if t.text == "/tmp/a.rs:"), "{:?}", jobs[1]);
+    assert!(matches!(&jobs[2], Job::Open(t) if t.text == "https://example.org/x" && t.glued.is_empty() && t.spaced.is_empty()), "{:?}", jobs[2]);
+    assert_eq!(jobs[3], target("https://e.org/q?a=1"), "a link whose text is its address is still a link");
+    assert_eq!(jobs[4], target("/tmp/п b"));
+    assert_eq!(jobs.len(), 5);
     assert!(!p.core.has_selection());
     assert!(inputs(&mut p).is_empty());
 }
@@ -1109,11 +1108,36 @@ fn the_middle_button_opens_the_menu_for_the_word_under_it() {
     let at = pt(&p, 7, 0, false);
     press(&mut p, &mut cx, at, 0x112, true);
     press(&mut p, &mut cx, at, 0x112, false);
-    assert_eq!(
-        p.local.launched,
-        vec![(open_path().to_owned(), vec!["--menu".to_owned(), "world".to_owned()])]
-    );
+    assert!(matches!(p.local.jobs.as_slice(), [super::open::Job::Menu { texts, .. }] if texts[0].text == "world"), "{:?}", p.local.jobs);
     assert!(inputs(&mut p).is_empty());
+}
+
+/// RU-132: Claude Code breaks a web address longer than its width at the right edge and goes on after an indent: the
+/// bytes of its answer as Claude Code 2.1.322 drew it in a 100-column terminal (a row filled to the edge, then two
+/// blanks). A Ctrl+click on either row reads the whole address first; an address that ends before the edge is its own.
+#[test]
+fn a_web_address_claude_code_broke_at_the_edge_is_read_whole_from_either_row() {
+    use super::open::Job;
+    let (mut p, mut cx) = pane_sized(100, 8);
+    let first = "https://example.org/research/2026/terminal-links/a-very-long-address-that-claude-code-wraps-by-its";
+    let rest = "elf/index.html?first=one&second=two&third=three#section-four";
+    out(&mut p, &mut cx, format!("\u{25cf} {first}\r\x1b[2C\x1b[1B{rest}\r\n\r\n\u{25cf} see https://e.org/a\r\n  next").as_bytes());
+    assert!(!p.core.wraps_into_next(0), "the program broke the row, not the terminal");
+    p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
+    let whole = format!("{first}{rest}");
+    for (col, row, word) in [(10, 0, first), (5, 1, rest)] {
+        p.local.clicks = None;
+        let at = pt(&p, col, row, false);
+        press(&mut p, &mut cx, at, 0x110, true);
+        press(&mut p, &mut cx, at, 0x110, false);
+        let jobs = std::mem::take(&mut p.local.jobs);
+        assert!(matches!(&jobs[..], [Job::Open(t)] if t.text == word && t.glued.first() == Some(&whole)), "{jobs:?}");
+    }
+    let at = pt(&p, 8, 3, false);
+    press(&mut p, &mut cx, at, 0x110, true);
+    press(&mut p, &mut cx, at, 0x110, false);
+    let jobs = std::mem::take(&mut p.local.jobs);
+    assert!(matches!(&jobs[..], [Job::Open(t)] if t.text == "https://e.org/a" && t.glued.is_empty()), "a row short of the edge: {jobs:?}");
 }
 
 // ---- input method and dropped files ----

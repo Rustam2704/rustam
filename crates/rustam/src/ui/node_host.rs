@@ -120,6 +120,7 @@ impl Overlays<'_> {
     pub(super) fn asked(&mut self, ask: Ask, now: Instant) -> bool {
         match ask {
             Ask::Toast(text) => self.toasts.push_with(text, false, None, now),
+            Ask::Say(text) => self.toasts.push_with(text, false, None, now),
             Ask::Menu { at, items } => {
                 show_menu(self.menu, self.tree, menu::term_menu(at, items));
                 self.route.grab = false;
