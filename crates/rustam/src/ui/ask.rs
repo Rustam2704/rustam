@@ -683,7 +683,7 @@ impl Ui {
         let session = self.ask_session();
         if session != self.questions.shown {
             // The place with the keyboard was the old session's: the keyboard goes to the window's nodes.
-            if self.ask_spot().is_some() { self.give_keys(Holder::Window); }
+            if self.ask_spot().is_some() { self.rest_keys(); }
             if let Some(old) = self.questions.shown.take() { self.questions.save(&old); }
             self.voice_cancel();
             self.questions.shown = session.clone();
@@ -706,7 +706,7 @@ impl Ui {
         self.questions.showing = open && stands;
         // A panel that does not stand holds no keyboard: its place gives it to the window's nodes (as a hidden GTK widget
         // loses the focus), so no key goes to a place that is not on screen.
-        if !self.questions.showing && self.ask_spot().is_some() { self.give_keys(Holder::Window); }
+        if !self.questions.showing && self.ask_spot().is_some() { self.rest_keys(); }
         self.reports.showing &= stands;
         if let Some(s) = session.as_deref().filter(|_| self.reports.showing) { self.reports.mark_read(s); }
         let Some(session) = session.filter(|_| open && stands) else { return };
@@ -744,7 +744,7 @@ impl Ui {
     fn ask_focus(&mut self, spot: Option<Spot>) {
         match spot {
             Some(spot) => self.give_keys(Holder::Questions(spot)),
-            None => if self.ask_spot().is_some() { self.give_keys(Holder::Window); },
+            None => if self.ask_spot().is_some() { self.rest_keys(); },
         }
     }
     /// The panel's place `spot` lost the keyboard (`Ui::give_keys`): a field left writes the drafts; a dictation into the
@@ -959,7 +959,7 @@ impl Ui {
     /// A set of the shown session, or all of them, went: the places of the panel are numbered anew, so the place that had
     /// the keyboard no longer stands and the keyboard goes to the window's nodes.
     fn ask_places_gone(&mut self, session: &str) {
-        if self.questions.shown.as_deref() == Some(session) && self.ask_spot().is_some() { self.give_keys(Holder::Window); }
+        if self.questions.shown.as_deref() == Some(session) && self.ask_spot().is_some() { self.rest_keys(); }
     }
     /// The live units at the start: the folders of the others go.
     pub(super) fn ask_live(&mut self, live: &[String]) {
@@ -1373,7 +1373,7 @@ mod tests {
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "a click in the terminal takes it from the field");
         click(&mut r, field_key(&id, 0));
         click(&mut r, crate::ui::view::project_key(0));
-        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "a click on the project list: the window's nodes");
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "a click on the project list: the field gives it up and the shown tab has it");
         click(&mut r, field_key(&id, 0));
         click(&mut r, button_key());
         assert!(r.ui.laid.get(panel_key()).is_none(), "the button closed the panel");
@@ -1388,7 +1388,7 @@ mod tests {
         r.ui.state.viewport.w = 760;
         r.ui.rebuild(&mut r.cx);
         assert!(r.ui.laid.get(panel_key()).is_none(), "the panel does not stand: {:?}", r.ui.state.room());
-        assert_eq!(r.ui.keys, Holder::Window, "the place that is not on screen gave the keyboard up");
+        assert_eq!(r.ui.keys, Holder::Terminal, "the place that is not on screen gave the keyboard up to the shown tab");
     }
     #[test]
     fn keys_walk_the_panel_mark_with_space_send_with_ctrl_enter_and_esc_gives_the_terminal_back() {

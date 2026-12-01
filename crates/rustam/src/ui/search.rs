@@ -243,7 +243,7 @@ impl Ui {
     /// The input method goes where the event ends (`Ui::sync_keys`).
     pub(super) fn search_blur(&mut self) -> bool {
         if !self.search_keys() { return false; }
-        self.give_keys(Holder::Window);
+        self.rest_keys();
         true
     }
     /// The field or the list of its results has the keyboard.
@@ -258,7 +258,7 @@ impl Ui {
     /// and as the questions panel's place does (`ask_prepare`).
     pub(super) fn search_prepare(&mut self) {
         let stands = !self.state.projects_hidden && !self.state.shown_columns().0.folded;
-        if !stands && self.search_keys() { self.give_keys(Holder::Window); }
+        if !stands && self.search_keys() { self.rest_keys(); }
     }
     /// Tab in the field: the keyboard goes to the list of the results, as GTK's focus goes from the old hub's search entry
     /// to the list box whose rows the results are; its highlighted row (the first when none is) is shown. False when there
@@ -411,7 +411,7 @@ impl Ui {
     /// result chooses it as ever). Other keys are not the list's.
     fn search_list_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         match ev {
-            InputEvent::PointerButton { pressed: true, .. } => { self.give_keys(Holder::Window); self.rebuild(cx); return false; }
+            InputEvent::PointerButton { pressed: true, .. } => { self.rest_keys(); self.rebuild(cx); return false; }
             InputEvent::Key { keysym, mods, pressed: true, .. } => {
                 let all = self.search_picks().len() as i32;
                 match *keysym {

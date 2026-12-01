@@ -1293,11 +1293,14 @@ mod tests {
     fn a_scroll_lays_out_and_measures_no_paragraph_again() {
         let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
         let (mut ui, mut cx) = rig();
+        // The reader as high as it was before the draft strip took 28 points of the window: the three small scrolls below
+        // bring no paragraph into the pager's margin at this height (a lower window brings one in, which is measured once).
+        ui.resize(Size { w: 1405, h: 970 }, 120, &mut cx);
         open(&mut ui, &mut cx, transcript());
-        let mut frame = vec![0u8; 1405 * 942 * 4];
+        let mut frame = vec![0u8; 1405 * 970 * 4];
         let mut paint = |ui: &mut Ui, cx: &mut Cx| {
-            let marks = cx.take_marks(Rect::new(0, 0, 1405, 942));
-            ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
+            let marks = cx.take_marks(Rect::new(0, 0, 1405, 970));
+            ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 970 }, &mut fonts, 120), &marks);
         };
         paint(&mut ui, &mut cx);
         let (made, measured) = (ui.painted.made(), ready_of(&ui).measured);

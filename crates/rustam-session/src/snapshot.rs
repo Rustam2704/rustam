@@ -196,9 +196,31 @@ fn rows(o: &mut Out, grid: &Grid<Cell>, history: bool) {
     }
 }
 
+/// The receiver's cursor waits to wrap at the end of `line`, whose last cell wraps into the next row in the source:
+/// make the flag. A character written now wraps (the flag is set on the last cell) and the saved cursor brings the
+/// waiting cursor back; the first cell of the next row, which that character overwrote, is written again. Needs the
+/// receiver's saved cursor slot free and a row below (a wrap on the last row would scroll).
+fn keep_wrap_flag(o: &mut Out, grid: &Grid<Cell>, line: Line) {
+    let Some(last) = grid.columns().checked_sub(1) else { return };
+    if !grid[line][Column(last)].flags.contains(Flags::WRAPLINE) || line.0 + 1 >= grid.screen_lines() as i32 { return; }
+    let first = &grid[Line(line.0 + 1)][Column(0)];
+    let saved = o.pen.clone();
+    o.put(b"\x1b7 ");
+    o.w(format_args!("\x1b[{};1H", line.0 + 2));
+    put_cell(o, first, 0, grid.columns(), false);
+    o.put(b"\x1b8");
+    // The restored cursor brings its attributes back.
+    o.pen = saved;
+}
+
 /// Puts the receiver's cursor, attributes and character sets into the state of `cur`.
 /// `line_offset` is the scrolling region top while origin mode is on, else 0.
-fn place_cursor(o: &mut Out, cur: &Cursor<Cell>, grid: &Grid<Cell>, line_offset: i32, saved_slot_free: bool) {
+///
+/// `wrap_in_stream`: the row's wrap flag is made by the stream itself, not told afterwards by
+/// `Message::SnapshotWraps` (which names rows of the shown screen only): for the cursor of the primary screen while
+/// the alternate one is shown.
+fn place_cursor(o: &mut Out, cur: &Cursor<Cell>, grid: &Grid<Cell>, line_offset: i32, saved_slot_free: bool,
+    wrap_in_stream: bool) {
     let (line, col) = (cur.point.line.0, cur.point.column.0);
     o.w(format_args!("\x1b[{};{}H", line - line_offset + 1, col + 1));
     if cur.input_needs_wrap {
@@ -211,6 +233,7 @@ fn place_cursor(o: &mut Out, cur: &Cursor<Cell>, grid: &Grid<Cell>, line_offset:
         }
         o.set_charsets(&ASCII);
         put_cell(o, &row[Column(start)], start, grid.columns(), saved_slot_free);
+        if wrap_in_stream { keep_wrap_flag(o, grid, cur.point.line); }
     }
     o.set_pen(&Pen::of(&cur.template));
     o.set_charsets(&[
@@ -274,7 +297,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
     // 4. Alternate screen. Entering it copies the primary cursor and saved cursor, so the primary
     //    cursor is placed first.
     let active: &Grid<Cell> = if alt {
-        place_cursor(&mut o, &primary.cursor, primary, 0, true);
+        place_cursor(&mut o, &primary.cursor, primary, 0, true, true);
         o.put(b"\x1b[?1049h");
         o.push_levels(alt_stack);
         o.set_charsets(&ASCII);
@@ -292,7 +315,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
     if region.start.0 != 0 || region.end.0 != active.screen_lines() as i32 {
         o.w(format_args!("\x1b[{};{}r", region.start.0 + 1, region.end.0));
     }
-    place_cursor(&mut o, &active.saved_cursor, active, 0, true);
+    place_cursor(&mut o, &active.saved_cursor, active, 0, true, false);
     o.put(b"\x1b7");
 
     // 6. Tab stops.
@@ -339,7 +362,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
 
     // 9. The cursor itself, last: origin mode and the region make positions relative.
     let offset = if mode.contains(TermMode::ORIGIN) { region.start.0 } else { 0 };
-    place_cursor(&mut o, &active.cursor, active, offset, false);
+    place_cursor(&mut o, &active.cursor, active, offset, false, false);
     o.put(match term.active_charset() {
         CharsetIndex::G0 => b"\x0f".as_slice(),
         CharsetIndex::G1 => b"\x0e",

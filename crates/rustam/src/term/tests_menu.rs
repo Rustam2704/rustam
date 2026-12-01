@@ -284,6 +284,7 @@ fn ctrl_shift_a_on_an_empty_input_box_asks_for_the_message() {
         pressed: true,
         repeat: false,
     };
+    p.set_claude(true); // the tab runs Claude Code: the box is its
     p.event(key, &mut cx);
     assert_eq!(p.take_asks(), [Ask::Toast("The input box is empty")]);
     assert_eq!(inputs(&mut p), 0);

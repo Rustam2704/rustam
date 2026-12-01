@@ -293,6 +293,7 @@ fn a_click_after_a_wide_character_in_the_box_sends_the_right_arrows() {
     );
     out(&mut p, &mut cx, screen.as_bytes());
     sent(&mut p).clear();
+    p.set_claude(true); // the tab runs Claude Code: the box is its
     click(&mut p, &mut cx, 5, 3);
     assert_eq!(inputs(&mut p), vec!["\x1b[D".repeat(11).into_bytes()]);
 }

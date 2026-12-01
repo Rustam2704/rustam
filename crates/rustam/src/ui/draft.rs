@@ -1,0 +1,686 @@
+//! The draft panel (owner 1.12): a text editor at the bottom of the window for writing long replies to a session, and sending
+//! them into it.
+//!
+//! What the owner sees: a strip at the very bottom of the window, as thick as the notice lane at the top, always there — "✎
+//! Draft", the start of the selected session's draft, the key. A click on it (or Ctrl+Shift+D) opens the panel: it grows up
+//! from the strip over the whole width of the window (over the columns and the work area, so no terminal changes its size),
+//! its top edge drags its height. In it the window's field of lines (`lines::LinesField`: the editor of `rustam-edit`, the
+//! pointer of a text view) and two commands: Send (Ctrl+Enter) — the text goes into the session as a paste and Enter is
+//! pressed, the draft empties and the editor keeps the keyboard; Insert (Ctrl+Shift+Enter) — the text goes into the session's
+//! input without Enter, the draft empties and the terminal takes the keyboard. Esc, a click on the panel's head or on the strip,
+//! Ctrl+Shift+D close it; the text stays.
+//!
+//! Who owns what:
+//! - which session the draft is for: the selected row's session (`target`), live or ended; none on a project's page or a
+//!   saved conversation;
+//! - each session's text: the state file (`WindowState::drafts`, by session id), the one lasting copy, written at every edit
+//!   through the window's one change of the state (`Ui::write`: in memory at once, in the file at the save time, the batch
+//!   of `window.json`); it goes with its tab (`WindowState::remove_tab`) and goes over to the session that resumes the tab
+//!   (`WindowState::carry_draft`). The editor of a session (`Drafts::fields`: caret, selection, undo) is made from that text
+//!   when the session's draft is first shown in this run and dropped when the session's unit goes (`session_gone`);
+//! - open or not and the height: `Drafts::open`, `Drafts::height` (the height in the state file, `draft_height`);
+//! - the keyboard: `Holder::Draft` (`keyboard.rs`), only while the panel is open;
+//! - the sending: the window's one way into a session (`ask.rs` sends the answers the same way): Claude Code gets the text
+//!   in its input box as a paste its session makes (`Ui::paste_to`, refused when the box is not on screen) and Enter is
+//!   pressed when the session says it went in (`draft_pasted`); any other program gets it as the shown terminal's own paste.
+//!   One message at a time (`Drafts::sending`); a refusal keeps the draft and the toast says why.
+use std::collections::HashMap;
+use rustam_tree::{Align, AxisRule, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Node, Overlay, Point, Side, SizeRule, Stroke, logical_px};
+use super::Ui;
+use super::keyboard::Holder;
+use super::lines::{LinesField, PAD_X};
+use super::text::TextMeasure;
+use super::widgets::{ACCENT, BUTTON_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, TEXT, fill, fixed, text, text_button};
+use crate::app::{Board, Content, Cx, Pasted};
+use crate::wl::input::InputEvent;
+
+/// The strip's height: the notice lane's at the top of the window (owner: "as thick as the notifications strip").
+pub const STRIP_H: f32 = super::permission::STRIP_H;
+/// The panel's height until the owner drags it, and the least it takes.
+const DEFAULT_H: f32 = 320.0;
+const MIN_H: f32 = 140.0;
+/// The panel's parts: the edge that drags its height, its head, the row of its buttons.
+const EDGE_H: f32 = 6.0;
+const HEAD_H: f32 = 30.0;
+const FOOT_H: f32 = 44.0;
+const PAD: f32 = 12.0;
+const BUTTON_W: f32 = 76.0;
+const TEXT_SIZE: f32 = 13.0;
+/// The strip's ground: the notice lane's, so the window has the same band at its top and its bottom.
+const LANE: Color = Color { r: 12, g: 15, b: 18, a: 255 };
+const KEY_HINT: &str = "Ctrl+Shift+D";
+
+pub fn strip_key() -> Key { Key::from_text("draft-strip") }
+pub fn panel_key() -> Key { Key::from_text("draft-panel") }
+pub fn head_key() -> Key { panel_key().child_text("head") }
+pub fn edge_key() -> Key { panel_key().child_text("edge") }
+pub fn field_key() -> Key { Key::from_text("draft-field") }
+pub fn send_key() -> Key { panel_key().child_text("send") }
+pub fn insert_key() -> Key { panel_key().child_text("insert") }
+
+/// A message on its way: the session, the number of its paste request, and whether Enter follows it (Send) or not (Insert).
+#[derive(Clone, Debug, PartialEq)]
+struct Sending { session: String, ask: u64, submit: bool }
+
+/// The panel's own state (see the module's head for what lives elsewhere).
+#[derive(Default)]
+pub(super) struct Drafts {
+    open: bool,
+    /// The owner's height, logical points; 0 until the state file or a drag gives one.
+    height: f32,
+    fields: HashMap<String, LinesField>,
+    /// The edge held: the pointer's y and the height when it went down (logical points).
+    resize: Option<(f64, f32)>,
+    sending: Option<Sending>,
+}
+impl Drafts {
+    pub(super) fn is_open(&self) -> bool { self.open }
+    /// The height the state file kept (none or a bad number: the default).
+    pub(super) fn restore(&mut self, height: Option<f32>) { self.height = height.filter(|h| h.is_finite() && *h >= MIN_H).unwrap_or(0.0); }
+    /// The unit of `session` went: its editor goes (its text stays in the state file while its tab stays).
+    pub(super) fn session_gone(&mut self, session: &str) {
+        self.fields.remove(session);
+        if self.sending.as_ref().is_some_and(|s| s.session == session) { self.sending = None; }
+    }
+    fn height(&self) -> f32 { if self.height > 0.0 { self.height } else { DEFAULT_H } }
+}
+
+/// The session a draft is for: the selected row's.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Target { pub session: String, pub name: String, pub live: bool, pub claude: bool, pub busy: Option<String> }
+
+/// What the strip shows: the panel open or not, and the start of the selected session's draft.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StripLook { pub open: bool, pub preview: Option<String>, pub name: Option<String> }
+
+/// The strip at the bottom of the window (`view::view_with` puts it under the columns).
+pub fn strip(look: &StripLook) -> Node {
+    let mut n = Node::new(strip_key(), Kind::Row);
+    n.size.w = fill(); n.size.h = fixed(STRIP_H);
+    n.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+    n.style.padding = Edges { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0 };
+    n.style.fill = Some(Fills { normal: LANE, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(format!("{} the draft editor ({KEY_HINT})", if look.open { "Hide" } else { "Open" })), ..Behave::default() };
+    let content = |mut node: Node| { node.size.w = AxisRule::new(SizeRule::Content); node };
+    n.children.push(content(text(strip_key().child_text("sign"), "✎", ACCENT, 14.0, false)));
+    let mut label = content(text(strip_key().child_text("label"), "Draft", TEXT, 13.0, false));
+    if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.weight = 700; } }
+    n.children.push(label);
+    let said = match (&look.preview, &look.name) {
+        (Some(preview), _) => preview.clone(),
+        (None, Some(name)) => format!("Write a reply to «{name}» here"),
+        (None, None) => String::new(),
+    };
+    let color = if look.preview.is_some() { TEXT } else { MUTED };
+    let mut preview = text(strip_key().child_text("preview"), said, color, 12.0, true);
+    preview.size.w = fill();
+    n.children.push(preview);
+    n.children.push(content(text(strip_key().child_text("keys"), KEY_HINT, MUTED, 11.0, false)));
+    n.children.push(content(text(strip_key().child_text("arrow"), if look.open { "▾" } else { "▴" }, MUTED, 12.0, false)));
+    n
+}
+
+/// The first line of a draft with text, cut for the strip.
+fn preview_of(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let more = text.trim().lines().count() > 1;
+    let cut: String = line.chars().take(200).collect();
+    Some(if more { format!("{cut} …") } else { cut })
+}
+
+fn button(key: Key, label: &str, tooltip: String, enabled: bool, suggested: bool) -> Node {
+    let mut b = text_button(key, label);
+    if suggested { b = super::dialog::suggested(b); } else {
+        b.style.fill = Some(Fills { normal: BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+        b.style.stroke = Some(Stroke { color: EDGE, width: 1.0 });
+    }
+    b.size.w = fixed(BUTTON_W); b.size.h = fixed(30.0);
+    b.flex.justify = rustam_tree::Justify::Center;
+    b.behave.tooltip = Some(tooltip);
+    if enabled { b } else { super::view::dimmed(b) }
+}
+
+impl Ui {
+    /// The session the draft panel writes for: the selected row's, when it has one (a running tab or the card of one that
+    /// ended). `busy`: a shell holds a command (its output would get the text).
+    pub(super) fn draft_target(&self) -> Option<Target> {
+        let id = self.state.selected_session?;
+        let row = self.model.sessions.iter().find(|s| s.id == id && s.project_id == self.state.selected_project)?;
+        if let Some(card) = &row.card { return Some(Target { session: card.session.clone(), name: row.name.clone(), live: false, claude: false, busy: None }); }
+        let session = row.terminal.clone()?;
+        let live = row.live && !super::view::ended(row);
+        let busy = row.own.as_ref().and_then(|o| o.shell.as_ref()).filter(|a| a.working).and_then(|a| a.command.clone());
+        Some(Target { session, name: row.name.clone(), live, claude: row.claude.is_some(), busy })
+    }
+    /// The text of `session`'s draft: its editor's when it has one, else the state file's.
+    fn draft_text(&self, session: &str) -> String {
+        if let Some(field) = self.drafts.fields.get(session) { return field.text(); }
+        self.saved_draft(session).unwrap_or_default()
+    }
+    /// The editor of `session`'s draft, made from the state file's text the first time.
+    fn draft_field(&mut self, session: &str) -> &mut LinesField {
+        if !self.drafts.fields.contains_key(session) {
+            let text = self.draft_text(session);
+            self.drafts.fields.insert(session.to_owned(), LinesField::new(&text));
+        }
+        self.drafts.fields.get_mut(session).expect("made above")
+    }
+    /// The editor's text goes to the state file (the save time writes it).
+    fn draft_save(&mut self, session: &str) {
+        let Some(text) = self.drafts.fields.get(session).map(LinesField::text) else { return };
+        self.write(|w| w.set_draft(session, &text));
+    }
+    pub(super) fn draft_keys(&self) -> bool { self.keys == Holder::Draft && self.drafts.open && self.dialog.is_none() }
+    /// The strip's look for this layout.
+    pub(super) fn draft_strip(&self) -> Node {
+        let target = self.draft_target();
+        let preview = target.as_ref().and_then(|t| preview_of(&self.draft_text(&t.session)));
+        strip(&StripLook { open: self.drafts.open, preview, name: target.map(|t| t.name) })
+    }
+    /// The panel opens (the editor takes the keyboard) or closes (the terminal takes it back when the editor had it).
+    pub(super) fn draft_toggle(&mut self) -> bool {
+        if self.drafts.open { self.draft_close(); } else { self.drafts.open = true; self.give_keys(Holder::Draft); }
+        true
+    }
+    fn draft_close(&mut self) {
+        self.drafts.open = false;
+        self.drafts.resize = None;
+        if self.keys == Holder::Draft { self.give_keys(Holder::Window); self.tab_keys(); }
+    }
+    /// Ctrl+Shift+D: closed — it opens with the keyboard; open with the keyboard — it closes; open without — the editor takes it.
+    pub(super) fn draft_chord(&mut self) -> bool {
+        if self.drafts.open && self.keys != Holder::Draft { self.give_keys(Holder::Draft); return true; }
+        self.draft_toggle()
+    }
+    /// Before the layout: the open panel's editor is measured for the window as it is now.
+    pub(super) fn draft_prepare(&mut self, cx: &mut Cx) {
+        if !self.drafts.open { return; }
+        let Some(target) = self.draft_target() else { return };
+        let scale = self.state.scale120.max(1);
+        let width = self.state.logical_width();
+        let height = self.draft_height_now();
+        let box_h = (height - EDGE_H - HEAD_H - FOOT_H).max(1.0);
+        let text_w = (logical_px(width - 2.0 * PAD, scale) - 2 * logical_px(PAD_X, scale)).max(1);
+        self.draft_field(&target.session);
+        let measure = TextMeasure::new(cx, &self.measures);
+        if let Some(field) = self.drafts.fields.get_mut(&target.session) {
+            field.fit_in(field_key(), text_w, box_h, scale, TEXT_SIZE, &mut self.state.tree.scroll, &measure);
+        }
+    }
+    /// The height the panel has now: the owner's, within the window (it always leaves the notice lane and a little of the
+    /// window above it).
+    fn draft_height_now(&self) -> f32 {
+        let window = self.state.viewport.h as f32 * 120.0 / self.state.scale120.max(1) as f32;
+        let most = (window - 2.0 * STRIP_H - 40.0).max(EDGE_H + HEAD_H + FOOT_H + 20.0);
+        self.drafts.height().clamp(MIN_H.min(most), most)
+    }
+    /// The open panel over the bottom of the window, standing on the strip.
+    pub(super) fn draft_branch(&self) -> Option<Node> {
+        if !self.drafts.open { return None; }
+        let target = self.draft_target();
+        let height = self.draft_height_now();
+        let focused = self.draft_keys();
+        let mut panel = Node::new(panel_key(), Kind::Col);
+        panel.size.w = fixed(self.state.logical_width()); panel.size.h = fixed(height);
+        panel.style.fill = Some(Fills { normal: PANEL_BG, hover: None, pressed: None, disabled: None, selected: None });
+        let mut edge = Node::new(edge_key(), Kind::Row);
+        edge.size.w = fill(); edge.size.h = fixed(EDGE_H);
+        edge.style.fill = Some(Fills { normal: EDGE, hover: Some(ACCENT), pressed: Some(ACCENT), disabled: None, selected: None });
+        edge.behave = Behave { hover: true, cursor: Cursor::ResizeVertical, tooltip: Some("Drag to change the height of the draft editor".into()), ..Behave::default() };
+        panel.children.push(edge);
+        let mut head = Node::new(head_key(), Kind::Row);
+        head.size.w = fill(); head.size.h = fixed(HEAD_H);
+        head.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+        head.style.padding = Edges { left: PAD, top: 0.0, right: 10.0, bottom: 0.0 };
+        head.style.fill = Some(Fills { normal: PANEL_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+        head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(format!("Hide the draft editor (Esc, {KEY_HINT}); the text stays")), ..Behave::default() };
+        let title = match &target { Some(t) => format!("Draft for «{}»", t.name), None => "Draft".to_owned() };
+        let mut said = text(head_key().child_text("title"), title, TEXT, 13.0, true);
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut said.kind { for s in &mut spec.spans { s.weight = 700; } }
+        said.size.w = fill();
+        head.children.push(said);
+        let mut hide = text(head_key().child_text("hide"), "Hide ▾", MUTED, 12.0, false);
+        hide.size.w = AxisRule::new(SizeRule::Content);
+        head.children.push(hide);
+        panel.children.push(head);
+        let mut body = Node::new(panel_key().child_text("body"), Kind::Col);
+        body.size.w = fill(); body.size.h = fill();
+        body.style.padding = Edges { left: PAD, top: 0.0, right: PAD, bottom: 0.0 };
+        match target.as_ref().and_then(|t| self.drafts.fields.get(&t.session).map(|f| (t, f))) {
+            Some((t, field)) => body.children.push(field.node(field_key(), focused, &format!("Write your reply to «{}» here. Enter makes a new line; Ctrl+Enter sends it.", t.name), TEXT_SIZE)),
+            None => {
+                let mut none = text(panel_key().child_text("none"), "No session is selected: choose a session in the list to write a draft for it.", MUTED, 13.0, false);
+                if let Kind::Leaf(Leaf::Text(spec)) = &mut none.kind { spec.wrap = true; }
+                none.size.w = fill();
+                body.children.push(none);
+            }
+        }
+        panel.children.push(body);
+        let mut foot = Node::new(panel_key().child_text("foot"), Kind::Row);
+        foot.size.w = fill(); foot.size.h = fixed(FOOT_H);
+        foot.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+        foot.style.padding = Edges { left: PAD, top: 4.0, right: PAD, bottom: 6.0 };
+        let has_text = target.as_ref().is_some_and(|t| !self.draft_text(&t.session).trim().is_empty());
+        let sending = self.drafts.sending.is_some();
+        let (status, can) = match &target {
+            None => ("Nothing to send to".to_owned(), false),
+            Some(t) if !t.live => (format!("«{}» has ended: the draft stays here", t.name), false),
+            Some(t) if sending => (format!("Sending to «{}»…", t.name), false),
+            Some(t) if !has_text => (format!("Send pastes the draft into «{}» and presses Enter; Insert only pastes it", t.name), false),
+            Some(t) => (format!("Ctrl+Enter: Send to «{}» · Ctrl+Shift+Enter: Insert · Esc: hide", t.name), true),
+        };
+        let mut line = text(panel_key().child_text("status"), status, MUTED, 12.0, true);
+        line.size.w = fill();
+        foot.children.push(line);
+        let name = target.as_ref().map_or_else(String::new, |t| t.name.clone());
+        foot.children.push(button(insert_key(), "Insert", format!("Paste the draft into «{name}»'s input without sending it (Ctrl+Shift+Enter)"), can, false));
+        foot.children.push(button(send_key(), "Send", format!("Paste the draft into «{name}» and press Enter (Ctrl+Enter)"), can, true));
+        panel.children.push(foot);
+        let bottom = self.state.viewport.h - logical_px(STRIP_H, self.state.scale120);
+        panel.overlay = Some(Overlay { anchor: Anchor::Point(Point { x: 0, y: bottom }), min_width_of_anchor: false, prefer: Side::Above, modal: false });
+        Some(panel)
+    }
+    /// The input method stands at the editor's caret while it has the keyboard.
+    pub(super) fn draft_ime(&mut self, cx: &mut Cx) {
+        if !self.draft_keys() { return; }
+        let Some(target) = self.draft_target() else { return };
+        if let Some(area) = self.drafts.fields.get(&target.session).and_then(|f| f.ime_area(&self.root, &self.laid, field_key(), self.state.scale120, cx)) { cx.ime(Some(area)); }
+    }
+    /// A click on the strip, the panel's head or its buttons.
+    pub(super) fn draft_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        if key == strip_key() || key == head_key() { return Some(self.draft_toggle()); }
+        if key == send_key() { return Some(self.draft_send(true, cx)); }
+        if key == insert_key() { return Some(self.draft_send(false, cx)); }
+        None
+    }
+    /// The pointer on the panel (its edge, its editor), the keys, the paste and the input method while the editor has the
+    /// keyboard. True when taken.
+    pub(super) fn draft_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        if !self.drafts.open { return false; }
+        let session = self.draft_target().map(|t| t.session);
+        let held = session.as_deref().is_some_and(|s| self.drafts.fields.get(s).is_some_and(|f| f.pointer.held()));
+        match ev {
+            InputEvent::PointerButton { x, y, button: 0x110..=0x112, pressed: true } => {
+                let p = self.point(*x, *y);
+                let hits = rustam_tree::hit(&self.laid, p);
+                if !hits.contains(&panel_key()) {
+                    // A press elsewhere takes the keyboard from the editor only where the pressed thing takes it itself (the
+                    // terminal, a field, a layer), as with the terminal: a button or a blank place leaves the draft being typed.
+                    return false;
+                }
+                if hits.contains(&edge_key()) && matches!(ev, InputEvent::PointerButton { button: 0x110, .. }) {
+                    self.drafts.resize = Some((*y, self.draft_height_now()));
+                    return true;
+                }
+                if !hits.contains(&field_key()) { return false; }
+                let Some(session) = session else { return true };
+                self.give_keys(Holder::Draft);
+                if let InputEvent::PointerButton { button: 0x110, .. } = ev {
+                    let (now, shift, scale) = (cx.now(), self.fields.shift(), self.state.scale120);
+                    let (root, laid) = (&self.root, &self.laid);
+                    if let Some(field) = self.drafts.fields.get_mut(&session) { field.press(root, laid, field_key(), p, (*x, *y), now, shift, scale, cx); }
+                }
+                self.rebuild(cx);
+                true
+            }
+            InputEvent::PointerMove { y, .. } if self.drafts.resize.is_some() => {
+                let Some((from, height)) = self.drafts.resize else { return true };
+                let wanted = (height + (from - *y) as f32).max(MIN_H);
+                if (wanted - self.drafts.height()).abs() >= 0.5 { self.drafts.height = wanted; self.rebuild(cx); }
+                true
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.drafts.resize.is_some() => {
+                self.drafts.resize = None;
+                self.drafts.height = self.draft_height_now();
+                let height = self.drafts.height;
+                self.write(|w| w.draft_height = Some(height));
+                true
+            }
+            InputEvent::PointerMove { x, y } if held => {
+                let Some(session) = session else { return true };
+                let (p, scale) = (self.point(*x, *y), self.state.scale120);
+                let (root, laid) = (&self.root, &self.laid);
+                let moved = self.drafts.fields.get_mut(&session).is_some_and(|f| f.drag(root, laid, field_key(), p, scale, cx));
+                if moved { self.rebuild(cx); }
+                true
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if held => {
+                let Some(session) = session else { return true };
+                if let Some(text) = self.drafts.fields.get_mut(&session).and_then(LinesField::release) { cx.copy(Board::Primary, text); }
+                true
+            }
+            InputEvent::Key { keysym, unshifted, mods, text, pressed: true, .. } if self.draft_keys() => {
+                let enter = matches!(keysym, 0xff0d | 0xff8d);
+                if enter && mods.ctrl { self.draft_send(!mods.shift, cx); self.rebuild(cx); return true; }
+                let Some(session) = session else {
+                    if *keysym == 0xff1b { self.draft_close(); self.rebuild(cx); }
+                    return true;
+                };
+                if *keysym == 0xff1b {
+                    let field = self.draft_field(&session);
+                    match field.editor.selection() {
+                        // Esc lets a selection go first, then hides the panel.
+                        Some(_) => { let at = field.editor.caret(); field.editor.set_caret(at, false); }
+                        None => self.draft_close(),
+                    }
+                    self.rebuild(cx);
+                    return true;
+                }
+                let field = self.draft_field(&session);
+                let before = field.editor.revision();
+                let taken = field.key(*keysym, *unshifted, *mods, text.as_deref(), cx);
+                let edited = field.editor.revision() != before;
+                if edited { self.draft_save(&session); }
+                if taken { self.rebuild(cx); }
+                true
+            }
+            InputEvent::Pasted { content, .. } if self.draft_keys() => {
+                let Some(session) = session else { return true };
+                let text = match content {
+                    Pasted::Text(t) => Some(t.clone()),
+                    Pasted::Files(files) => crate::term::files_path_text(files),
+                    _ => None,
+                };
+                if let Some(text) = text { self.draft_field(&session).paste(&text); self.draft_save(&session); self.rebuild(cx); }
+                true
+            }
+            InputEvent::Preedit { text, cursor } if self.draft_keys() => {
+                let Some(session) = session else { return true };
+                let field = self.draft_field(&session);
+                if text.is_empty() { field.editor.clear_preedit(); } else { field.editor.set_preedit(text, cursor.map(|c| c.0)); }
+                self.rebuild(cx);
+                true
+            }
+            InputEvent::Commit(t) if self.draft_keys() => {
+                let Some(session) = session else { return true };
+                self.draft_field(&session).editor.commit_preedit(t);
+                self.draft_save(&session);
+                self.rebuild(cx);
+                true
+            }
+            _ => false,
+        }
+    }
+    /// Send (`submit`: Enter follows the text) or Insert. The text goes into the selected session, see the module's head.
+    /// Nothing goes while the draft is blank or a message is on its way; a session that ended, a shell that runs a command
+    /// and a terminal not shown say so, and the draft stays. True when something changed on screen.
+    pub(super) fn draft_send(&mut self, submit: bool, cx: &mut Cx) -> bool {
+        let Some(target) = self.draft_target() else { self.toast_error("Not sent: no session is selected", cx); return true };
+        if self.drafts.sending.is_some() { return false; }
+        let text = self.draft_text(&target.session).trim_end().to_owned();
+        if text.trim().is_empty() { return false; }
+        let name = target.name.clone();
+        if !target.live { self.toast_error(format!("Not sent: «{name}» has ended; the draft stays here"), cx); return true; }
+        if let Some(command) = &target.busy { self.toast_error(format!("Not sent: «{name}» is running {command}; the draft stays here"), cx); return true; }
+        if target.claude {
+            match self.paste_to(&target.session, &name, text, false) {
+                Ok(ask) => self.drafts.sending = Some(Sending { session: target.session, ask, submit }),
+                Err(why) => self.toast_error(why, cx),
+            }
+            return true;
+        }
+        let shown = self.pane.as_ref().is_some_and(|o| o.session == target.session);
+        let pasted = shown && self.with_pane(cx, |pane, cx| {
+            pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx);
+            if submit { pane.press_enter(cx); }
+        }).is_some();
+        if !pasted { self.toast_error(format!("Not sent: the terminal of «{name}» is not shown; the draft stays here"), cx); return true; }
+        self.draft_sent(&target.session, submit);
+        true
+    }
+    /// The text went into `session`: the draft empties (an edit the editor can undo); after Insert the terminal takes the
+    /// keyboard to go on writing there, after Send the editor keeps it.
+    fn draft_sent(&mut self, session: &str, submit: bool) {
+        let field = self.draft_field(session);
+        field.editor.select_all();
+        field.editor.delete();
+        self.draft_save(session);
+        if !submit && self.keys == Holder::Draft { self.give_keys(Holder::Window); self.tab_keys(); }
+    }
+    /// The session's answer to the draft's paste: in, Enter is pressed (Send) and the draft empties; refused, the draft stays
+    /// (`paste_answered` tells why).
+    pub(super) fn draft_pasted(&mut self, session: &str, answer: &rustam_proto::Pasted, cx: &mut Cx) {
+        let Some(sending) = self.drafts.sending.take_if(|s| s.session == session && s.ask == answer.id) else { return };
+        if answer.refused.is_none() {
+            if sending.submit {
+                if self.pane.as_ref().is_some_and(|o| o.session == session) { self.with_pane(cx, |pane, cx| pane.press_enter(cx)); }
+                else { self.toast_error("The draft is in the session's input but was not sent: its tab is no longer shown", cx); }
+            }
+            self.draft_sent(session, sending.submit);
+        }
+        self.rebuild(cx);
+    }
+    /// A step of `--script`.
+    pub(super) fn script_draft(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
+        let changed = match step {
+            Step::Toggle => self.draft_toggle(),
+            Step::Type(text) | Step::Paste(text) => {
+                if !self.drafts.open { self.drafts.open = true; }
+                self.give_keys(Holder::Draft);
+                let Some(target) = self.draft_target() else { return (0, 0) };
+                self.draft_field(&target.session).paste(&text);
+                self.draft_save(&target.session);
+                true
+            }
+            Step::Lines(n) => {
+                let text = (1..=n).map(|i| format!("Line {i} of a long draft: the owner writes his answer here, at length, before it goes to the session.")).collect::<Vec<_>>().join("\n");
+                return self.script_draft(Step::Paste(text), cx);
+            }
+            Step::Send => self.draft_send(true, cx),
+            Step::Insert => self.draft_send(false, cx),
+            Step::Height(h) => { self.drafts.height = h.max(MIN_H); let h = self.drafts.height; self.write(|w| w.draft_height = Some(h)); true }
+        };
+        if changed { self.rebuild(cx) } else { (0, 0) }
+    }
+}
+
+/// The steps of `--script`: `draft-toggle` (the strip's click), `draft TEXT` (the panel opens, the editor takes the keyboard
+/// and the text is put at the caret, `\n` a new line), `draft-lines N` (N long lines pasted), `draft-send`, `draft-insert`,
+/// `draft-height H` (logical points).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step { Toggle, Type(String), Paste(String), Lines(usize), Send, Insert, Height(f32) }
+pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
+    let part = part.trim();
+    match part {
+        "draft-toggle" => return Some(Ok(Step::Toggle)),
+        "draft-send" => return Some(Ok(Step::Send)),
+        "draft-insert" => return Some(Ok(Step::Insert)),
+        _ => {}
+    }
+    if let Some(n) = part.strip_prefix("draft-lines ") { return Some(n.trim().parse().map(Step::Lines).map_err(|_| format!("draft-lines wants a number: {part:?}"))); }
+    if let Some(h) = part.strip_prefix("draft-height ") { return Some(h.trim().parse().map(Step::Height).map_err(|_| format!("draft-height wants a number: {part:?}"))); }
+    part.strip_prefix("draft ").map(|text| Ok(Step::Type(text.replace("\\n", "\n"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::*;
+    use super::super::foreign::tests::{Rig, click, rig};
+    use super::super::model::SessionRow;
+    use super::super::script::ScriptAction;
+    use super::super::view::session_key;
+    use crate::wl::input::Modifiers;
+    use rustam_client::sessions::SessionEvent;
+    use rustam_proto::frame::Message;
+
+    type Sent = Rc<RefCell<Vec<(String, String)>>>;
+    /// The window of `foreign::tests::rig` (a state file in its folder; row 1 runs Claude Code in session s1) with a shell
+    /// row 4 (session s4) and the pastes it asks of sessions recorded; row 1 is chosen.
+    fn window(name: &str) -> (Rig, Sent) {
+        let mut r = rig(name);
+        let mut model = r.ui.model.clone();
+        let shell = SessionRow { id: 4, name: "shell".into(), terminal: Some("s4".into()), claude: None, ..model.sessions[0].clone() };
+        model.sessions.push(shell);
+        r.ui.apply_model(model, &mut r.cx);
+        let sent = Sent::default();
+        let log = sent.clone();
+        r.ui.link.hooks.send = Some(Box::new(move |session, message| {
+            if let Message::Paste(p) = message { log.borrow_mut().push((session.to_owned(), p.text)); }
+            Ok(())
+        }));
+        click(&mut r, session_key(1));
+        (r, sent)
+    }
+    fn key(r: &mut Rig, keysym: u32, text: Option<&str>, mods: Modifiers) {
+        let unshifted = if (0x41..=0x5a).contains(&keysym) { keysym + 0x20 } else { keysym };
+        for pressed in [true, false] {
+            r.ui.event(InputEvent::Key { raw: 30, keysym, unshifted, base: unshifted, keypad: false, text: if pressed { text.map(str::to_string) } else { None }, mods, pressed, repeat: false }, &mut r.cx);
+        }
+    }
+    fn type_in(r: &mut Rig, s: &str) { for c in s.chars() { key(r, c as u32, Some(&c.to_string()), Modifiers::default()); } }
+    const CTRL: Modifiers = Modifiers { shift: false, ctrl: true, alt: false, logo: false, caps_lock: false, num_lock: false };
+    const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ctrl: true, alt: false, logo: false, caps_lock: false, num_lock: false };
+    fn rect(r: &Rig, k: Key) -> rustam_tree::RectPx { r.ui.laid.get(k).unwrap_or_else(|| panic!("{k:?} is not laid out")).rect }
+    fn saved(r: &Rig, session: &str) -> Option<String> { r.ui.saved_draft(session) }
+    fn toast(r: &mut Rig) -> Option<String> {
+        while r.ui.toasts.waiting() > 0 { r.ui.toasts.dismiss(std::time::Instant::now()); }
+        r.ui.toasts.current().map(|(t, _)| t.to_owned())
+    }
+    fn strip_words(r: &Rig) -> String {
+        fn texts(n: &Node, out: &mut String) { if let Kind::Leaf(Leaf::Text(spec)) = &n.kind { for s in &spec.spans { out.push_str(&s.text); out.push('|'); } } for c in &n.children { texts(c, out); } }
+        fn find(n: &Node, k: Key) -> Option<&Node> { if n.key == k { return Some(n); } n.children.iter().find_map(|c| find(c, k)) }
+        let mut out = String::new();
+        texts(find(&r.ui.root, strip_key()).expect("the strip"), &mut out);
+        out
+    }
+
+    /// The strip is the window's last row, as thick as the notice lane, the columns end above it; a click opens the panel over
+    /// the whole width of the window standing on the strip, and the terminal keeps its size.
+    #[test]
+    fn the_strip_is_always_at_the_bottom_and_opens_the_panel_over_the_whole_window() {
+        let (mut r, _) = window("draft-strip");
+        let strip = rect(&r, strip_key());
+        let lane = rect(&r, super::super::permission::lane_key());
+        assert_eq!((strip.bottom(), strip.w, strip.h), (r.ui.state.viewport.h, r.ui.state.viewport.w, lane.h), "{strip:?}");
+        let term = rect(&r, super::super::view::TERM_VIEW);
+        assert!(term.bottom() <= strip.y, "the terminal {term:?} ends above the strip {strip:?}");
+        assert!(r.ui.laid.get(panel_key()).is_none());
+        assert!(strip_words(&r).contains("Draft") && strip_words(&r).contains(KEY_HINT));
+        click(&mut r, strip_key());
+        let panel = rect(&r, panel_key());
+        assert_eq!((panel.x, panel.w, panel.bottom()), (0, r.ui.state.viewport.w, strip.y), "{panel:?}");
+        assert_eq!(rect(&r, super::super::view::TERM_VIEW), term, "the terminal keeps its size and place");
+        assert_eq!(r.ui.keys, Holder::Draft, "the editor has the keyboard");
+        click(&mut r, head_key());
+        assert!(r.ui.laid.get(panel_key()).is_none(), "a click on the head hides it");
+        assert!(r.ui.term_keys(), "and the terminal has the keyboard again");
+        // Ctrl+Shift+D: open with the keyboard, then closed again; on a Cyrillic layout by the key, not the letter.
+        key(&mut r, 0x44, None, CTRL_SHIFT);
+        assert!(r.ui.drafts.is_open() && r.ui.keys == Holder::Draft);
+        r.ui.event(InputEvent::Key { raw: 40, keysym: 0x6c2, unshifted: 0x6c2, base: 0x64, keypad: false, text: None, mods: CTRL_SHIFT, pressed: true, repeat: false }, &mut r.cx);
+        assert!(!r.ui.drafts.is_open() && r.ui.term_keys(), "Ctrl+Shift+В on the Russian layout closes it");
+    }
+
+    /// Typing goes into the selected session's draft, which the state file keeps at once (its save time writes it); Esc hides
+    /// the panel and the text stays, the strip shows its start; another session has its own draft; a window started again on
+    /// the same file shows the text, and the height the edge was dragged to.
+    #[test]
+    fn each_session_has_its_own_draft_which_outlives_the_panel_and_the_window() {
+        let (mut r, _) = window("draft-own");
+        click(&mut r, strip_key());
+        type_in(&mut r, "first line");
+        key(&mut r, 0xff0d, None, Modifiers::default());
+        type_in(&mut r, "second");
+        assert_eq!(saved(&r, "s1").as_deref(), Some("first line\nsecond"));
+        key(&mut r, 0xff1b, None, Modifiers::default());
+        assert!(!r.ui.drafts.is_open() && r.ui.term_keys(), "Esc hides it");
+        assert!(strip_words(&r).contains("first line …"), "{}", strip_words(&r));
+        click(&mut r, session_key(4));
+        assert!(strip_words(&r).contains("Write a reply to «shell» here"), "{}", strip_words(&r));
+        click(&mut r, strip_key());
+        type_in(&mut r, "for the shell");
+        assert_eq!((saved(&r, "s1").as_deref(), saved(&r, "s4").as_deref()), (Some("first line\nsecond"), Some("for the shell")));
+        click(&mut r, session_key(1));
+        let field = r.ui.drafts.fields.get("s1").expect("the editor of s1");
+        assert_eq!(field.text(), "first line\nsecond", "the other session's draft shows");
+        // The edge dragged up by 100 points.
+        let edge = rect(&r, edge_key());
+        let (x, y) = (f64::from(edge.x + 40), f64::from(edge.y + 2));
+        let before = rect(&r, panel_key()).h;
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerMove { x, y: y - 100.0 }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y: y - 100.0, button: 0x110, pressed: false }, &mut r.cx);
+        assert_eq!(rect(&r, panel_key()).h, before + 100);
+        r.ui.flush_state();
+        let file = r.scratch.join("window.json");
+        // A second window reads the file (the first one keeps its lock: the second only reads, which is all this needs).
+        let mut again = Ui::new(r.ui.model.clone(), std::sync::Arc::default(), std::sync::Arc::default(), Vec::new());
+        again.open_state(file);
+        assert_eq!((again.saved_draft("s1").as_deref(), again.saved_draft("s4").as_deref()), (Some("first line\nsecond"), Some("for the shell")));
+        assert_eq!(again.drafts.height(), (DEFAULT_H + 100.0), "the height the owner dragged");
+    }
+
+    /// Send into Claude Code: the session is asked to paste the text into its input box; refused, the draft stays and the
+    /// toast says why; taken, Enter is pressed in the terminal and the draft empties (Ctrl+Z brings it back), the editor keeps
+    /// the keyboard. Nothing goes while a message is on its way or the draft is blank.
+    #[test]
+    fn send_pastes_into_claude_code_presses_enter_when_it_went_in_and_keeps_the_draft_when_refused() {
+        let (mut r, sent) = window("draft-send");
+        click(&mut r, strip_key());
+        type_in(&mut r, "please fix it  ");
+        key(&mut r, 0xff0d, None, Modifiers::default());
+        key(&mut r, 0xff0d, None, CTRL);
+        assert_eq!(sent.borrow().as_slice(), [("s1".to_owned(), "please fix it".to_owned())], "the text without its blank end");
+        let ask = r.ui.drafts.sending.as_ref().expect("waits for the session").ask;
+        key(&mut r, 0xff0d, None, CTRL);
+        assert_eq!(sent.borrow().len(), 1, "one message at a time");
+        r.ui.session_event(SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: ask, refused: Some("Claude is not at its input box".into()) }), &mut r.cx);
+        assert_eq!(toast(&mut r).as_deref(), Some("Claude is not at its input box"));
+        assert_eq!(saved(&r, "s1").as_deref(), Some("please fix it  \n"), "the draft stays");
+        let seen = |r: &mut Rig| r.ui.with_pane(&mut r.cx, |pane, _| pane.input_seen()).unwrap();
+        let before = seen(&mut r);
+        click(&mut r, send_key());
+        let ask = r.ui.drafts.sending.as_ref().unwrap().ask;
+        r.ui.session_event(SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: ask, refused: None }), &mut r.cx);
+        assert_eq!(seen(&mut r), before + 1, "Enter went to the terminal");
+        assert_eq!(saved(&r, "s1"), None, "the draft is empty");
+        assert_eq!(r.ui.keys, Holder::Draft, "the editor keeps the keyboard after Send");
+        key(&mut r, 0x5a, None, CTRL);
+        assert_eq!(saved(&r, "s1").as_deref(), Some("please fix it  \n"), "Ctrl+Z brings the sent text back");
+        r.ui.drafts.fields.get_mut("s1").unwrap().editor.set_text(" \n ");
+        key(&mut r, 0xff0d, None, CTRL);
+        assert_eq!(sent.borrow().len(), 2, "a blank draft is not sent");
+    }
+
+    /// Insert into a shell: the shown terminal's own paste, no Enter; the draft empties and the terminal takes the keyboard.
+    /// A shell that runs a command and a session that ended say why nothing went, and the draft stays.
+    #[test]
+    fn insert_pastes_into_the_shell_without_enter_and_gives_the_terminal_the_keyboard() {
+        let (mut r, sent) = window("draft-insert");
+        click(&mut r, session_key(4));
+        r.ui.run_script(ScriptAction::Draft(Step::Type("ls -la".into())), &mut r.cx);
+        let seen = |r: &mut Rig| r.ui.with_pane(&mut r.cx, |pane, _| pane.input_seen()).unwrap();
+        let before = seen(&mut r);
+        key(&mut r, 0xff0d, None, CTRL_SHIFT);
+        // A paste of the node counts twice here (counted, and queued while the test's node connects); Enter would be a third.
+        assert_eq!(seen(&mut r), before + 2, "one paste, no Enter");
+        assert!(sent.borrow().is_empty(), "the terminal's own paste, not a session's");
+        assert_eq!(saved(&r, "s4"), None);
+        assert!(r.ui.term_keys(), "the terminal has the keyboard after Insert");
+        // A shell that runs a command.
+        let mut model = r.ui.model.clone();
+        let row = model.sessions.iter_mut().find(|s| s.id == 4).unwrap();
+        row.own = Some(super::super::model::OwnState { state: None, agents: 0, tasks: 0, shell: Some(rustam_proto::Activity { working: true, command: Some("make".into()) }) });
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.run_script(ScriptAction::Draft(Step::Type("echo".into())), &mut r.cx);
+        r.ui.run_script(ScriptAction::Draft(Step::Send), &mut r.cx);
+        assert_eq!(toast(&mut r).as_deref(), Some("Not sent: «shell» is running make; the draft stays here"));
+        assert_eq!(saved(&r, "s4").as_deref(), Some("echo"));
+        // The session ended: its draft stays, the buttons are dimmed.
+        let mut model = r.ui.model.clone();
+        model.sessions.iter_mut().find(|s| s.id == 4).unwrap().live = false;
+        r.ui.apply_model(model, &mut r.cx);
+        let dimmed = |r: &Rig, k: Key| { fn find(n: &Node, k: Key) -> Option<&Node> { if n.key == k { return Some(n); } n.children.iter().find_map(|c| find(c, k)) } find(&r.ui.root, k).is_some_and(|b| b.behave.disabled) };
+        assert!(dimmed(&r, send_key()) && dimmed(&r, insert_key()));
+    }
+
+    #[test]
+    fn the_script_steps_parse() {
+        let list = crate::ui::parse_script("draft-toggle;draft two\\nlines;draft-lines 3000;draft-send;draft-insert;draft-height 400").unwrap();
+        let steps: Vec<Step> = list.into_iter().map(|a| match a { ScriptAction::Draft(step) => step, other => panic!("{other:?}") }).collect();
+        assert_eq!(steps, vec![Step::Toggle, Step::Type("two\nlines".into()), Step::Lines(3000), Step::Send, Step::Insert, Step::Height(400.0)]);
+    }
+}

@@ -815,6 +815,11 @@ impl Ui {
     /// still gets each, so a click without a move is a click on a link or a heading, and a drag lets the tree's press
     /// go); the right button opens the text's
     /// menu (Copy, Select All); Ctrl+C copies the selection while the keyboard is not in the terminal. True when taken.
+    /// The point is on the shown reports panel: a press there takes the keyboard for the panel's text (`report_event`).
+    pub(super) fn report_at(&self, x: f64, y: f64) -> bool {
+        let Some(session) = self.questions.shown_session() else { return false };
+        self.right_panel(session) == Some(Right::Reports) && rustam_tree::hit(&self.laid, self.point(x, y)).contains(&panel_key())
+    }
     pub(super) fn report_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         let Some(session) = self.questions.shown_session().map(str::to_owned) else { return false };
         if self.right_panel(&session) != Some(Right::Reports) { return false; }
