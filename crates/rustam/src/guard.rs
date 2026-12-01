@@ -62,20 +62,37 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         Heard::Unarmed => Ok(()),
         Heard::Confirmed => {
             let lock = Lock::take(&dirs)?;
-            if layout::clear_failed(&dirs, &lock, id)? { eprintln!("rustam: guard: {id} is confirmed; its failure record is removed"); }
+            if layout::clear_failed(&dirs, &lock)? { eprintln!("rustam: guard: {id} is confirmed; the record of the build that failed before it is removed"); }
             Ok(())
         }
         Heard::Failed => {
             eprintln!("rustam: guard: the window of {id} ({unit}) ended before it was confirmed");
             let unit = Some(unit.clone()).filter(|unit| !unit.is_empty());
-            let mut windows = crate::takeover::way_back_windows(id, unit, WHY.to_owned())?;
-            let verdict = handover::restore(&dirs, id, crate::takeover::READY_DEADLINE, &mut windows, &mut |line| eprintln!("rustam: guard: {line}"));
-            match verdict {
-                None | Some(Verdict::Returned { .. } | Verdict::TookOver | Verdict::TookOverNotInstalled | Verdict::Closed) => Ok(()),
-                Some(Verdict::Lost { why }) => Err(why.into()),
+            match crate::takeover::way_back_windows(id, unit, WHY.to_owned()) {
+                Ok(mut windows) => go_back(&dirs, id, &mut windows),
+                Err(why) => go_back(&dirs, id, &mut NoWindows(why)),
             }
         }
     }
+}
+
+/// Takes build `id` back and starts the window of the build that is current again through `windows`. The taking back
+/// and the record need no session bus: they are done first, always; only the window needs it.
+fn go_back(dirs: &Dirs, id: &str, windows: &mut dyn handover::Windows) -> Result<(), Box<dyn Error>> {
+    let verdict = handover::restore(dirs, id, crate::takeover::READY_DEADLINE, windows, &mut |line| eprintln!("rustam: guard: {line}"));
+    match verdict {
+        Verdict::Returned { .. } | Verdict::TookOver | Verdict::TookOverNotInstalled | Verdict::Closed => Ok(()),
+        Verdict::Lost { why } => Err(why.into()),
+    }
+}
+
+/// The windows of a guard that has no session bus (or no systemd on it): nothing can be started, and why goes to the
+/// journal with the verdict.
+struct NoWindows(String);
+
+impl handover::Windows for NoWindows {
+    fn start(&mut self, _: &std::path::Path, _: std::os::fd::OwnedFd, _: Option<&str>) -> Result<String, String> { Err(self.0.clone()) }
+    fn stop(&mut self, _: &str) {}
 }
 
 #[cfg(test)]
@@ -92,6 +109,21 @@ mod tests {
         assert_eq!(heard(b"K"), Heard::Confirmed, "confirmed before the guard was armed");
         assert_eq!(heard(b"AxyA"), Heard::Failed, "unknown bytes are passed over");
         assert_eq!(heard(b"Kxx"), Heard::Confirmed, "nothing after the word counts");
+    }
+
+    #[test]
+    fn without_a_session_bus_the_build_is_still_taken_back_and_recorded() {
+        let td = rustam_testdir::TestDir::new("guard", "no-bus");
+        let dirs = Dirs::under(td.root());
+        for id in ["old", "new"] { std::fs::create_dir_all(dirs.version(id)).unwrap(); }
+        let lock = Lock::take(&dirs).unwrap();
+        layout::switch(&dirs, &lock, "old").unwrap();
+        layout::switch(&dirs, &lock, "new").unwrap();
+        drop(lock);
+        let lost = go_back(&dirs, "new", &mut NoWindows("the session bus: Failed to connect".into())).unwrap_err().to_string();
+        assert!(lost.contains("Failed to connect"), "the reason goes to the journal: {lost}");
+        assert_eq!(layout::current(&dirs).as_deref(), Some("old"), "the next start is the previous build");
+        assert_eq!(layout::failed(&dirs).map(|record| record.id).as_deref(), Some("new"));
     }
 
     #[test]

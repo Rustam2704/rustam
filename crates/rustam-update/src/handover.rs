@@ -201,10 +201,10 @@ pub fn supervise(plan: &Plan, windows: &mut dyn Windows, release: &mut dyn FnMut
 /// and its window ended before it was confirmed (no clean exit, not used yet). Under the lock `current` goes back to the
 /// previous build (`undo_switch`) and `failed` is recorded (`mark_failed`, so the menu does not offer it as a plain
 /// update again); then the window of the build that is current again is started as a hand-over returns, told which build
-/// did not come up, and watched up to its `R` as a hand-over's way back is. `None`: there is nothing to take back
-/// (`current` names another build: somebody switched since, and that build is the one to start).
-pub fn restore(dirs: &Dirs, failed: &str, deadline: Duration, windows: &mut dyn Windows, say: &mut dyn FnMut(&str)) -> Option<Verdict> {
-    let lost = |why: String| Some(Verdict::Lost { why });
+/// did not come up, and watched up to its `R` as a hand-over's way back is. When `current` names another build
+/// (somebody switched since), nothing is taken back and that build's window is the one started.
+pub fn restore(dirs: &Dirs, failed: &str, deadline: Duration, windows: &mut dyn Windows, say: &mut dyn FnMut(&str)) -> Verdict {
+    let lost = |why: String| Verdict::Lost { why };
     let back = {
         let lock = match Lock::take(dirs) {
             Ok(lock) => lock,
@@ -212,7 +212,8 @@ pub fn restore(dirs: &Dirs, failed: &str, deadline: Duration, windows: &mut dyn 
         };
         match layout::undo_switch(dirs, &lock, failed) {
             Ok(true) => {}
-            Ok(false) => { say(&format!("{failed} is not current: nothing to take back")); return None }
+            // Somebody switched since (`rustam-ctl update`): that build is the one whose window is started.
+            Ok(false) => say(&format!("{failed} is not current: nothing to take back")),
             Err(e) => { say(&format!("taking back {failed} failed: {e}")); return lost(format!("Build {failed} closed unexpectedly, and it could not be taken back: {e}.")) }
         }
         if let Err(e) = layout::mark_failed(dirs, &lock, failed) { say(&format!("recording {failed} as failed: {e}")) }
@@ -224,7 +225,7 @@ pub fn restore(dirs: &Dirs, failed: &str, deadline: Duration, windows: &mut dyn 
     let plan = Plan { dirs, target: failed, own_exe: &exe, own_id: Some(&back), deadline };
     // Nothing holds the name: the window that had it is gone.
     match attempt(&plan, windows, &exe, Some(failed), &mut || Ok(()), say) {
-        Ok(_) | Err(Failure::Closed) => Some(Verdict::Returned { why: format!("Build {failed} closed unexpectedly after it started; build {back} has the window again.") }),
+        Ok(_) | Err(Failure::Closed) => Verdict::Returned { why: format!("Build {failed} closed unexpectedly after it started; build {back} has the window again.") },
         Err(Failure::Failed(e)) => { say(&format!("{back}: {e}")); lost(format!("Build {failed} closed unexpectedly after it started, and build {back} {e}.")) }
     }
 }
@@ -519,7 +520,7 @@ mod tests {
         dirs
     }
 
-    fn run_restore(dirs: &Dirs, script: Vec<Child>) -> (Option<Verdict>, Stand, Vec<String>) {
+    fn run_restore(dirs: &Dirs, script: Vec<Child>) -> (Verdict, Stand, Vec<String>) {
         let mut stand = Stand::new(script);
         stand.name_free.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut said = Vec::new();
@@ -533,29 +534,31 @@ mod tests {
         let dirs = trial(&td);
         assert!(layout::failed(&dirs).is_none());
         let (verdict, stand, said) = run_restore(&dirs, vec![Child::Comes]);
-        let Some(Verdict::Returned { why }) = &verdict else { panic!("{verdict:?} {said:?}") };
+        let Verdict::Returned { why } = &verdict else { panic!("{verdict:?} {said:?}") };
         assert!(why.contains("closed unexpectedly"), "{why}");
         assert_eq!(layout::current(&dirs).as_deref(), Some("old"));
         assert!(layout::previous(&dirs).is_none(), "the failed build is never the one to go back to");
         assert_eq!(layout::failed(&dirs).map(|f| f.id).as_deref(), Some("new"));
         assert_eq!(stand.started, vec![(dirs.version("old").join("rustam").display().to_string(), Some("new".to_owned()))], "the way back is told which build failed");
-        // The record goes when that build is confirmed later, and only for that build.
+        // The record goes when any build is confirmed later (its guard), and once only.
         let lock = Lock::take(&dirs).unwrap();
-        assert!(!layout::clear_failed(&dirs, &lock, "old").unwrap());
-        assert!(layout::clear_failed(&dirs, &lock, "new").unwrap());
+        assert!(layout::clear_failed(&dirs, &lock).unwrap());
         assert!(layout::failed(&dirs).is_none());
+        assert!(!layout::clear_failed(&dirs, &lock).unwrap());
         drop(lock);
         stand.join();
     }
 
     #[test]
-    fn the_guard_does_nothing_when_another_build_is_current() {
+    fn the_guard_starts_the_window_of_another_build_that_was_made_current_meanwhile() {
         let td = TestDir::new("handover", "restore-else");
         let dirs = layout_with(&td);
-        let (verdict, stand, _) = run_restore(&dirs, vec![]);
-        assert_eq!(verdict, None);
-        assert!(stand.started.is_empty());
-        assert!(layout::failed(&dirs).is_none());
+        let (verdict, stand, _) = run_restore(&dirs, vec![Child::Comes]);
+        assert!(matches!(verdict, Verdict::Returned { .. }), "{verdict:?}");
+        assert_eq!(layout::current(&dirs).as_deref(), Some("old"), "nothing is taken back");
+        assert_eq!(stand.started, vec![(dirs.version("old").join("rustam").display().to_string(), Some("new".to_owned()))], "a window is there again");
+        assert_eq!(layout::failed(&dirs).map(|f| f.id).as_deref(), Some("new"));
+        stand.join();
     }
 
     #[test]
@@ -563,7 +566,7 @@ mod tests {
         let td = TestDir::new("handover", "restore-lost");
         let dirs = trial(&td);
         let (verdict, stand, _) = run_restore(&dirs, vec![Child::Dies]);
-        assert!(matches!(&verdict, Some(Verdict::Lost { why }) if why.contains("exited before its window was ready")), "{verdict:?}");
+        assert!(matches!(&verdict, Verdict::Lost { why } if why.contains("exited before its window was ready")), "{verdict:?}");
         assert_eq!(layout::current(&dirs).as_deref(), Some("old"), "the taking back stays");
         stand.join();
     }

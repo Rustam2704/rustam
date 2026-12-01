@@ -1501,28 +1501,33 @@ pub fn run(
 ///
 /// A panic of the loop never reaches `leave`: the unwinding drops `helpers` (step 3 alone) and then `guard` (step 4),
 /// and writes no state from a broken pass.
-fn leave(win: Win, helpers: rustam_data::sys::proc::StopHelpersOnDrop, mut guard: Guard, conn: &Connection) -> Stats {
+fn leave(mut win: Win, helpers: rustam_data::sys::proc::StopHelpersOnDrop, mut guard: Guard, conn: &Connection) -> Stats {
     guard.closing();
-    let (stats, hand_over, take_over) = {
+    // A window that took over leaves by its own door, and says so before any clean-up (`takeover::leaving`): the old
+    // window, still waiting for the commit, hears that it was closed on purpose, and the guard of a build on trial that
+    // it ended cleanly, even when the clean-up below outlasts the unit's stop timeout and is killed.
+    let mut take_over = win.take_over.take();
+    crate::takeover::leaving(take_over.as_mut(), move || leave_after(win, helpers, guard, conn))
+}
+
+/// `leave` past the word of a window that took over.
+fn leave_after(win: Win, helpers: rustam_data::sys::proc::StopHelpersOnDrop, mut guard: Guard, conn: &Connection) -> Stats {
+    let (stats, hand_over) = {
         let mut win = win;
         // A hand-over that was asked for goes on whichever door the loop was left by: Quit and a signal do not cancel it.
         let hand_over = win.hand_over.take();
-        let take_over = win.take_over.take();
         win.content.close();
         // the protocol wants the alpha object gone before its surface, which goes with the window below
         if let Some(alpha) = win.alpha.take() {
             alpha.destroy();
         }
-        (win.stats, hand_over, take_over)
+        (win.stats, hand_over)
         // `win` goes here: the window and its surface
     };
     // The requests that destroy the window are only queued so far: they are sent now, so the window is off the screen
     // before the wait for the helpers (a flush that fails means the compositor is gone, and the window with it).
     let _ = conn.flush();
     drop(helpers);
-    // A window that took over leaves by its own door: the old window, still waiting for the commit, hears that it was
-    // closed on purpose, and the guard of a build on trial that it ended cleanly (`takeover::Child::left`).
-    if let Some(mut child) = take_over { child.left(); }
     // The new build is started and given the bus name while this process still holds it (`release` lets it go to the build
     // that queued for it); the outcome goes to the launch that asked, and only then the claim goes.
     if let Some((ask, token)) = hand_over {

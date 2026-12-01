@@ -27,7 +27,7 @@ use calloop::LoopHandle;
 use rustam_proto::build::Build;
 use rustam_update::feed::{self, Check, Release};
 use rustam_update::fetch::{self, FetchError, Stage};
-use rustam_update::layout::{self, Dirs, Lock, Origin};
+use rustam_update::layout::{self, Dirs, Origin};
 use rustam_update::net::Net;
 use crate::app::{Cx, HandOverAsk};
 use crate::wl::Win;
@@ -85,14 +85,12 @@ pub enum Msg {
     Checked { manual: bool, check: Check },
     Step(Step),
     Fetched(Result<Built, FetchError>),
-    Switched(Result<(), String>),
 }
 /// How a worker reaches the window (the channel of the loop; a test's own mailbox).
 pub type Mail = Arc<dyn Fn(Msg) + Send + Sync>;
 type Job = Box<dyn FnOnce() + Send>;
 type FetchFn = dyn Fn(&Release, &mut dyn FnMut(Stage)) -> Result<Built, FetchError> + Send + Sync;
 type SessionsFn = dyn Fn(&Ui) -> Vec<Option<Build>> + Send + Sync;
-type SwitchFn = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 
 /// Everything the module asks of the outside, in one place.
 #[derive(Clone)]
@@ -109,8 +107,6 @@ pub struct Hooks {
     pub previous: Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>,
     /// What the install says of the build `id`: its name and whether it can take the window over.
     pub known: Arc<dyn Fn(&str) -> Known + Send + Sync>,
-    /// Makes a build the install's current one (under the install's lock), on a worker.
-    pub switch: Arc<SwitchFn>,
     /// Starts a worker.
     pub spawn: Arc<dyn Fn(Job) + Send + Sync>,
     /// The builds that started the sessions this window is connected to now (`None`: a session from before builds were told).
@@ -118,7 +114,7 @@ pub struct Hooks {
     /// Whether a download of this release was cut and its part is kept (`fetch::paused`): the window goes on with it by
     /// itself.
     pub paused: Arc<dyn Fn(&Release) -> bool + Send + Sync>,
-    /// The version of the build that closed unexpectedly on trial and was taken back (`layout::failed`).
+    /// The id of the build that closed unexpectedly on trial and was taken back (`layout::failed`).
     pub crashed: Arc<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
@@ -177,8 +173,8 @@ pub struct Update {
     told: u8,
     /// What keeps the builds this window added in the install.
     held: Vec<Box<dyn Any + Send>>,
-    /// The version of the build that closed unexpectedly on trial (read at the start and at each opening of the menu): it
-    /// is offered with that said, and lights no dot.
+    /// The id of the build that closed unexpectedly on trial (read at the start and at each opening of the menu): the
+    /// release with that id is offered with that said, and lights no dot.
     crashed: Option<String>,
     /// The download under way goes on with one that was cut (the window had closed during it): it was not asked for in
     /// this window, so it never hands over by itself and tells no progress; it ends as "installed — restart to use it".
@@ -246,19 +242,14 @@ impl Update {
                 Ok(Built::new(fetched.id, fetched.hold))
             })
         };
-        let crashed = { let dirs = dirs.clone(); Arc::new(move || dirs.as_ref().and_then(layout::failed).map(|failed| failed.version)) };
-        let switch = Arc::new(move |id: &str| {
-            let dirs = dirs.as_ref().ok_or_else(no_install)?;
-            let lock = Lock::take(dirs).map_err(|e| format!("the install lock: {e}"))?;
-            layout::switch(dirs, &lock, id).map(|_| ()).map_err(|e| e.to_string())
-        });
+        let crashed = { let dirs = dirs.clone(); Arc::new(move || dirs.as_ref().and_then(layout::failed).map(|failed| failed.id)) };
         let spawn = Arc::new(|job: Job| { std::thread::spawn(job); });
         let sessions = Arc::new(|ui: &Ui| {
             let Some(sessions) = ui.data.as_ref().and_then(|data| data.sessions()) else { return Vec::new() };
             sessions.live_ids().iter().filter_map(|id| sessions.get(id)).map(|info| info.build).collect()
         });
         let paused = { let cache = fetch::cache_dir(&lookup).ok(); Arc::new(move |release: &Release| cache.as_ref().is_some_and(|cache| fetch::paused(cache, release).is_some())) };
-        Self::with(Hooks { probe, current, previous, known, check, fetch, switch, spawn, sessions, paused, crashed }, Build::own())
+        Self::with(Hooks { probe, current, previous, known, check, fetch, spawn, sessions, paused, crashed }, Build::own())
     }
 
     /// Joins the loop: what a worker says comes into the inbox and wakes the window; then `start`.
@@ -279,7 +270,8 @@ impl Update {
         if self.mode == Mode::Updating { self.begin_check(false, now); }
     }
 
-    /// Whether `release` is the version that closed unexpectedly on trial.
+    /// Whether `release` is the build that closed unexpectedly on trial: a release's id is its version, so a developer
+    /// build of the same version (`<version>-dev.<hash>`) that failed does not mark the release.
     fn crashed(&self, release: &Release) -> bool { self.crashed.as_deref() == Some(release.version.as_str()) }
 
     /// The accent dot on the avatar: a newer release is known and not yet installed, or a restart on another build waits.
@@ -587,18 +579,12 @@ impl Ui {
                     cx.hand_over(HandOverAsk { id, answer: None, rest: Vec::new() });
                     return true;
                 }
-                // The window stays: the build becomes the install's current one, so "Restart to update" is simply true.
-                if let (Some(hooks), Some(mail)) = (self.update.hooks.clone(), self.update.mail.clone()) {
-                    (hooks.spawn.clone())(Box::new(move || mail(Msg::Switched((hooks.switch)(&id)))));
-                }
+                // The window stays. The build is added (and held while this window lives), `current` is not touched: a
+                // build becomes current only through the hand-over of "Restart now" or "Restart on …", whose window is
+                // on trial under its guard. A plain next start is never an unguarded first start of a new build.
                 let button = ToastButton { label: "Restart now".into(), action: Box::new(|ui, cx| ui.update_restart(cx)) };
                 self.toast_button_with(format!("rustam {} is installed \u{2014} restart to use it", release.version), false, Some(button), cx);
                 true
-            }
-            Msg::Switched(result) => {
-                let State::Ready { version, .. } = &self.update.state else { return false };
-                if let Err(why) = result { let text = format!("Could not make rustam {version} the installed build: {why}"); self.toast_error(text, cx); }
-                false
             }
         }
     }
@@ -621,12 +607,12 @@ mod tests {
     }
     /// What the hooks answer and what they were asked, shared with the test.
     #[derive(Default)]
-    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, previous: Option<(String, String)>, switched: Vec<String>, switch_fails: bool, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize, sessions: Vec<Option<Build>>, fetches: usize, known: HashMap<String, (String, bool)>, paused: bool, crashed: Option<String> }
+    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, previous: Option<(String, String)>, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize, sessions: Vec<Option<Build>>, fetches: usize, known: HashMap<String, (String, bool)>, paused: bool, crashed: Option<String> }
     type Shared = Arc<Mutex<World>>;
     struct Rig { ui: Ui, cx: Cx, world: Shared, t0: Instant }
     fn mail_of(world: &Shared) -> Mail { let world = world.clone(); Arc::new(move |msg| world.lock().unwrap().mailbox.push_back(msg)) }
     fn hooks(world: &Shared, mode: Mode, own_id: &str) -> Hooks {
-        let (w_check, w_fetch, w_switch, w_current, w_previous, w_spawn, w_sessions) = (world.clone(), world.clone(), world.clone(), world.clone(), world.clone(), world.clone(), world.clone());
+        let (w_check, w_fetch, w_current, w_previous, w_spawn, w_sessions) = (world.clone(), world.clone(), world.clone(), world.clone(), world.clone(), world.clone());
         let (id, w_known) = (own_id.to_owned(), world.clone());
         Hooks {
             probe: Arc::new(move || Probe { mode, id: (mode != Mode::Outside).then(|| id.clone()) }),
@@ -639,7 +625,6 @@ mod tests {
                 result.map(|()| Built::new(release.version.clone(), ()))
             }),
             known: Arc::new(move |id| match w_known.lock().unwrap().known.get(id) { Some((name, takes_over)) => Known { name: name.clone(), takes_over: *takes_over }, None => Known { name: id.to_owned(), takes_over: true } }),
-            switch: Arc::new(move |id| { let mut w = w_switch.lock().unwrap(); w.switched.push(id.to_owned()); if w.switch_fails { Err("no lock".into()) } else { Ok(()) } }),
             spawn: Arc::new(move |job| w_spawn.lock().unwrap().jobs.push(job)),
             sessions: Arc::new(move |_| w_sessions.lock().unwrap().sessions.clone()),
             paused: { let w = world.clone(); Arc::new(move |_| w.lock().unwrap().paused) },
@@ -856,7 +841,6 @@ mod tests {
         let ask = r.cx.take_hand_over().expect("the window hands over");
         assert_eq!(ask.id, "0.2.0");
         assert!(ask.answer.is_none() && ask.rest.is_empty() && r.toast().is_none());
-        assert!(r.world.lock().unwrap().switched.is_empty(), "nothing is made current before the new build has the window");
     }
 
     #[test]
@@ -881,7 +865,12 @@ mod tests {
         assert!(r.cx.take_hand_over().is_none(), "it was not asked for in this window: no hand-over by itself");
         assert!(matches!(r.state(), State::Ready { .. }));
         assert!(r.toast().is_some_and(|(text, _)| text.contains("is installed")), "{:?}", r.toast());
-        assert_eq!(r.world.lock().unwrap().switched, ["0.2.0".to_owned()], "made current, so the next start is it");
+        // The same end as a download clicked here: the build is added and held, and it becomes current only through
+        // the hand-over of "Restart now" (its window is guarded on trial).
+        assert_eq!(r.ui.update.held.len(), 1);
+        assert_eq!(r.labels()[0], ("Restart on rustam 0.2.0".to_owned(), true));
+        assert!(r.ui.toast_button(&mut r.cx));
+        assert_eq!(r.cx.take_hand_over().map(|ask| ask.id).as_deref(), Some("0.2.0"));
         // Broken again: it stays paused and untold.
         let mut r = rig(Mode::Updating, "a");
         { let mut w = r.world.lock().unwrap(); w.paused = true; w.fetch = Some(Err(FetchError::Transport(Trouble::Offline("cut".into())))); }
@@ -906,6 +895,11 @@ mod tests {
         r.open(START);
         assert!(r.ui.update.dot());
         assert_eq!(r.labels()[0].0, "Update to 0.2.0");
+        // A developer build of the same version that failed is another build: the release is offered as usual.
+        r.world.lock().unwrap().crashed = Some("0.2.0-dev.0123456789ab".into());
+        r.open(START);
+        assert!(r.ui.update.dot());
+        assert_eq!(r.labels()[0].0, "Update to 0.2.0");
     }
 
     #[test]
@@ -921,7 +915,6 @@ mod tests {
         assert!(r.cx.take_hand_over().is_none());
         assert_eq!(r.toast(), Some(("rustam 0.2.0 is installed \u{2014} restart to use it".to_owned(), false)));
         assert_eq!(r.ui.toasts.button(), Some("Restart now"));
-        assert_eq!(r.world.lock().unwrap().switched, ["0.2.0"], "the build is made current on a worker");
         assert_eq!(r.labels()[0], ("Restart on rustam 0.2.0".to_owned(), true));
         assert!(r.ui.toast_button(&mut r.cx), "the button of the toast");
         assert_eq!(r.cx.take_hand_over().map(|ask| ask.id), Some("0.2.0".to_owned()), "its action asks the hand-over");
@@ -952,18 +945,7 @@ mod tests {
         r.settle();
         assert!(r.cx.take_hand_over().is_none(), "busy: it stays");
         assert_eq!(r.toast(), Some(("rustam 0.2.0 is installed \u{2014} restart to use it".to_owned(), false)), "and says nothing it is not");
-        // A switch that failed is said.
-        let mut r = rig(Mode::Updating, "a");
-        available(&mut r);
-        r.world.lock().unwrap().fetch = Some(Ok(()));
-        r.world.lock().unwrap().switch_fails = true;
-        r.ui.batch = Some(super::super::header_menu::Batch::waiting());
-        r.open(START);
-        r.item(0);
-        r.settle();
-        r.ui.toasts.dismiss(r.at(START));
-        assert!(r.toast().is_some_and(|(t, e)| e && t.contains("Could not make rustam 0.2.0 the installed build: no lock")));
-        assert_eq!(r.labels()[0].0, "Restart on rustam 0.2.0", "the build is still the one to restart on");
+        assert_eq!(r.labels()[0].0, "Restart on rustam 0.2.0", "the build is the one to restart on");
     }
 
     #[test]
