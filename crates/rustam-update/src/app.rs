@@ -9,6 +9,14 @@ pub struct App {
     pub binaries: &'static [&'static str],
     /// The program that has the window: the one a hand-over starts (`<versions>/<id>/<window>`).
     pub window: &'static str,
+    /// The program run as `<dir>/<answers> --version` to prove a downloaded build starts.
+    pub answers: &'static str,
+    /// The address of the signed update list when the environment names nothing else.
+    pub feed: &'static str,
+    /// The environment variable that may name another signed update list.
+    pub feed_variable: &'static str,
+    /// The trusted public keys, one per line, with empty and `#` lines ignored.
+    pub keys: &'static str,
     /// A package may hold the launcher entry `share/applications/<name>.desktop`.
     pub desktop: bool,
     /// A package may hold icons `share/icons/hicolor/<N>x<N>/apps/<name>.png`.
@@ -24,6 +32,10 @@ pub const RUSTAM: App = App {
     name: "rustam",
     binaries: &["rustam", "rustam-ctl", "rustam-session", "rustam-work"],
     window: "rustam",
+    answers: "rustam-ctl",
+    feed: crate::feed::ADDRESS,
+    feed_variable: "RUSTAM_UPDATE_FEED",
+    keys: include_str!("keys.txt"),
     desktop: true,
     icons: true,
     files: &[],
@@ -34,6 +46,11 @@ pub const RUSTAM: App = App {
 };
 
 impl App {
+    /// The compiled-in keys, one base64 minisign public key each; empty lines and `#` lines are skipped.
+    pub fn keys(&self) -> Vec<&'static str> {
+        self.keys.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect()
+    }
+
     /// Whether a relative path belongs in this program's package.
     pub fn path_ok(&self, path: &str) -> bool {
         if self.binaries.contains(&path) || self.files.iter().any(|file| file.starts_with("share/") && *file == path) {
@@ -58,6 +75,7 @@ mod tests {
 
     const DAEMON: App = App {
         name: "daemon", binaries: &["daemon"], window: "daemon", desktop: false, icons: false,
+        answers: "daemon", feed: "https://example.test/update.json", feed_variable: "DAEMON_UPDATE_FEED", keys: "",
         files: &["share/systemd/user/daemon.service"], may_hold: ("package file", "package file"),
     };
 
@@ -84,5 +102,12 @@ mod tests {
         for path in ["share/applications/daemon.desktop", "share/icons/hicolor/48x48/apps/daemon.png", "share/systemd/user/other.service", "other"] {
             assert!(!DAEMON.path_ok(path), "{path}");
         }
+    }
+
+    #[test]
+    fn keys_skip_comments_and_empty_lines() {
+        let app = App { keys: "# one\n\n  KEYA  \n#KEYB\nKEYC\n", ..DAEMON };
+        assert_eq!(app.keys(), ["KEYA", "KEYC"]);
+        assert!(DAEMON.keys().is_empty());
     }
 }

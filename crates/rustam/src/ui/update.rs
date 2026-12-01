@@ -197,8 +197,8 @@ impl Update {
         let lookup = |name: &str| std::env::var_os(name);
         let dirs = Dirs::from_env(&rustam_update::app::RUSTAM, &lookup).ok();
         // The one place of a download (`fetch::cache_dir`); without it nothing is fetched and the reason is told.
-        let cache = fetch::cache_dir(&lookup).map_err(|e| e.to_string());
-        let address = feed::address(&lookup);
+        let cache = fetch::cache_dir(&rustam_update::app::RUSTAM, &lookup).map_err(|e| e.to_string());
+        let address = feed::address(&rustam_update::app::RUSTAM, &lookup);
         let no_install = || "the install's folders cannot be found".to_owned();
         let probe = {
             let dirs = dirs.clone();
@@ -228,8 +228,8 @@ impl Update {
             Known { name: title, takes_over: dirs.as_ref().is_some_and(|dirs| layout::takes_over(dirs, id)) }
         }) };
         let check = Arc::new(move || {
-            let net = Net::new();
-            feed::check(&net, &address, &feed::compiled_keys(), &Build::own(), feed::platform())
+            let net = Net::new(&format!("rustam/{}", env!("CARGO_PKG_VERSION")));
+            feed::check(&net, &address, &rustam_update::app::RUSTAM.keys(), &Build::own(), feed::platform())
         });
         let fetch = {
             let dirs = dirs.clone();
@@ -238,7 +238,7 @@ impl Update {
                 let cache = cache.as_ref().map_err(|why| FetchError::Io(why.clone()))?;
                 // one update at a time, the window's and the command line's alike
                 let one = fetch::UpdateLock::acquire(cache)?;
-                let fetched = fetch::fetch(&Net::new(), release, dirs, cache, &one, progress)?;
+                let fetched = fetch::fetch(&Net::new(&format!("rustam/{}", env!("CARGO_PKG_VERSION"))), release, dirs, cache, &one, progress)?;
                 Ok(Built::new(fetched.id, fetched.hold))
             })
         };
@@ -248,7 +248,7 @@ impl Update {
             let Some(sessions) = ui.data.as_ref().and_then(|data| data.sessions()) else { return Vec::new() };
             sessions.live_ids().iter().filter_map(|id| sessions.get(id)).map(|info| info.build).collect()
         });
-        let paused = { let cache = fetch::cache_dir(&lookup).ok(); Arc::new(move |release: &Release| cache.as_ref().is_some_and(|cache| fetch::paused(cache, release).is_some())) };
+        let paused = { let cache = fetch::cache_dir(&rustam_update::app::RUSTAM, &lookup).ok(); Arc::new(move |release: &Release| cache.as_ref().is_some_and(|cache| fetch::paused(cache, release).is_some())) };
         Self::with(Hooks { probe, current, previous, known, check, fetch, spawn, sessions, paused, crashed }, Build::own())
     }
 
@@ -518,7 +518,7 @@ impl Ui {
                 let on_its_way = matches!(self.update.state, State::Downloading(..) | State::Ready { .. });
                 let state = match check {
                     Check::Failed(why) => {
-                        let text = why.text();
+                        let text = why.text(&rustam_update::app::RUSTAM);
                         self.update.failed = Some(text.clone());
                         // A failure nobody asked about is not told (the row's tip keeps it).
                         if manual { self.toast_error(format!("Can't check for updates: {text}"), cx); }

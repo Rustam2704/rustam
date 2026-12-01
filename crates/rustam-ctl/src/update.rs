@@ -48,7 +48,7 @@ pub struct Setup<'a> {
 
 /// `<XDG cache>/rustam/update`: `$XDG_CACHE_HOME` when it is absolute, else `$HOME/.cache`.
 pub fn cache_dir(lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
-    fetch::cache_dir(lookup).map_err(|e| format!("update: {e}"))
+    fetch::cache_dir(&rustam_update::app::RUSTAM, lookup).map_err(|e| format!("update: {e}"))
 }
 
 fn tell(err: &mut impl Write, setup: &Setup<'_>, text: &str) {
@@ -63,7 +63,7 @@ fn say_check(setup: &Setup<'_>, check: &Check, platform: &str, out: &mut impl Wr
         Check::Available(_) => None,
         Check::UpToDate => { let _ = writeln!(out, "rustam {label} is up to date"); Some(0) }
         Check::NoBuildForThisPlatform { version } => { let _ = writeln!(out, "rustam {version} has no build for this system ({platform})"); Some(0) }
-        Check::Failed(why) => { tell(err, setup, &format!("cannot check for updates: {}", why.text())); Some(FAILED) }
+        Check::Failed(why) => { tell(err, setup, &format!("cannot check for updates: {}", why.text(&rustam_update::app::RUSTAM))); Some(FAILED) }
     }
 }
 
@@ -286,13 +286,13 @@ pub fn command(mode: Mode) -> Result<i32, String> {
     let setup = Setup { dirs: &dirs, cache: &cache, exe: &exe, own: &own, origin: &origin, tty: stdout.is_terminal() };
     let (mut out, mut err) = (stdout.lock(), std::io::stderr());
     let asker: Option<Asker<'_>> = Some(&install::ask_window);
-    let (address, keys, platform) = (feed::address(&lookup), feed::compiled_keys(), feed::platform());
+    let (address, keys, platform) = (feed::address(&rustam_update::app::RUSTAM, &lookup), rustam_update::app::RUSTAM.keys(), feed::platform());
     Ok(match mode {
         Mode::Back => back(&setup, asker, &mut out, &mut err),
         Mode::BackFromLauncher => back_from_launcher(&setup, asker, &post_notification, &exec_program, &mut out, &mut err),
-        Mode::Check => check_only(&setup, &feed::check(&rustam_update::net::Net::new(), &address, &keys, &own, platform), platform, &mut out, &mut err),
+        Mode::Check => check_only(&setup, &feed::check(&rustam_update::net::Net::new(&format!("rustam/{}", env!("CARGO_PKG_VERSION"))), &address, &keys, &own, platform), platform, &mut out, &mut err),
         Mode::Update => {
-            let net = rustam_update::net::Net::new();
+            let net = rustam_update::net::Net::new(&format!("rustam/{}", env!("CARGO_PKG_VERSION")));
             update(&setup, &|| feed::check(&net, &address, &keys, &own, platform), &net, platform, asker, &mut out, &mut err)
         }
     })

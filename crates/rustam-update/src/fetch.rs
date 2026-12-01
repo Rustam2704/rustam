@@ -16,6 +16,7 @@
 //! release asks the server for the rest with a `Range` request and checks the whole file as always. Every other
 //! failure, and success, removes the part; parts of other releases are removed by the next fetch.
 
+use crate::app::App;
 use crate::feed::{Release, Transport, Trouble};
 use crate::layout::{self, Dirs, Hold, Lock, MANIFEST, Package};
 use flate2::read::GzDecoder;
@@ -51,7 +52,7 @@ const MAX_PATH: usize = 255;
 const NAME_SHOWN: usize = 120;
 /// Room the unpacked stream has above `unpacked`: the headers and the padding of the entries.
 const STREAM_SLACK: u64 = 1 << 20;
-/// The new build's `rustam-ctl --version` must be through within this.
+/// The new build's `answers --version` must be through within this.
 const START_BOUND: Duration = Duration::from_secs(10);
 /// The whole download may take this much plus the time `size` needs at [`SLOWEST`].
 const DOWNLOAD_BASE: Duration = Duration::from_secs(120);
@@ -83,7 +84,7 @@ pub enum FetchError {
     BadPackage(String),
     /// The package is not the release the manifest named.
     WrongBuild(String),
-    /// Its `rustam-ctl --version` failed: the text it printed.
+    /// Its `answers --version` failed: the text it printed.
     DoesNotRun(String),
     Io(String),
 }
@@ -129,9 +130,9 @@ fn shown(name: &str) -> String {
 
 // ---- where the download lives, and the one update at a time ----
 
-/// The folder of the download: `$XDG_CACHE_HOME/rustam/update` when that is an absolute path, else
-/// `$HOME/.cache/rustam/update` with an absolute `HOME`. There is no other place: an error, not a temp folder.
-pub fn cache_dir(lookup: &dyn Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
+/// The folder of the download: `$XDG_CACHE_HOME/<app.name>/update` when that is an absolute path, else
+/// `$HOME/.cache/<app.name>/update` with an absolute `HOME`. There is no other place: an error, not a temp folder.
+pub fn cache_dir(app: &App, lookup: &dyn Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
     let absolute = |name: &str| lookup(name).map(PathBuf::from).filter(|path| path.is_absolute());
     let base = match absolute("XDG_CACHE_HOME") {
         Some(cache) => cache,
@@ -139,7 +140,7 @@ pub fn cache_dir(lookup: &dyn Fn(&str) -> Option<OsString>) -> io::Result<PathBu
             io::Error::new(io::ErrorKind::NotFound, "neither XDG_CACHE_HOME nor HOME names an absolute folder")
         })?,
     };
-    Ok(base.join("rustam").join("update"))
+    Ok(base.join(app.name).join("update"))
 }
 
 /// The claim on the download folder: held for the whole of one update, by whoever runs it (the window or the command
@@ -566,10 +567,10 @@ fn pipe_now(stdout: std::process::ChildStdout) -> String {
     String::from_utf8_lossy(&buffer[..len]).into_owned()
 }
 
-/// Runs `<dir>/rustam-ctl --version`: exit 0 and one line of output is a build that starts. It is waited for as a
+/// Runs `<dir>/<app.answers> --version`: exit 0 and one line of output is a build that starts. It is waited for as a
 /// process, for `bound` at most, then killed; what it printed is read once it has exited.
-fn starts(dir: &Path, bound: Duration) -> Result<(), String> {
-    let mut child = Command::new(dir.join("rustam-ctl"))
+fn starts(app: &App, dir: &Path, bound: Duration) -> Result<(), String> {
+    let mut child = Command::new(dir.join(app.answers))
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -595,10 +596,10 @@ fn starts(dir: &Path, bound: Duration) -> Result<(), String> {
     let printed = child.stdout.take().map(pipe_now).unwrap_or_default();
     let shown_text: String = printed.trim().chars().take(TEXT_LIMIT).collect();
     if !status.success() {
-        return Err(if shown_text.is_empty() { format!("rustam-ctl --version {status}") } else { shown_text });
+        return Err(if shown_text.is_empty() { format!("{} --version {status}", app.answers) } else { shown_text });
     }
     let line = printed.trim();
-    if line.is_empty() || line.lines().count() != 1 { return Err(format!("rustam-ctl --version printed {shown_text:?}, expected one line")) }
+    if line.is_empty() || line.lines().count() != 1 { return Err(format!("{} --version printed {shown_text:?}, expected one line", app.answers)) }
     Ok(())
 }
 
@@ -671,7 +672,7 @@ fn fetch_bounded(
         let hold = layout::hold(dirs, &lock, &package.id).map_err(failed)?;
         (layout::add(dirs, &lock, &package).map_err(failed)?, hold)
     };
-    if let Err(why) = starts(&added.dir, start_bound) {
+    if let Err(why) = starts(dirs.app, &added.dir, start_bound) {
         // a build that was already there and equal is not ours to take away
         if added.fresh {
             let discarded = Lock::take(dirs).and_then(|lock| {
@@ -1263,13 +1264,13 @@ mod tests {
             move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| OsString::from(value))
         };
         let both = env(&[("XDG_CACHE_HOME", "/x/c"), ("HOME", "/h")]);
-        assert_eq!(cache_dir(&both).unwrap(), Path::new("/x/c/rustam/update"));
+        assert_eq!(cache_dir(&crate::app::RUSTAM, &both).unwrap(), Path::new("/x/c/rustam/update"));
         let relative = env(&[("XDG_CACHE_HOME", "c"), ("HOME", "/h")]);
-        assert_eq!(cache_dir(&relative).unwrap(), Path::new("/h/.cache/rustam/update"));
+        assert_eq!(cache_dir(&crate::app::RUSTAM, &relative).unwrap(), Path::new("/h/.cache/rustam/update"));
         let empty = env(&[("XDG_CACHE_HOME", ""), ("HOME", "/h")]);
-        assert_eq!(cache_dir(&empty).unwrap(), Path::new("/h/.cache/rustam/update"));
-        assert!(cache_dir(&env(&[("HOME", "h")])).is_err());
-        assert!(cache_dir(&env(&[])).is_err());
+        assert_eq!(cache_dir(&crate::app::RUSTAM, &empty).unwrap(), Path::new("/h/.cache/rustam/update"));
+        assert!(cache_dir(&crate::app::RUSTAM, &env(&[("HOME", "h")])).is_err());
+        assert!(cache_dir(&crate::app::RUSTAM, &env(&[])).is_err());
     }
 
     /// An archive whose first record is a GNU long-name record of `size` bytes, then one small file.

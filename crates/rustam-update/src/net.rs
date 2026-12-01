@@ -10,6 +10,7 @@
 
 use crate::feed::{Transport, Trouble};
 use std::fs::File;
+use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::time::Duration;
@@ -23,28 +24,84 @@ const READ_GAP: Duration = Duration::from_secs(30);
 /// The transport of the program.
 pub struct Net {
     agent: ureq::Agent,
+    headers: Option<OriginHeaders>,
     /// Shortens every call's budget to this (tests only; the program leaves it empty).
     cap: Option<Duration>,
 }
 
-impl Default for Net {
-    fn default() -> Self { Net::new() }
+struct OriginHeaders {
+    origin: String,
+    headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for OriginHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OriginHeaders")
+            .field("origin", &self.origin)
+            .field("names", &self.headers.iter().map(|(name, _)| name).collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl fmt::Debug for Net {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Net").field("headers", &self.headers).field("cap", &self.cap).finish()
+    }
+}
+
+/// A complete origin prefix: only HTTPS, with a local HTTP exception for tests.
+fn valid_origin(origin: &str, local_http: bool) -> bool {
+    let host = if let Some(host) = origin.strip_prefix("https://") {
+        host
+    } else if local_http {
+        let Some(host) = origin.strip_prefix("http://127.0.0.1:") else { return false };
+        let Some(port) = host.strip_suffix('/') else { return false };
+        return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port > 0);
+    } else {
+        return false;
+    };
+    let Some(host) = host.strip_suffix('/') else { return false };
+    if host.is_empty() || host.contains(['/', '@', '?', '#']) || host.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return false;
+    }
+    let uri = format!("https://{host}/");
+    uri.parse::<ureq::http::Uri>().is_ok_and(|uri| uri.authority().is_some_and(|authority| authority.as_str() == host))
 }
 
 impl Net {
     /// An agent that trusts the system's certificates and uses the environment's proxy.
-    pub fn new() -> Net { Net::with(READ_GAP, roots_of(&rustls_native_certs::load_native_certs().certs), true) }
+    pub fn new(agent: &str) -> Net { Net::with(READ_GAP, roots_of(&rustls_native_certs::load_native_certs().certs), true, agent) }
 
-    fn with(read_gap: Duration, roots: RootCerts, env_proxy: bool) -> Net {
+    fn with(read_gap: Duration, roots: RootCerts, env_proxy: bool, agent: &str) -> Net {
         let tls = TlsConfig::builder().root_certs(roots).build();
         let mut config = ureq::Agent::config_builder()
-            .user_agent(format!("rustam/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(agent)
+            // Never forwards Authorization, including a redirect to another origin.
+            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
             .tls_config(tls)
             .timeout_connect(Some(CONNECT))
             .timeout_per_read(Some(read_gap))
             .timeout_global(None);
         if !env_proxy { config = config.proxy(None) }
-        Net { agent: config.build().into(), cap: None }
+        Net { agent: config.build().into(), headers: None, cap: None }
+    }
+
+    /// Attach headers only to requests whose URL starts with one complete origin prefix.
+    pub fn with_headers(mut self, origin: &str, headers: &[(&str, &str)]) -> Result<Net, String> {
+        if !valid_origin(origin, cfg!(test)) { return Err("The header origin must be a complete HTTPS origin ending in /".into()) }
+        if headers.iter().any(|(name, value)| name.chars().any(char::is_control) || value.chars().any(char::is_control)) {
+            return Err("A request header name or value contains a control character".into());
+        }
+        if headers.iter().any(|(name, value)| {
+            ureq::http::HeaderName::from_bytes(name.as_bytes()).is_err() || ureq::http::HeaderValue::from_str(value).is_err()
+        }) {
+            return Err("A request header name or value is invalid".into());
+        }
+        self.headers = Some(OriginHeaders {
+            origin: origin.to_string(),
+            headers: headers.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect(),
+        });
+        Ok(self)
     }
 
     /// The same, with every call's budget cut to `cap` at most: a test does not wait 30 s for a verdict.
@@ -162,6 +219,9 @@ impl Transport for Net {
         }
         let within = self.cap.map_or(within, |cap| cap.min(within));
         let mut builder = self.agent.get(url);
+        if let Some(headers) = self.headers.as_ref().filter(|headers| url.starts_with(&headers.origin)) {
+            for (name, value) in &headers.headers { builder = builder.header(name.as_str(), value.as_str()); }
+        }
         if from > 0 { builder = builder.header("Range", format!("bytes={from}-")) }
         let request = builder.config().timeout_global(Some(within)).https_only(url.starts_with("https://")).build();
         let mut response = request.call().map_err(|error| match error {
@@ -195,27 +255,39 @@ mod tests {
     enum Reply {
         Status(u16),
         Body(Vec<u8>),
+        Redirect(String),
         /// Accepts, reads the request, says nothing for this long.
         Silent(Duration),
     }
 
     /// Answers `count` requests, one thread, one request per connection; returns the port.
     fn serve(count: usize, answer: impl Fn(&str) -> Reply + Send + 'static) -> u16 {
+        serve_request(count, move |request| answer(&request.path))
+    }
+
+    struct Request {
+        path: String,
+        headers: Vec<(String, String)>,
+    }
+
+    fn serve_request(count: usize, answer: impl Fn(&Request) -> Reply + Send + 'static) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for stream in listener.incoming().take(count) {
                 let Ok(mut stream) = stream else { continue };
-                let path = read_request(&mut stream);
-                let (status, body) = match answer(&path) {
-                    Reply::Status(status) => (status, Vec::new()),
-                    Reply::Body(body) => (200, body),
+                let request = read_request(&mut stream);
+                let (status, body, location) = match answer(&request) {
+                    Reply::Status(status) => (status, Vec::new(), None),
+                    Reply::Body(body) => (200, body, None),
+                    Reply::Redirect(location) => (302, Vec::new(), Some(location)),
                     Reply::Silent(time) => {
                         std::thread::sleep(time);
                         continue;
                     }
                 };
-                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let location = location.map_or(String::new(), |url| format!("Location: {url}\r\n"));
+                let head = format!("HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 // the client may have gone already (a body over its limit): nothing to report
                 let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
             }
@@ -223,16 +295,19 @@ mod tests {
         port
     }
 
-    /// The request's path; the headers are read to their end.
-    fn read_request(stream: &mut TcpStream) -> String {
+    /// The request's path and headers.
+    fn read_request(stream: &mut TcpStream) -> Request {
         let mut text = Vec::new();
         let mut byte = [0u8; 1];
         while !text.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|got| got == 1) { text.push(byte[0]) }
         let text = String::from_utf8_lossy(&text).into_owned();
-        text.split(' ').nth(1).unwrap_or("").to_string()
+        let mut lines = text.lines();
+        let path = lines.next().unwrap_or("").split(' ').nth(1).unwrap_or("").to_string();
+        let headers = lines.filter_map(|line| line.split_once(':').map(|(name, value)| (name.to_string(), value.trim().to_string()))).collect();
+        Request { path, headers }
     }
 
-    fn plain(read_gap: Duration) -> Net { Net::with(read_gap, RootCerts::WebPki, false) }
+    fn plain(read_gap: Duration) -> Net { Net::with(read_gap, RootCerts::WebPki, false, &format!("rustam/{}", env!("CARGO_PKG_VERSION"))) }
 
     fn collect(net: &Net, url: &str, limit: u64) -> (Result<(), Trouble>, Vec<u8>) {
         let mut got = Vec::new();
@@ -241,6 +316,83 @@ mod tests {
             Ok(())
         });
         (result, got)
+    }
+
+    #[test]
+    fn unchanged_request_header_names() {
+        let (sent, received) = std::sync::mpsc::channel();
+        let port = serve_request(1, move |request| {
+            sent.send(request.headers.iter().map(|(name, _)| name.to_ascii_lowercase()).collect::<Vec<_>>()).unwrap();
+            Reply::Body(b"ok".to_vec())
+        });
+        let (result, body) = collect(&plain(READ_GAP), &format!("http://127.0.0.1:{port}/"), 10);
+        assert_eq!(result, Ok(()));
+        assert_eq!(body, b"ok");
+        let mut names = received.recv().unwrap();
+        names.sort();
+        assert_eq!(names, ["accept", "host", "user-agent"]);
+    }
+
+    #[test]
+    fn headers_go_only_to_the_named_origin_on_direct_requests() {
+        const SECRET: &str = "token-value-secret";
+        let (sent, received) = std::sync::mpsc::channel();
+        let first = sent.clone();
+        let origin_port = serve_request(1, move |request| {
+            first.send(request.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == SECRET)).unwrap();
+            Reply::Body(b"first".to_vec())
+        });
+        let other_port = serve_request(1, move |request| {
+            sent.send(request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"))).unwrap();
+            Reply::Body(b"second".to_vec())
+        });
+        let origin = format!("http://127.0.0.1:{origin_port}/");
+        let net = plain(READ_GAP).with_headers(&origin, &[("Authorization", SECRET)]).unwrap();
+        assert!(!format!("{net:?}").contains(SECRET));
+        let (result, body) = collect(&net, &format!("{origin}first"), 10);
+        assert!(!format!("{result:?}").contains(SECRET));
+        assert_eq!((result, body), (Ok(()), b"first".to_vec()));
+        let (result, body) = collect(&net, &format!("http://127.0.0.1:{other_port}/second"), 10);
+        assert!(!format!("{result:?}").contains(SECRET));
+        assert_eq!((result, body), (Ok(()), b"second".to_vec()));
+        assert!(received.recv().unwrap());
+        assert!(!received.recv().unwrap());
+    }
+
+    #[test]
+    fn authorization_does_not_cross_a_redirect_to_another_origin() {
+        const SECRET: &str = "token-value-secret";
+        let (sent, received) = std::sync::mpsc::channel();
+        let destination = serve_request(1, move |request| {
+            sent.send(request.headers.clone()).unwrap();
+            Reply::Body(b"redirected".to_vec())
+        });
+        let source = serve(1, move |_| Reply::Redirect(format!("http://127.0.0.1:{destination}/final")));
+        let origin = format!("http://127.0.0.1:{source}/");
+        let net = plain(READ_GAP).with_headers(&origin, &[("Authorization", SECRET), ("X-Extra", "other-value")]).unwrap();
+        assert!(!format!("{net:?}").contains(SECRET));
+        let (result, body) = collect(&net, &format!("{origin}start"), 50);
+        assert!(!format!("{result:?}").contains(SECRET));
+        assert_eq!((result, body), (Ok(()), b"redirected".to_vec()));
+        let headers = received.recv().unwrap();
+        assert!(!headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization")));
+        assert!(headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("x-extra") && value == "other-value"));
+    }
+
+    #[test]
+    fn invalid_origins_and_control_characters_are_refused_without_leaking_values() {
+        const SECRET: &str = "token-value-secret";
+        assert!(!valid_origin("http://example.test/", false));
+        for origin in ["https://example.test/path/", "https://example.test", "https://example.test//"] {
+            assert!(!valid_origin(origin, true));
+            let error = plain(READ_GAP).with_headers(origin, &[("Authorization", SECRET)]).unwrap_err();
+            assert!(!error.contains(SECRET));
+        }
+        assert!(valid_origin("http://127.0.0.1:1234/", true));
+        let error = plain(READ_GAP).with_headers("https://example.test/", &[("Authorization", "token-value-secret\n")]).unwrap_err();
+        assert!(!error.contains(SECRET));
+        let error = plain(READ_GAP).with_headers("https://example.test/", &[("Bad\nName", SECRET)]).unwrap_err();
+        assert!(!error.contains(SECRET));
     }
 
     #[test]
@@ -296,7 +448,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let Ok((mut stream, _)) = listener.accept() else { return };
-            read_request(&mut stream);
+            let _ = read_request(&mut stream);
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n");
             for _ in 0..30 {
                 std::thread::sleep(Duration::from_secs(1));

@@ -6,6 +6,7 @@
 //! it opens no connection itself.
 
 use minisign_verify::{PublicKey, Signature};
+use crate::app::App;
 use rustam_build::Build;
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,8 +16,6 @@ use std::time::Duration;
 
 /// Where the feed is, when the environment names nothing else.
 pub const ADDRESS: &str = "https://github.com/Rustam2704/rustam/releases/latest/download/update.json";
-/// The variable that names another feed (a stand's local one). The signature is still required, so it opens nothing.
-const ADDRESS_VARIABLE: &str = "RUSTAM_UPDATE_FEED";
 /// Bytes of the feed file may not exceed this.
 pub const FEED_LIMIT: u64 = 64 * 1024;
 /// The whole check of the feed may take this long.
@@ -28,21 +27,11 @@ const SCHEMA: u64 = 1;
 /// The only channel this build takes releases from.
 const CHANNEL: &str = "stable";
 
-/// The public keys a release may be signed with: `keys.txt`, compiled in.
-const KEYS: &str = include_str!("keys.txt");
-
-/// The compiled-in keys, one base64 minisign public key each; empty lines and `#` lines are skipped.
-pub fn compiled_keys() -> Vec<&'static str> { keys_of(KEYS) }
-
-fn keys_of(text: &str) -> Vec<&str> {
-    text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect()
-}
-
-/// The feed address: [`ADDRESS`], or what `RUSTAM_UPDATE_FEED` names when it names something.
-pub fn address(lookup: &dyn Fn(&str) -> Option<OsString>) -> String {
-    match lookup(ADDRESS_VARIABLE).map(|value| value.to_string_lossy().trim().to_string()) {
+/// The app's feed address, or what its feed variable names when it names something.
+pub fn address(app: &App, lookup: &dyn Fn(&str) -> Option<OsString>) -> String {
+    match lookup(app.feed_variable).map(|value| value.to_string_lossy().trim().to_string()) {
         Some(named) if !named.is_empty() => named,
-        _ => ADDRESS.to_string(),
+        _ => app.feed.to_string(),
     }
 }
 
@@ -161,13 +150,13 @@ pub enum Why {
 
 impl Why {
     /// One sentence for the user.
-    pub fn text(&self) -> String {
+    pub fn text(&self, app: &App) -> String {
         match self {
             Why::Transport(trouble) => trouble.text(),
             Why::NotAFeed(why) => format!("The update list is not in the expected form ({why})"),
             Why::BadSignature => "The update list is not signed by a release key".to_string(),
             Why::NoKeys => "This build has no release key, so it cannot trust an update list".to_string(),
-            Why::NewerFormat => "This rustam is too old to read the update list".to_string(),
+            Why::NewerFormat => format!("This {} is too old to read the update list", app.name),
             Why::BadManifest(field) => format!("The update list is wrong in {field}"),
         }
     }
@@ -311,6 +300,7 @@ pub fn check(transport: &dyn Transport, address: &str, keys: &[&str], own: &Buil
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::RUSTAM;
     use minisign::KeyPair;
     use serde_json::json;
     use std::io::Cursor;
@@ -479,7 +469,7 @@ mod tests {
 
     #[test]
     fn this_build_trusts_the_release_key_and_the_spare_and_nothing_else() {
-        let compiled = compiled_keys();
+        let compiled = RUSTAM.keys();
         assert_eq!(compiled.len(), 2, "the release key and the spare");
         for line in &compiled { assert!(PublicKey::from_base64(line).is_ok(), "{line} is not a public key"); }
         // a feed signed with any other key is refused by this build
@@ -603,13 +593,14 @@ mod tests {
 
     #[test]
     fn the_address_and_the_keys_and_the_platform() {
-        assert_eq!(address(&|_| None), ADDRESS);
+        assert_eq!(address(&RUSTAM, &|_| None), ADDRESS);
         let named = |value: &'static str| move |name: &str| (name == "RUSTAM_UPDATE_FEED").then(|| OsString::from(value));
-        assert_eq!(address(&named("http://127.0.0.1:9/update.json")), "http://127.0.0.1:9/update.json");
-        assert_eq!(address(&named("")), ADDRESS);
-        assert_eq!(address(&|name| (name == "OTHER").then(|| OsString::from("x"))), ADDRESS);
-        assert_eq!(keys_of("# one\n\n  KEYA  \n#KEYB\nKEYC\n"), ["KEYA", "KEYC"]);
-        assert!(keys_of("").is_empty());
+        assert_eq!(address(&RUSTAM, &named("http://127.0.0.1:9/update.json")), "http://127.0.0.1:9/update.json");
+        assert_eq!(address(&RUSTAM, &named("")), ADDRESS);
+        assert_eq!(address(&RUSTAM, &|name| (name == "OTHER").then(|| OsString::from("x"))), ADDRESS);
+        let other = App { feed: "https://example.test/other.json", feed_variable: "OTHER_FEED", ..RUSTAM };
+        assert_eq!(address(&other, &|_| None), other.feed);
+        assert_eq!(address(&other, &|name| (name == "OTHER_FEED").then(|| OsString::from("https://example.test/new.json"))), "https://example.test/new.json");
         let platform = platform();
         if cfg!(target_arch = "x86_64") { assert_eq!(platform, "x86_64-v3-linux-gnu") }
         if cfg!(target_arch = "aarch64") { assert_eq!(platform, "aarch64-linux-gnu") }
@@ -630,15 +621,17 @@ mod tests {
             Why::NewerFormat,
             Why::BadManifest("size".into()),
         ];
-        let texts: Vec<String> = all.iter().map(Why::text).collect();
+        let texts: Vec<String> = all.iter().map(|why| why.text(&RUSTAM)).collect();
         assert!(texts.iter().all(|text| !text.is_empty()));
         let mut unique = texts.clone();
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), texts.len(), "{texts:?}");
-        assert_eq!(Why::Transport(Trouble::Refused(404)).text(), "GitHub answered 404");
-        assert!(Why::Transport(Trouble::Offline("timed out".into())).text().starts_with("No connection (timed out"));
-        assert_eq!(Why::BadSignature.text(), "The update list is not signed by a release key");
-        assert_eq!(Why::NewerFormat.text(), "This rustam is too old to read the update list");
+        assert_eq!(Why::Transport(Trouble::Refused(404)).text(&RUSTAM), "GitHub answered 404");
+        assert!(Why::Transport(Trouble::Offline("timed out".into())).text(&RUSTAM).starts_with("No connection (timed out"));
+        assert_eq!(Why::BadSignature.text(&RUSTAM), "The update list is not signed by a release key");
+        assert_eq!(Why::NewerFormat.text(&RUSTAM), "This rustam is too old to read the update list");
+        let other = App { name: "daemon", ..RUSTAM };
+        assert_eq!(Why::NewerFormat.text(&other), "This daemon is too old to read the update list");
     }
 }
