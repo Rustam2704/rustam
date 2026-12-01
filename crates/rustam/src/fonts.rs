@@ -88,7 +88,13 @@ pub struct Fonts {
     /// How each face that drew a text with a control character in it shows the controls (`Signs`), by its file and index:
     /// read from the face's own character map the first time.
     signs: HashMap<(PathBuf, i32), Rc<Signs>, FxBuild>,
+    /// The runs shaped and the pieces drawn anew (not found kept) since `take_made`: the debug journal's and the tests' count.
+    made: Made,
 }
+
+/// What the engine made anew since the last `Fonts::take_made`: runs shaped (`shape`) and pieces drawn on pictures (`drawn`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Made { pub shaped: u32, pub drawn: u32 }
 
 /// The control characters: C0 (U+0000–U+001F), DEL and C1 (U+0080–U+009F), each a slot of `Signs`.
 const CONTROLS: usize = 65;
@@ -225,7 +231,7 @@ impl Fonts {
     /// The engine with the interface font `ui_family` (a family name; `None`: `FALLBACK_UI`) loaded.
     pub fn new(ui_family: Option<&str>) -> Result<Self, String> {
         let engine = TextEngine::new(&[]).map_err(|e| format!("text engine: {e}"))?;
-        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::default(), runs: Recent::default(), pictures: Recent::weighed(PIECE_BYTES), piece_dpr: None, signs: HashMap::default() };
+        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::default(), runs: Recent::default(), pictures: Recent::weighed(PIECE_BYTES), piece_dpr: None, signs: HashMap::default(), made: Made::default() };
         let ui = ui_family.and_then(|family| fonts.find(family)).or_else(|| fonts.find(FALLBACK_UI)).ok_or("fontconfig found no interface font")?;
         fonts.ui = ui;
         Ok(fonts)
@@ -285,8 +291,11 @@ impl Fonts {
         // A control character is shaped as the face's sign of it (`Signs`), never looked up in another font.
         let shown = if may_carry_controls(value) { self.signs_of(&style).and_then(|signs| signs.shown(value)) } else { None };
         let run = Rc::new(self.engine.shape(shown.as_deref().unwrap_or(value), &style));
+        self.made.shaped += 1;
         self.runs.put(key, run).clone()
     }
+    /// What was made anew since the last call, which starts the count again.
+    pub fn take_made(&mut self) -> Made { std::mem::take(&mut self.made) }
     /// The signs of the control characters in the face the engine draws `style` (resolved) with.
     fn signs_of(&mut self, style: &TextStyle) -> Option<Rc<Signs>> {
         let face = self.engine.face_for(style)?;
@@ -325,6 +334,7 @@ impl Fonts {
             self.draw(&mut pixmap, &run, style);
             let piece = Piece::of(&pixmap);
             let bytes = piece.bytes();
+            self.made.drawn += 1;
             return Some(self.pictures.put_weighed(key, piece, bytes));
         }
         self.pictures.get(&key)
