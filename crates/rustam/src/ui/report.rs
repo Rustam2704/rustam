@@ -875,25 +875,31 @@ impl Ui {
         };
         if elsewhere && self.reports.select.clear() { self.rebuild(cx); }
     }
-    /// The menu of the panel's text at the device point `at`: Copy (dimmed without a selection), Select All.
-    fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
-        let copy = self.reports.select.selected().is_some();
+    /// The selection of the right panel shown: the chat's when it stands, else the reports'. The text's menu serves both.
+    fn right_select(&mut self) -> &mut ReadSelect {
+        let chat = self.questions.shown_session().is_some_and(|s| self.right_panel(s) == Some(Right::Chat));
+        if chat { &mut self.chat.select } else { &mut self.reports.select }
+    }
+    /// The menu of the panel's text at the device point `at`: Copy (dimmed without a selection), Select All. The chat's
+    /// text has the same menu (`chat.rs`).
+    pub(super) fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
+        let copy = self.right_select().selected().is_some();
         self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item("Copy", super::menu::Act::ReportCopy, copy), super::menu::item("Select All", super::menu::Act::ReportSelectAll, true)], actions: false, sends: false, width: super::menu::WIDTH });
         self.rebuild(cx);
     }
     /// An item of the text's menu.
     pub(super) fn report_menu_act(&mut self, act: super::menu::Act, cx: &mut Cx) {
         match act {
-            super::menu::Act::ReportCopy => { if let Some(text) = self.reports.select.selected() { cx.copy(Board::Clipboard, text); } }
-            super::menu::Act::ReportSelectAll if self.reports.select.select_all() => {
-                if let Some(text) = self.reports.select.selected() { cx.copy(Board::Primary, text); }
+            super::menu::Act::ReportCopy => { if let Some(text) = self.right_select().selected() { cx.copy(Board::Clipboard, text); } }
+            super::menu::Act::ReportSelectAll if self.right_select().select_all() => {
+                if let Some(text) = self.right_select().selected() { cx.copy(Board::Primary, text); }
                 self.rebuild(cx);
             }
             _ => {}
         }
     }
     /// Whether the text the panel's menu was opened on is still shown.
-    pub(super) fn report_menu_holds(&self) -> bool { self.questions.shown_session().is_some_and(|s| self.right_panel(s) == Some(Right::Reports)) }
+    pub(super) fn report_menu_holds(&self) -> bool { self.questions.shown_session().is_some_and(|s| matches!(self.right_panel(s), Some(Right::Reports | Right::Chat))) }
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn report_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         if key == button_key() || key == close_key() { return Some(self.report_toggle()); }

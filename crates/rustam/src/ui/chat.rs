@@ -31,6 +31,7 @@ use rustam_data::store::transcript::{self, Block, Role, Transcript};
 use rustam_pager::{Item, Pager};
 use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Measure, Node, Offset, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, logical_px};
 use super::{Holder, Ui};
+use super::read_select::{Join, ReadSelect};
 use super::report::Right;
 use super::text::{MeasureCache, TextMeasure, rgba};
 use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, icon_button, panel, text};
@@ -53,8 +54,12 @@ fn note_key() -> Key { Key::from_text("chat-note") }
 const PAD: f32 = 10.0;
 const CARD_PAD: f32 = 8.0;
 const HEAD: f32 = 40.0;
-/// The two rows of the kinds' switches.
-const KINDS: f32 = 62.0;
+/// A switch of a kind: its height, the gap between two switches, the padding over and under their rows.
+const CHIP: f32 = 24.0;
+const CHIP_GAP: f32 = 6.0;
+const KINDS_PAD: f32 = 8.0;
+/// A switch's padding left and right of its words.
+const CHIP_SIDES: f32 = 19.0;
 const NOTE: f32 = 50.0;
 const GAP: f32 = 8.0;
 const ESTIMATE: f32 = 60.0;
@@ -143,15 +148,27 @@ pub struct Chat {
     viewport: i32,
     /// The terminal had the keyboard when the pointer pressed on the panel or its button: the click gives it back.
     keys_at_press: Option<bool>,
+    /// How many messages of each kind the conversation kept has (`Sort as usize`): a kind it has none of has no switch.
+    counts: [usize; SORTS.len()],
+    /// The switches as the panel's width packs them, row by row (`Chat::prepare`).
+    rows: Vec<Vec<Sort>>,
+    /// The selection of the messages' text (`read_select.rs`, as the Reports panel's).
+    pub(super) select: ReadSelect,
 }
 
 impl Default for Chat {
     fn default() -> Self {
         Self { opened: BTreeSet::new(), showing: false, sorts: DEFAULT_SORTS, source: None, follow: None, generation: 0, tx: None, inbox: Rc::default(),
             body: Body::Reading, blocks: Vec::new(), first: 0, pager: Pager::new(0, 0), unfolded: BTreeSet::new(), note: None, marked: None,
-            to_end: false, frame: Frame::default(), scale: 0, width: 0, viewport: 0, keys_at_press: None }
+            to_end: false, frame: Frame::default(), scale: 0, width: 0, viewport: 0, keys_at_press: None, counts: [0; SORTS.len()], rows: Vec::new(),
+            select: ReadSelect::default() }
     }
 }
+
+/// The height of `rows` rows of switches (none: no room is taken).
+fn kinds_h(rows: usize) -> f32 { if rows == 0 { 0.0 } else { rows as f32 * CHIP + (rows - 1) as f32 * CHIP_GAP + KINDS_PAD } }
+/// A count as a switch shows it: whole up to 9999, then in thousands.
+fn count_words(n: usize) -> String { if n < 10_000 { n.to_string() } else { format!("{}k", n / 1000) } }
 
 fn px(logical: f32, scale: u32) -> i32 { logical_px(logical, scale) }
 fn logical(device: i32, scale: u32) -> f32 { device as f32 * 120.0 / scale.max(1) as f32 }
@@ -184,6 +201,12 @@ fn spec_of(block: &Block, body: String) -> TextSpec {
     };
     let span = |text: String, color, weight, italic| Span { text, color, size: SIZE, weight, italic, image: None, family: None };
     TextSpec { spans: vec![span(label, label_color, 700, false), span(body, color, 400, italic)], wrap: true, ellipsis: false, selectable: false, caret: None }
+}
+/// The words of a kind's switch: a tick when it is on, its label, and how many messages of it there are (dimmer).
+fn chip_spec(sort: Sort, on: bool, count: usize) -> TextSpec {
+    let label = if on { format!("✓ {} ", sort.label()) } else { format!("{} ", sort.label()) };
+    let span = |text: String, color| Span { text, color, size: 12.0, weight: 400, italic: false, image: None, family: None };
+    TextSpec { spans: vec![span(label, if on { TEXT } else { MUTED }), span(count_words(count), MUTED)], wrap: false, ellipsis: false, selectable: false, caret: None }
 }
 /// The plate under a message: the owner's turns stand out from the rest.
 fn plate_of(sort: Sort) -> rustam_tree::Color {
@@ -253,16 +276,24 @@ impl Chat {
                 self.blocks.extend(blocks);
                 if self.keep_newest() { self.reshow(); } else {
                     let items = (from..self.blocks.len()).filter(|&i| self.shows(Sort::of(self.blocks[i].role))).map(|i| self.item(i)).collect::<Vec<_>>();
-                    if items.is_empty() { return false; }
-                    // A view at the end stays at the end (`Pager::append`).
-                    self.pager.append(items);
+                    // A view at the end stays at the end (`Pager::append`). Even with none shown the switches' counts
+                    // changed: the panel is laid out again.
+                    if !items.is_empty() { self.pager.append(items); }
                 }
             }
             News::Failed(why) if self.blocks.is_empty() => self.body = Body::Failed(why),
             News::Failed(why) => self.note = Some(format!("The transcript can no longer be read: {why}")),
         }
+        self.recount();
         true
     }
+    /// The counts of the kinds, from the blocks kept.
+    fn recount(&mut self) {
+        self.counts = [0; SORTS.len()];
+        for block in &self.blocks { self.counts[Sort::of(block.role) as usize] += 1; }
+    }
+    /// The kinds this conversation has messages of: only they have switches. A kind chosen but absent stays chosen.
+    fn present(&self) -> impl Iterator<Item = Sort> + '_ { SORTS.into_iter().filter(|s| self.counts[*s as usize] > 0) }
     /// Only the newest `KEEP` blocks stay. True when some went.
     fn keep_newest(&mut self) -> bool {
         let over = self.blocks.len().saturating_sub(KEEP);
@@ -279,9 +310,21 @@ impl Chat {
         let text_w = px(width - 2.0 * PAD - 2.0 * CARD_PAD, scale).max(1);
         if text_w != self.width { self.width = text_w; self.pager.set_width(text_w); }
         let note = if self.note.is_some() { px(NOTE, scale) } else { 0 };
-        self.viewport = (height - px(HEAD + KINDS, scale) - note).max(1);
-        if std::mem::take(&mut self.to_end) { self.pager.scroll_to_end(self.viewport); }
         let m = TextMeasure::new(cx, cache);
+        // The switches of the kinds present, packed into rows as wide as the panel (each as wide as its words).
+        let room = px(width - 2.0 * PAD, scale);
+        let mut rows: Vec<Vec<Sort>> = Vec::new();
+        let mut used = 0;
+        for sort in self.present() {
+            let w = m.text(&chip_spec(sort, self.shows(sort), self.counts[sort as usize]), None, scale).w + px(CHIP_SIDES, scale);
+            match rows.last_mut() {
+                Some(row) if used + px(CHIP_GAP, scale) + w <= room => { row.push(sort); used += px(CHIP_GAP, scale) + w; }
+                _ => { rows.push(vec![sort]); used = w; }
+            }
+        }
+        self.rows = rows;
+        self.viewport = (height - px(HEAD + kinds_h(self.rows.len()), scale) - note).max(1);
+        if std::mem::take(&mut self.to_end) { self.pager.scroll_to_end(self.viewport); }
         let (blocks, first) = (&self.blocks, self.first);
         let (pad, more) = (px(2.0 * CARD_PAD, scale), px(MORE, scale));
         // A message's text is its item's (folded or whole, `Chat::item`): the height of the text shown.
@@ -315,33 +358,34 @@ impl Chat {
         head.children.push(close);
         head
     }
-    /// The switches of the kinds: two rows of three.
-    fn switches(&self) -> Node {
+    /// The switches of the kinds this conversation has, in the rows `prepare` packed. None: it has no message yet.
+    fn switches(&self) -> Option<Node> {
+        if self.rows.is_empty() { return None; }
         let mut rows = Node::new(Key::from_text("chat-kinds"), Kind::Col);
-        rows.size.w = fill(); rows.size.h = fixed(KINDS);
-        rows.flex.gap = 6.0;
-        rows.style.padding = Edges { left: PAD, top: 2.0, right: PAD, bottom: 6.0 };
-        for (r, sorts) in SORTS.chunks(3).enumerate() {
+        rows.size.w = fill(); rows.size.h = fixed(kinds_h(self.rows.len()));
+        rows.flex.gap = CHIP_GAP;
+        rows.style.padding = Edges { left: PAD, top: 2.0, right: PAD, bottom: KINDS_PAD - 2.0 };
+        for (r, sorts) in self.rows.iter().enumerate() {
             let mut row = Node::new(Key::from_text("chat-kinds-row").child_number(r as u64), Kind::Row);
-            row.size.w = fill(); row.size.h = fixed(24.0);
-            row.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+            row.size.w = fill(); row.size.h = fixed(CHIP);
+            row.flex = Flex { gap: CHIP_GAP, align: Align::Center, ..Flex::default() };
             for &sort in sorts {
-                let on = self.shows(sort);
+                let (on, count) = (self.shows(sort), self.counts[sort as usize]);
                 let key = sort_key(sort);
                 let mut chip = Node::new(key, Kind::Row);
-                chip.size.w = content_w(); chip.size.h = fixed(24.0);
+                chip.size.w = content_w(); chip.size.h = fixed(CHIP);
                 chip.flex = Flex { gap: 4.0, align: Align::Center, ..Flex::default() };
-                chip.style.padding = Edges { left: 9.0, top: 0.0, right: 10.0, bottom: 0.0 };
-                chip.style.radius = 12.0;
+                chip.style.padding = Edges { left: 9.0, top: 0.0, right: CHIP_SIDES - 9.0, bottom: 0.0 };
+                chip.style.radius = CHIP / 2.0;
                 chip.style.fill = Some(super::widgets::toggle_fill(on));
-                chip.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(format!("{} {}", if on { "Hide" } else { "Show" }, sort.what())), ..Behave::default() };
-                let label = if on { format!("✓ {}", sort.label()) } else { sort.label().to_owned() };
-                chip.children.push(text(key.child_text("label"), label, if on { TEXT } else { MUTED }, 12.0, false));
+                let tooltip = format!("{} {} ({count} in this conversation)", if on { "Hide" } else { "Show" }, sort.what());
+                chip.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tooltip), ..Behave::default() };
+                chip.children.push(Node::new(key.child_text("label"), Kind::Leaf(Leaf::Text(chip_spec(sort, on, count)))));
                 row.children.push(chip);
             }
             rows.children.push(row);
         }
-        rows
+        Some(rows)
     }
     fn note_line(&self) -> Option<Node> {
         let note = self.note.as_deref()?;
@@ -371,7 +415,8 @@ impl Chat {
         n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Show in the terminal".into()), ..Behave::default() };
         let mut words = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(spec_of(block, body))));
         words.size.w = fill(); words.size.h = fill();
-        n.children.push(words);
+        // Named to the selection in the panel's order: a drag selects over messages, a copy puts a line between them.
+        n.children.push(self.select.text(words, Join::Line));
         if long(block) {
             let mut more = Node::new(more_key(card.id), Kind::Row);
             more.size.w = content_w(); more.size.h = fixed(MORE);
@@ -389,7 +434,8 @@ impl Chat {
     }
     /// The panel, `width` logical points wide.
     fn panel(&self, width: f32) -> Node {
-        let mut parts = vec![self.head(), self.switches()];
+        let mut parts = vec![self.head()];
+        parts.extend(self.switches());
         parts.extend(self.note_line());
         let mut content = Node::new(Key::from_text("chat-content"), Kind::Col);
         content.size.w = fill();
@@ -397,7 +443,8 @@ impl Chat {
         let words = match &self.body {
             Body::Reading => Some("Reading the conversation…".to_owned()),
             Body::Failed(why) => Some(format!("Could not read the conversation: {why}")),
-            Body::Ready if self.pager.is_empty() => Some(if self.sorts == 0 { "Every kind of message is hidden: choose one above.".to_owned() } else { "No messages of the chosen kinds yet.".to_owned() }),
+            Body::Ready if self.blocks.is_empty() => Some("No messages yet.".to_owned()),
+            Body::Ready if self.pager.is_empty() => Some("Every kind of message here is hidden: choose one above.".to_owned()),
             Body::Ready => None,
         };
         if let Some(words) = words {
@@ -421,6 +468,7 @@ impl Chat {
         scroll.size.w = fill(); scroll.size.h = fill();
         scroll.children.push(content);
         parts.push(scroll);
+        self.select.built();
         panel(panel_key(), Some(width), parts)
     }
 }
@@ -528,7 +576,64 @@ impl Ui {
     pub(super) fn chat_press(&mut self, ev: &InputEvent) {
         let InputEvent::PointerButton { x, y, pressed: true, .. } = ev else { return };
         let hit = rustam_tree::hit(&self.laid, self.point(*x, *y));
-        self.chat.keys_at_press = (hit.contains(&panel_key()) || hit.contains(&button_key())).then(|| self.term_keys());
+        // The window's own nodes holding it (a selection of the panel took it for Ctrl+C) count as the terminal's: a
+        // click on a message gives it back.
+        self.chat.keys_at_press = (hit.contains(&panel_key()) || hit.contains(&button_key())).then(|| self.term_keys() || self.keys == Holder::Window);
+    }
+    /// The selection of the messages' text, by the Reports panel's code (`read_select.rs`, `report_event`): the left
+    /// button presses, drags and lets go (the tree still gets each, so a click without a move is a click on the message;
+    /// a drag lets the tree's press go, so its release scrolls the terminal nowhere). A drag that selected puts the text
+    /// on PRIMARY and takes the keyboard from the terminal, so Ctrl+C copies it there and not into the program; the
+    /// right button opens the text's menu (Copy, Select All). True when taken.
+    pub(super) fn chat_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        if !self.chat.showing { return false; }
+        let scale = self.state.scale120;
+        match ev {
+            InputEvent::PointerButton { x, y, button, pressed: true } => {
+                let p = self.point(*x, *y);
+                if !rustam_tree::hit(&self.laid, p).contains(&panel_key()) { return false; }
+                match *button {
+                    0x110 => { if self.chat.select.press(&self.laid, p, (*x, *y), cx.now(), scale, cx) { self.rebuild(cx); } false }
+                    0x111 => { self.open_report_menu(p, cx); true }
+                    _ => false,
+                }
+            }
+            InputEvent::PointerMove { x, y } if self.chat.select.held() => {
+                let p = self.point(*x, *y);
+                if self.chat.select.drag_to(&self.laid, p, scale, cx) { self.state.tree.pressed = None; self.rebuild(cx); }
+                false
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.chat.select.held() => {
+                let (changed, text) = self.chat.select.release();
+                if let Some(text) = text {
+                    cx.copy(crate::app::Board::Primary, text);
+                    self.chat.keys_at_press = None;
+                    self.keys_off_terminal();
+                }
+                if changed { self.rebuild(cx); }
+                false
+            }
+            InputEvent::Key { unshifted: 0x63, mods, pressed: true, .. } if mods.ctrl && !mods.alt && !mods.logo && !self.term_keys() => {
+                let Some(text) = self.chat.select.selected() else { return false };
+                cx.copy(crate::app::Board::Clipboard, text);
+                true
+            }
+            _ => false,
+        }
+    }
+    /// One selection in the window (as `report_select_elsewhere`): a press outside the panel, or a key other than Ctrl+C
+    /// and the modifiers, takes the panel's selection away. Takes nothing.
+    pub(super) fn chat_select_elsewhere(&mut self, ev: &InputEvent, cx: &mut Cx) {
+        if self.menu.as_ref().is_some_and(|m| m.target == super::menu::Target::Report) { return; }
+        let elsewhere = match ev {
+            InputEvent::PointerButton { x, y, pressed: true, .. } => !(self.chat.showing && rustam_tree::hit(&self.laid, self.point(*x, *y)).contains(&panel_key())),
+            InputEvent::Key { keysym, unshifted, mods, pressed: true, .. } => {
+                let modifier = matches!(keysym, 0xffe1..=0xffee | 0xfe01..=0xfe0f);
+                !modifier && !(*unshifted == 0x63 && mods.ctrl && !mods.alt && !mods.logo)
+            }
+            _ => false,
+        };
+        if elsewhere && self.chat.select.clear() { self.rebuild(cx); }
     }
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn chat_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
@@ -541,6 +646,8 @@ impl Ui {
         if key == button_key() || key == close_key() { return Some(self.chat_toggle()); }
         if !self.chat.showing { return None; }
         if let Some(&sort) = SORTS.iter().find(|s| key == sort_key(**s) || key == sort_key(**s).child_text("label")) {
+            // A kind the conversation has none of has no switch (its choice is kept as it was).
+            if self.chat.counts[sort as usize] == 0 { return Some(false); }
             self.chat.sorts ^= sort.bit();
             self.chat.reshow();
             let kinds = self.chat.kinds();
@@ -813,6 +920,68 @@ mod tests {
             let Some(scroll) = r.ui.laid.get(scroll_key()) else { continue };
             assert_eq!(scroll.inner.h, r.ui.chat.viewport, "{w} px");
         }
+    }
+
+    /// Only the kinds the conversation has get a switch, each with its count; a kind chosen but absent stays chosen, and
+    /// gets its switch when its first message comes.
+    #[test]
+    fn only_the_kinds_present_have_switches_with_their_counts_and_an_absent_choice_is_kept() {
+        let mut r = window("chat-present", &(user("one") + &answer("two") + &user("three")));
+        r.ui.chat.set_kinds(Some(&["you".to_owned(), "claude".to_owned(), "thinking".to_owned()]));
+        open(&mut r);
+        let words = |r: &Rig, sort: Sort| -> Option<String> {
+            fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+            match &find(&r.ui.root, sort_key(sort).child_text("label"))?.kind { Kind::Leaf(Leaf::Text(s)) => Some(s.spans.iter().map(|s| s.text.as_str()).collect()), _ => None }
+        };
+        assert_eq!(words(&r, Sort::You).as_deref(), Some("✓ You 2"));
+        assert_eq!(words(&r, Sort::Claude).as_deref(), Some("✓ Claude 1"));
+        for sort in [Sort::Thinking, Sort::Tools, Sort::Output, Sort::Other] { assert!(r.ui.laid.get(sort_key(sort)).is_none(), "{sort:?} has no switch"); }
+        assert_eq!(r.ui.chat.rows.len(), 1, "two switches take one row");
+        // A script's click on a switch that is not there changes nothing.
+        r.ui.run_script(crate::ui::ScriptAction::Chat(Step::Kind(2)), &mut r.cx);
+        assert!(r.ui.chat.shows(Sort::Thinking), "the choice of an absent kind is kept");
+        let generation = r.ui.chat.generation;
+        r.ui.chat.inbox.borrow_mut().push((generation, News::Added(vec![Block { role: Role::Thinking, time: None, text: "hmm".into() }])));
+        r.ui.take_chat(&mut r.cx);
+        assert_eq!(words(&r, Sort::Thinking).as_deref(), Some("✓ Thinking 1"));
+        assert_eq!(cards(&r).last().map(String::as_str), Some("hmm"));
+        // Every kind there hidden: the panel says so.
+        for sort in [Sort::You, Sort::Claude, Sort::Thinking] { click(&mut r, sort_key(sort)); }
+        assert!(r.ui.laid.get(Key::from_text("chat-empty")).is_some());
+    }
+
+    /// A drag over the messages selects their text (the Reports panel's code): the release puts it on PRIMARY and clicks
+    /// no message, Ctrl+C copies it; a click on a message then scrolls the terminal and gives it the keyboard back.
+    #[test]
+    fn a_drag_over_the_messages_selects_their_text_and_a_click_still_jumps() {
+        use crate::app::Board;
+        use crate::wl::input::Modifiers;
+        let mut r = window("chat-select", &conversation());
+        open(&mut r);
+        let centre = |r: &Rig, key: Key| { let i = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is laid")).inner; (f64::from(i.x + i.w / 2), f64::from(i.y + i.h / 2)) };
+        let (ax, ay) = centre(&r, message_key(7).child_text("text"));
+        let (bx, by) = centre(&r, message_key(0).child_text("text"));
+        r.ui.event(InputEvent::PointerMove { x: ax, y: ay }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x: ax, y: ay, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerMove { x: bx, y: by }, &mut r.cx);
+        assert!(r.ui.state.tree.pressed.is_none(), "the drag lets the tree's press go");
+        r.cx.take_copies();
+        r.ui.event(InputEvent::PointerButton { x: bx, y: by, button: 0x110, pressed: false }, &mut r.cx);
+        let copies = r.cx.take_copies();
+        let [(Board::Primary, text)] = copies.as_slice() else { panic!("one copy to PRIMARY: {copies:?}") };
+        // In the rig a place in a text is its end: from the end of message 0 to the end of message 7.
+        assert!(!text.contains("first question") && text.contains("first answer") && text.contains("second answer") && text.ends_with("second question"), "{text:?}");
+        assert_eq!(r.ui.chat.marked, None, "the drag scrolled the terminal nowhere");
+        assert!(!r.ui.term_keys(), "the selection has the keyboard, so Ctrl+C copies it");
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        for pressed in [true, false] {
+            r.ui.event(InputEvent::Key { raw: 46, keysym: 0x63, unshifted: 0x63, base: 0x63, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
+        }
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, text.clone())], "Ctrl+C copies it");
+        click(&mut r, message_key(2).child_text("text"));
+        assert_eq!(r.ui.chat.marked, Some(2), "a click is still a click on the message");
+        assert_eq!(r.ui.chat.select.selected(), None, "and takes the selection away");
+        assert!(r.ui.term_keys(), "the terminal has the keyboard again");
     }
 
     #[test]
