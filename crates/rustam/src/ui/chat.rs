@@ -60,7 +60,8 @@ const CHIP_GAP: f32 = 6.0;
 const KINDS_PAD: f32 = 8.0;
 /// A switch's padding left and right of its words.
 const CHIP_SIDES: f32 = 19.0;
-const NOTE: f32 = 50.0;
+/// The padding over and under the note line's words.
+const NOTE_PAD: f32 = 6.0;
 const GAP: f32 = 8.0;
 const ESTIMATE: f32 = 60.0;
 const MARGIN: f32 = 240.0;
@@ -148,6 +149,8 @@ pub struct Chat {
     viewport: i32,
     /// The terminal had the keyboard when the pointer pressed on the panel or its button: the click gives it back.
     keys_at_press: Option<bool>,
+    /// The note line's height, device px (0: no note), measured in `prepare`.
+    note_h: i32,
     /// How many messages of each kind the conversation kept has (`Sort as usize`): a kind it has none of has no switch.
     counts: [usize; SORTS.len()],
     /// The switches as the panel's width packs them, row by row (`Chat::prepare`).
@@ -160,7 +163,7 @@ impl Default for Chat {
     fn default() -> Self {
         Self { opened: BTreeSet::new(), showing: false, sorts: DEFAULT_SORTS, source: None, follow: None, generation: 0, tx: None, inbox: Rc::default(),
             body: Body::Reading, blocks: Vec::new(), first: 0, pager: Pager::new(0, 0), unfolded: BTreeSet::new(), note: None, marked: None,
-            to_end: false, frame: Frame::default(), scale: 0, width: 0, viewport: 0, keys_at_press: None, counts: [0; SORTS.len()], rows: Vec::new(),
+            to_end: false, frame: Frame::default(), scale: 0, width: 0, viewport: 0, keys_at_press: None, note_h: 0, counts: [0; SORTS.len()], rows: Vec::new(),
             select: ReadSelect::default() }
     }
 }
@@ -207,6 +210,10 @@ fn chip_spec(sort: Sort, on: bool, count: usize) -> TextSpec {
     let label = if on { format!("✓ {} ", sort.label()) } else { format!("{} ", sort.label()) };
     let span = |text: String, color| Span { text, color, size: 12.0, weight: 400, italic: false, image: None, family: None };
     TextSpec { spans: vec![span(label, if on { TEXT } else { MUTED }), span(count_words(count), MUTED)], wrap: false, ellipsis: false, selectable: false, caret: None }
+}
+/// The words of the note line (why a click found no place), wrapped whole.
+fn note_spec(note: &str) -> TextSpec {
+    TextSpec { spans: vec![Span { text: note.to_owned(), color: rgba(230, 170, 90), size: 12.0, weight: 400, italic: false, image: None, family: None }], wrap: true, ellipsis: false, selectable: false, caret: None }
 }
 /// The plate under a message: the owner's turns stand out from the rest.
 fn plate_of(sort: Sort) -> rustam_tree::Color {
@@ -309,8 +316,10 @@ impl Chat {
         if self.scale != scale { self.scale = scale; self.pager.set_metrics(px(ESTIMATE, scale), px(GAP, scale)); }
         let text_w = px(width - 2.0 * PAD - 2.0 * CARD_PAD, scale).max(1);
         if text_w != self.width { self.width = text_w; self.pager.set_width(text_w); }
-        let note = if self.note.is_some() { px(NOTE, scale) } else { 0 };
         let m = TextMeasure::new(cx, cache);
+        // The note line is as high as its words wrapped at the panel's width: all of it is read.
+        let note = self.note.as_deref().map_or(0, |note| m.text(&note_spec(note), Some(px(width - 2.0 * PAD - 2.0, scale).max(1)), scale).h + px(NOTE_PAD, scale));
+        self.note_h = note;
         // The switches of the kinds present, packed into rows as wide as the panel (each as wide as its words).
         let room = px(width - 2.0 * PAD, scale);
         let mut rows: Vec<Vec<Sort>> = Vec::new();
@@ -390,9 +399,9 @@ impl Chat {
     fn note_line(&self) -> Option<Node> {
         let note = self.note.as_deref()?;
         let mut line = Node::new(note_key(), Kind::Col);
-        line.size.w = fill(); line.size.h = fixed(NOTE);
-        line.style.padding = Edges { left: PAD + 2.0, top: 2.0, right: PAD, bottom: 4.0 };
-        let mut words = Node::new(note_key().child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans: vec![Span { text: note.to_owned(), color: rgba(230, 170, 90), size: 12.0, weight: 400, italic: false, image: None, family: None }], wrap: true, ellipsis: true, selectable: false, caret: None })));
+        line.size.w = fill(); line.size.h = fixed(logical(self.note_h, self.frame.scale.max(1)));
+        line.style.padding = Edges { left: PAD + 2.0, top: 2.0, right: PAD, bottom: NOTE_PAD - 2.0 };
+        let mut words = Node::new(note_key().child_text("text"), Kind::Leaf(Leaf::Text(note_spec(note))));
         words.size.w = fill(); words.size.h = fill();
         line.children.push(words);
         Some(line)
@@ -681,6 +690,7 @@ impl Ui {
         };
         let messages: Vec<(Role, &str)> = self.chat.blocks.iter().map(|b| (b.role, b.text.as_str())).collect();
         let found = find::find(&lines, &messages, i);
+        crate::timing::mark(format_args!("chat jump: message {i} of {}, {} terminal rows: {found:?}", messages.len(), lines.len()));
         let sort = Sort::of(self.chat.blocks[i].role);
         self.chat.note = match found {
             Ok(place) => if self.with_pane(cx, |pane, cx| pane.show_lines(place.first, place.last, cx)) == Some(true) { None } else { Some("The terminal changed before it could scroll there.".into()) },
