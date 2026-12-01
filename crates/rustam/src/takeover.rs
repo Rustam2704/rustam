@@ -146,7 +146,10 @@ pub fn hand_over(ask: HandOverAsk, token: Option<String>, release: &mut dyn FnMu
         }
     };
     if let Some(answer) = answer { answer.give(outcome); }
-    pass_on(&verdict, rest, &mut send_to_window);
+    pass_on(&verdict, rest, &mut |request| match rustam_instance::send(None, &request)? {
+        rustam_instance::Sent::Delivered => Ok(()),
+        rustam_instance::Sent::NoWindow => Err("no window has the name".to_owned()),
+    });
 }
 
 /// The commands that were queued behind the ask go to the window that has the name now: the new build, or the old one that
@@ -160,74 +163,6 @@ fn pass_on(verdict: &Result<Verdict, String>, rest: Vec<Command>, send: &mut dyn
         }
         Ok(Verdict::Lost { .. } | Verdict::Closed) | Err(_) => eprintln!("rustam: hand-over: no window is left; these commands are lost: {rest:?}"),
     }
-}
-
-/// One request to the window that has the name now.
-fn send_to_window(request: Request) -> Result<(), String> {
-    match rustam_instance::send(None, &request)? {
-        rustam_instance::Sent::Delivered => Ok(()),
-        rustam_instance::Sent::NoWindow => Err("no window has the name".to_owned()),
-    }
-}
-
-/// A build that was downloaded and installed beside the current one and is waiting to be started: the window that
-/// downloaded it ended without "Restart now". Held (`layout::Hold`) while this value lives, so no clean-up removes it and
-/// no second start goes over to it at the same time.
-pub struct Waiting { pub id: String, _hold: layout::Hold }
-
-/// The waiting build a plain start of `own` (the build `own_id`, the install's current one) goes over to: a build of
-/// the install that is newer than `own` (a release when `own` is one), can take the window over, is not the one that
-/// failed on trial, is not `previous` (a build the owner went back from) and whose files are whole (`Package::open`
-/// checks every hash). The newest of them; none when `own` is not the current build.
-pub fn waiting_in(dirs: &Dirs, own_id: &str, own: &rustam_proto::build::Build) -> Option<String> {
-    if layout::current(dirs).as_deref() != Some(own_id) { return None }
-    let previous = layout::previous(dirs);
-    let failed = layout::failed(dirs).map(|record| record.id);
-    let mut ids: Vec<String> = std::fs::read_dir(dirs.versions()).ok()?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|id| layout::valid_id(id) && id != own_id && Some(id) != previous.as_ref() && Some(id) != failed.as_ref())
-        .collect();
-    ids.sort();
-    let mut best: Option<(String, rustam_proto::build::Build)> = None;
-    for id in ids {
-        let Some(build) = layout::build_of(dirs, &id) else { continue };
-        if build.age(own) != Some(std::cmp::Ordering::Greater) || (own.release && !build.release) { continue }
-        if best.as_ref().is_some_and(|(_, newest)| build.age(newest) != Some(std::cmp::Ordering::Greater)) { continue }
-        if !layout::takes_over(dirs, &id) || layout::Package::open(&dirs.version(&id)).is_err() { continue }
-        best = Some((id, build));
-    }
-    best.map(|(id, _)| id)
-}
-
-/// The waiting build of this start, held: only for a program that runs from the install as its current build, and only
-/// when nobody holds the install's lock (an install under way decides itself) or the build's hold.
-pub fn take_waiting() -> Option<Waiting> {
-    let dirs = Dirs::from_env(&|name| std::env::var_os(name)).ok()?;
-    let exe = std::env::current_exe().ok()?;
-    let Origin::Managed { id: own_id, .. } = layout::origin(&dirs, &exe) else { return None };
-    let lock = Lock::try_take(&dirs).ok()??;
-    let id = waiting_in(&dirs, &own_id, &rustam_proto::build::Build::own())?;
-    let hold = layout::hold(&dirs, &lock, &id).ok()?;
-    Some(Waiting { id, _hold: hold })
-}
-
-/// A plain start that found a waiting build goes over to it before it shows anything: the same guarded hand-over as
-/// "Restart now" (`run`), with no window of its own to let go. `Ok`: a window has the name (the waiting build, or this
-/// build on the way back), and `commands` went to it. `Err`: nothing came up or nothing could be started; this start
-/// goes on with its own window and keeps its commands.
-pub fn start_on(waiting: Waiting, token: Option<String>, commands: Vec<Command>) -> Result<(), Vec<Command>> {
-    let verdict = run(&waiting.id, token, &mut || Ok(()));
-    drop(waiting);
-    match &verdict {
-        Ok(Verdict::Lost { why }) | Err(why) => {
-            eprintln!("rustam: start on the waiting build: {why}");
-            return Err(commands);
-        }
-        Ok(Verdict::TookOverNotInstalled) => eprintln!("rustam: start on the waiting build: it has the window but could not make itself the installed build"),
-        Ok(_) => {}
-    }
-    pass_on(&verdict, commands, &mut send_to_window);
-    Ok(())
 }
 
 /// How the guard starts the window of the build it goes back to (`crate::guard`): as a hand-over's way back, told the
@@ -563,55 +498,6 @@ mod tests {
         assert_eq!(serde_json::from_str::<Build>(&json).unwrap(), old);
     }
     use super::*;
-
-    /// Adds a package of build `version` (`release`) to the install under `dirs`; its id.
-    fn add_build(dirs: &Dirs, stage: &Path, version: &str, release: bool) -> String {
-        let dir = stage.join(format!("{version}-{release}"));
-        std::fs::create_dir_all(dir.join("share/applications")).unwrap();
-        for binary in rustam_update::layout::BINARIES { std::fs::write(dir.join(binary), format!("{version}-{binary}")).unwrap() }
-        std::fs::write(dir.join("share/applications/rustam.desktop"), "[Desktop Entry]\nExec=@BIN@/rustam\n").unwrap();
-        let build = rustam_proto::build::Build { version: version.into(), release, commit: None, commit_time: None, dirty: false };
-        let package = layout::Package::seal(&dir, &build).unwrap();
-        layout::add(dirs, &Lock::take(dirs).unwrap(), &package).unwrap().id
-    }
-
-    #[test]
-    fn a_start_finds_the_newest_whole_release_that_waits_and_never_a_failed_or_a_previous_one() {
-        let td = rustam_testdir::TestDir::new("takeover", "waiting");
-        let (dirs, stage) = (Dirs::under(&td.root().join("install")), td.root().join("stage"));
-        let own = rustam_proto::build::Build { version: "0.2.1".into(), release: true, commit: None, commit_time: None, dirty: false };
-        for version in ["0.2.0", "0.2.1"] {
-            let id = add_build(&dirs, &stage, version, true);
-            layout::switch(&dirs, &Lock::take(&dirs).unwrap(), &id).unwrap();
-        }
-        assert_eq!(waiting_in(&dirs, "0.2.1", &own), None, "nothing downloaded: the start is a plain one");
-        add_build(&dirs, &stage, "0.2.2", true);
-        add_build(&dirs, &stage, "0.2.3", true);
-        let dev = add_build(&dirs, &stage, "0.2.4", false);
-        assert!(dev.starts_with("0.2.4-dev."));
-        assert_eq!(waiting_in(&dirs, "0.2.1", &own).as_deref(), Some("0.2.3"), "the newest release; a developer build is not a release's update");
-        assert_eq!(waiting_in(&dirs, "0.2.0", &own), None, "only the install's current build goes over by itself");
-        // A build whose files are not whole is not started.
-        std::fs::remove_file(dirs.version("0.2.3").join("rustam-work")).unwrap();
-        assert_eq!(waiting_in(&dirs, "0.2.1", &own).as_deref(), Some("0.2.2"));
-        // The build that closed on trial is not started again by itself.
-        layout::mark_failed(&dirs, &Lock::take(&dirs).unwrap(), "0.2.2").unwrap();
-        assert_eq!(waiting_in(&dirs, "0.2.1", &own), None);
-    }
-
-    #[test]
-    fn a_start_after_going_back_stays_on_the_build_it_went_back_to() {
-        let td = rustam_testdir::TestDir::new("takeover", "went-back");
-        let (dirs, stage) = (Dirs::under(&td.root().join("install")), td.root().join("stage"));
-        let own = rustam_proto::build::Build { version: "0.2.1".into(), release: true, commit: None, commit_time: None, dirty: false };
-        // "Go back" from 0.2.2: 0.2.1 is current again and 0.2.2 is previous.
-        for version in ["0.2.1", "0.2.2", "0.2.1"] {
-            let id = if version == "0.2.2" || layout::build_of(&dirs, version).is_none() { add_build(&dirs, &stage, version, true) } else { version.to_owned() };
-            layout::switch(&dirs, &Lock::take(&dirs).unwrap(), &id).unwrap();
-        }
-        assert_eq!(layout::previous(&dirs).as_deref(), Some("0.2.2"));
-        assert_eq!(waiting_in(&dirs, "0.2.1", &own), None);
-    }
 
     #[test]
     fn the_first_start_carries_the_token_and_the_way_back_names_the_build_that_failed() {
