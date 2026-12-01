@@ -163,7 +163,7 @@ pub(super) mod tests {
         click(&mut r, Key::from_text(FOREIGN_MONITOR));
         let spawned = r.spawned.borrow();
         assert_eq!(spawned.len(), 1, "the first command started, the others were not tried");
-        assert_eq!(spawned[0].0, "kitty");
+        assert_eq!(spawned[0].0, "xdg-terminal-exec", "the desktop's own terminal is tried first (rustam_client::focus::monitor_commands)");
         assert!(spawned[0].1.iter().any(|a| a.contains(&std::process::id().to_string())), "{:?}", spawned[0]);
         drop(spawned);
         r.ui.link.hooks.spawn = Box::new(|_, _| Err(std::io::Error::other("nope")));
