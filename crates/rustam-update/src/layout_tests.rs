@@ -512,7 +512,7 @@ fn a_sealed_build_says_it_takes_the_window_over_and_an_older_one_does_not() {
 #[test]
 fn the_failure_record_of_a_developer_build_goes_with_its_folder_and_a_releases_stays() {
     let td = TestDir::new("update", "failed-collect");
-    let dirs = Dirs::under(&td.join("prefix"));
+    let dirs = Dirs::under(&RUSTAM, &td.join("prefix"));
     let lock = Lock::take(&dirs).unwrap();
     let base = add(&dirs, &lock, &package(&td, "base", "base", false)).unwrap().id;
     switch(&dirs, &lock, &base).unwrap();

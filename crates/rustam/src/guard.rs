@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn without_a_session_bus_the_build_is_still_taken_back_and_recorded() {
         let td = rustam_testdir::TestDir::new("guard", "no-bus");
-        let dirs = Dirs::under(td.root());
+        let dirs = Dirs::under(&rustam_update::app::RUSTAM, td.root());
         for id in ["old", "new"] { std::fs::create_dir_all(dirs.version(id)).unwrap(); }
         let lock = Lock::take(&dirs).unwrap();
         layout::switch(&dirs, &lock, "old").unwrap();
