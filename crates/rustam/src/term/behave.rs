@@ -320,13 +320,19 @@ fn fills_the_row(line: &[RowChar], rows: u16, cols: u16) -> bool {
 /// Whether `piece`, the text a row begins with at the column `start` (after its indent), may go on a web address that
 /// the row above broke at the right edge, the address having begun at the column `began` of its row. Kept on the safe
 /// side, as an address that only happens to end at the edge must not take the next row's first word: only the
-/// characters an address is written with, not indented deeper than the address began (a new paragraph, an item of a
-/// list; Claude Code goes on at its indent, under the address), not a capitalised word (the next sentence).
+/// characters an address is written with, not indented deeper than the address began by more than a program's
+/// indent of its continuation ([`CONTINUATION_INDENT`]: a new paragraph, an item of a list stand deeper), not a
+/// capitalised word (the next sentence). The same rule holds from either row: a row that goes on looks at the row
+/// above with these very conditions, as the row the address begins on looks at the row below.
 fn continues_address(piece: &str, start: u16, began: u16) -> bool {
     let address_char = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c);
     let capitalised = piece.chars().next().is_some_and(char::is_uppercase) && piece.chars().all(char::is_alphabetic);
-    !piece.is_empty() && start <= began && piece.chars().all(address_char) && !capitalised
+    !piece.is_empty() && start <= began.saturating_add(CONTINUATION_INDENT) && piece.chars().all(address_char) && !capitalised
 }
+
+/// How much deeper than the start of an address a program goes on with it on the next row: Claude Code goes on at
+/// its message indent, two columns, also under an address that began its row at the first column.
+const CONTINUATION_INDENT: u16 = 2;
 
 /// The readings of `word` glued to the pieces before it (`before`, the nearest first) and after it (`after`, the
 /// nearest first): every run of neighbouring pieces with the word in it, the longest first, the word alone left out.
@@ -729,6 +735,14 @@ impl Pane {
         self.send_input(bytes, cx);
         self.drop_box_selection();
         true
+    }
+
+    /// What the owner typed in Claude Code's input box, when the screen says so for certain (`inputbox::typed_text`);
+    /// `None` for any other program, an empty box, or a box the screen does not show for certain.
+    pub fn typed_in_box(&self) -> Option<String> {
+        if !self.claude { return None; }
+        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
+        inputbox::typed_text(&self.screen_rows(), caret)
     }
 
     /// What comes in takes the place of what is selected in the input box, as in a text field: the highlighted draft

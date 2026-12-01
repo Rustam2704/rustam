@@ -96,6 +96,9 @@ pub struct ViewState {
     /// What `bar_least` and `column_least` were measured from: the one cache of both, so a layout that changes none of it
     /// (a wheel step, a blink) measures nothing.
     pub measured: Measured,
+    /// The open draft panel's height in device pixels, 0 while it is closed: the columns end above it (`body_h`). Its owner
+    /// is `draft.rs`, which sets it before every layout (`Ui::draft_prepare`).
+    pub draft_h: i32,
 }
 /// The nodes and the scale the window's least widths were last measured from (`ViewState::measured`).
 #[derive(Default)]
@@ -113,12 +116,13 @@ pub struct Room {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, column_least: [0.0; 2], kept_open: None, measured: Measured::default() } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, column_least: [0.0; 2], kept_open: None, measured: Measured::default(), draft_h: 0 } }
 }
 impl ViewState {
     /// The height the columns have: the window's less the notice lane over them.
-    /// The height the columns have: the window's less the notice lane over them and the draft strip under them.
-    pub fn body_h(&self) -> i32 { (self.viewport.h - rustam_tree::logical_px(super::permission::STRIP_H, self.scale120) - rustam_tree::logical_px(super::draft::STRIP_H, self.scale120)).max(0) }
+    /// The height the columns have: the window's less the notice lane over them, the draft strip under them and the open
+    /// draft panel on the strip.
+    pub fn body_h(&self) -> i32 { (self.viewport.h - rustam_tree::logical_px(super::permission::STRIP_H, self.scale120) - rustam_tree::logical_px(super::draft::STRIP_H, self.scale120) - self.draft_h).max(0) }
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
     pub fn sessions_column(&self) -> Column { Column { width: self.session_width, folded: self.session_folded } }
     pub fn set_projects_column(&mut self, c: Column) { self.project_width = c.width; self.project_folded = c.folded; }
@@ -701,6 +705,8 @@ pub struct Chrome {
     pub ask: Option<Node>, pub ask_button: Vec<Node>,
     /// The draft strip at the bottom of the window (made by `draft.rs`); a bare strip when none is given.
     pub draft: Option<Node>,
+    /// The open draft panel (made by `draft.rs`), standing on the strip: the columns end above it.
+    pub draft_panel: Option<Node>,
 }
 /// The tooltip of the session column's "+": the old hub's header button "New session" (`window.rs:117`), which this
 /// "+" stands in for (its own column "+" said only "New session", `workspace.rs:89`).
@@ -744,11 +750,14 @@ fn head_gap(key: &str) -> Node {
 /// The window's view: the notice lane (`permission.rs`: the window's own first row, so what it tells covers nothing) and
 /// under it the columns, which have the rest of the height (`ViewState::body_h`).
 pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
-    // The draft strip is the window's last row, always there (its panel opens over the window, `draft.rs`).
+    // The draft strip is the window's last row, always there; its open panel stands on it and the columns end above the
+    // panel (`ViewState::draft_h`, `draft.rs`), so the terminal over it is shorter, not covered.
     let strip = chrome.draft.take().unwrap_or_else(|| super::draft::strip(&super::draft::StripLook::default()));
+    let panel = chrome.draft_panel.take();
     let mut body = Node::new(Key::from_text("over-draft"), Kind::Col);
     body.size.w = fill(); body.size.h = fill();
     body.children.push(columns(model, state, reader, chrome));
+    body.children.extend(panel);
     body.children.push(strip);
     super::permission::under_lane(model, body)
 }

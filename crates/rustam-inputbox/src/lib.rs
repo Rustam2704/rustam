@@ -491,6 +491,26 @@ pub fn select_box<R: ScreenRow>(rows: &[R]) -> SelectBox {
     }
 }
 
+/// The text typed in Claude Code's input box, only when the screen says so for certain: the box is on screen and is not a
+/// menu, it holds text, and the caret stands in it past the start of that text. An empty box may show a grey suggestion
+/// with the caret before it, and the screen's characters carry no colour here: a caret at the very start of the box
+/// cannot tell a suggestion from typed text, and neither can a caret outside the box. `None` in every such case — the
+/// caller takes the box as empty.
+pub fn typed_text<R: ScreenRow>(rows: &[R], caret: Option<(usize, usize)>) -> Option<String> {
+    let (prompt, bottom) = input_box_rows(rows)?;
+    if looks_like_menu(rows, prompt) {
+        return None;
+    }
+    let (_, _, text) = draft_from_rows(rows)?;
+    let (row, col) = caret?;
+    if text.is_empty() || row < prompt || row >= bottom {
+        return None;
+    }
+    // the first column of the typed text: after the prompt mark and its blank
+    let start = rows[prompt].cells().iter().find(|c| c.0 == PROMPT).map(|&(_, at, cells)| at + cells + 1)?;
+    (row > prompt || col > start).then_some(text)
+}
+
 /// `true` while Claude Code shows its own input box (not a menu or a permission dialog) — the condition for pasting
 /// text into it. `rows` must be the bottom of the content, so a view scrolled up into the history does not hide it.
 // original:`hub/ui/terminal.rs:609` (input_box_on_screen)
@@ -510,6 +530,22 @@ mod tests {
     fn two_line_draft() {
         let screen = format!("output\n  more\n{BORDER}\n\u{276F} hello world\n  second line of the draft\n{BORDER}\n  bypass permissions on\n");
         assert_eq!(draft_from_rows(&rows(&screen)), Some((3, 4, "hello world\nsecond line of the draft".to_owned())));
+    }
+    /// B2: what is typed in the box counts only when the caret stands in the box past the text's start; a suggestion in an
+    /// empty box (the caret before it), a caret elsewhere, a menu and no box count as an empty box.
+    #[test]
+    fn typed_text_is_told_only_when_the_caret_says_it_is_typed() {
+        let typed = format!("out\n{BORDER}\n\u{276F} alpha bravo\n  charlie\n{BORDER}\n  bypass permissions on\n");
+        let typed = rows(&typed);
+        assert_eq!(typed_text(&typed, Some((3, 9))), Some("alpha bravo\ncharlie".to_owned()), "caret at the end");
+        assert_eq!(typed_text(&typed, Some((2, 5))), Some("alpha bravo\ncharlie".to_owned()), "caret inside the first row");
+        assert_eq!(typed_text(&typed, Some((2, 2))), None, "caret at the start: a suggestion looks the same");
+        assert_eq!(typed_text(&typed, Some((6, 0))), None, "caret outside the box");
+        assert_eq!(typed_text(&typed, None), None, "no caret");
+        let suggestion = rows(&format!("{BORDER}\n\u{276F} Try \"fix the tests\"\n{BORDER}\n"));
+        assert_eq!(typed_text(&suggestion, Some((1, 2))), None);
+        assert_eq!(typed_text(&rows(&format!("{BORDER}\n\u{276F} \n{BORDER}")), Some((1, 2))), None, "an empty box");
+        assert_eq!(typed_text(&rows("no box here\n"), Some((0, 3))), None);
     }
     #[test]
     fn empty_box() {

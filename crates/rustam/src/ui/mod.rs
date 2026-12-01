@@ -641,12 +641,10 @@ impl Ui {
         let head = self.reader_head().map(|mut head| { if self.reader_session().is_some() { head.buttons = std::mem::take(&mut ask_button); } head });
         // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
         let projects_folded = self.state.shown_columns().0.folded;
-        let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded, self.update.dot())), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button, draft: Some(self.draft_strip()) };
+        let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded, self.update.dot())), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button, draft: Some(self.draft_strip()), draft_panel: self.draft_branch() };
         let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref(), self.reader_focus()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
-        // The open draft editor over the bottom of the window, under the popups, the toast and the dialogs.
-        tree.children.extend(self.draft_branch());
         tree.children.extend(self.icon_branch());
         tree.children.extend(self.move_branch());
         tree.children.extend(self.quick_branch());
@@ -701,6 +699,8 @@ impl Ui {
         // The one path of the checks of the new session's form: the line follows its texts and what the window knows now.
         self.recheck_new_session();
         let mut laps = crate::timing::Laps::new();
+        // The open draft panel's height first: every part below lays out in the height the columns have left (`body_h`).
+        self.state.draft_h = self.draft_open_px();
         self.reader.prepare(&mut self.state, cx, &self.measures, &self.settings.look);
         laps.lap("reader");
         self.card_screen.prepare(view::selected_card(&self.model, &self.state), &self.settings.look, self.state.scale120);

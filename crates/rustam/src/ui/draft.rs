@@ -3,8 +3,9 @@
 //!
 //! What the owner sees: a strip at the very bottom of the window, as thick as the notice lane at the top, always there — "✎
 //! Draft", the start of the selected session's draft, the key. A click on it (or Ctrl+Shift+D) opens the panel: it grows up
-//! from the strip over the whole width of the window (over the columns and the work area, so no terminal changes its size),
-//! its top edge drags its height. In it the window's field of lines (`lines::LinesField`: the editor of `rustam-edit`, the
+//! from the strip over the whole width of the window and the columns end above it (`ViewState::draft_h`), so the terminal
+//! gets shorter and keeps its newest rows and its program's input box in sight over the panel, as at any change of the
+//! window's size; its top edge drags its height (both heights), and the columns always keep [`MIN_ABOVE`]. In it the window's field of lines (`lines::LinesField`: the editor of `rustam-edit`, the
 //! pointer of a text view) and two commands: Send (Ctrl+Enter) — the text goes into the session as a paste and Enter is
 //! pressed, the draft empties and the editor keeps the keyboard; Insert (Ctrl+Shift+Enter) — the text goes into the session's
 //! input without Enter, the draft empties and the terminal takes the keyboard. Esc, a click on the panel's head or on the strip,
@@ -25,7 +26,7 @@
 //!   pressed when the session says it went in (`draft_pasted`); any other program gets it as the shown terminal's own paste.
 //!   One message at a time (`Drafts::sending`); a refusal keeps the draft and the toast says why.
 use std::collections::HashMap;
-use rustam_tree::{Align, AxisRule, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Node, Overlay, Point, Side, SizeRule, Stroke, logical_px};
+use rustam_tree::{Align, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Node, SizeRule, Stroke, logical_px};
 use super::Ui;
 use super::ask::VoiceTarget;
 use super::keyboard::Holder;
@@ -39,6 +40,9 @@ pub const STRIP_H: f32 = super::permission::STRIP_H;
 /// The panel's height until the owner drags it, and the least it takes.
 const DEFAULT_H: f32 = 320.0;
 const MIN_H: f32 = 140.0;
+/// What the open panel always leaves the columns above it, logical points: the session column's head, the tab bar and
+/// about ten rows of the terminal at the default font, so a dragged panel never squeezes the terminal to a few rows.
+const MIN_ABOVE: f32 = 300.0;
 /// The panel's parts: the edge that drags its height, its head, the row of its buttons.
 const EDGE_H: f32 = 6.0;
 const HEAD_H: f32 = 30.0;
@@ -118,6 +122,11 @@ pub fn strip(look: &StripLook) -> Node {
     n.children.push(content(text(strip_key().child_text("keys"), KEY_HINT, MUTED, 11.0, false)));
     n.children.push(content(text(strip_key().child_text("arrow"), if look.open { "▾" } else { "▴" }, MUTED, 12.0, false)));
     n
+}
+
+/// Why Send did not go: the input box of the session `name` has text already.
+fn box_has_text(name: &str) -> String {
+    format!("Not sent: the input of «{name}» already has text; Insert adds the draft at its caret, or clear it first")
 }
 
 /// The first line of a draft with text, cut for the strip.
@@ -207,21 +216,25 @@ impl Ui {
             field.fit_in(field_key(), text_w, box_h, scale, TEXT_SIZE, &mut self.state.tree.scroll, measure);
         }
     }
-    /// The height the panel has now: the owner's, within the window (it always leaves the notice lane and a little of the
-    /// window above it).
+    /// The height the panel has now: the owner's, within the window (it always leaves the notice lane and [`MIN_ABOVE`] of
+    /// the columns above it).
     fn draft_height_now(&self) -> f32 {
         let window = self.state.viewport.h as f32 * 120.0 / self.state.scale120.max(1) as f32;
-        let most = (window - 2.0 * STRIP_H - 40.0).max(EDGE_H + HEAD_H + FOOT_H + 20.0);
+        let most = (window - 2.0 * STRIP_H - MIN_ABOVE).max(EDGE_H + HEAD_H + FOOT_H + 20.0);
         self.drafts.height().clamp(MIN_H.min(most), most)
     }
-    /// The open panel over the bottom of the window, standing on the strip.
+    /// The open panel's height in device pixels, 0 while it is closed: what the columns give up (`ViewState::draft_h`).
+    pub(super) fn draft_open_px(&self) -> i32 {
+        if self.drafts.open { logical_px(self.draft_height_now(), self.state.scale120) } else { 0 }
+    }
+    /// The open panel at the bottom of the window, standing on the strip, the columns above it (`view::view_with`).
     pub(super) fn draft_branch(&self) -> Option<Node> {
         if !self.drafts.open { return None; }
         let target = self.draft_target();
         let height = self.draft_height_now();
         let focused = self.draft_keys();
         let mut panel = Node::new(panel_key(), Kind::Col);
-        panel.size.w = fixed(self.state.logical_width()); panel.size.h = fixed(height);
+        panel.size.w = fill(); panel.size.h = fixed(height);
         panel.style.fill = Some(Fills { normal: PANEL_BG, hover: None, pressed: None, disabled: None, selected: None });
         let mut edge = Node::new(edge_key(), Kind::Row);
         edge.size.w = fill(); edge.size.h = fixed(EDGE_H);
@@ -270,6 +283,7 @@ impl Ui {
             Some(t) if !t.live => (format!("«{}» has ended: the draft stays here", t.name), false),
             Some(t) if sending => (format!("Sending to «{}»…", t.name), false),
             Some(t) if !has_text => (format!("Send pastes the draft into «{}» and presses Enter; Insert only pastes it", t.name), false),
+            Some(t) if self.draft_box_has_text(t) => (format!("«{}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)", t.name), true),
             Some(t) => (format!("Ctrl+Enter: Send to «{}» · Ctrl+Shift+Enter: Insert · Esc: hide", t.name), true),
         };
         let mut line = text(panel_key().child_text("status"), status, MUTED, 12.0, true);
@@ -279,8 +293,6 @@ impl Ui {
         foot.children.push(button(insert_key(), "Insert", format!("Paste the draft into «{name}»'s input without sending it (Ctrl+Shift+Enter)"), can, false));
         foot.children.push(button(send_key(), "Send", format!("Paste the draft into «{name}» and press Enter (Ctrl+Enter)"), can, true));
         panel.children.push(foot);
-        let bottom = self.state.viewport.h - logical_px(STRIP_H, self.state.scale120);
-        panel.overlay = Some(Overlay { anchor: Anchor::Point(Point { x: 0, y: bottom }), min_width_of_anchor: false, prefer: Side::Above, modal: false });
         Some(panel)
     }
     /// The input method stands at the editor's caret while it has the keyboard.
@@ -417,6 +429,8 @@ impl Ui {
         let name = target.name.clone();
         if !target.live { self.toast_error(format!("Not sent: «{name}» has ended; the draft stays here"), cx); return true; }
         if let Some(command) = &target.busy { self.toast_error(format!("Not sent: «{name}» is running {command}; the draft stays here"), cx); return true; }
+        // Send would press Enter on what the owner already typed there too: one message of both he did not mean.
+        if submit && self.draft_box_has_text(&target) { self.toast_error(box_has_text(&name), cx); return true; }
         if target.claude {
             match self.paste_to(&target.session, &name, text, false) {
                 Ok(ask) => self.drafts.sending = Some(Sending { session: target.session, ask, submit }),
@@ -432,6 +446,11 @@ impl Ui {
         if !pasted { self.toast_error(format!("Not sent: the terminal of «{name}» is not shown; the draft stays here"), cx); return true; }
         self.draft_sent(&target.session, submit);
         true
+    }
+    /// Claude Code's input box in the target's shown terminal has text the owner typed, for certain (`Pane::typed_in_box`).
+    /// A terminal not shown, another program or a box the screen does not show for certain count as empty.
+    fn draft_box_has_text(&self, target: &Target) -> bool {
+        target.claude && self.pane.as_ref().is_some_and(|o| o.session == target.session && o.pane.typed_in_box().is_some())
     }
     /// The text went into `session`: the draft empties (an edit the editor can undo); after Insert the terminal takes the
     /// keyboard to go on writing there, after Send the editor keeps it.
@@ -561,7 +580,7 @@ mod tests {
     }
 
     /// The strip is the window's last row, as thick as the notice lane, the columns end above it; a click opens the panel over
-    /// the whole width of the window standing on the strip, and the terminal keeps its size.
+    /// the whole width of the window standing on the strip, and the columns end above the panel: the terminal gets shorter.
     #[test]
     fn the_strip_is_always_at_the_bottom_and_opens_the_panel_over_the_whole_window() {
         let (mut r, _) = window("draft-strip");
@@ -575,7 +594,19 @@ mod tests {
         click(&mut r, strip_key());
         let panel = rect(&r, panel_key());
         assert_eq!((panel.x, panel.w, panel.bottom()), (0, r.ui.state.viewport.w, strip.y), "{panel:?}");
-        assert_eq!(rect(&r, super::super::view::TERM_VIEW), term, "the terminal keeps its size and place");
+        // B1: the terminal is not covered: it ends above the panel, shorter by the panel's height, its top where it was.
+        let shorter = rect(&r, super::super::view::TERM_VIEW);
+        assert!(shorter.bottom() <= panel.y, "the terminal {shorter:?} ends above the panel {panel:?}");
+        assert_eq!((shorter.x, shorter.y, shorter.w, shorter.h), (term.x, term.y, term.w, term.h - panel.h), "{term:?} → {shorter:?}");
+        // Dragged up as far as it goes, the panel leaves the columns their least height.
+        r.ui.drafts.height = 5000.0;
+        r.ui.rebuild(&mut r.cx);
+        let (panel, term_now) = (rect(&r, panel_key()), rect(&r, super::super::view::TERM_VIEW));
+        let lane = rect(&r, super::super::permission::lane_key());
+        assert!(panel.y - lane.bottom() >= logical_px(MIN_ABOVE, r.ui.state.scale120) - 1, "{panel:?} {lane:?} {:?} {}", r.ui.state.viewport, r.ui.state.scale120);
+        assert!(term_now.h > 0 && term_now.bottom() <= panel.y, "{term_now:?}");
+        r.ui.drafts.height = 0.0;
+        r.ui.rebuild(&mut r.cx);
         assert_eq!(r.ui.keys, Holder::Draft, "the editor has the keyboard");
         click(&mut r, head_key());
         assert!(r.ui.laid.get(panel_key()).is_none(), "a click on the head hides it");
@@ -657,6 +688,35 @@ mod tests {
         r.ui.drafts.fields.get_mut("s1").unwrap().editor.set_text(" \n ");
         key(&mut r, 0xff0d, None, CTRL);
         assert_eq!(sent.borrow().len(), 2, "a blank draft is not sent");
+    }
+
+    /// B2: Claude Code's input box already holds typed text: Send does not go (it would send both as one message), the toast
+    /// and the status line say why and the draft stays; Insert still goes. An empty box, or one whose caret stands at its
+    /// start (a grey suggestion looks the same), takes Send.
+    #[test]
+    fn send_does_not_go_while_claude_codes_input_box_has_text_and_insert_does() {
+        let (mut r, sent) = window("draft-box-text");
+        r.ui.with_pane(&mut r.cx, |pane, _| pane.set_claude(true));
+        let border = "─".repeat(40);
+        let screen = |typed: &str, col: usize| ScriptAction::TermText(format!("\x1b[2J\x1b[Houtput\r\n{border}\r\n\u{276F} {typed}\r\n{border}\r\n\x1b[3;{col}H"));
+        r.ui.run_script(screen("alpha bravo", 14), &mut r.cx);
+        click(&mut r, strip_key());
+        type_in(&mut r, "the reply");
+        let name = r.ui.draft_target().unwrap().name;
+        key(&mut r, 0xff0d, None, CTRL);
+        assert!(sent.borrow().is_empty(), "nothing is pasted");
+        assert_eq!(toast(&mut r), Some(box_has_text(&name)));
+        assert_eq!(saved(&r, "s1").as_deref(), Some("the reply"), "the draft stays");
+        key(&mut r, 0xff0d, None, CTRL_SHIFT);
+        assert_eq!(sent.borrow().as_slice(), [("s1".to_owned(), "the reply".to_owned())], "Insert goes");
+        assert!(!r.ui.drafts.sending.as_ref().unwrap().submit);
+        r.ui.drafts.sending = None;
+        r.ui.draft_field("s1").paste("again");
+        // A suggestion in an empty box, the caret before it: the box counts as empty.
+        r.ui.run_script(screen("Try \"fix the tests\"", 3), &mut r.cx);
+        key(&mut r, 0xff0d, None, CTRL);
+        assert_eq!(sent.borrow().len(), 2, "Send goes into a box that shows only a suggestion");
+        assert!(r.ui.drafts.sending.as_ref().unwrap().submit);
     }
 
     /// Insert into a shell: the shown terminal's own paste, no Enter; the draft empties and the terminal takes the keyboard.

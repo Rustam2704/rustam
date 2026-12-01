@@ -1323,6 +1323,48 @@ fn an_address_that_ends_at_the_edge_takes_the_next_row_only_when_it_may_go_on() 
     assert!(!read(4, 1).contains(&format!("{address}Then")), "nor from the next sentence");
 }
 
+/// C1: an address a program broke by hand at the right edge reads whole from every one of its rows, by one rule both
+/// ways: from the first column with the rest two columns in (as Claude Code goes on), over three rows, and after a
+/// wide character at the start of the row.
+#[test]
+fn an_address_broken_by_a_program_reads_whole_from_every_row_both_ways() {
+    use super::open::Job;
+    let (mut p, mut cx) = pane_sized(40, 16);
+    // each to the edge: 40 columns from the first, 38 after the indent, 37 after "界 " (the wide character takes two)
+    let two = format!("https://example.org/hard/{}", "h".repeat(15));
+    let three = [format!("https://example.org/three/{}", "t".repeat(14)), format!("middle/{}", "m".repeat(31)), "tail?a=1".to_string()];
+    let wide = format!("https://example.org/wide/{}", "w".repeat(12));
+    assert_eq!((two.len(), three[0].len(), three[1].len(), wide.len()), (40, 40, 38, 37));
+    let bytes = format!(
+        "{two}\r\n  rest/index.html?a=1\r\n\r\n{}\r\n  {}\r\n  {}\r\n\r\n\u{754c} {wide}\r\n  more/x?y=2\r\n\r\n\u{754c} {wide}\r\n      deeper/item\r\n",
+        three[0], three[1], three[2]
+    );
+    out(&mut p, &mut cx, bytes.as_bytes());
+    p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
+    let mut read = |col: u32, row: u32| {
+        p.local.clicks = None;
+        let at = pt(&p, col, row, false);
+        press(&mut p, &mut cx, at, 0x110, true);
+        press(&mut p, &mut cx, at, 0x110, false);
+        match std::mem::take(&mut p.local.jobs).as_slice() {
+            [Job::Open(t)] => t.glued.first().cloned().unwrap_or_default(),
+            jobs => panic!("{jobs:?}"),
+        }
+    };
+    let whole = format!("{two}rest/index.html?a=1");
+    assert_eq!(read(10, 0), whole, "from the row the address begins on");
+    assert_eq!(read(6, 1), whole, "from the row that goes on");
+    let whole = three.concat();
+    for row in [3, 4, 5] {
+        assert_eq!(read(6, row), whole, "three rows, row {row}");
+    }
+    let whole = format!("{wide}more/x?y=2");
+    assert_eq!(read(10, 7), whole, "after a wide character, from the first row");
+    assert_eq!(read(4, 8), whole, "after a wide character, from the row that goes on");
+    assert_eq!(read(10, 10), "", "a deeper indent is not the address's");
+    assert_eq!(read(8, 11), "", "nor from the deeper row");
+}
+
 // ---- input method and dropped files ----
 
 fn whole() -> Rect {
