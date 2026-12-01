@@ -34,18 +34,13 @@ impl Default for Settings {
 }
 
 const GIB: u64 = 1 << 30;
-const MIB: u64 = 1 << 20;
 /// The least an owner's limit may be, in GB.
-pub const MIN_GB: f64 = 1.0;
+pub const MIN_GB: f64 = rustam_proto::unit::MIN_BUDGET_GB;
 /// The limits of the machine `machine` with the owner's budget over them: `all_gb` replaces the budget of all heavy work
 /// (zero or less: the machine's own; at least `MIN_GB`, at most the fence). The fence (`all_max`, 90% of the RAM) is
 /// never lifted: it is the machine's, whatever the owner's budget is; a budget above it is taken as the fence. The swap
 /// cap stays the machine's. (`session_high` is not used any more.)
-pub fn limits_over(machine: MemoryLimits, all_gb: f64) -> MemoryLimits {
-    let bytes = |gb: f64| ((gb.max(MIN_GB) * GIB as f64) as u64) / MIB * MIB;
-    let all_high = if all_gb.is_finite() && all_gb > 0.0 { bytes(all_gb).min(machine.all_max) } else { machine.all_high };
-    MemoryLimits { all_high, all_max: machine.all_max, ..machine }
-}
+pub fn limits_over(machine: MemoryLimits, all_gb: f64) -> MemoryLimits { machine.over(all_gb) }
 /// A limit in GB as the page shows it: one decimal, cut (not rounded), so the figure is never above the limit.
 pub fn gb_text(bytes: u64) -> String { format!("{:.1}", (bytes as f64 / GIB as f64 * 10.0).floor() / 10.0) }
 /// What a memory field says: nothing (empty: the default), a number of GB, or why it is not one.
