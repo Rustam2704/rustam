@@ -597,12 +597,15 @@ impl Win {
         self.moved = None;
         let began = crate::timing::on().then(|| (Instant::now(), crate::timing::cpu_ms()));
         let mut text = self.text.borrow_mut();
+        // What the engine made before this draw (the layouts' measures) is not the draw's.
+        if began.is_some() { text.take_made(); }
         self.content.draw(&mut Canvas::new(target, &mut text, self.scale120), &rects);
+        let made = text.take_made();
         drop(text);
         if let Some((began, cpu)) = began {
             // A draw of one rectangle names it, so a drawing that keeps coming can be told by its place.
             let only = match rects.as_slice() { [r] => format!(" at {},{} {}x{}", r.x0, r.y0, r.width(), r.height()), _ => String::new() };
-            crate::timing::mark(format_args!("draw {:.2} ms, cpu {:.2} ms, {} px{only}", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, rects.iter().map(|r| r.area()).sum::<u64>()));
+            crate::timing::mark(format_args!("draw {:.2} ms, cpu {:.2} ms, {} px{only}, shaped {} drawn {}", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, rects.iter().map(|r| r.area()).sum::<u64>(), made.shaped, made.drawn));
         }
         self.stats.present_bytes += present_bytes;
         self.stats.stale_outside_bytes += stale_outside_bytes;

@@ -86,3 +86,29 @@ fn the_attach_window_paints_every_pixel_it_marks_with_and_without_its_menu() {
     f = Frames::resize(&mut w, &mut cx, Size { w: 1920, h: 1080 }, 120);
     f.pass(&mut w, &mut cx, &mut fonts, 120, true, "maximized");
 }
+
+/// A divider drag lays the columns out at a new width each frame. Measured on the rig (01.12, release, 1100×740): such a
+/// frame took 1.3–2.2 ms of rebuild and 0.8–1.8 ms of draw, an ordinary frame that redraws the content (a session chosen)
+/// 3.3 ms and 2.8 ms. What a drag frame makes anew is only the labels its new width cuts ("abc…"); the words drawn before
+/// stay kept (`Fonts::drawn`, `LaidTexts`). So the divider dragged back to the width it had draws nothing new.
+#[test]
+fn a_divider_dragged_back_to_a_width_it_had_shapes_and_draws_nothing_new() {
+    let Some(mut fonts) = fonts() else { eprintln!("skipped: no fonts"); return };
+    let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+    let mut cx = Cx::default();
+    let mut f = Frames::resize(&mut ui, &mut cx, Size { w: 1100, h: 740 }, 120);
+    f.pass(&mut ui, &mut cx, &mut fonts, 120, true, "the first frame");
+    assert!(fonts.take_made().drawn > 0, "the first frame draws its texts");
+    ui.run_script(ScriptAction::SelectSession(13), &mut cx);
+    f.pass(&mut ui, &mut cx, &mut fonts, 120, false, "select-session 13");
+    for (what, dx) in [("drag -40", -40.0), ("drag +40", 40.0)] {
+        ui.run_script(ScriptAction::DragDivider(super::Side::Projects, dx), &mut cx);
+        f.pass(&mut ui, &mut cx, &mut fonts, 120, false, what);
+    }
+    fonts.take_made();
+    for (what, dx) in [("drag -40 again", -40.0), ("drag +40 again", 40.0)] {
+        ui.run_script(ScriptAction::DragDivider(super::Side::Projects, dx), &mut cx);
+        assert!(f.pass(&mut ui, &mut cx, &mut fonts, 120, false, what) > 0, "{what}: the drag marks the columns");
+        assert_eq!(fonts.take_made(), crate::fonts::Made::default(), "{what}: a width drawn before shapes and draws nothing new");
+    }
+}
