@@ -571,6 +571,15 @@ pub fn least_width(node: &Node, scale120: u32, measure: &dyn Measure) -> i32 {
     ctx.min_width(node)
 }
 
+/// The width of a node in device pixels when it is given no width to fill: every text whole, every button as wide as it
+/// is. What a row needs to show all of its content with nothing cut (the least's counterpart, `least_width`). A child
+/// that fills its row has no width of its own here: the caller gives it a content width before asking.
+pub fn natural_width(node: &Node, scale120: u32, measure: &dyn Measure) -> i32 {
+    let scroll = ScrollOffsets::new();
+    let ctx = Context { scale120, measure, scroll: &scroll, bars: None, window: RectPx::default(), laid: Laid::default() };
+    ctx.intrinsic(node, None).w
+}
+
 fn place_all(
     root: &Node,
     window: SizePx,

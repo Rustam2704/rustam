@@ -20,7 +20,7 @@ use rustam_proto::frame::Message;
 use rustam_proto::{Alive, End, EndMode, ProgramState};
 use rustam_tree::{Align, AxisRule, Edges, SizeRule, Fills, Flex, Key, Kind, Leaf, Node, Wrap};
 use super::Ui;
-use super::fold::BarFit;
+use super::fold::{BarFit, BarLadder};
 use super::data::{own_words, program_words};
 use super::menu::{self, Target};
 use super::model::{OwnState, SessionRow};
@@ -341,7 +341,10 @@ fn bar_words(own: &OwnState, lost: Option<&str>) -> String {
 /// the four icon buttons.
 /// The bar's height.
 pub const BAR_H: f32 = 28.0;
-fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>, fit: BarFit) -> Node {
+/// `acts`: the bar's own text buttons (Close…), which stand after the icons. The bar's shrink (`BarFit`): the panel
+/// buttons lose their words, then the secondary buttons go from the last into the list «⋯» (the name still whole, `Out`),
+/// and only then does the row cut the name; at `More` the bar is the name and «⋯» alone.
+fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>, fit: BarFit, acts: Vec<Node>) -> Node {
     let mut bar = Node::new(Key::from_text("bar"), Kind::Row);
     bar.size.w = fill(); bar.size.h = fixed(BAR_H);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
@@ -350,19 +353,23 @@ fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>, fit: BarFit) -> Node 
     bar.children.push(text(Key::from_text("bar-name"), format!("{} · {words}", row.name), MUTED, 12.0, true));
     // The narrowest work area: the name and «⋯», which lists every button (`more_branch`).
     if fit == BarFit::More { bar.children.push(more_button()); return bar; }
-    let ask = if fit == BarFit::Icons { ask.into_iter().map(iconified).collect() } else { ask };
+    let ask = if fit >= BarFit::Icons { ask.into_iter().map(iconified).collect() } else { ask };
     // The icons are a flow one line high in a clip: in a narrow bar, once the name is down to its first letters and "…",
     // the row narrows the flow, its last icons go to a next line the clip does not show, and the buttons after it (Close)
     // stay in the bar. They give way from the last: Rename first, then Show location, Read, Copy reference, and the
-    // questions button, which leads the flow, last.
+    // questions button, which leads the flow, last. (The fit moves the secondary ones into «⋯» before that is needed.)
     let mut icons = Node::new(Key::from_text("bar-icons"), Kind::Row);
     icons.flex = Flex { gap: 6.0, align: Align::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }), ..Flex::default() };
     icons.children.extend(ask);
-    icons.children.extend(Tool::ICONS.into_iter().map(|tool| tool_button(tool, row)));
-    let mut clip = Node::new(Key::from_text("bar-icons-clip"), Kind::Clip);
-    clip.size.h = fixed(22.0);
-    clip.children.push(icons);
-    bar.children.push(clip);
+    icons.children.extend(Tool::ICONS.into_iter().take(fit.tools_shown(Tool::ICONS.len())).map(|tool| tool_button(tool, row)));
+    if !icons.children.is_empty() {
+        let mut clip = Node::new(Key::from_text("bar-icons-clip"), Kind::Clip);
+        clip.size.h = fixed(22.0);
+        clip.children.push(icons);
+        bar.children.push(clip);
+    }
+    bar.children.extend(acts);
+    if fit.has_more() { bar.children.push(more_button()); }
     bar
 }
 /// The bar in the old hub's `Clip` (`clip.rs`): it asks the work area for no width, so the terminal under it is never
@@ -380,7 +387,7 @@ fn clipped(bar: Node) -> Node {
 pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node>, fit: BarFit) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit)), with_ended_strip(term, can_resume)];
+    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit, Vec::new())), with_ended_strip(term, can_resume)];
     column
 }
 /// The work area of a dead tab's card: the bar of a tab whose program ended over it (the name and the four icon buttons,
@@ -389,7 +396,7 @@ pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node
 pub fn card_column(row: &SessionRow, card: Node, ask: Vec<Node>, fit: BarFit) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit)), card];
+    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit, Vec::new())), card];
     column
 }
 /// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
@@ -406,8 +413,69 @@ pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>) -> Opt
 /// buttons, the four icons) and, over a held last screen (`strip`: whether it can resume), the strip "Session ended"
 /// whole (p-crit3 B3).
 pub fn ended_least_row(row: &SessionRow, ask: Vec<Node>, strip: Option<bool>) -> Node {
-    let bar = least_bar(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, BarFit::Labels));
+    let bar = least_bar(ended_bar(row, ask, BarFit::Labels));
     match strip { Some(can_resume) => with_least_strip(bar, can_resume), None => bar }
+}
+/// The bar of an ended tab: the name and the right panels' buttons, the four icons.
+fn ended_bar(row: &SessionRow, ask: Vec<Node>, fit: BarFit) -> Node {
+    name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit, Vec::new())
+}
+/// The key of the node of the steps of a live or ended bar (`ladder_row`).
+pub fn ladder_key() -> Key { Key::from_text("bar-ladder") }
+/// What the bar needs at each step of its shrink (`fold::BarLadder`), as one node whose children are measured one by one:
+/// first the bar's least (`least_row`, or `ended_least_row` with `strip`), then the same bar with its name whole and its
+/// buttons with their words, as icons, with one, two and three of the secondary buttons in «⋯», and last the bar with all
+/// four in «⋯» and its name cut to its first letters. `live`: the bar of a live session, with its own buttons and the
+/// list's state.
+pub fn ladder_row(row: &SessionRow, live: Option<(&OwnState, Option<&Entry>)>, ask: Vec<Node>, strip: Option<bool>) -> Node {
+    let bar = |fit: BarFit| match live {
+        Some((own, entry)) => live_bar(row, own, entry, ask.clone(), fit),
+        None => ended_bar(row, ask.clone(), fit),
+    };
+    let whole = |bar: Node| natural_bar(bar);
+    let rows = [
+        whole(bar(BarFit::Labels)), whole(bar(BarFit::Icons)),
+        whole(bar(BarFit::Out(1))), whole(bar(BarFit::Out(2))), whole(bar(BarFit::Out(3))),
+        least_bar(bar(BarFit::Out(Tool::ICONS.len() as u8))),
+    ];
+    let first = match live {
+        Some((_, entry)) => least_row(row, entry, ask.clone()),
+        None => Some(ended_least_row(row, ask.clone(), strip)),
+    };
+    let mut ladder = Node::new(ladder_key(), Kind::Col);
+    ladder.children = first.into_iter().chain(rows.into_iter().map(|bar| match strip { Some(can_resume) => with_least_strip(bar, can_resume), None => bar })).collect();
+    ladder
+}
+/// What a bar needs (`node`: `ladder_row`'s, or a bar's one least row such as the reader's), in logical px at `scale120`:
+/// its least with every button whole, its least with the right panels' buttons as icons, and the steps of its shrink
+/// (`fold::BarLadder`; a bar of one row has the two steps of words and icons only). The layout's own rules measure each
+/// (`rustam_tree::least_width`: the name at its first characters and "…"; `natural_width`: the name whole).
+pub fn measure_steps(node: &Node, scale120: u32, measure: &dyn rustam_tree::Measure) -> (f32, f32, BarLadder) {
+    let logical = |px: i32| (px as f32 * 120.0 / scale120 as f32).ceil();
+    let steps = node.key == ladder_key() && node.children.len() == 7;
+    let first = if steps { &node.children[0] } else { node };
+    let least = rustam_tree::least_width(first, scale120, measure);
+    // The same bar with its right panels' buttons as icons; never more than with their words (a font whose words are
+    // narrower than an icon: the words stay).
+    let icons = rustam_tree::least_width(&iconified(first.clone()), scale120, measure).min(least);
+    let (least, icons) = (logical(least), logical(icons));
+    if !steps { return (least, icons, BarLadder::flat(least, icons)); }
+    // The name whole with one more of its parts gone at each step, so each is at most the step before it; the last step
+    // is the bar with the name cut to its first letters.
+    let whole = |n: usize| logical(rustam_tree::natural_width(&node.children[n], scale120, measure));
+    let labels = whole(1).max(least);
+    let words_gone = whole(2).min(labels);
+    let out1 = whole(3).min(words_gone);
+    let out2 = whole(4).min(out1);
+    let out3 = whole(5).min(out2);
+    let cut = logical(rustam_tree::least_width(&node.children[6], scale120, measure)).min(out3).min(icons);
+    (least, icons, BarLadder { labels, icons: words_gone, out: [out1, out2, out3], cut })
+}
+/// `least_bar` with the name whole: the width the bar needs to show everything it has with nothing cut.
+fn natural_bar(bar: Node) -> Node {
+    let mut bar = least_bar(bar);
+    for child in &mut bar.children { if child.key == Key::from_text("bar-name") { child.size.w = AxisRule::new(SizeRule::Content); } }
+    bar
 }
 /// The widest of the bar's least and the ended strip's.
 fn with_least_strip(bar: Node, can_resume: bool) -> Node {
@@ -433,9 +501,8 @@ fn least_bar(mut bar: Node) -> Node {
 }
 /// The bar of a live session as its work area shows it: the name bar and the bar's own text buttons after it.
 fn live_bar(row: &SessionRow, own: &OwnState, entry: Option<&Entry>, ask: Vec<Node>, fit: BarFit) -> Node {
-    let mut bar = name_bar(row, &bar_words(own, entry.and_then(|e| e.lost.as_deref())), ask, fit);
-    if fit != BarFit::More { bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim))); }
-    bar
+    let acts = if fit == BarFit::More { Vec::new() } else { bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)).collect() };
+    name_bar(row, &bar_words(own, entry.and_then(|e| e.lost.as_deref())), ask, fit, acts)
 }
 /// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest. `ask`: the
 /// button of the session's questions (`ask.rs`), right after the name, which gives way to it. `fit`: what the bar shows
@@ -489,19 +556,22 @@ pub fn iconified(mut node: Node) -> Node {
     node.style.padding.left = 5.0; node.style.padding.right = 5.0;
     node
 }
-/// The list «⋯» opens under itself: every button the bar would show in a wider work area — the right panels' (with their
-/// words), the four tools (with their words), and the bar's own (`acts`: a live session's) — each the same key as in the
-/// bar, so a click on it is the button's click.
-pub fn more_branch(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>, acts: bool) -> Node {
+/// The list «⋯» opens under itself: the buttons the bar gave up at `fit`, each with its words and the same key as in the
+/// bar, so a click on it is the button's click — the last of the four tools while the bar is at `Out`; at `More` all of
+/// them: the right panels' buttons, the four tools and the bar's own (`acts`: a live session's).
+pub fn more_branch(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>, acts: bool, fit: BarFit) -> Node {
     const ROW: f32 = 26.0;
     const GAP: f32 = 4.0;
     const PAD: f32 = 6.0;
-    let mut items: Vec<Node> = ask;
-    items.extend(Tool::ICONS.into_iter().map(|tool| {
+    // Exactly what the bar gave up (`name_bar`): the last secondary buttons while `Out`, every button at `More`.
+    let all = fit == BarFit::More;
+    let mut items: Vec<Node> = if all { ask } else { Vec::new() };
+    let shown = fit.tools_shown(Tool::ICONS.len());
+    items.extend(Tool::ICONS.into_iter().skip(shown).map(|tool| {
         let b = text_button(tool.key(), tool.text());
         if tool.works(row) { b } else { let mut b = dimmed(b); b.behave.tooltip = off_reason(tool).map(Into::into); b }
     }));
-    if acts && let Some(own) = &row.own { items.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim))); }
+    if all && acts && let Some(own) = &row.own { items.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim))); }
     for item in &mut items {
         item.size.w = fill(); item.size.h = fixed(ROW); item.flex.justify = rustam_tree::Justify::Start;
         item.style.padding.left = 10.0; item.style.padding.right = 10.0;
@@ -648,8 +718,10 @@ impl Ui {
         self.rebuild(cx);
         true
     }
-    /// Escape outside the terminal folds the list of the selected session; false when none is shown.
+    /// Escape folds what the window's fold opened over the work area first (the columns, the list «⋯»: `fold_escape`),
+    /// then the list of the selected session; false when none is shown.
     pub(super) fn bar_fold(&mut self) -> bool {
+        if self.fold_escape() { return true; }
         let Some((id, _)) = self.bar_target() else { return false };
         self.state.bars.hide(&id)
     }
@@ -994,6 +1066,58 @@ mod tests {
                 check(card_column(&row, term(), ask.clone(), BarFit::Labels), ended_least_row(&row, ask, None), &format!("ended «{name}»"));
             }
         }
+    }
+    /// As the room shrinks the bar gives way in one order, measured as the window measures it (`measure_steps`, a font
+    /// with a width for every letter): the panel buttons lose their words, then the secondary buttons go from the last into
+    /// the list «⋯» one by one with the name still whole, then the name is cut to its first letters while the panel buttons
+    /// and Close stay, and only at the least of that do they go into «⋯» too. Every button out of the bar is in the list.
+    #[test]
+    fn as_the_room_shrinks_the_secondary_buttons_go_into_the_list_before_the_name_is_cut() {
+        use rustam_tree::{Leaf, Measure, ScrollOffsets, SizePx, TermSpec, TextSpec, ImageSpec};
+        struct Letters;
+        impl Measure for Letters {
+            fn text(&self, spec: &TextSpec, width: Option<i32>, _: u32) -> SizePx {
+                let w = spec.spans.iter().map(|s| s.text.chars().count() as i32 * 7).sum();
+                SizePx { w: width.map_or(w, |limit| w.min(limit)), h: 16 }
+            }
+            fn image(&self, _: &ImageSpec, _: u32) -> SizePx { SizePx { w: 16, h: 16 } }
+        }
+        let panels = || vec![text_button(Key::from_text("ask-button"), "Questions"), crate::ui::report::button(true, false)];
+        let term = || {
+            let mut term = Node::new(crate::ui::view::TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: 1 })));
+            term.size.w = fill(); term.size.h = fill();
+            term
+        };
+        let row = SessionRow { name: "A long session name".into(), ..own_row(ProgramState::Running) };
+        let own = row.own.clone().unwrap();
+        let ladder_node = ladder_row(&row, Some((&own, None)), panels(), None);
+        let (least, icons, ladder) = measure_steps(&ladder_node, 120, &Letters);
+        // (The first secondary button out frees nothing: «⋯» takes its place, so that step is the icons' own width and the bar
+        // goes from four buttons to two and «⋯» in one step.)
+        assert!(ladder.labels > least && ladder.icons > icons && ladder.cut < ladder.out[2] && ladder.out[2] < ladder.out[1] && ladder.out[1] < ladder.out[0] && ladder.out[0] <= ladder.icons && ladder.icons < ladder.labels, "{ladder:?} least {least} icons {icons}");
+        let name_text = |fit| match &name_bar(&row, &bar_words(&own, None), panels(), fit, Vec::new()).children[0].kind { Kind::Leaf(Leaf::Text(spec)) => spec.clone(), _ => unreachable!() };
+        let name_whole = Letters.text(&name_text(BarFit::Labels), None, 120).w;
+        let mut seen = Vec::new();
+        for work in (ladder.cut as i32 - 30..=ladder.labels as i32 + 30).rev() {
+            let fit = ladder.fit(work as f32);
+            if seen.last() != Some(&fit) { seen.push(fit); }
+            let laid = rustam_tree::layout(&work_column(&row, None, term(), panels(), fit), SizePx { w: work, h: 300 }, 120, &Letters, &ScrollOffsets::new());
+            let name = laid.get(Key::from_text("bar-name")).unwrap().rect;
+            // The secondary buttons the bar still shows: each on the bar's line and inside the work area.
+            let shown: Vec<Tool> = Tool::ICONS.into_iter().filter(|t| laid.get(t.key()).is_some_and(|i| !i.culled && i.rect.w > 0 && i.rect.right() <= work)).collect();
+            if work >= ladder.cut as i32 {
+                assert_eq!(shown, Tool::ICONS[..fit.tools_shown(Tool::ICONS.len())], "{work} px, {fit:?}: the last of the secondary buttons are the first to go");
+                if fit < BarFit::Out(4) { assert!(name.w >= name_whole,"{work} px, {fit:?}: the name is whole while a secondary button is in the bar"); }
+                assert!(laid.get(Act::Close.key()).unwrap().rect.right() <= work, "{work} px, {fit:?}: Close inside the work area");
+            }
+            assert_eq!(laid.get(more_key()).is_some(), fit.has_more(), "{work} px, {fit:?}");
+            // What left the bar is in the list «⋯» opens.
+            let list = more_branch(&row, None, panels(), true, fit);
+            for tool in Tool::ICONS.into_iter().skip(fit.tools_shown(Tool::ICONS.len())) { assert!(find(&list, tool.key()).is_some(), "{work} px, {fit:?}: {tool:?} is in the list"); }
+            if fit == BarFit::More { for key in [Act::Close.key(), Key::from_text("ask-button"), crate::ui::report::button_key()] { assert!(find(&list, key).is_some(), "{work} px: {key:?} is in the list"); } }
+            else { assert!(find(&list, Act::Close.key()).is_none(), "{work} px, {fit:?}: Close is still in the bar"); }
+        }
+        assert_eq!(seen, [BarFit::Labels, BarFit::Icons, BarFit::Out(2), BarFit::Out(3), BarFit::Out(4), BarFit::More], "every step is taken, in this order");
     }
     #[test]
     fn the_bar_is_over_the_terminal_of_a_live_session_only() {
