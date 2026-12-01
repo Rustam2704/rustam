@@ -1027,6 +1027,19 @@ mod tests {
         assert!(r.0.dialog.is_none() && r.0.toasts.is_shown());
     }
     #[test]
+    fn the_move_chooser_and_the_quick_reference_keep_every_part_inside_the_box_in_a_window_of_200_to_500_px() {
+        for width in [200, 350, 500] {
+            for (open, popup) in [("move-open 0", super::super::move_picker::popup_key()), ("quick-open", super::super::quick_ref::popup_key())] {
+                let mut r = rig();
+                r.0.resize(Size { w: width, h: 800 }, 120, &mut r.1);
+                for step in parse_script(open).unwrap() { r.0.run_script(step, &mut r.1); }
+                r.0.rebuild(&mut r.1);
+                let outside = super::narrow::off_the_edge(&r.0.laid, popup, width as i32);
+                assert!(outside.is_empty(), "{open} at {width} px: parts outside the box: {outside:?}");
+            }
+        }
+    }
+    #[test]
     fn the_settings_and_the_forms_keep_every_part_inside_the_box_in_a_window_of_200_to_500_px() {
         for width in [200, 350, 500] {
             for open in ["settings-open", "new-dialog", "new-project"] {

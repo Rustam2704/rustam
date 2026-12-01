@@ -166,7 +166,7 @@ fn field(key: Key, editor: &Editor, focused: bool, placeholder: &str) -> Node { 
 /// The same field `width` wide: the search field of the other choosers of a row ("Move to project…").
 pub(super) fn text_field(key: Key, width: f32, editor: &Editor, focused: bool, placeholder: &str) -> Node {
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fixed(width); n.size.h = fixed(LINE);
+    n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(width) }; n.size.h = fixed(LINE);
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 7.0, top: 0.0, right: 7.0, bottom: 0.0 };
