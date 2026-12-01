@@ -1529,6 +1529,8 @@ mod tests {
     #[test]
     fn ctrl_shift_a_on_an_empty_input_box_is_a_toast() {
         let (mut ui, mut cx, _) = with_term();
+        // The box's keys are a Claude Code tab's only (RU-130(1)): this tab runs it.
+        ui.with_pane(&mut cx, |pane, _| pane.set_claude(true));
         let border = "─".repeat(40);
         let screen = format!("\x1b[2J\x1b[Houtput\r\n{border}\r\n\u{276F} \r\n{border}\r\n");
         ui.run_script(ScriptAction::TermText(screen), &mut cx);
