@@ -1735,7 +1735,7 @@ mod tests {
     /// conversation) and comes back chosen at the next start; one the store no longer has is a closed tab: the top running
     /// row is chosen (`landing`), nothing is waited for.
     #[test]
-    fn a_chosen_saved_conversation_comes_back_and_a_gone_one_leaves_the_overview() {
+    fn a_chosen_saved_conversation_comes_back_and_a_gone_one_gives_the_top_running_row() {
         let (mut ui, _, _, path) = window("plain-save", |_| {});
         ui.state.selected_session = Some(stable_id("c-z"));
         assert!(ui.persist_tab());
