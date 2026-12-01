@@ -207,6 +207,8 @@ pub fn activate(
     }
     let current = command::make_current(dirs, &lock, id).map_err(say)?;
     for step in current.steps { lines.push(word(step.changed, &step.path)) }
+    // the plugin folders of the removed builds go with them
+    if let Err(e) = rustam_client::plugin::forget(&current.removed) { writeln!(err, "rustam-ctl: install: {e}").map_err(|e| e.to_string())?; }
     lines.extend(current.removed.into_iter().map(|id| format!("removed {id}")));
     if let Some(e) = current.not_collected { writeln!(err, "rustam-ctl: install: the install is done, but the builds nothing uses were not removed: {e}").map_err(|e| e.to_string())?; }
     lines.push(format!("rustam {label} is installed ({id})"));

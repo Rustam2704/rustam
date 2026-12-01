@@ -327,8 +327,9 @@ fn make_layout_true() -> std::io::Result<()> {
     if layout::origin(&dirs, &std::env::current_exe()?) == Origin::Outside { return Ok(()) }
     let Some(lock) = Lock::try_take(&dirs)? else { return Ok(()) };
     layout::make_true(&dirs, &lock)?;
-    layout::collect(&dirs, &lock)?;
-    Ok(())
+    let removed = layout::collect(&dirs, &lock)?;
+    // the plugin folders of the removed builds go with them
+    rustam_client::plugin::forget(&removed).map_err(std::io::Error::other)
 }
 fn start() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -386,6 +387,12 @@ fn start() -> Result<(), Box<dyn Error>> {
                 match import_phase(&places, state,&token, &render_stats, &options.ui_font, &mut script, options.exit_after, options.no_cursor_shape, options.client_decorations)? {
                     Import::Done(carried) => options.commands.extend(carried),
                     Import::Quit => return Ok(()),
+                }
+                // A build that was downloaded and never switched to (its window ended without "Restart now") is what this
+                // start opens: it goes over to it by the guarded hand-over before it shows a window of its own.
+                match takeover::start_waiting(token.clone(), std::mem::take(&mut options.commands)) {
+                    Ok(()) => return Ok(()),
+                    Err(commands) => options.commands = commands,
                 }
             }
         }

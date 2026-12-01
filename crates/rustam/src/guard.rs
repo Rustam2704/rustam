@@ -63,6 +63,8 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         Heard::Confirmed => {
             let lock = Lock::take(&dirs)?;
             if layout::clear_failed(&dirs, &lock)? { eprintln!("rustam: guard: {id} is confirmed; the record of the build that failed before it is removed"); }
+            // A confirmed build is no longer one that waits to be started (its switch removed the record already).
+            layout::clear_pending(&dirs, &lock, Some(id))?;
             Ok(())
         }
         Heard::Failed => {

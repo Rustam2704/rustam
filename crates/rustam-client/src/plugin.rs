@@ -19,6 +19,30 @@ pub fn plugin_root(runtime: &Path, ctl: &Path) -> PathBuf {
     }
 }
 
+/// The builds `ids` were removed from the install (`collect`): their plugin folders under `runtime` go with them. A session
+/// that runs keeps its build in the install, so no running session uses one of them. A folder that is not there is no
+/// error; the first failure is returned, after every folder was tried.
+pub fn forget_under(runtime: &Path, ids: &[String]) -> Result<(), String> {
+    let plugins = runtime.join("rustam").join("plugin");
+    let mut first = Ok(());
+    for id in ids.iter().filter(|id| !id.is_empty() && !id.starts_with('.') && !id.contains('/')) {
+        let dir = plugins.join(id);
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound && first.is_ok() => first = Err(format!("{}: {e}", dir.display())),
+            _ => {}
+        }
+    }
+    first
+}
+
+/// `forget_under` the runtime folder of this session (`XDG_RUNTIME_DIR`; none set: no plugin folder was ever made).
+pub fn forget(ids: &[String]) -> Result<(), String> {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(runtime) if !ids.is_empty() => forget_under(Path::new(&runtime), ids),
+        _ => Ok(()),
+    }
+}
+
 /// `hooks.json` with the absolute path of `rustam-ctl` in every handler.
 fn hooks_json(ctl: &Path) -> Result<String, String> {
     let path = ctl.to_str().ok_or("rustam-ctl path is not UTF-8")?;
@@ -126,6 +150,20 @@ mod tests {
         assert_eq!(plugin_root(runtime, Path::new("/x/target/release/rustam-ctl")), flat);
         assert_eq!(plugin_root(runtime, Path::new("/x/versions/rustam-ctl")), flat, "versions itself is not a build");
         assert_eq!(plugin_root(runtime, Path::new("rustam-ctl")), flat);
+    }
+
+    #[test]
+    fn the_plugin_folder_of_a_removed_build_goes_with_it_and_no_other() {
+        let runtime = rustam_testdir::TestDir::new("plugin", "forget");
+        let installed = |id: &str| runtime.join("rustam/versions").join(id).join("rustam-ctl");
+        for id in ["0.2.0", "0.2.1"] { ensure(&plugin_root(&runtime, &installed(id)), &installed(id)).unwrap(); }
+        let flat = plugin_root(&runtime, Path::new("/x/target/debug/rustam-ctl"));
+        ensure(&flat, Path::new("/x/target/debug/rustam-ctl")).unwrap();
+        forget_under(&runtime, &["0.2.0".to_owned(), "0.1.9".to_owned(), "..".to_owned()]).unwrap();
+        let plugins = runtime.join("rustam/plugin");
+        assert!(!plugins.join("0.2.0").exists());
+        assert!(plugins.join("0.2.1/hooks/hooks.json").is_file() && flat.join("hooks/hooks.json").is_file());
+        assert!(plugins.is_dir(), "a name that is no build id reaches nothing");
     }
 
     #[test]

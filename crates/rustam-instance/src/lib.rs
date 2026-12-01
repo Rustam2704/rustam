@@ -616,6 +616,16 @@ pub fn send(instance: Option<&str>, request: &Request) -> Result<Sent, String> {
     send_on(&Builder::session, instance, request)
 }
 
+/// Whether a window holds the name (`instance`: a test window's). Only the bus is asked; the window is not called.
+pub fn running(instance: Option<&str>) -> Result<bool, String> { running_on(&Builder::session, instance) }
+
+/// `running` on the bus that `bus` connects to (the session bus; a private bus in tests).
+fn running_on(bus: Bus<'_>, instance: Option<&str>) -> Result<bool, String> {
+    let name = bus_name(instance)?;
+    let connection = quick(bus).map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())?;
+    Ok(owner_of(&connection, name.as_str())?.is_some())
+}
+
 /// `send` on the bus that `bus` connects to (the session bus; a private bus in tests).
 ///
 /// The bus is asked to tell when the name changes hands before the call is made, so the leaving of the owner cannot be
@@ -1249,6 +1259,62 @@ mod tests {
         assert!(seen.recv_timeout(std::time::Duration::from_millis(700)).is_err(), "the launch came back while the closing window held the name");
         drop(owner);
         assert_eq!(seen.recv_timeout(std::time::Duration::from_secs(20)), Ok(Ok(Sent::NoWindow)));
+    }
+
+    /// A start that hands the window to a waiting build holds the name, closed to requests, until that build is ready
+    /// (`claim`, `closing`, `release`): a second launch meanwhile is neither a window of its own nor lost, it reaches the
+    /// build that got the name.
+    #[test]
+    fn a_launch_during_a_start_that_hands_over_reaches_the_build_that_gets_the_name() {
+        let wait = std::time::Duration::from_secs(20);
+        let tag = "start_handover";
+        let bus = PrivateBus::start(tag);
+        assert_eq!(running_on(&at(&bus.address), Some(tag)), Ok(false));
+        let (held, holding) = std::sync::mpsc::channel();
+        let (go, release) = std::sync::mpsc::channel::<()>();
+        let address = bus.address.clone();
+        let start = std::thread::spawn(move || {
+            let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let own = Request { commands: vec![Command::Select("/start".into())], activation_token: None };
+            let Ok(Claim::First(mut instance)) = claim_on(&at(&address), &event_loop.handle(), Some(tag), own, |_, _| {}, |_| {}, None) else { panic!("the start did not get the name") };
+            instance.closing();
+            held.send(()).unwrap();
+            release.recv().unwrap();
+            instance.release().unwrap();
+            // the start passes its own commands on and ends a moment later
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(instance);
+        });
+        holding.recv_timeout(wait).expect("the start never held the name");
+        assert_eq!(running_on(&at(&bus.address), Some(tag)), Ok(true));
+        // the waiting build queues for the name and takes what comes once it has it
+        let (got, came) = std::sync::mpsc::channel();
+        let address = bus.address.clone();
+        let build = std::thread::spawn(move || {
+            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let own = Request { commands: Vec::new(), activation_token: None };
+            let served = std::rc::Rc::new(std::cell::Cell::new(false));
+            let mark = served.clone();
+            let queued = claim_queued_on(&at(&address), &event_loop.handle(), Some(tag), own,
+                move |request, _| if !request.commands.is_empty() { mark.set(true); got.send(request.commands).unwrap() }, |_| {}, |_| {}).unwrap();
+            assert!(!queued.owned, "the start holds the name");
+            let mut instance = queued.instance;
+            let until = std::time::Instant::now() + wait;
+            while !served.get() && std::time::Instant::now() < until { event_loop.dispatch(Some(std::time::Duration::from_millis(50)), &mut ()).unwrap(); }
+            instance.closing();
+        });
+        let (done, seen) = std::sync::mpsc::channel();
+        let address = bus.address.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(send_on(&at(&address), Some(tag), &Request { commands: vec![Command::Select("/second".into())], activation_token: None }));
+        });
+        assert!(seen.recv_timeout(std::time::Duration::from_millis(700)).is_err(), "the second launch came back while the start held the name");
+        assert!(came.try_recv().is_err(), "nothing reached the build before it had the name");
+        go.send(()).unwrap();
+        assert_eq!(seen.recv_timeout(wait), Ok(Ok(Sent::Delivered)));
+        assert_eq!(came.recv_timeout(wait), Ok(vec![Command::Select("/second".into())]), "the second launch's command reached the build that got the name");
+        start.join().unwrap();
+        build.join().unwrap();
     }
 
     #[test]

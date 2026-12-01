@@ -685,6 +685,9 @@ fn fetch_bounded(
         }
         return Err(FetchError::DoesNotRun(why));
     }
+    // The build is checked and in the install, and nothing has switched to it: it waits for the next start of the
+    // current build, unless the caller makes it current first (a switch removes the record).
+    Lock::take(dirs).and_then(|lock| layout::mark_pending(dirs, &lock, &added.id)).map_err(failed)?;
     Ok(Fetched { id: added.id, hold })
 }
 
@@ -844,7 +847,11 @@ mod tests {
         let lock = Lock::take(&stand.dirs).unwrap();
         assert!(layout::collect(&stand.dirs, &lock).unwrap().is_empty());
         assert!(stand.dirs.version(&fetched.id).is_dir());
+        // nobody switched to it: it is recorded as the build that waits for the next start, which keeps it as well
+        assert_eq!(layout::pending(&stand.dirs).map(|record| record.id), Some(fetched.id.clone()));
         drop(fetched);
+        assert!(layout::collect(&stand.dirs, &lock).unwrap().is_empty());
+        assert!(layout::clear_pending(&stand.dirs, &lock, None).unwrap());
         assert_eq!(layout::collect(&stand.dirs, &lock).unwrap(), ["0.3.0".to_string()]);
     }
 

@@ -11,13 +11,14 @@
 //! <data>/<name>/lock                              flock'ed by whoever changes anything above
 //! <data>/<name>/versions/.hold-<id>               flock'ed by the process that is installing build <id>
 //! <data>/<name>/failed                            the build that closed unexpectedly on trial (JSON; absent = none)
+//! <data>/<name>/pending                           the build downloaded and not yet switched to (JSON; absent = none)
 //! <bin>/<binary> -> <data>/<name>/current/<binary>   (absolute links)
 //! <data>/applications/…, <data>/icons/…          copies of current's share/
 //! ```
 //!
 //!
 //! `<data>/<name>/` holds other things of the program too (`mods/`, `trash/`): only `versions/`, `current`,
-//! `previous`, `failed` and `lock` are ever listed, touched or removed here.
+//! `previous`, `failed`, `pending` and `lock` are ever listed, touched or removed here.
 
 use crate::app::App;
 use rustam_build::Build;
@@ -562,12 +563,14 @@ pub struct Switched {
 }
 
 /// Makes `id` current; the old current becomes `previous` first. Switching to the previous build is this same call.
-pub fn switch(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<Switched> {
+pub fn switch(dirs: &Dirs, lock: &Lock, id: &str) -> io::Result<Switched> {
     check_id(id)?;
     let dir = dirs.version(id);
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("{}: build {id} is not installed (expected a directory)", dir.display())));
     }
+    // A switch to any build ends the wait of a downloaded one: it is that build now, or the user chose another.
+    clear_pending(dirs, lock, None)?;
     let from = current(dirs);
     if from.as_deref() == Some(id) { return Ok(Switched { from: None, changed: false }) }
     let root = dirs.root();
@@ -616,13 +619,15 @@ pub fn failed(dirs: &Dirs) -> Option<Failed> {
 
 /// Records `id` as the build that closed unexpectedly on trial (its `BUILD.json` gives the version; one that does not
 /// read is recorded by its id alone).
-pub fn mark_failed(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<()> {
+pub fn mark_failed(dirs: &Dirs, lock: &Lock, id: &str) -> io::Result<()> {
     check_id(id)?;
     let build = build_of(dirs, id);
     let record = Failed { id: id.to_owned(), version: build.as_ref().map_or_else(|| id.to_owned(), |b| b.version.clone()), release: build.is_some_and(|b| b.release) };
     let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
     write_over(&dirs.root().join(FAILED), &bytes, 0o644)?;
-    sync_dir(&dirs.root())
+    sync_dir(&dirs.root())?;
+    // a build that failed is never started again by itself
+    clear_pending(dirs, lock, Some(id)).map(|_| ())
 }
 
 /// Removes the record: a build was confirmed after the failure, the same build or another one (an install that proved
@@ -632,6 +637,68 @@ pub fn clear_failed(dirs: &Dirs, _lock: &Lock) -> io::Result<bool> {
     if fs::symlink_metadata(&path).is_err() { return Ok(false) }
     fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?;
     Ok(true)
+}
+
+/// `<root>/pending`: the build that was downloaded, checked and added to the install and that nobody has switched to yet
+/// (the window that downloaded it ended without restarting on it). Written by whoever finished the download
+/// (`fetch::fetch`), read by a plain start of the current build, which hands its window over to that build. The same form
+/// as [`Failed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub id: String,
+    pub version: String,
+    pub release: bool,
+}
+
+const PENDING: &str = "pending";
+
+/// The build the record names, when the record reads.
+pub fn pending(dirs: &Dirs) -> Option<Pending> {
+    let path = dirs.root().join(PENDING);
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MANIFEST_LIMIT) { return None }
+    serde_json::from_slice(&fs::read(&path).ok()?).ok()
+}
+
+/// Records `id`, a build under `versions/`, as the one that waits to be started.
+pub fn mark_pending(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<()> {
+    check_id(id)?;
+    let build = build_of(dirs, id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{}: build {id} is not installed", dirs.version(id).display())))?;
+    let record = Pending { id: id.to_owned(), version: build.version, release: build.release };
+    let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    write_over(&dirs.root().join(PENDING), &bytes, 0o644)?;
+    sync_dir(&dirs.root())
+}
+
+/// Removes the record. `only`: when it names that build (a build that failed, a build that was confirmed); none: whatever
+/// it names (a switch to any build ends the wait). Idempotent; returns whether a record was removed.
+pub fn clear_pending(dirs: &Dirs, _lock: &Lock, only: Option<&str>) -> io::Result<bool> {
+    let path = dirs.root().join(PENDING);
+    if fs::symlink_metadata(&path).is_err() { return Ok(false) }
+    // A record that does not read names nothing and goes as well.
+    if let (Some(only), Some(record)) = (only, pending(dirs)) && record.id != only { return Ok(false) }
+    fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?;
+    sync_dir(&dirs.root())?;
+    Ok(true)
+}
+
+/// The build a plain start of build `own` goes over to: the one the record names, when `own` is the current build. A
+/// record whose build is not there, is not whole (`Package::open`), cannot take the window over, has failed or is the
+/// current build itself is removed, and the start is a plain one. Under the lock.
+pub fn take_pending(dirs: &Dirs, lock: &Lock, own: &str) -> io::Result<Option<String>> {
+    let Some(record) = pending(dirs) else {
+        // nothing, or a record that does not read
+        clear_pending(dirs, lock, None)?;
+        return Ok(None);
+    };
+    let current = current(dirs);
+    if current.as_deref() != Some(own) { return Ok(None) }
+    let whole = || Package::open(dirs.app, &dirs.version(&record.id)).is_ok_and(|package| package.id == record.id);
+    let failed = failed(dirs).is_some_and(|failed| failed.id == record.id);
+    if !valid_id(&record.id) || current.as_deref() == Some(record.id.as_str()) || failed || !takes_over(dirs, &record.id) || !whole() {
+        clear_pending(dirs, lock, None)?;
+        return Ok(None);
+    }
+    Ok(Some(record.id))
 }
 
 // ---- making the rest true ----
@@ -646,6 +713,45 @@ pub struct Step {
 fn remove_any(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path).map_err(|e| wrap(path, "reading", e))?;
     (if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }).map_err(|e| wrap(path, "removing", e))
+}
+
+/// What `beside(path, what)` makes, of any process: `.<leaf>.<what>-<pid>` in the folder of `path`.
+fn made_beside(path: &Path, what: &str) -> io::Result<Vec<PathBuf>> {
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else { return Ok(Vec::new()) };
+    let prefix = format!(".{}.{what}-", leaf.to_string_lossy());
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(wrap(parent, "listing", e)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| wrap(parent, "listing", e))?;
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|name| name.strip_prefix(prefix.as_str()));
+        if pid.is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())) && !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The files under `share/` that a build under `versions/` other than `current` lists and `package` (the current one) does
+/// not: the copies that were placed for that build. Only paths this program's package may hold.
+fn stale_shares(dirs: &Dirs, current: &str, package: &Package) -> io::Result<BTreeSet<String>> {
+    let listed: BTreeSet<&str> = package.files.iter().map(|f| f.path.as_str()).collect();
+    let versions = dirs.versions();
+    let mut stale = BTreeSet::new();
+    for entry in fs::read_dir(&versions).map_err(|e| wrap(&versions, "listing", e))? {
+        let entry = entry.map_err(|e| wrap(&versions, "listing", e))?;
+        let Some(id) = entry.file_name().to_str().filter(|id| valid_id(id) && *id != current).map(str::to_owned) else { continue };
+        let Ok(manifest) = Package::read_manifest(&dirs.version(&id).join(MANIFEST)) else { continue };
+        for file in manifest.files {
+            if file.path.starts_with("share/") && !listed.contains(file.path.as_str()) && dirs.app.path_ok(&file.path) { stale.insert(file.path); }
+        }
+    }
+    Ok(stale)
 }
 
 /// Makes everything outside `versions/` true again for the current build; idempotent.
@@ -669,6 +775,12 @@ pub fn make_true(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<Step>> {
         if entry.file_name().to_string_lossy().starts_with(TEMP) { leftovers.push(entry.path()) }
     }
     leftovers.sort();
+    // and the names a link or a copy is made under before it is renamed into place (`beside`), left by a process that
+    // ended in between (a power cut): under the lock nobody is making one, so each of them is a leftover
+    let root_files = [("current", "link"), ("previous", "link"), (FAILED, "tmp"), (PENDING, "tmp")].map(|(name, what)| (root.join(name), what));
+    let bin_links = dirs.app.binaries.iter().map(|name| (dirs.bin.join(name), "link"));
+    let share_copies = package.files.iter().filter(|f| f.path.starts_with("share/")).map(|f| (dirs.data.join(&f.path["share/".len()..]), "tmp"));
+    for (path, what) in root_files.into_iter().chain(bin_links).chain(share_copies) { leftovers.extend(made_beside(&path, what)?) }
     for path in leftovers {
         remove_any(&path)?;
         steps.push(Step { path, changed: true });
@@ -699,6 +811,17 @@ pub fn make_true(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<Step>> {
             write_over(&dest, &bytes, 0o644)?;
         }
         steps.push(Step { path: dest, changed: !same });
+    }
+    // (3b) the copies of share/ that another installed build has and the current one does not (an icon of a size it no
+    // longer ships): they were placed for that build, and nothing else removes them
+    for path in stale_shares(dirs, &current_id, &package)? {
+        let dest = dirs.data.join(&path["share/".len()..]);
+        let mut gone = made_beside(&dest, "tmp")?;
+        if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) { gone.push(dest) }
+        for path in gone {
+            fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?;
+            steps.push(Step { path, changed: true });
+        }
     }
     // (4) a previous that is no use
     let previous_link = root.join("previous");
@@ -773,11 +896,13 @@ pub fn in_use(dirs: &Dirs) -> io::Result<BTreeSet<String>> {
 /// Removes every build that is not current, not previous, not in use and not held (`hold`); returns the removed ids. When `in_use`
 /// fails nothing is removed. A directory is first renamed to `.tmp-rm-<id>-<pid>` so a half-deleted build never looks
 /// installed.
-pub fn collect(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<String>> {
+pub fn collect(dirs: &Dirs, lock: &Lock) -> io::Result<Vec<String>> {
     let used = in_use(dirs)?;
     let versions = dirs.versions();
     let held = held_ids(&versions)?;
-    let keep: BTreeSet<String> = [link_id(dirs, "current"), link_id(dirs, "previous")].into_iter().flatten().chain(used).chain(held).collect();
+    // The build that waits to be started is kept for the start that goes over to it.
+    let waiting = pending(dirs).map(|record| record.id);
+    let keep: BTreeSet<String> = [link_id(dirs, "current"), link_id(dirs, "previous"), waiting.clone()].into_iter().flatten().chain(used).chain(held).collect();
     let entries = match fs::read_dir(&versions) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -803,6 +928,8 @@ pub fn collect(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<String>> {
         let path = dirs.root().join(FAILED);
         fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?;
     }
+    // A record of a waiting build whose folder is gone names nothing to start.
+    if let Some(id) = waiting && !fs::symlink_metadata(dirs.version(&id)).is_ok_and(|m| m.is_dir()) { clear_pending(dirs, lock, Some(&id))?; }
     Ok(removed)
 }
 
