@@ -58,6 +58,10 @@ enum Keep {
     /// outright, since an offset from the estimates cannot say it (a few tall paragraphs are estimated shorter than the view, and
     /// their estimated end is the start).
     End,
+    /// The paragraph at the top after a new list (`set_items`) and how far into it, in px, the top of the view was. The next
+    /// `window` measures it first and puts the view as far into it again, before it clamps: a paragraph whose text changed
+    /// (a folded message unfolded) has the estimate until then, and a view clamped to that estimate jumped to the start.
+    Into { index: usize, inner: i64 },
 }
 
 pub struct Pager {
@@ -202,7 +206,13 @@ impl Pager {
                 let now = *new_index.get(&self.items[old].id)?;
                 Some(if old == index { Keep::At { index: now, inner, height } } else { Keep::At { index: now, inner: 0, height: 1 } })
             }),
+            Keep::Into { index, inner } => (index..self.items.len()).find_map(|old| {
+                let now = *new_index.get(&self.items[old].id)?;
+                Some(Keep::Into { index: now, inner: if old == index { inner } else { 0 } })
+            }),
         });
+        // Without a place kept already, the first paragraph in the view is the one kept.
+        let keep = keep.or_else(|| placement.map(|(now, screen)| Keep::Into { index: now, inner: -screen }));
         let heights: Vec<Option<i32>> = items
             .iter()
             .map(|it| {
@@ -238,7 +248,10 @@ impl Pager {
             self.items.push(item);
         }
         if stick {
+            // The new paragraphs are only estimated: the next `window` puts the view at their measured end (a view that
+            // stood at 0 over a short text, too).
             self.offset = self.max_offset(self.viewport);
+            self.keep = Some(Keep::End);
         }
         self.find_in(from);
     }
@@ -258,7 +271,12 @@ impl Pager {
     pub fn forget_heights(&mut self) {
         // Forgotten twice before a `window` (a width and a font size): the place of the first one is the one to keep (a place
         // still kept is not the end, however short the estimated text is).
-        let keep = self.keep.or_else(|| {
+        // A place kept in px (a new list) is kept as a fraction: every height is measured again.
+        let kept = match self.keep {
+            Some(Keep::Into { index, inner }) if index < self.items.len() => Some(Keep::At { index, inner, height: i64::from(self.height_of(index)).max(1) }),
+            other => other,
+        };
+        let keep = kept.or_else(|| {
             let index = self.index_at(self.offset)?;
             if self.viewport > 0 && self.at_end(self.viewport) {
                 return Some(Keep::End);
@@ -274,7 +292,7 @@ impl Pager {
             Some(Keep::At { index, inner, height }) => {
                 self.offset = self.y_of(index) + inner * i64::from(self.estimate) / height;
             }
-            None => {}
+            Some(Keep::Into { .. }) | None => {}
         }
     }
 
@@ -346,9 +364,11 @@ impl Pager {
         self.clamp_offset(viewport);
     }
 
+    /// The view goes to the end, and the next `window` keeps it at the end of what it measures: the end placed now is
+    /// the one of the estimates, which a text shorter than the view by its estimates (offset 0) would otherwise keep.
     pub fn scroll_to_end(&mut self, viewport: i32) {
         self.viewport = viewport;
-        self.keep = None;
+        self.keep = Some(Keep::End);
         self.offset = self.max_offset(viewport);
     }
 
@@ -395,7 +415,15 @@ impl Pager {
                 self.offset = self.max_offset(viewport);
                 to_end = true;
             }
-            Some(Keep::At { .. }) | None => {}
+            Some(Keep::Into { index, inner }) if index < self.items.len() => {
+                if self.heights[index].is_none() {
+                    let height = measure(&self.items[index], self.width);
+                    self.set_height(index, height);
+                }
+                self.offset = self.y_of(index) + inner.min(i64::from(self.height_of(index)));
+                settling = true;
+            }
+            Some(Keep::At { .. } | Keep::Into { .. }) | None => {}
         }
         loop {
             if !settling {

@@ -15,6 +15,8 @@ pub struct Settings {
     pub fullscreen: bool,
     /// The first of `roots`: where a new project is made by default (`None`: the home folder).
     pub first_root: Option<std::path::PathBuf>,
+    /// All the project roots of `config.toml`: where the terminal also looks for a relative name it opens.
+    pub roots: Vec<std::path::PathBuf>,
     /// The texts the window itself gives a session (`prompt_summary`, `prompt_continue`): every place of use takes them
     /// from here.
     pub prompts: Prompts,
@@ -62,7 +64,7 @@ impl Settings {
         // zero or less: no history at all
         let scrollback = usize::try_from(config.scrollback_lines).unwrap_or(0);
         let claude_bin = if config.claude_bin.trim().is_empty() { "claude".to_string() } else { config.claude_bin.trim().to_string() };
-        Self { look: Look { family, pt, scrollback }, claude_bin, fullscreen: config.claude_fullscreen, first_root: config.roots.first().cloned(), prompts: Prompts::from_config(config),
+        Self { look: Look { family, pt, scrollback }, claude_bin, fullscreen: config.claude_fullscreen, first_root: config.roots.first().cloned(), roots: config.roots.clone(), prompts: Prompts::from_config(config),
             machine, memory: limits_over(machine, config.sessions_memory_gb), memory_gb: config.sessions_memory_gb.max(0.0) }
     }
 }

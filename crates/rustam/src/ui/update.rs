@@ -115,6 +115,11 @@ pub struct Hooks {
     pub spawn: Arc<dyn Fn(Job) + Send + Sync>,
     /// The builds that started the sessions this window is connected to now (`None`: a session from before builds were told).
     pub sessions: Arc<SessionsFn>,
+    /// Whether a download of this release was cut and its part is kept (`fetch::paused`): the window goes on with it by
+    /// itself.
+    pub paused: Arc<dyn Fn(&Release) -> bool + Send + Sync>,
+    /// The version of the build that closed unexpectedly on trial and was taken back (`layout::failed`).
+    pub crashed: Arc<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
 /// What the Settings page says of the build that runs, read when the page opens.
@@ -128,6 +133,9 @@ pub struct About {
     pub back: Option<(String, String)>,
     /// The label of the previous build when it is older than the hand-over: "Go back" cannot be offered for it.
     pub stale_back: Option<String>,
+    /// How many running sessions were started by a build newer than the one "Go back" restarts on: that build may not
+    /// show them (the question says so).
+    pub back_newer: usize,
 }
 
 /// What the window knows of the newest release.
@@ -169,12 +177,18 @@ pub struct Update {
     told: u8,
     /// What keeps the builds this window added in the install.
     held: Vec<Box<dyn Any + Send>>,
+    /// The version of the build that closed unexpectedly on trial (read at the start and at each opening of the menu): it
+    /// is offered with that said, and lights no dot.
+    crashed: Option<String>,
+    /// The download under way goes on with one that was cut (the window had closed during it): it was not asked for in
+    /// this window, so it never hands over by itself and tells no progress; it ends as "installed — restart to use it".
+    resumed: bool,
 }
 
 impl Default for Update {
     /// A window that is nothing to the install: no rows, no checks.
     fn default() -> Self {
-        Self { hooks: None, mode: Mode::Outside, own: Build::own(), own_id: None, current: None, current_known: None, inbox: Rc::default(), mail: None, began: None, checking: false, failed: None, state: State::Idle, touched: false, in_front: true, told: 0, held: Vec::new() }
+        Self { hooks: None, mode: Mode::Outside, own: Build::own(), own_id: None, current: None, current_known: None, inbox: Rc::default(), mail: None, began: None, checking: false, failed: None, state: State::Idle, touched: false, in_front: true, told: 0, held: Vec::new(), crashed: None, resumed: false }
     }
 }
 
@@ -232,6 +246,7 @@ impl Update {
                 Ok(Built::new(fetched.id, fetched.hold))
             })
         };
+        let crashed = { let dirs = dirs.clone(); Arc::new(move || dirs.as_ref().and_then(layout::failed).map(|failed| failed.version)) };
         let switch = Arc::new(move |id: &str| {
             let dirs = dirs.as_ref().ok_or_else(no_install)?;
             let lock = Lock::take(dirs).map_err(|e| format!("the install lock: {e}"))?;
@@ -242,7 +257,8 @@ impl Update {
             let Some(sessions) = ui.data.as_ref().and_then(|data| data.sessions()) else { return Vec::new() };
             sessions.live_ids().iter().filter_map(|id| sessions.get(id)).map(|info| info.build).collect()
         });
-        Self::with(Hooks { probe, current, previous, known, check, fetch, switch, spawn, sessions }, Build::own())
+        let paused = { let cache = fetch::cache_dir(&lookup).ok(); Arc::new(move |release: &Release| cache.as_ref().is_some_and(|cache| fetch::paused(cache, release).is_some())) };
+        Self::with(Hooks { probe, current, previous, known, check, fetch, switch, spawn, sessions, paused, crashed }, Build::own())
     }
 
     /// Joins the loop: what a worker says comes into the inbox and wakes the window; then `start`.
@@ -258,13 +274,22 @@ impl Update {
             let probe = (hooks.probe)();
             self.mode = probe.mode;
             self.own_id = probe.id;
+            self.crashed = (hooks.crashed)();
         }
         if self.mode == Mode::Updating { self.begin_check(false, now); }
     }
 
+    /// Whether `release` is the version that closed unexpectedly on trial.
+    fn crashed(&self, release: &Release) -> bool { self.crashed.as_deref() == Some(release.version.as_str()) }
+
     /// The accent dot on the avatar: a newer release is known and not yet installed, or a restart on another build waits.
+    /// The version that closed unexpectedly on trial does not light it: it is offered in the menu, not pressed on.
     pub fn dot(&self) -> bool {
-        self.restart_target().is_some() || (self.mode == Mode::Updating && matches!(self.state, State::Available(_) | State::Downloading(..)))
+        self.restart_target().is_some() || (self.mode == Mode::Updating && match &self.state {
+            State::Available(release) => !self.crashed(release),
+            State::Downloading(..) => true,
+            _ => false,
+        })
     }
 
     /// The menu opens: the install's current build is read again, and a check begins when the last is old enough.
@@ -273,6 +298,7 @@ impl Update {
         if let Some(hooks) = &self.hooks {
             self.current = (hooks.current)();
             self.current_known = self.current.as_deref().filter(|id| Some(*id) != self.own_id.as_deref()).map(|id| (hooks.known)(id));
+            self.crashed = (hooks.crashed)();
         }
         if self.old(MENU_AGE, now) { self.begin_check(false, now); }
     }
@@ -318,7 +344,7 @@ impl Update {
             Some((_, label, false)) => (None, Some(label)),
             None => (None, None),
         };
-        About { own: format!("rustam {}", name(&self.own)), line, back, stale_back }
+        About { own: format!("rustam {}", name(&self.own)), line, back, stale_back, back_newer: 0 }
     }
 
     /// The build "Restart on …" would restart on: the one that is ready, or the install's current when it is not the
@@ -354,6 +380,11 @@ impl Update {
                     None => Row::new("Check for updates", Act::Check, "view-refresh-symbolic"),
                 });
             }
+            State::Available(release) if self.crashed(release) => {
+                let tip = format!("rustam {} closed unexpectedly after the last update, and rustam went back to {}. This tries it again.", release.version, name(&self.own));
+                rows.push(Row { tip: Some(tip), ..Row::new(format!("Update to {} (failed last time)", release.version), Act::Update, "folder-download-symbolic") });
+                rows.push(notes(&release.version));
+            }
             State::Available(release) => { rows.push(update(&release.version)); rows.push(notes(&release.version)); }
             State::NoBuild(version) => rows.push(Row::new(format!("No build of {version} for this system"), Act::Update, "folder-download-symbolic").off(Some(format!("Platform: {}", feed::platform())))),
             State::Downloading(release, step) => {
@@ -383,7 +414,22 @@ fn older_than(builds: &[Option<Build>], from: &str) -> usize {
 }
 
 
+/// How many of these sessions were started by a build newer than version `to` (both read as three numbers; a session
+/// from before builds were told, or a version that does not read, is not counted).
+fn newer_than(builds: &[Option<Build>], to: &str) -> usize {
+    let Some(to) = numbers(to) else { return 0 };
+    builds.iter().filter(|build| build.as_ref().and_then(|build| numbers(&build.version)).is_some_and(|version| version > to)).count()
+}
+
 impl Ui {
+    /// What the Settings page says of the build, with the count of sessions the build of "Go back" may not show.
+    pub(super) fn settings_about(&self) -> About {
+        let mut about = self.update.about();
+        if let (Some((id, _)), Some(hooks)) = (&about.back, &self.update.hooks) {
+            about.back_newer = newer_than(&(hooks.sessions)(self), &(hooks.known)(id).name);
+        }
+        about
+    }
     /// "Restart to update": the window hands over to the build, unless something in it would be lost.
     pub(super) fn update_restart(&mut self, cx: &mut Cx) {
         let Some(id) = self.update.restart_target() else { return };
@@ -419,13 +465,17 @@ impl Ui {
         self.open_dialog(Dialog::alert(format!("Update to {version}?"), body, buttons), cx);
     }
     /// The download starts on a worker (the click on "Update to <version>", or "Update now" of its question).
-    pub(super) fn update_download_now(&mut self, cx: &mut Cx) {
+    pub(super) fn update_download_now(&mut self, cx: &mut Cx) { self.begin_download(false, cx); }
+    /// The download starts on a worker; `resumed`: it goes on with one that was cut, without being asked here (no toast of
+    /// its progress, no hand-over by itself).
+    fn begin_download(&mut self, resumed: bool, cx: &mut Cx) {
         let State::Available(release) = self.update.state.clone() else { return };
         let (Some(hooks), Some(mail)) = (self.update.hooks.clone(), self.update.mail.clone()) else { return };
         self.update.touched = false;
         self.update.told = 0;
+        self.update.resumed = resumed;
         self.update.state = State::Downloading(release.clone(), Step::Percent(0));
-        self.toast_step(format!("Downloading rustam {}\u{2026} 0 %", release.version), cx);
+        if !resumed { self.toast_step(format!("Downloading rustam {}\u{2026} 0 %", release.version), cx); }
         (hooks.spawn.clone())(Box::new(move || {
             let mut last = None;
             let progress = mail.clone();
@@ -490,7 +540,12 @@ impl Ui {
                     Check::NoBuildForThisPlatform { version } => State::NoBuild(version),
                 };
                 self.update.failed = None;
-                if !on_its_way { self.update.state = state; }
+                if !on_its_way {
+                    // A download of this release that was cut (the window closed during it) goes on by itself, where it stopped.
+                    let paused = matches!(&state, State::Available(release) if self.update.hooks.as_ref().is_some_and(|hooks| (hooks.paused)(release)));
+                    self.update.state = state;
+                    if paused { self.begin_download(true, cx); }
+                }
                 true
             }
             Msg::Step(step) => {
@@ -499,6 +554,7 @@ impl Ui {
                 let version = release.version.clone();
                 // The toast says it at once and then once per 5 %, so each line is a real change.
                 let line = match step {
+                    _ if self.update.resumed => None,
                     Step::Percent(n) if n >= self.update.told.saturating_add(5) => { self.update.told = n; Some(format!("Downloading rustam {version}\u{2026} {n} %")) }
                     Step::Percent(_) => None,
                     Step::Installing => Some(format!("Installing rustam {version}\u{2026}")),
@@ -508,9 +564,13 @@ impl Ui {
             }
             Msg::Fetched(result) => {
                 let State::Downloading(release, _) = self.update.state.clone() else { return false };
-                self.toast_progress_end(cx);
+                let resumed = std::mem::take(&mut self.update.resumed);
+                if !resumed { self.toast_progress_end(cx); }
                 let built = match result {
                     Ok(built) => built,
+                    // A download that went on by itself and broke again stays paused, untold: the row offers it, and the
+                    // next start goes on with it.
+                    Err(FetchError::Transport(_)) if resumed => { self.update.state = State::Available(release); return true; }
                     Err(error) => {
                         self.update.state = State::Available(release.clone());
                         self.toast_error(format!("Update to {} failed: {}", release.version, error.text()), cx);
@@ -519,8 +579,9 @@ impl Ui {
                 };
                 let Built { id, keep } = built;
                 self.update.held.push(keep);
-                // Nothing reached the window since the click, it is the one in front and nothing in it is unsaved: it goes at once.
-                let quiet = !self.update.touched && self.update.in_front && self.busy().is_none();
+                // Nothing reached the window since the click, it is the one in front and nothing in it is unsaved: it goes at
+                // once. A download that went on by itself was not clicked in this window: it waits for "Restart now".
+                let quiet = !resumed && !self.update.touched && self.update.in_front && self.busy().is_none();
                 self.update.state = State::Ready { id: id.clone(), version: release.version.clone() };
                 if quiet {
                     cx.hand_over(HandOverAsk { id, answer: None, rest: Vec::new() });
@@ -560,7 +621,7 @@ mod tests {
     }
     /// What the hooks answer and what they were asked, shared with the test.
     #[derive(Default)]
-    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, previous: Option<(String, String)>, switched: Vec<String>, switch_fails: bool, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize, sessions: Vec<Option<Build>>, fetches: usize, known: HashMap<String, (String, bool)> }
+    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, previous: Option<(String, String)>, switched: Vec<String>, switch_fails: bool, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize, sessions: Vec<Option<Build>>, fetches: usize, known: HashMap<String, (String, bool)>, paused: bool, crashed: Option<String> }
     type Shared = Arc<Mutex<World>>;
     struct Rig { ui: Ui, cx: Cx, world: Shared, t0: Instant }
     fn mail_of(world: &Shared) -> Mail { let world = world.clone(); Arc::new(move |msg| world.lock().unwrap().mailbox.push_back(msg)) }
@@ -581,6 +642,8 @@ mod tests {
             switch: Arc::new(move |id| { let mut w = w_switch.lock().unwrap(); w.switched.push(id.to_owned()); if w.switch_fails { Err("no lock".into()) } else { Ok(()) } }),
             spawn: Arc::new(move |job| w_spawn.lock().unwrap().jobs.push(job)),
             sessions: Arc::new(move |_| w_sessions.lock().unwrap().sessions.clone()),
+            paused: { let w = world.clone(); Arc::new(move |_| w.lock().unwrap().paused) },
+            crashed: { let w = world.clone(); Arc::new(move || w.lock().unwrap().crashed.clone()) },
         }
     }
     /// A window of this mode; the first check, when it makes one, has begun but not run.
@@ -794,6 +857,55 @@ mod tests {
         assert_eq!(ask.id, "0.2.0");
         assert!(ask.answer.is_none() && ask.rest.is_empty() && r.toast().is_none());
         assert!(r.world.lock().unwrap().switched.is_empty(), "nothing is made current before the new build has the window");
+    }
+
+    #[test]
+    fn go_back_counts_the_sessions_of_newer_builds() {
+        let builds = [Some(build("0.3.0", true)), Some(build("0.2.0", true)), None, Some(build("x", false)), Some(build("0.2.1", true))];
+        assert_eq!(newer_than(&builds, "0.2.0"), 2, "0.3.0 and 0.2.1; the same, an untold and an unreadable one are not");
+        assert_eq!(newer_than(&builds, "0.3.0"), 0);
+        assert_eq!(newer_than(&builds, "0.2.0-dev (abc)"), 0, "a label that does not read counts none");
+        let mut r = rig(Mode::Updating, "a");
+        { let mut w = r.world.lock().unwrap(); w.previous = Some(("old".into(), "0.1.0".into())); w.known.insert("old".into(), ("0.1.0".into(), true)); w.sessions = vec![Some(build("0.2.0", true))]; }
+        r.open(START);
+        assert_eq!(r.ui.settings_about().back_newer, 1);
+    }
+
+    #[test]
+    fn a_cut_download_goes_on_by_itself_quietly_and_ends_offering_the_restart() {
+        let mut r = rig(Mode::Updating, "a");
+        { let mut w = r.world.lock().unwrap(); w.paused = true; w.fetch = Some(Ok(())); }
+        // The check's answer is taken and every worker run to its end (`settle`).
+        available(&mut r);
+        assert_eq!(r.world.lock().unwrap().fetches, 1, "no click and no question: the cut download went on");
+        assert!(r.cx.take_hand_over().is_none(), "it was not asked for in this window: no hand-over by itself");
+        assert!(matches!(r.state(), State::Ready { .. }));
+        assert!(r.toast().is_some_and(|(text, _)| text.contains("is installed")), "{:?}", r.toast());
+        assert_eq!(r.world.lock().unwrap().switched, ["0.2.0".to_owned()], "made current, so the next start is it");
+        // Broken again: it stays paused and untold.
+        let mut r = rig(Mode::Updating, "a");
+        { let mut w = r.world.lock().unwrap(); w.paused = true; w.fetch = Some(Err(FetchError::Transport(Trouble::Offline("cut".into())))); }
+        available(&mut r);
+        assert_eq!(r.world.lock().unwrap().fetches, 1);
+        assert!(matches!(r.state(), State::Available(_)) && r.toast().is_none());
+        // Not paused: nothing starts without the click.
+        let mut r = rig(Mode::Updating, "a");
+        available(&mut r);
+        assert_eq!(r.world.lock().unwrap().fetches, 0);
+    }
+
+    #[test]
+    fn the_version_that_closed_on_trial_is_offered_with_that_said_and_lights_no_dot() {
+        let mut r = rig(Mode::Updating, "a");
+        r.world.lock().unwrap().crashed = Some("0.2.0".into());
+        r.open(START);
+        available(&mut r);
+        assert!(!r.ui.update.dot());
+        assert_eq!(r.labels()[0], ("Update to 0.2.0 (failed last time)".to_owned(), true));
+        r.world.lock().unwrap().crashed = Some("0.1.9".into());
+        r.open(START);
+        assert!(r.ui.update.dot());
+        assert_eq!(r.labels()[0].0, "Update to 0.2.0");
     }
 
     #[test]

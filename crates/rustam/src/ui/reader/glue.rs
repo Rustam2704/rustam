@@ -411,23 +411,38 @@ impl Ui {
     pub(in crate::ui) fn reader_copy_script(&mut self, cx: &mut Cx) -> bool { self.reader_keys(Focus::Text); self.reader_copy(cx) }
     /// The script's `compose TEXT`: the composer takes the keyboard and the text is typed at the caret.
     pub(in crate::ui) fn reader_compose_type(&mut self, text: &str) -> bool { self.reader_keys(Focus::Compose); self.reader.compose_type(text) }
-    /// Ctrl+Shift+O: the selected text of the composer (trimmed, `@` and quotes taken off) is opened with open-path, with its menu
-    /// when `menu` (the old hub's `composer_chord` and `open_path_text`); without a selection in the composer that has the keyboard,
-    /// the selection of the conversation. Nothing selected, or only blanks: nothing is started. True when open-path was asked.
+    /// Ctrl+Shift+O: what the selected text of the composer (trimmed, `@` and quotes taken off) names is opened; with Alt it
+    /// is shown in the file manager (open-path's menu offered these; the reader has no menu of a path) (the old hub's
+    /// `composer_chord` and `open_path_text`). Without a selection in the composer that has the keyboard, the selection
+    /// of the conversation. Nothing selected, or only blanks: nothing is done. The text is resolved in the project's
+    /// folder by the worker of `term::open`; "Nothing to open" comes back as a toast (`take_reader_opened`). True when
+    /// a job was given.
     pub(in crate::ui) fn reader_open_path(&mut self, menu: bool) -> bool {
+        use crate::term::open::{Job, Opener, PathText, Search};
         // The composer's selection while it has the keyboard and a selection; else the selection of the conversation.
         let own = if self.reader_focus() == Some(Focus::Compose) { self.reader.compose_selection() } else { None };
         let Some(selected) = own.or_else(|| self.reader.text_selection()) else { return false };
         let text = selected.trim().trim_start_matches('@').trim_matches('"').trim();
         if text.is_empty() { return false; }
-        let mut command = std::process::Command::new(crate::term::open_path());
-        if menu { command.arg("--menu"); }
-        command.arg(text);
         let dir = self.reader.row().and_then(|row| self.model.sessions.iter().find(|s| s.id == row))
             .and_then(|s| self.model.projects.iter().find(|p| p.id == s.project_id)).map(|p| p.dir.clone());
-        if let Some(dir) = dir.filter(|d| d.is_dir()) { command.current_dir(dir); }
-        if let Err(error) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { eprintln!("rustam: {}: {error}", crate::term::open_path()); }
+        let text = PathText::plain(text.to_owned());
+        let job = if menu { Job::Reveal(text) } else { Job::Open(text) };
+        #[cfg(test)]
+        if self.handle.is_none() { self.reader.open_jobs.push(job); return true; }
+        if self.reader.opener.is_none() { self.reader.opener = self.handle.as_ref().and_then(Opener::new); }
+        match &self.reader.opener {
+            Some(opener) => opener.start(job, Search { cwd: dir.filter(|d| d.is_dir()), roots: self.settings.roots.clone() }),
+            None => eprintln!("rustam: opening a path: the window has no event loop yet"),
+        }
         true
+    }
+    /// The answers of the worker the reader's Ctrl+Shift+O gave its job to: a message goes to the toast.
+    pub(in crate::ui) fn take_reader_opened(&mut self, cx: &mut Cx) {
+        let answers = self.reader.opener.as_ref().map(crate::term::open::Opener::take).unwrap_or_default();
+        for answer in answers {
+            if let crate::term::open::Answer::Say(text) = answer { self.toast(text, cx); }
+        }
     }
     /// A start the window waited for failed: the owner is told; when it carried a reader's message (`reader`, its row),
     /// that field keeps its text and can send again (another reader's field is not touched).
@@ -713,22 +728,24 @@ mod tests {
         ui.event(InputEvent::Key { raw: 9, keysym: 'O' as u32, unshifted: 'o' as u32, base: 'o' as u32, keypad: false, text: None, mods, pressed: true, repeat: false }, cx);
     }
     #[test]
-    fn ctrl_shift_o_opens_the_selected_text_with_open_path_and_alt_asks_for_its_menu() {
+    fn ctrl_shift_o_opens_the_selected_text_and_alt_shows_it_in_the_file_manager() {
+        use crate::term::open::{Job, PathText};
         let (mut ui, mut cx, spawned) = file_rig(&Rc::default(), None);
         into_composer(&mut ui, &mut cx);
         type_in(&mut ui, &mut cx, "  @\"/tmp/a b.txt\"  ");
         open_chord(&mut ui, &mut cx, false);
-        assert!(spawned.borrow().is_empty(), "nothing selected: nothing started");
+        assert!(ui.reader.open_jobs.is_empty(), "nothing selected: nothing asked");
         chord(&mut ui, &mut cx, 'a', true);
         open_chord(&mut ui, &mut cx, false);
         open_chord(&mut ui, &mut cx, true);
-        let program = crate::term::open_path().to_string();
-        assert_eq!(*spawned.borrow(), vec![(program.clone(), vec!["/tmp/a b.txt".to_string()]), (program, vec!["--menu".to_string(), "/tmp/a b.txt".to_string()])]);
+        let text = PathText::plain("/tmp/a b.txt".into());
+        assert_eq!(std::mem::take(&mut ui.reader.open_jobs), [Job::Open(text.clone()), Job::Reveal(text)]);
+        assert!(spawned.borrow().is_empty(), "no helper program is started");
         assert_eq!(value(&ui), "  @\"/tmp/a b.txt\"  ", "the chord does not edit the text");
         type_in(&mut ui, &mut cx, "   ");
         chord(&mut ui, &mut cx, 'a', true);
         open_chord(&mut ui, &mut cx, false);
-        assert_eq!(spawned.borrow().len(), 2, "only blanks selected: nothing started");
+        assert!(ui.reader.open_jobs.is_empty(), "only blanks selected: nothing asked");
     }
     /// The right button on the text opens its menu: Copy (dimmed without a selection) puts the selection on the clipboard,
     /// Select All selects all of it; the menu goes with the text.
@@ -765,7 +782,8 @@ mod tests {
     }
     #[test]
     fn ctrl_shift_o_takes_the_selection_of_the_conversation_when_the_composer_has_none() {
-        let (mut ui, mut cx, spawned) = file_rig(&Rc::default(), None);
+        use crate::term::open::{Job, PathText};
+        let (mut ui, mut cx, _) = file_rig(&Rc::default(), None);
         let mut t = transcript();
         t.blocks[1].text = "see /tmp/x.txt".into();
         ui.reader.sync(None);
@@ -780,8 +798,8 @@ mod tests {
         open_chord(&mut ui, &mut cx, true);
         chord(&mut ui, &mut cx, 'a', true);
         open_chord(&mut ui, &mut cx, false);
-        let program = crate::term::open_path().to_string();
-        assert_eq!(*spawned.borrow(), vec![(program.clone(), vec!["/tmp/x.txt".to_string()]), (program.clone(), vec!["--menu".to_string(), "/tmp/x.txt".to_string()]), (program, vec!["/tmp/own".to_string()])],
+        let text = |t: &str| PathText::plain(t.into());
+        assert_eq!(ui.reader.open_jobs, [Job::Open(text("/tmp/x.txt")), Job::Reveal(text("/tmp/x.txt")), Job::Open(text("/tmp/own"))],
             "the conversation's selection, also from the composer without its own; the composer's when it has one");
     }
     /// Shift is followed in one place of the window (`FieldMouse`, before anything takes an event): a Shift+press on the

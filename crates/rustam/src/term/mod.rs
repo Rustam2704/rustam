@@ -8,6 +8,7 @@ mod image;
 mod input;
 // Called by the card of an ended session (another section); until it is wired the items are unused.
 pub mod last_screen;
+pub(crate) mod open;
 pub(crate) mod palette;
 mod scrollbar;
 mod state;
@@ -44,7 +45,6 @@ pub use input::wheel_step_px;
 pub use state::{Ev, PaneState, enter_action, next, status_text};
 pub use behave::{Ask, MenuAct, PICTURE_UNREADABLE, files_path_text, picture_path_text};
 pub use touch::LONG_PRESS;
-pub(crate) use behave::open_path;
 
 /// What the owner's config says about a terminal node: the font, the lines of history. A node keeps the look it was
 /// made with (a changed config reaches the nodes made after it).
@@ -581,6 +581,25 @@ impl Pane {
         let (x, y) = self.device(x, y);
         let r = self.rect;
         x >= f64::from(r.x0) && x < f64::from(r.x1) && y >= f64::from(r.y0) && y < f64::from(r.y1)
+    }
+
+    /// The text of every line the terminal holds, its history first (`TermCore::all_lines`): where the chat panel looks
+    /// for a message of the conversation.
+    pub fn all_lines(&self) -> Vec<(String, bool)> { self.core.all_lines() }
+    /// The selected text and how far the view is scrolled up (tests of the chat panel's jump).
+    #[cfg(test)]
+    pub(crate) fn marked_for_tests(&self) -> (Option<String>, usize) { (self.core.selection_text(), self.core.display_offset()) }
+    /// Lines `first..=last` of `all_lines` brought into the view and marked (`TermCore::show_lines`), drawn at once.
+    /// False when there is no such line.
+    pub fn show_lines(&mut self, first: usize, last: usize, cx: &mut Cx) -> bool {
+        self.stop_fling();
+        self.drop_box_selection();
+        let shown = self.core.show_lines(first, last);
+        if shown {
+            self.unconsumed = true;
+            self.settle(cx);
+        }
+        shown
     }
 
     pub(crate) fn size_message(&self) -> Resize {
@@ -1199,6 +1218,7 @@ impl Content for Pane {
             }
         }
         self.take_loaded(cx);
+        self.take_opened();
         let fed = started.elapsed();
         self.settle(cx);
         if crate::timing::on() && (state != self.state || started.elapsed().as_micros() > 2000) {

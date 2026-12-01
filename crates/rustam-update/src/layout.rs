@@ -10,12 +10,14 @@
 //! <data>/rustam/previous -> versions/<id>        (relative link; absent = none)
 //! <data>/rustam/lock                              flock'ed by whoever changes anything above
 //! <data>/rustam/versions/.hold-<id>               flock'ed by the process that is installing build <id>
+//! <data>/rustam/failed                            the build that closed unexpectedly on trial (JSON; absent = none)
 //! <bin>/<name> -> <data>/rustam/current/<name>   (absolute links)
 //! <data>/applications/…, <data>/icons/…          copies of current's share/
 //! ```
 //!
+//!
 //! `<data>/rustam/` holds other things of the program too (`mods/`, `trash/`): only `versions/`, `current`,
-//! `previous` and `lock` are ever listed, touched or removed here.
+//! `previous`, `failed` and `lock` are ever listed, touched or removed here.
 
 use rustam_proto::build::Build;
 use serde::{Deserialize, Serialize};
@@ -592,6 +594,44 @@ pub fn undo_switch(dirs: &Dirs, _lock: &Lock, failed: &str) -> io::Result<bool> 
     let previous_link = root.join("previous");
     fs::remove_file(&previous_link).map_err(|e| wrap(&previous_link, "removing", e))?;
     sync_dir(&root)?;
+    Ok(true)
+}
+
+/// `<root>/failed`: the last build whose window closed unexpectedly while it was on trial (it had made itself current
+/// and nobody had used it yet), written by the guard that took it back (`rustam --guard`). The window reads it to mark
+/// that version in its menu instead of offering it as a plain update; the guard of a build that is confirmed removes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub id: String,
+    pub version: String,
+    pub release: bool,
+}
+
+const FAILED: &str = "failed";
+
+/// The build the record names, when the record reads.
+pub fn failed(dirs: &Dirs) -> Option<Failed> {
+    let path = dirs.root().join(FAILED);
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MANIFEST_LIMIT) { return None }
+    serde_json::from_slice(&fs::read(&path).ok()?).ok()
+}
+
+/// Records `id` as the build that closed unexpectedly on trial (its `BUILD.json` gives the version; one that does not
+/// read is recorded by its id alone).
+pub fn mark_failed(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<()> {
+    check_id(id)?;
+    let build = build_of(dirs, id);
+    let record = Failed { id: id.to_owned(), version: build.as_ref().map_or_else(|| id.to_owned(), |b| b.version.clone()), release: build.is_some_and(|b| b.release) };
+    let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    write_over(&dirs.root().join(FAILED), &bytes, 0o644)?;
+    sync_dir(&dirs.root())
+}
+
+/// Removes the record when it names `id` (the build is confirmed now); returns whether it did.
+pub fn clear_failed(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<bool> {
+    if failed(dirs).is_none_or(|record| record.id != id) { return Ok(false) }
+    let path = dirs.root().join(FAILED);
+    fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?;
     Ok(true)
 }
 

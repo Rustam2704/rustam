@@ -243,6 +243,10 @@ fn px(logical: f32, scale120: u32) -> i32 { (logical * scale120 as f32 / 120.0).
 fn height(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
     // The lane's list shows `permission::LIST_ROWS` lines at a time, the rest scrolls (owner 28.11).
     let rows = if menu.target == Target::Notices { menu.items.len().min(super::permission::LIST_ROWS) } else { menu.items.len() };
+    rows_height(rows, viewport, scale120)
+}
+/// The height (logical) of a menu of `rows` items in the window `viewport`.
+fn rows_height(rows: usize, viewport: SizePx, scale120: u32) -> f32 {
     let full = 2.0 * PAD + ROW * rows as f32;
     let room = viewport.h as f32 * 120.0 / scale120 as f32 - 2.0 * EDGE;
     full.min(room.max(2.0 * PAD + ROW))
@@ -357,7 +361,8 @@ fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node 
     // edge under its base). The tree places every child of a stack over its whole box; the paddings put each in its place.
     let mut branch = Node::new(menu_key(), Kind::Stack);
     let pointer = pointer(menu, viewport, scale120);
-    branch.overlay = Some(Overlay { anchor: anchor(menu, viewport, scale120), min_width_of_anchor: false, prefer: pointer.map_or(Side::Below, |p| p.side), modal: true });
+    let side = if menu.target == Target::Terminal { term_side(menu, viewport, scale120) } else { Side::Below };
+    branch.overlay = Some(Overlay { anchor: anchor(menu, viewport, scale120), min_width_of_anchor: false, prefer: pointer.map_or(side, |p| p.side), modal: true });
     let Some(pointer) = pointer else { branch.children.push(col); return branch };
     let below = pointer.side == Side::Below;
     let mut body = Node::new(menu_key().child_text("place"), Kind::Col);
@@ -398,6 +403,30 @@ pub fn term_menu(at: (i32, i32), items: Vec<(&'static str, crate::term::MenuAct,
     let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
     Menu { anchor: Point { x: at.0, y: at.1 }, around: None, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH }
 }
+/// The most items the terminal's menu gets: Copy, Paste, Select all, and the path's three that may come later.
+const TERM_ITEMS: usize = 6;
+/// The side of its point the terminal's menu stands on: below, or above when the menu with all the items it may get
+/// (`TERM_ITEMS`) does not fit below and does above — the tree's own flip, decided for the whole menu at once, so the
+/// path's items that come later do not move it to the other side.
+fn term_side(menu: &Menu, viewport: SizePx, scale120: u32) -> Side {
+    let h = px(rows_height(menu.items.len().max(TERM_ITEMS), viewport, scale120), scale120);
+    let (below, above) = (menu.anchor.y + h <= viewport.h, menu.anchor.y - h >= 0);
+    if below || !above { Side::Below } else { Side::Above }
+}
+/// The path's items (`term::Ask::MenuMore`) join the terminal's menu opened at `at`, when that is the open menu and it
+/// has not got them yet: as a group on the side away from the pointer — after Select all under it, before Copy over
+/// it — so every row already shown stays where it is and the row under the pointer does not change. True when the
+/// menu grew.
+pub fn add_term_items(menu: &mut Menu, at: (i32, i32), items: Vec<(&'static str, crate::term::MenuAct, bool)>, viewport: SizePx, scale120: u32) -> bool {
+    let grown = menu.items.iter().any(|it| it.act == Some(Act::Term(crate::term::MenuAct::Open)));
+    if menu.target != Target::Terminal || menu.anchor != (Point { x: at.0, y: at.1 }) || grown { return false; }
+    let group = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works));
+    match term_side(menu, viewport, scale120) {
+        Side::Above => { menu.items.splice(0..0, group); }
+        _ => menu.items.extend(group),
+    }
+    true
+}
 /// The window's tree: the root, and over it the open menu. The root is always inside the same stack, so opening
 /// and closing a menu changes nothing in the layout of the rest. `scroll`: the window's tree's offsets (the menu's
 /// items are scrolled by its `scroll_key`).
@@ -435,7 +464,7 @@ impl Ui {
     /// This window's overlays (its menu, its toasts, its tree's state, its pointer's route) lent for one call to the
     /// rules both windows share (`node_host::Overlays`).
     pub(super) fn overlays(&mut self) -> super::node_host::Overlays<'_> {
-        super::node_host::Overlays { menu: &mut self.menu, toasts: &mut self.toasts, tree: &mut self.state.tree, route: &mut self.route }
+        super::node_host::Overlays { menu: &mut self.menu, toasts: &mut self.toasts, tree: &mut self.state.tree, route: &mut self.route, viewport: self.state.viewport, scale120: self.state.scale120 }
     }
     /// The page's "Send to session" with several live sessions: their list opens at the point (original
     /// `project_page.rs:551`, a popover under the button). Nothing opens without two sessions to choose from.
@@ -745,6 +774,29 @@ mod tests {
     fn open_at(r: &mut Rig, key: Key, x: i32, y: i32) {
         let out = Outcome { actions: vec![Action::SecondaryClick(key, Point { x, y })], ..Outcome::default() };
         r.ui.apply(out, &mut r.cx);
+    }
+    /// The path's items join the terminal's open menu on the side away from the pointer, so the rows shown stay put:
+    /// after Select all when the menu stands under the point, before Copy when it stands above it (at the bottom edge,
+    /// decided for the grown menu at once); another menu or a menu that has them takes nothing.
+    #[test]
+    fn the_paths_items_join_the_terminals_menu_away_from_the_pointer() {
+        use crate::term::MenuAct as M;
+        let viewport = SizePx { w: 800, h: 600 };
+        let base = || vec![("Copy", M::Copy, false), ("Paste", M::Paste, true), ("Select all", M::SelectAll, true)];
+        let path = || vec![("Open", M::Open, true), ("Show in file manager", M::ShowLocation, true), ("Copy path", M::CopyPath, true)];
+        let names = |m: &Menu| m.items.iter().map(|i| i.label).collect::<Vec<_>>();
+        let mut under = term_menu((100, 50), base());
+        assert_eq!(term_side(&under, viewport, 120), Side::Below);
+        assert!(!add_term_items(&mut under, (100, 51), path(), viewport, 120), "another menu's answer");
+        assert!(add_term_items(&mut under, (100, 50), path(), viewport, 120));
+        assert_eq!(names(&under), ["Copy", "Paste", "Select all", "Open", "Show in file manager", "Copy path"]);
+        assert!(!add_term_items(&mut under, (100, 50), path(), viewport, 120), "once");
+        // 3 rows would fit under y 480, the 6 rows of the grown menu do not: it stands above from the start
+        let mut over = term_menu((100, 480), base());
+        assert_eq!(term_side(&over, viewport, 120), Side::Above);
+        assert!(add_term_items(&mut over, (100, 480), path(), viewport, 120));
+        assert_eq!(names(&over), ["Open", "Show in file manager", "Copy path", "Copy", "Paste", "Select all"]);
+        assert_eq!(term_side(&over, viewport, 120), Side::Above, "the grown menu stays on its side");
     }
     fn rows(r: &Rig) -> usize { (0..16).filter(|k| r.ui.laid.get(item_key(*k)).is_some()).count() }
     #[test]
@@ -1459,7 +1511,7 @@ mod tests {
         let at = (f64::from(t.x + 40), f64::from(t.y + 40));
         press(&mut ui, &mut cx, at, 0x111, true);
         assert!(matches!(ui.menu.as_ref().map(|m| m.target), Some(Target::Terminal)));
-        assert_eq!(term_labels(&ui), [("Copy", false), ("Paste", true), ("Open selection…", false), ("Select all", true)]);
+        assert_eq!(term_labels(&ui), [("Copy", false), ("Paste", true), ("Select all", true)]);
         let m = ui.laid.get(menu_key()).expect("a branch of the tree").rect;
         assert_eq!((m.x, m.y), ((t.x + 40 - m.w / 2).max(0), t.y + 40), "centred under the point");
         // the release lands on the menu's top edge, above its first item: it is no click on it
@@ -1486,7 +1538,7 @@ mod tests {
         // Above the point at the bottom edge; at the right edge pushed in (GTK's popover slides), so it ends at the window's.
         let right = ui.state.viewport.w;
         assert!(m.right() <= right && m.bottom() <= cy && m.x >= 0 && m.y >= 0, "{m:?} at {cx_},{cy}");
-        ui.run_script(ScriptAction::MenuItem(3), &mut cx);
+        ui.run_script(ScriptAction::MenuItem(2), &mut cx);
         assert!(ui.menu.is_none(), "Select all ran and the menu closed");
         ui.run_script(ScriptAction::TermMenu(x, y), &mut cx);
         assert!(ui.menu.is_some());
@@ -1508,7 +1560,7 @@ mod tests {
         assert!(ui.menu.is_none());
         ui.timer(due, &mut cx);
         assert!(matches!(ui.menu.as_ref().map(|m| m.target), Some(Target::Terminal)));
-        assert_eq!(term_labels(&ui).len(), 4);
+        assert_eq!(term_labels(&ui).len(), 3);
         ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Up, x: at.0, y: at.1, time_ms: 900 }, &mut cx);
         assert!(ui.menu.is_some() && ui.route.touch_term.is_empty());
     }

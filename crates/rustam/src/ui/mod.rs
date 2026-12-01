@@ -2,6 +2,7 @@ pub mod data;
 mod account;
 mod ask;
 mod report;
+mod chat;
 mod gallery;
 mod attached;
 pub use self::attached::Attached;
@@ -355,6 +356,8 @@ pub struct Ui {
     /// The draft editor at the bottom of the window (see `draft.rs`).
     drafts: draft::Drafts,
     reports: report::Reports,
+    /// The conversation of the shown session as messages, right of its terminal (see `chat.rs`).
+    chat: chat::Chat,
     /// The batch of "Generate missing summaries" while it runs (see `header_menu.rs`).
     batch: Option<header_menu::Batch>,
     /// What the window takes from the hub's config (see `settings.rs`): the last load's, until the next one.
@@ -439,7 +442,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -591,6 +594,7 @@ impl Ui {
             Ok(mut pane) => {
                 pane.set_redo(redo);
                 pane.set_claude(self.runs_claude(&session));
+                pane.set_roots(self.search_roots(&session));
                 // The tab of a start on its way: the node waits for its session (`Pane::hold`, released on `Added`).
                 if self.link.starting() == Some(session.as_str()) { pane.hold(); }
                 // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
@@ -602,6 +606,12 @@ impl Ui {
             }
             Err(error) => eprintln!("rustam: terminal {session}: {error}"),
         }
+    }
+    /// Where the terminal of `session` looks for a relative name after the session's folder and the home: the folder of
+    /// the session's project, then the project roots of the settings.
+    fn search_roots(&self, session: &str) -> Vec<std::path::PathBuf> {
+        let project = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session)).and_then(|s| self.project_dir(s.project_id));
+        project.into_iter().chain(self.settings.roots.iter().cloned()).collect()
     }
     /// The leaf's rectangle from the layout goes to the node.
     fn place_pane(&mut self, cx: &mut Cx) {
@@ -829,6 +839,7 @@ impl Ui {
                 Action::Scrolled(key, _) => {
                     if key == READER_SCROLL { self.reader.scrolled(&self.state); }
                     if key == reader::compose_scroll_key() { self.reader.compose_scrolled(&self.state); }
+                    if key == chat::scroll_key() { self.chat_scrolled(); }
                     changed = true;
                 }
                 _ => {}
@@ -967,6 +978,9 @@ impl Ui {
         self.tip_event(&ev, cx);
         // A press elsewhere takes the Reports panel's selection away, before any part takes the press (`report.rs`).
         self.report_select_elsewhere(&ev, cx);
+        self.chat_select_elsewhere(&ev, cx);
+        // A press on the chat panel or its button: the terminal keeps its keyboard (`chat.rs`).
+        self.chat_press(&ev);
         // Any other input ends the glide of the finger on the lists.
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
         // The left button in a one-line field (its caret, its selection) is seen before anything takes it (`field_mouse.rs`).
@@ -1017,6 +1031,7 @@ impl Ui {
             if self.ask_event(&ev, cx) { return; }
             if self.search_event(&ev, cx) { return; }
             if self.report_event(&ev, cx) { return; }
+            if self.chat_event(&ev, cx) { return; }
             if self.reader_key(&ev, cx) { return; }
             if self.bar_enter(&ev, cx) || self.bar_escape(&ev, cx) { return; }
         }
@@ -1175,6 +1190,7 @@ impl Content for Ui {
         self.ask_attach(handle);
         self.start_alerts(handle);
         self.report_attach(handle);
+        self.chat_attach(handle);
         self.gallery.attach(handle);
         if self.data.is_some() {
             if let Some(why) = self.account.ask(&self.places) { self.toast_error(format!("Could not read the account: {why}"), cx); }
@@ -1198,7 +1214,14 @@ impl Content for Ui {
         if self.import.is_some() { self.import_wake(cx); return; }
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
-        if let Some(config) = self.data.as_mut().and_then(Data::take_config) { self.settings = settings::Settings::from_config(&config); }
+        if let Some(config) = self.data.as_mut().and_then(Data::take_config) {
+            self.settings = settings::Settings::from_config(&config);
+            // the open terminal looks in the roots of the settings it was made with no more
+            if let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) {
+                let roots = self.search_roots(&session);
+                if let Some(open) = self.pane.as_mut() { open.pane.set_roots(roots); }
+            }
+        }
         if let Some(problem) = self.data.as_mut().and_then(Data::take_config_problem) { self.config_problem(problem, cx); }
         self.take_inbox();
         self.take_alert_shows(cx);
@@ -1215,7 +1238,9 @@ impl Content for Ui {
         self.take_registry(cx);
         self.take_questions(cx);
         self.take_reports(cx);
+        self.take_chat(cx);
         self.take_voice(cx);
+        self.take_reader_opened(cx);
         self.take_ask_pictures(cx);
         self.run_commands(cx);
         self.sync_keys(cx);
@@ -1225,6 +1250,7 @@ impl Content for Ui {
     }
     fn take_activation(&mut self) -> Option<String> { self.activation.take() }
     fn ready(&self) -> bool { self.attaching.ready() }
+    fn settled(&self) -> bool { self.attaching.settled() }
     fn exported(&mut self, handle: &str) { self.picker.exported(handle); }
     fn tick(&mut self, now: Instant, cx: &mut Cx) {
         self.players.tick(now, cx);

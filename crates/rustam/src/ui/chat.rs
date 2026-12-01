@@ -1,0 +1,1014 @@
+//! The chat panel: the conversation of the shown session's Claude Code as messages, right of its terminal, in the same
+//! third column as the questions (`ask.rs`) and the reports (`report.rs`), one of the three at a time. A click on a
+//! message scrolls the terminal to the place where Claude Code drew it.
+//!
+//! Who owns what:
+//! - what the panel shows: the transcript of the shown live session's row (`SessionRow::transcript`), read and then
+//!   followed by one thread while the panel is open (`rustam_data::follow::Follow`: an inotify watch of the file, never a
+//!   look on a timer). Its news comes through a channel of the window's loop and is taken in `Ui::wake` (`take_chat`). The
+//!   blocks are the reader's own reading (`transcript::Parse`): one rule of what a record says. The panel closed, the
+//!   follow is dropped, and with it the thread;
+//! - which kinds of messages are shown: `Chat.sorts`, one choice for every session, written to the window's state file
+//!   (`WindowState::chat_kinds`) when the owner changes it. By default the owner's turns and Claude's text;
+//! - whether the panel shows for a session: the window's memory (`Chat.opened`), as the reports'; its button and «×»
+//!   open and close it. The questions and the reports stand over it while they are open (`Ui::right_panel`); opening it
+//!   closes them, opening them closes it;
+//! - what is laid out: only the messages in the view and a margin around it (`rustam_pager::Pager`, as the reader of a
+//!   saved conversation): the heights it measured are kept, so a long conversation costs what its view shows;
+//! - where a message is in the terminal: found at the click in the lines the window's own copy of the terminal holds
+//!   (`find.rs`, `Pane::all_lines`), with no word to the session: the snapshot a session sends carries its history, so a
+//!   session started by an older build is found the same way. The terminal scrolls there and the lines are selected
+//!   (`Pane::show_lines`); when there is no such place the panel says why in its note line (`Chat.note`);
+//! - the keyboard: the panel takes none. A press on it or on its button leaves the terminal the keyboard it had.
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use calloop::{LoopHandle, channel};
+use chrono::Local;
+use rustam_data::follow::{Follow, News};
+use rustam_data::store::transcript::{self, Block, Role, Transcript};
+use rustam_pager::{Item, Pager};
+use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Measure, Node, Offset, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, logical_px};
+use super::{Holder, Ui};
+use super::read_select::{Join, ReadSelect};
+use super::report::Right;
+use super::text::{MeasureCache, TextMeasure, rgba};
+use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, icon_button, panel, text};
+use crate::app::Cx;
+use crate::wl::Win;
+use crate::wl::input::InputEvent;
+
+mod find;
+
+pub fn panel_key() -> Key { Key::from_text("chat-panel") }
+pub fn button_key() -> Key { Key::from_text("chat-button") }
+pub fn scroll_key() -> Key { Key::from_text("chat-scroll") }
+fn close_key() -> Key { Key::from_text("chat-close") }
+fn sort_key(sort: Sort) -> Key { Key::from_text("chat-kind").child_number(sort as u64) }
+fn message_key(id: u64) -> Key { Key::from_text("chat-message").child_number(id) }
+fn more_key(id: u64) -> Key { message_key(id).child_text("more") }
+fn note_key() -> Key { Key::from_text("chat-note") }
+
+/// The panel's sizes, logical points.
+const PAD: f32 = 10.0;
+const CARD_PAD: f32 = 8.0;
+const HEAD: f32 = 40.0;
+/// A switch of a kind: its height, the gap between two switches, the padding over and under their rows.
+const CHIP: f32 = 24.0;
+const CHIP_GAP: f32 = 6.0;
+const KINDS_PAD: f32 = 8.0;
+/// A switch's padding left and right of its words.
+const CHIP_SIDES: f32 = 19.0;
+/// The padding over and under the note line's words.
+const NOTE_PAD: f32 = 6.0;
+const GAP: f32 = 8.0;
+const ESTIMATE: f32 = 60.0;
+const MARGIN: f32 = 240.0;
+const SIZE: f32 = 13.0;
+/// The «Show all» line under a folded message.
+const MORE: f32 = 24.0;
+/// A message longer than this many characters shows its start until it is unfolded.
+const FOLD: usize = 1200;
+/// The most blocks the panel keeps: the newest (a conversation of days has tens of thousands).
+const KEEP: usize = 20_000;
+
+/// The kinds of messages the switches tell apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sort { You, Claude, Thinking, Tools, Output, Other }
+const SORTS: [Sort; 6] = [Sort::You, Sort::Claude, Sort::Thinking, Sort::Tools, Sort::Output, Sort::Other];
+impl Sort {
+    fn of(role: Role) -> Self {
+        match role {
+            Role::User => Sort::You,
+            Role::Assistant => Sort::Claude,
+            Role::Thinking => Sort::Thinking,
+            Role::Tool => Sort::Tools,
+            Role::ToolResult | Role::Output => Sort::Output,
+            Role::System | Role::Summary => Sort::Other,
+        }
+    }
+    fn bit(self) -> u8 { 1 << self as u8 }
+    /// Its word in the window's state file.
+    fn name(self) -> &'static str {
+        match self { Sort::You => "you", Sort::Claude => "claude", Sort::Thinking => "thinking", Sort::Tools => "tools", Sort::Output => "output", Sort::Other => "other" }
+    }
+    /// Its switch's label and the label over a message of it.
+    fn label(self) -> &'static str {
+        match self { Sort::You => "You", Sort::Claude => "Claude", Sort::Thinking => "Thinking", Sort::Tools => "Tool calls", Sort::Output => "Tool output", Sort::Other => "Other" }
+    }
+    /// What its switch shows or hides.
+    fn what(self) -> &'static str {
+        match self {
+            Sort::You => "your messages", Sort::Claude => "Claude's answers", Sort::Thinking => "Claude's thinking (when the transcript keeps it)",
+            Sort::Tools => "the commands and tools Claude ran", Sort::Output => "what the commands and tools printed", Sort::Other => "Claude Code's notes and summaries",
+        }
+    }
+}
+const DEFAULT_SORTS: u8 = 1 << Sort::You as u8 | 1 << Sort::Claude as u8;
+
+/// What the panel has of its conversation.
+#[derive(Debug, PartialEq)]
+enum Body { Reading, Ready, Failed(String) }
+
+/// One message laid out: its block's id and its height (device px, without the gap).
+struct Card { id: u64, height: i32 }
+#[derive(Default)]
+struct Frame { scale: u32, first_y: i64, total: i64, cards: Vec<Card> }
+
+pub struct Chat {
+    /// The sessions the panel is open for.
+    opened: BTreeSet<String>,
+    /// The panel stands right of the terminal at this layout (`Ui::chat_prepare`).
+    pub(super) showing: bool,
+    /// The kinds shown, one bit each (`Sort::bit`).
+    sorts: u8,
+    /// The transcript shown and followed, and its follow (none in a window without a loop: read in place).
+    source: Option<PathBuf>,
+    follow: Option<Follow>,
+    /// The number of the follow: news of a follow that was dropped is not taken.
+    generation: u64,
+    tx: Option<channel::Sender<(u64, News)>>,
+    inbox: Rc<RefCell<Vec<(u64, News)>>>,
+    body: Body,
+    /// The blocks of the conversation, oldest first; the id of `blocks[i]` is `first + i`.
+    blocks: Vec<Block>,
+    first: u64,
+    pager: Pager,
+    /// The ids of the long messages the owner unfolded.
+    unfolded: BTreeSet<u64>,
+    /// Why the last click found no place in the terminal.
+    note: Option<String>,
+    /// The message clicked last (outlined).
+    marked: Option<u64>,
+    /// The view goes to the end at the next layout (the conversation was just read).
+    to_end: bool,
+    frame: Frame,
+    scale: u32,
+    width: i32,
+    viewport: i32,
+    /// The terminal had the keyboard when the pointer pressed on the panel or its button: the click gives it back.
+    keys_at_press: Option<bool>,
+    /// The note line's height, device px (0: no note), measured in `prepare`.
+    note_h: i32,
+    /// How many messages of each kind the conversation kept has (`Sort as usize`): a kind it has none of has no switch.
+    counts: [usize; SORTS.len()],
+    /// The switches as the panel's width packs them, row by row (`Chat::prepare`).
+    rows: Vec<Vec<Sort>>,
+    /// The selection of the messages' text (`read_select.rs`, as the Reports panel's).
+    pub(super) select: ReadSelect,
+}
+
+impl Default for Chat {
+    fn default() -> Self {
+        Self { opened: BTreeSet::new(), showing: false, sorts: DEFAULT_SORTS, source: None, follow: None, generation: 0, tx: None, inbox: Rc::default(),
+            body: Body::Reading, blocks: Vec::new(), first: 0, pager: Pager::new(0, 0), unfolded: BTreeSet::new(), note: None, marked: None,
+            to_end: false, frame: Frame::default(), scale: 0, width: 0, viewport: 0, keys_at_press: None, note_h: 0, counts: [0; SORTS.len()], rows: Vec::new(),
+            select: ReadSelect::default() }
+    }
+}
+
+/// The height of `rows` rows of switches (none: no room is taken).
+fn kinds_h(rows: usize) -> f32 { if rows == 0 { 0.0 } else { rows as f32 * CHIP + (rows - 1) as f32 * CHIP_GAP + KINDS_PAD } }
+/// A count as a switch shows it: whole up to 9999, then in thousands.
+fn count_words(n: usize) -> String { if n < 10_000 { n.to_string() } else { format!("{}k", n / 1000) } }
+
+fn px(logical: f32, scale: u32) -> i32 { logical_px(logical, scale) }
+fn logical(device: i32, scale: u32) -> f32 { device as f32 * 120.0 / scale.max(1) as f32 }
+fn content_w() -> AxisRule { AxisRule { rule: SizeRule::Content, min: None, max: None } }
+
+/// The text a message shows: the whole of it, or its start when it is long and folded, and how many characters are hidden.
+fn shown_text(block: &Block, unfolded: bool) -> (String, usize) {
+    let count = block.text.chars().count();
+    if unfolded || count <= FOLD { return (block.text.clone(), 0); }
+    let mut cut: String = block.text.chars().take(FOLD).collect();
+    if let Some(blank) = cut.rfind(char::is_whitespace).filter(|&b| b > FOLD / 2) { cut.truncate(blank); }
+    let hidden = count - cut.chars().count();
+    cut.push('…');
+    (cut, hidden)
+}
+fn long(block: &Block) -> bool { block.text.chars().count() > FOLD }
+/// The text of a message: its label line (who, and the local time) and its text.
+fn spec_of(block: &Block, body: String) -> TextSpec {
+    let sort = Sort::of(block.role);
+    let label = match block.time {
+        Some(t) => format!("{} · {}\n", sort.label(), t.with_timezone(&Local).format("%H:%M")),
+        None => format!("{}\n", sort.label()),
+    };
+    let (label_color, color, italic) = match sort {
+        Sort::You => (ACCENT, TEXT, false),
+        Sort::Claude => (TEXT, TEXT, false),
+        Sort::Thinking => (MUTED, MUTED, true),
+        Sort::Tools | Sort::Output => (MUTED, MUTED, false),
+        Sort::Other => (MUTED, MUTED, true),
+    };
+    let span = |text: String, color, weight, italic| Span { text, color, size: SIZE, weight, italic, image: None, family: None };
+    TextSpec { spans: vec![span(label, label_color, 700, false), span(body, color, 400, italic)], wrap: true, ellipsis: false, selectable: false, caret: None }
+}
+/// The words of a kind's switch: a tick when it is on, its label, and how many messages of it there are (dimmer).
+fn chip_spec(sort: Sort, on: bool, count: usize) -> TextSpec {
+    let label = if on { format!("✓ {} ", sort.label()) } else { format!("{} ", sort.label()) };
+    let span = |text: String, color| Span { text, color, size: 12.0, weight: 400, italic: false, image: None, family: None };
+    TextSpec { spans: vec![span(label, if on { TEXT } else { MUTED }), span(count_words(count), MUTED)], wrap: false, ellipsis: false, selectable: false, caret: None }
+}
+/// The words of the note line (why a click found no place), wrapped whole.
+fn note_spec(note: &str) -> TextSpec {
+    TextSpec { spans: vec![Span { text: note.to_owned(), color: rgba(230, 170, 90), size: 12.0, weight: 400, italic: false, image: None, family: None }], wrap: true, ellipsis: false, selectable: false, caret: None }
+}
+/// The plate under a message: the owner's turns stand out from the rest.
+fn plate_of(sort: Sort) -> rustam_tree::Color {
+    match sort { Sort::You => rgba(16, 42, 58), Sort::Claude => rgba(24, 29, 34), _ => rgba(18, 21, 24) }
+}
+
+impl Chat {
+    /// The kinds from the window's state file (unknown words are passed over); none: the default.
+    pub fn set_kinds(&mut self, kinds: Option<&[String]>) {
+        self.sorts = kinds.map_or(DEFAULT_SORTS, |names| SORTS.iter().filter(|s| names.iter().any(|n| n == s.name())).fold(0, |bits, s| bits | s.bit()));
+    }
+    fn kinds(&self) -> Vec<String> { SORTS.iter().filter(|s| self.shows(**s)).map(|s| s.name().to_owned()).collect() }
+    fn shows(&self, sort: Sort) -> bool { self.sorts & sort.bit() != 0 }
+    pub(super) fn open_for(&self, session: &str) -> bool { self.opened.contains(session) }
+    fn block(&self, id: u64) -> Option<&Block> { id.checked_sub(self.first).and_then(|i| self.blocks.get(usize::try_from(i).ok()?)) }
+    fn item(&self, i: usize) -> Item {
+        let id = self.first + i as u64;
+        let block = &self.blocks[i];
+        let (text, _) = shown_text(block, self.unfolded.contains(&id));
+        Item { id, kind: Sort::of(block.role) as u8, text }
+    }
+    /// The pager's messages for the kinds shown now; the first message in the view stays where it is.
+    fn reshow(&mut self) {
+        let items = (0..self.blocks.len()).filter(|&i| self.shows(Sort::of(self.blocks[i].role))).map(|i| self.item(i)).collect();
+        self.pager.set_items(items);
+    }
+    /// The panel is to show `path` (none: it shows nothing and follows nothing). Another file than the one followed: the
+    /// follow is dropped and the new one read (on its thread when the window has a loop, else here).
+    fn show(&mut self, path: Option<PathBuf>) {
+        if self.source == path { return; }
+        self.follow = None;
+        self.generation += 1;
+        self.source.clone_from(&path);
+        self.blocks.clear();
+        self.first = 0;
+        self.unfolded.clear();
+        self.note = None;
+        self.marked = None;
+        self.body = Body::Reading;
+        self.pager.set_items(Vec::new());
+        let Some(path) = path else { return };
+        match self.tx.clone() {
+            Some(tx) => {
+                let generation = self.generation;
+                match Follow::start(path, move |news| tx.send((generation, news)).is_ok()) {
+                    Ok(follow) => self.follow = Some(follow),
+                    Err(e) => self.body = Body::Failed(e.to_string()),
+                }
+            }
+            None => { self.news(match transcript::read(&path, usize::MAX) { Ok(t) => News::Read(t), Err(e) => News::Failed(e.to_string()) }); }
+        }
+    }
+    /// What the follow read. True when the panel has something new to lay out.
+    fn news(&mut self, news: News) -> bool {
+        match news {
+            News::Read(Transcript { blocks, .. }) => {
+                self.blocks = blocks;
+                self.first = 0;
+                self.keep_newest();
+                self.unfolded.clear();
+                self.body = Body::Ready;
+                self.to_end = true;
+                self.reshow();
+            }
+            News::Added(blocks) => {
+                let from = self.blocks.len();
+                self.blocks.extend(blocks);
+                if self.keep_newest() { self.reshow(); } else {
+                    let items = (from..self.blocks.len()).filter(|&i| self.shows(Sort::of(self.blocks[i].role))).map(|i| self.item(i)).collect::<Vec<_>>();
+                    // A view at the end stays at the end (`Pager::append`). Even with none shown the switches' counts
+                    // changed: the panel is laid out again.
+                    if !items.is_empty() { self.pager.append(items); }
+                }
+            }
+            News::Failed(why) if self.blocks.is_empty() => self.body = Body::Failed(why),
+            News::Failed(why) => self.note = Some(format!("The transcript can no longer be read: {why}")),
+        }
+        self.recount();
+        true
+    }
+    /// The counts of the kinds, from the blocks kept.
+    fn recount(&mut self) {
+        self.counts = [0; SORTS.len()];
+        for block in &self.blocks { self.counts[Sort::of(block.role) as usize] += 1; }
+    }
+    /// The kinds this conversation has messages of: only they have switches. A kind chosen but absent stays chosen.
+    fn present(&self) -> impl Iterator<Item = Sort> + '_ { SORTS.into_iter().filter(|s| self.counts[*s as usize] > 0) }
+    /// Only the newest `KEEP` blocks stay. True when some went.
+    fn keep_newest(&mut self) -> bool {
+        let over = self.blocks.len().saturating_sub(KEEP);
+        if over == 0 { return false; }
+        self.blocks.drain(..over);
+        self.first += over as u64;
+        true
+    }
+    /// The heights, the place of the view and the messages in it, for a panel `width` logical points wide and `height`
+    /// device px high (`ViewState::body_h`).
+    fn prepare(&mut self, width: f32, height: i32, scale: u32, cx: &Cx, cache: &MeasureCache, scroll: &mut rustam_tree::ScrollOffsets) {
+        let scale = scale.max(1);
+        if self.scale != scale { self.scale = scale; self.pager.set_metrics(px(ESTIMATE, scale), px(GAP, scale)); }
+        let text_w = px(width - 2.0 * PAD - 2.0 * CARD_PAD, scale).max(1);
+        if text_w != self.width { self.width = text_w; self.pager.set_width(text_w); }
+        let m = TextMeasure::new(cx, cache);
+        // The note line is as high as its words wrapped at the panel's width: all of it is read.
+        let note = self.note.as_deref().map_or(0, |note| m.text(&note_spec(note), Some(px(width - 2.0 * PAD - 2.0, scale).max(1)), scale).h + px(NOTE_PAD, scale));
+        self.note_h = note;
+        // The switches of the kinds present, packed into rows as wide as the panel (each as wide as its words).
+        let room = px(width - 2.0 * PAD, scale);
+        let mut rows: Vec<Vec<Sort>> = Vec::new();
+        let mut used = 0;
+        for sort in self.present() {
+            let w = m.text(&chip_spec(sort, self.shows(sort), self.counts[sort as usize]), None, scale).w + px(CHIP_SIDES, scale);
+            match rows.last_mut() {
+                Some(row) if used + px(CHIP_GAP, scale) + w <= room => { row.push(sort); used += px(CHIP_GAP, scale) + w; }
+                _ => { rows.push(vec![sort]); used = w; }
+            }
+        }
+        self.rows = rows;
+        self.viewport = (height - px(HEAD + kinds_h(self.rows.len()), scale) - note).max(1);
+        if std::mem::take(&mut self.to_end) { self.pager.scroll_to_end(self.viewport); }
+        let (blocks, first) = (&self.blocks, self.first);
+        let (pad, more) = (px(2.0 * CARD_PAD, scale), px(MORE, scale));
+        // A message's text is its item's (folded or whole, `Chat::item`): the height of the text shown.
+        let mut measure = |item: &Item, w: i32| {
+            let Some(block) = item.id.checked_sub(first).and_then(|i| usize::try_from(i).ok()).and_then(|i| blocks.get(i)) else { return 0 };
+            m.text(&spec_of(block, item.text.clone()), Some(w), scale).h + pad + if long(block) { more } else { 0 }
+        };
+        let window = self.pager.window(self.viewport, px(MARGIN, scale), &mut measure);
+        scroll.insert(scroll_key(), Offset { x: 0, y: i32::try_from(window.offset).unwrap_or(i32::MAX) });
+        let cards = window.items.iter().map(|p| Card { id: self.pager.item(p.index).id, height: p.height }).collect();
+        self.frame = Frame { scale, first_y: window.items.first().map_or(0, |p| p.y), total: window.total, cards };
+    }
+    /// The wheel or the bar moved the panel's scroll: the pager follows the tree.
+    fn scrolled(&mut self, y: i32) {
+        let delta = i64::from(y) - self.pager.offset();
+        self.pager.scroll_by(delta, self.viewport);
+    }
+
+    fn head(&self) -> Node {
+        let mut head = Node::new(Key::from_text("chat-head"), Kind::Row);
+        head.size.w = fill(); head.size.h = fixed(HEAD);
+        head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+        head.style.padding = Edges { left: PAD + 2.0, top: 0.0, right: PAD + CARD_PAD, bottom: 0.0 };
+        let mut title = text(Key::from_text("chat-title"), "Chat", TEXT, 14.0, true);
+        title.size.w = fill();
+        title.behave.tooltip = Some("The conversation with Claude Code without the work between. Click a message to see it in the terminal.".into());
+        head.children.push(title);
+        let mut close = icon_button(close_key(), "×");
+        close.size.w = fixed(28.0); close.size.h = fixed(28.0); close.flex.justify = Justify::Center;
+        close.behave.tooltip = Some("Hide the chat".into());
+        head.children.push(close);
+        head
+    }
+    /// The switches of the kinds this conversation has, in the rows `prepare` packed. None: it has no message yet.
+    fn switches(&self) -> Option<Node> {
+        if self.rows.is_empty() { return None; }
+        let mut rows = Node::new(Key::from_text("chat-kinds"), Kind::Col);
+        rows.size.w = fill(); rows.size.h = fixed(kinds_h(self.rows.len()));
+        rows.flex.gap = CHIP_GAP;
+        rows.style.padding = Edges { left: PAD, top: 2.0, right: PAD, bottom: KINDS_PAD - 2.0 };
+        for (r, sorts) in self.rows.iter().enumerate() {
+            let mut row = Node::new(Key::from_text("chat-kinds-row").child_number(r as u64), Kind::Row);
+            row.size.w = fill(); row.size.h = fixed(CHIP);
+            row.flex = Flex { gap: CHIP_GAP, align: Align::Center, ..Flex::default() };
+            for &sort in sorts {
+                let (on, count) = (self.shows(sort), self.counts[sort as usize]);
+                let key = sort_key(sort);
+                let mut chip = Node::new(key, Kind::Row);
+                chip.size.w = content_w(); chip.size.h = fixed(CHIP);
+                chip.flex = Flex { gap: 4.0, align: Align::Center, ..Flex::default() };
+                chip.style.padding = Edges { left: 9.0, top: 0.0, right: CHIP_SIDES - 9.0, bottom: 0.0 };
+                chip.style.radius = CHIP / 2.0;
+                chip.style.fill = Some(super::widgets::toggle_fill(on));
+                let tooltip = format!("{} {} ({count} in this conversation)", if on { "Hide" } else { "Show" }, sort.what());
+                chip.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tooltip), ..Behave::default() };
+                chip.children.push(Node::new(key.child_text("label"), Kind::Leaf(Leaf::Text(chip_spec(sort, on, count)))));
+                row.children.push(chip);
+            }
+            rows.children.push(row);
+        }
+        Some(rows)
+    }
+    fn note_line(&self) -> Option<Node> {
+        let note = self.note.as_deref()?;
+        let mut line = Node::new(note_key(), Kind::Col);
+        line.size.w = fill(); line.size.h = fixed(logical(self.note_h, self.frame.scale.max(1)));
+        line.style.padding = Edges { left: PAD + 2.0, top: 2.0, right: PAD, bottom: NOTE_PAD - 2.0 };
+        let mut words = Node::new(note_key().child_text("text"), Kind::Leaf(Leaf::Text(note_spec(note))));
+        words.size.w = fill(); words.size.h = fill();
+        line.children.push(words);
+        Some(line)
+    }
+    fn card(&self, card: &Card, gap: i32, scale: u32) -> Option<Node> {
+        let block = self.block(card.id)?;
+        let sort = Sort::of(block.role);
+        let key = message_key(card.id);
+        let unfolded = self.unfolded.contains(&card.id);
+        let (body, hidden) = shown_text(block, unfolded);
+        let mut slot = Node::new(key.child_text("slot"), Kind::Col);
+        slot.size.w = fill(); slot.size.h = fixed(logical(card.height + gap, scale));
+        slot.style.padding.bottom = logical(gap, scale);
+        let mut n = Node::new(key, Kind::Col);
+        n.size.w = fill(); n.size.h = fill();
+        n.style.padding = Edges { left: CARD_PAD, top: CARD_PAD, right: CARD_PAD, bottom: CARD_PAD };
+        n.style.radius = 6.0;
+        n.style.fill = Some(Fills { normal: plate_of(sort), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+        if self.marked == Some(card.id) { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.5 }); }
+        n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Show in the terminal".into()), ..Behave::default() };
+        let mut words = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(spec_of(block, body))));
+        words.size.w = fill(); words.size.h = fill();
+        // Named to the selection in the panel's order: a drag selects over messages, a copy puts a line between them.
+        n.children.push(self.select.text(words, Join::Line));
+        if long(block) {
+            let mut more = Node::new(more_key(card.id), Kind::Row);
+            more.size.w = content_w(); more.size.h = fixed(MORE);
+            more.flex.align = Align::Center;
+            more.style.radius = 4.0;
+            more.style.padding = Edges { left: 4.0, top: 0.0, right: 6.0, bottom: 0.0 };
+            more.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+            more.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+            let label = if unfolded { "▴ Show less".to_owned() } else { format!("▾ Show all ({hidden} more characters)") };
+            more.children.push(text(more_key(card.id).child_text("label"), label, ACCENT, 12.0, false));
+            n.children.push(more);
+        }
+        slot.children.push(n);
+        Some(slot)
+    }
+    /// The panel, `width` logical points wide.
+    fn panel(&self, width: f32) -> Node {
+        let mut parts = vec![self.head()];
+        parts.extend(self.switches());
+        parts.extend(self.note_line());
+        let mut content = Node::new(Key::from_text("chat-content"), Kind::Col);
+        content.size.w = fill();
+        content.style.padding = Edges { left: PAD, top: 0.0, right: PAD, bottom: 0.0 };
+        let words = match &self.body {
+            Body::Reading => Some("Reading the conversation…".to_owned()),
+            Body::Failed(why) => Some(format!("Could not read the conversation: {why}")),
+            Body::Ready if self.blocks.is_empty() => Some("No messages yet.".to_owned()),
+            Body::Ready if self.pager.is_empty() => Some("Every kind of message here is hidden: choose one above.".to_owned()),
+            Body::Ready => None,
+        };
+        if let Some(words) = words {
+            let mut line = Node::new(Key::from_text("chat-empty"), Kind::Leaf(Leaf::Text(TextSpec { spans: vec![Span { text: words, color: MUTED, size: 12.0, weight: 400, italic: false, image: None, family: None }], wrap: true, ellipsis: false, selectable: false, caret: None })));
+            line.size.w = fill();
+            line.style.padding = Edges { left: 2.0, top: 6.0, right: 0.0, bottom: 0.0 };
+            content.children.push(line);
+        } else {
+            let scale = self.frame.scale.max(1);
+            let gap = px(GAP, scale);
+            let spacer = |name: &str, device: i64| { let mut s = Node::new(Key::from_text(name), Kind::Col); s.size.w = fill(); s.size.h = fixed(logical(i32::try_from(device).unwrap_or(i32::MAX), scale)); s };
+            if self.frame.first_y > 0 { content.children.push(spacer("chat-before", self.frame.first_y)); }
+            let mut end = self.frame.first_y;
+            for card in &self.frame.cards {
+                content.children.extend(self.card(card, gap, scale));
+                end += i64::from(card.height + gap);
+            }
+            if end < self.frame.total { content.children.push(spacer("chat-after", self.frame.total - end)); }
+        }
+        let mut scroll = Node::new(scroll_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
+        scroll.size.w = fill(); scroll.size.h = fill();
+        scroll.children.push(content);
+        parts.push(scroll);
+        self.select.built();
+        panel(panel_key(), Some(width), parts)
+    }
+}
+
+/// The button over the terminal beside «Questions» and «Reports».
+pub fn button(open: bool) -> Node {
+    let mut n = icon_button(button_key(), "Chat");
+    n.size.w = content_w();
+    n.size.h = fixed(22.0);
+    n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
+    n.style.fill = Some(super::widgets::toggle_fill(open));
+    n.behave.tooltip = Some(if open { "Hide the chat" } else { "Show only the conversation: your messages and Claude's answers" }.into());
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
+    n
+}
+
+/// The steps of `--script` for the panel. Messages are counted from 0 in the panel's order (0: the oldest shown).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// `chat-toggle`: the button over the terminal.
+    Toggle,
+    /// `chat-kind K`: the switch of kind K (0 You, 1 Claude, 2 Thinking, 3 Tool calls, 4 Tool output, 5 Other).
+    Kind(usize),
+    /// `chat-click N`: a click on message N.
+    Click(usize),
+    /// `chat-more N`: «Show all» / «Show less» of message N; `chat-more last`: of the newest long message shown.
+    More(usize),
+    /// `chat-scroll DY`: the panel scrolls by DY logical points (negative: up).
+    Scroll(i32),
+}
+
+pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
+    let part = part.trim();
+    let (word, rest) = part.split_once(' ').map_or((part, ""), |(w, r)| (w, r.trim()));
+    let number = || rest.parse::<usize>().map_err(|_| format!("{word}: a number expected"));
+    Some(match word {
+        "chat-toggle" => Ok(Step::Toggle),
+        "chat-kind" => number().and_then(|k| if k < SORTS.len() { Ok(Step::Kind(k)) } else { Err(format!("chat-kind: 0..{} expected", SORTS.len() - 1)) }),
+        "chat-click" => number().map(Step::Click),
+        "chat-more" if rest == "last" => Ok(Step::More(usize::MAX)),
+        "chat-more" => number().map(Step::More),
+        "chat-scroll" => rest.parse::<i32>().map(Step::Scroll).map_err(|_| "chat-scroll: a number expected".to_owned()),
+        _ => return None,
+    })
+}
+
+impl Ui {
+    /// The live session shown and its row's transcript: the conversation the panel shows. None for a session without one
+    /// (a shell, a program the reader does not know, a Claude Code that has not written its first record yet): it has no
+    /// «Chat» button.
+    fn chat_source(&self) -> Option<(String, PathBuf)> {
+        let session = super::view::selected_terminal(&self.model, &self.state)?;
+        let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session))?;
+        Some((session.to_owned(), row.transcript.clone()?))
+    }
+    /// Join the loop: the follows' news comes through a channel of it.
+    pub(super) fn chat_attach(&mut self, handle: &LoopHandle<'static, Win>) {
+        let (tx, rx) = channel::channel();
+        let inbox = self.chat.inbox.clone();
+        match handle.insert_source(rx, move |event, _, _| { if let channel::Event::Msg(news) = event { inbox.borrow_mut().push(news); } }) {
+            Ok(_) => self.chat.tx = Some(tx),
+            Err(e) => eprintln!("rustam: chat channel: {e}"),
+        }
+    }
+    /// What the follow read since the loop last woke; news of a follow that was dropped is not taken.
+    pub(super) fn take_chat(&mut self, cx: &mut Cx) {
+        let news = std::mem::take(&mut *self.chat.inbox.borrow_mut());
+        let generation = self.chat.generation;
+        let mut changed = false;
+        for (from, news) in news { if from == generation { changed |= self.chat.news(news); } }
+        if changed && self.chat.showing { self.rebuild(cx); }
+    }
+    /// Before each layout, after the reports' (`ask_prepare`): the panel stands when it is the session's right panel and
+    /// the session has a conversation; what it shows follows that.
+    pub(super) fn chat_prepare(&mut self, session: Option<&str>) {
+        let wanted = session.filter(|s| self.right_panel(s) == Some(Right::Chat)).and_then(|s| self.chat_source().filter(|(shown, _)| shown == s)).map(|(_, path)| path);
+        self.chat.showing = wanted.is_some();
+        self.chat.show(wanted);
+    }
+    /// The panel's layout of the messages, once it is known to stand (`ask_prepare`).
+    pub(super) fn chat_frame(&mut self, cx: &Cx) {
+        if !self.chat.showing { return; }
+        let (width, height, scale) = (self.state.shown_ask(), self.state.body_h(), self.state.scale120);
+        self.chat.prepare(width, height, scale, cx, &self.measures, &mut self.state.tree.scroll);
+    }
+    pub(super) fn chat_panel(&self) -> Option<Node> { self.chat.showing.then(|| self.chat.panel(self.state.shown_ask())) }
+    /// The button, for a session with a conversation.
+    pub(super) fn chat_button(&self) -> Option<Node> { self.chat_source().map(|_| button(self.chat.showing)) }
+    /// The questions' or the reports' button opens them: the chat closes for the session.
+    pub(super) fn chat_close(&mut self, session: &str) { self.chat.opened.remove(session); }
+    /// The button and «×»: the panel closes, or opens in place of the questions and the reports (closing them).
+    fn chat_toggle(&mut self) -> bool {
+        let Some(session) = self.questions.shown_session().map(str::to_owned) else { return false };
+        let open = self.chat.opened.contains(&session);
+        // Open where the window had no room for it: the click is the owner's asking, it stands.
+        if open && self.right_panel(&session) == Some(Right::Chat) && !self.chat.showing { self.ask_insist(&session); return true; }
+        if open && self.chat.showing { self.chat.opened.remove(&session); return true; }
+        self.ask_close_for_reports(&session);
+        self.report_close(&session);
+        self.ask_insist(&session);
+        self.chat.opened.insert(session);
+        true
+    }
+    /// A press of the pointer on the panel or its button: whether the terminal had the keyboard, so the click gives it
+    /// back (`chat_click`). Takes nothing.
+    pub(super) fn chat_press(&mut self, ev: &InputEvent) {
+        let InputEvent::PointerButton { x, y, pressed: true, .. } = ev else { return };
+        let hit = rustam_tree::hit(&self.laid, self.point(*x, *y));
+        // The window's own nodes holding it (a selection of the panel took it for Ctrl+C) count as the terminal's: a
+        // click on a message gives it back.
+        self.chat.keys_at_press = (hit.contains(&panel_key()) || hit.contains(&button_key())).then(|| self.term_keys() || self.keys == Holder::Window);
+    }
+    /// The selection of the messages' text, by the Reports panel's code (`read_select.rs`, `report_event`): the left
+    /// button presses, drags and lets go (the tree still gets each, so a click without a move is a click on the message;
+    /// a drag lets the tree's press go, so its release scrolls the terminal nowhere). A drag that selected puts the text
+    /// on PRIMARY and takes the keyboard from the terminal, so Ctrl+C copies it there and not into the program; the
+    /// right button opens the text's menu (Copy, Select All). True when taken.
+    pub(super) fn chat_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        if !self.chat.showing { return false; }
+        let scale = self.state.scale120;
+        match ev {
+            InputEvent::PointerButton { x, y, button, pressed: true } => {
+                let p = self.point(*x, *y);
+                if !rustam_tree::hit(&self.laid, p).contains(&panel_key()) { return false; }
+                match *button {
+                    0x110 => { if self.chat.select.press(&self.laid, p, (*x, *y), cx.now(), scale, cx) { self.rebuild(cx); } false }
+                    0x111 => { self.open_report_menu(p, cx); true }
+                    _ => false,
+                }
+            }
+            InputEvent::PointerMove { x, y } if self.chat.select.held() => {
+                let p = self.point(*x, *y);
+                if self.chat.select.drag_to(&self.laid, p, scale, cx) { self.state.tree.pressed = None; self.rebuild(cx); }
+                false
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.chat.select.held() => {
+                let (changed, text) = self.chat.select.release();
+                if let Some(text) = text {
+                    cx.copy(crate::app::Board::Primary, text);
+                    self.chat.keys_at_press = None;
+                    self.keys_off_terminal();
+                }
+                if changed { self.rebuild(cx); }
+                false
+            }
+            InputEvent::Key { unshifted: 0x63, mods, pressed: true, .. } if mods.ctrl && !mods.alt && !mods.logo && !self.term_keys() => {
+                let Some(text) = self.chat.select.selected() else { return false };
+                cx.copy(crate::app::Board::Clipboard, text);
+                true
+            }
+            _ => false,
+        }
+    }
+    /// One selection in the window (as `report_select_elsewhere`): a press outside the panel, or a key other than Ctrl+C
+    /// and the modifiers, takes the panel's selection away. Takes nothing.
+    pub(super) fn chat_select_elsewhere(&mut self, ev: &InputEvent, cx: &mut Cx) {
+        if self.menu.as_ref().is_some_and(|m| m.target == super::menu::Target::Report) { return; }
+        let elsewhere = match ev {
+            InputEvent::PointerButton { x, y, pressed: true, .. } => !(self.chat.showing && rustam_tree::hit(&self.laid, self.point(*x, *y)).contains(&panel_key())),
+            InputEvent::Key { keysym, unshifted, mods, pressed: true, .. } => {
+                let modifier = matches!(keysym, 0xffe1..=0xffee | 0xfe01..=0xfe0f);
+                !modifier && !(*unshifted == 0x63 && mods.ctrl && !mods.alt && !mods.logo)
+            }
+            _ => false,
+        };
+        if elsewhere && self.chat.select.clear() { self.rebuild(cx); }
+    }
+    /// A click on the panel or its button. `None`: not the panel's key.
+    pub(super) fn chat_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        let done = self.chat_click_key(key, cx);
+        // The panel takes no keyboard: the terminal keeps what it had at the press.
+        if done.is_some() && self.chat.keys_at_press.take() == Some(true) { self.give_keys(Holder::Terminal); }
+        done
+    }
+    fn chat_click_key(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        if key == button_key() || key == close_key() { return Some(self.chat_toggle()); }
+        if !self.chat.showing { return None; }
+        if let Some(&sort) = SORTS.iter().find(|s| key == sort_key(**s) || key == sort_key(**s).child_text("label")) {
+            // A kind the conversation has none of has no switch (its choice is kept as it was).
+            if self.chat.counts[sort as usize] == 0 { return Some(false); }
+            self.chat.sorts ^= sort.bit();
+            self.chat.reshow();
+            let kinds = self.chat.kinds();
+            self.persist_chat_kinds(kinds);
+            return Some(true);
+        }
+        let ids: Vec<u64> = self.chat.frame.cards.iter().map(|c| c.id).collect();
+        for id in ids {
+            if key == more_key(id) || key == more_key(id).child_text("label") {
+                if !self.chat.unfolded.remove(&id) { self.chat.unfolded.insert(id); }
+                self.chat.reshow();
+                return Some(true);
+            }
+            if key == message_key(id) || key == message_key(id).child_text("text") {
+                self.chat_jump(id, cx);
+                return Some(true);
+            }
+        }
+        None
+    }
+    /// The click on message `id`: the terminal scrolls to where Claude Code drew it and marks it there, or the note says
+    /// why it cannot.
+    fn chat_jump(&mut self, id: u64, cx: &mut Cx) {
+        let Some(i) = id.checked_sub(self.chat.first).and_then(|i| usize::try_from(i).ok()).filter(|&i| i < self.chat.blocks.len()) else { return };
+        self.chat.marked = Some(id);
+        let shown = self.chat_source().map(|(s, _)| s);
+        let Some(lines) = self.pane.as_ref().filter(|open| Some(&open.session) == shown.as_ref()).map(|open| open.pane.all_lines()) else {
+            self.chat.note = Some("The terminal of this session is not shown.".into());
+            return;
+        };
+        let messages: Vec<(Role, &str)> = self.chat.blocks.iter().map(|b| (b.role, b.text.as_str())).collect();
+        let found = find::find(&lines, &messages, i);
+        crate::timing::mark(format_args!("chat jump: message {i} of {}, {} terminal rows: {found:?}", messages.len(), lines.len()));
+        let sort = Sort::of(self.chat.blocks[i].role);
+        self.chat.note = match found {
+            Ok(place) => if self.with_pane(cx, |pane, cx| pane.show_lines(place.first, place.last, cx)) == Some(true) { None } else { Some("The terminal changed before it could scroll there.".into()) },
+            Err(find::Missing::NotDrawn) => Some(format!("Claude Code does not draw {} in the terminal.", sort.what())),
+            Err(find::Missing::NotFound) => Some(format!("This message is not in the terminal's history: {}.", match sort {
+                Sort::Tools | Sort::Output => "Claude Code drew it folded, or the history begins after it",
+                _ => "the history begins after it (the conversation was resumed, cleared or compacted, or the history is shorter)",
+            })),
+        };
+    }
+    /// The panel's scroll moved in the tree (the wheel, the bar).
+    pub(super) fn chat_scrolled(&mut self) {
+        let y = self.state.tree.scroll.get(&scroll_key()).map_or(0, |o| o.y);
+        self.chat.scrolled(y);
+    }
+    /// A step of `--script`.
+    pub(super) fn script_chat(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
+        let nth = |ui: &Ui, n: usize| {
+            // `last`: the newest long message of the ones laid out now.
+            if n == usize::MAX { return ui.chat.frame.cards.iter().rev().map(|c| c.id).find(|&id| ui.chat.block(id).is_some_and(long)); }
+            (n < ui.chat.pager.len()).then(|| ui.chat.pager.item(n).id)
+        };
+        let done = match step {
+            Step::Toggle => self.chat_toggle(),
+            Step::Kind(k) => self.chat_click_key(sort_key(SORTS[k]), cx).unwrap_or(false),
+            Step::Click(n) => match nth(self, n) {
+                Some(id) => { self.chat_jump(id, cx); true }
+                None => false,
+            },
+            Step::More(n) => match nth(self, n) {
+                Some(id) if self.chat.block(id).is_some_and(long) => { if !self.chat.unfolded.remove(&id) { self.chat.unfolded.insert(id); } self.chat.reshow(); true }
+                _ => false,
+            },
+            Step::Scroll(dy) => { self.chat.pager.scroll_by(i64::from(px(dy as f32, self.state.scale120)), self.chat.viewport); true }
+        };
+        if done { self.rebuild(cx) } else { (0, 0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::foreign::tests::{Rig, click, rig};
+    use super::super::model::SessionRow;
+    use super::super::view::session_key;
+    use rustam_proto::frame::Message;
+    use crate::app::Content;
+
+    fn line(v: serde_json::Value) -> String { format!("{v}\n") }
+    fn user(text: &str) -> String { line(serde_json::json!({"type": "user", "timestamp": "2026-12-01T10:00:00Z", "message": {"content": text}})) }
+    fn said(items: serde_json::Value) -> String { line(serde_json::json!({"type": "assistant", "timestamp": "2026-12-01T10:00:01Z", "message": {"content": items}})) }
+    fn answer(text: &str) -> String { said(serde_json::json!([{"type": "text", "text": text}])) }
+    /// A small conversation with every kind of message in it.
+    fn conversation() -> String {
+        [user("first question"),
+            said(serde_json::json!([{"type": "thinking", "thinking": "pondering"}, {"type": "text", "text": "first answer"}, {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}])),
+            line(serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "a.txt"}]}})),
+            answer("second answer"),
+            line(serde_json::json!({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"})),
+            user("second question"), answer("last answer")].concat()
+    }
+    /// The rig's window: session 1 ("s1") runs Claude Code with the conversation `text`, session 4 ("s4") a shell.
+    fn window(name: &str, text: &str) -> Rig {
+        let mut r = rig(name);
+        let path = r.scratch.join("conversation.jsonl");
+        std::fs::write(&path, text).unwrap();
+        let mut model = r.ui.model.clone();
+        model.sessions[0].transcript = Some(path);
+        let shell = SessionRow { id: 4, name: "shell".into(), terminal: Some("s4".into()), claude: None, transcript: None, ..model.sessions[0].clone() };
+        model.sessions.push(shell);
+        r.ui.apply_model(model, &mut r.cx);
+        click(&mut r, session_key(1));
+        r
+    }
+    /// The texts of the messages laid out now, in order.
+    fn cards(r: &Rig) -> Vec<String> {
+        r.ui.chat.frame.cards.iter().filter(|c| r.ui.laid.get(message_key(c.id)).is_some()).map(|c| r.ui.chat.block(c.id).unwrap().text.clone()).collect()
+    }
+    fn open(r: &mut Rig) { click(r, button_key()); }
+    fn at_end(r: &Rig) -> bool { r.ui.chat.pager.at_end(r.ui.chat.viewport) }
+
+    #[test]
+    fn the_button_shows_the_owners_turns_and_claudes_answers_in_order_and_keeps_the_terminals_keyboard() {
+        let mut r = window("chat-open", &conversation());
+        assert!(r.ui.laid.get(button_key()).is_some(), "a session with a conversation has the button");
+        assert!(r.ui.laid.get(panel_key()).is_none());
+        assert!(r.ui.term_keys(), "the terminal has the keyboard");
+        open(&mut r);
+        assert!(r.ui.laid.get(panel_key()).is_some());
+        assert_eq!(cards(&r), ["first question", "first answer", "second answer", "second question", "last answer"]);
+        assert!(at_end(&r), "the newest message is in the view");
+        assert!(r.ui.term_keys(), "opening the panel leaves the keyboard in the terminal");
+        let you = r.ui.laid.get(message_key(0)).unwrap().rect;
+        let last = r.ui.laid.get(message_key(7)).unwrap().rect;
+        assert!(you.y < last.y, "the oldest above, the newest below");
+        // A shell has no conversation: no button, no panel.
+        click(&mut r, session_key(4));
+        assert!(r.ui.laid.get(button_key()).is_none() && r.ui.laid.get(panel_key()).is_none());
+        // Back on the session the panel is open as it was left; «×» closes it.
+        click(&mut r, session_key(1));
+        assert!(r.ui.laid.get(panel_key()).is_some());
+        click(&mut r, close_key());
+        assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.chat.follow.is_none() && r.ui.chat.source.is_none(), "closed, the panel follows nothing");
+    }
+
+    #[test]
+    fn the_switches_choose_the_kinds_for_every_session_and_the_choice_is_kept_in_the_state_file() {
+        let mut r = window("chat-kinds", &conversation());
+        open(&mut r);
+        click(&mut r, sort_key(Sort::Tools));
+        click(&mut r, sort_key(Sort::Output));
+        assert_eq!(cards(&r), ["first question", "first answer", "⚙ Bash — ls", "a.txt", "second answer", "second question", "last answer"]);
+        click(&mut r, sort_key(Sort::You));
+        click(&mut r, sort_key(Sort::Thinking));
+        click(&mut r, sort_key(Sort::Other));
+        assert_eq!(cards(&r), ["pondering", "first answer", "⚙ Bash — ls", "a.txt", "second answer", "Conversation compacted", "last answer"]);
+        r.ui.flush_state();
+        let saved = rustam_state::Store::open(r.scratch.join("window.json")).0.state().chat_kinds.clone();
+        assert_eq!(saved, Some(["claude", "thinking", "tools", "output", "other"].map(String::from).to_vec()));
+        // A window started on that file shows the same kinds; a file without the field, the default.
+        let mut chat = Chat::default();
+        chat.set_kinds(saved.as_deref());
+        assert_eq!(chat.sorts, r.ui.chat.sorts);
+        chat.set_kinds(None);
+        assert_eq!(chat.kinds(), ["you", "claude"]);
+        // Every kind hidden: the panel says how to bring them back.
+        for sort in [Sort::Claude, Sort::Thinking, Sort::Tools, Sort::Output, Sort::Other] { click(&mut r, sort_key(sort)); }
+        assert!(r.ui.laid.get(Key::from_text("chat-empty")).is_some());
+    }
+
+    /// The follow's news (an event of the file's watch) puts the new messages at the end; a view at the end stays there,
+    /// one the owner scrolled up stays where he put it.
+    #[test]
+    fn new_messages_come_at_the_end_and_a_view_scrolled_up_stays() {
+        let many: String = (0..40).map(|i| user(&format!("question {i}")) + &answer(&format!("answer {i} with some words to wrap over a line or two of the panel"))).collect();
+        let mut r = window("chat-news", &many);
+        open(&mut r);
+        assert!(at_end(&r));
+        let generation = r.ui.chat.generation;
+        let block = |text: &str| Block { role: Role::User, time: None, text: text.into() };
+        r.ui.chat.inbox.borrow_mut().push((generation, News::Added(vec![block("one more")])));
+        r.ui.take_chat(&mut r.cx);
+        assert_eq!(cards(&r).last().map(String::as_str), Some("one more"));
+        assert!(at_end(&r), "the view followed the new message");
+        r.ui.run_script(crate::ui::ScriptAction::Chat(Step::Scroll(-600)), &mut r.cx);
+        let offset = r.ui.chat.pager.offset();
+        assert!(!at_end(&r));
+        r.ui.chat.inbox.borrow_mut().push((generation, News::Added(vec![block("and another")])));
+        // News of a follow that was dropped is not taken.
+        r.ui.chat.inbox.borrow_mut().push((generation - 1, News::Added(vec![block("stale")])));
+        r.ui.take_chat(&mut r.cx);
+        assert_eq!(r.ui.chat.pager.offset(), offset, "the owner's place stays");
+        assert_eq!(r.ui.chat.blocks.last().map(|b| b.text.as_str()), Some("and another"));
+    }
+
+    /// Hundreds of messages: only the view's and a margin are laid out.
+    #[test]
+    fn a_long_conversation_lays_out_only_what_is_in_view() {
+        let many: String = (0..600).map(|i| user(&format!("question {i}")) + &answer(&format!("answer {i}"))).collect();
+        let mut r = window("chat-long", &many);
+        open(&mut r);
+        assert_eq!(r.ui.chat.pager.len(), 1200);
+        let laid = cards(&r).len();
+        assert!(laid > 5 && laid < 80, "{laid} messages laid out");
+        assert_eq!(cards(&r).last().map(String::as_str), Some("answer 599"));
+    }
+
+    /// A long message shows its start and «Show all», which shows the whole text.
+    #[test]
+    fn a_long_message_folds_and_unfolds_without_losing_text() {
+        let long = (0..300).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let mut r = window("chat-fold", &(user(&long) + &answer("short")));
+        open(&mut r);
+        let (shown, hidden) = shown_text(r.ui.chat.block(0).unwrap(), false);
+        assert!(hidden > 0 && shown.ends_with('…'));
+        assert_eq!(shown.trim_end_matches('…').chars().count() + hidden, long.chars().count(), "nothing is lost: what is hidden is counted");
+        assert_eq!(r.ui.chat.pager.item(0).text, shown, "the panel lays out the start");
+        click(&mut r, more_key(0));
+        assert!(r.ui.chat.unfolded.contains(&0));
+        assert_eq!(r.ui.chat.pager.item(0).text, long, "unfolded, the whole text is laid out (and measured again)");
+        assert!(r.ui.laid.get(more_key(0)).is_some(), "«Show less» folds it back");
+        r.ui.run_script(crate::ui::ScriptAction::Chat(Step::More(usize::MAX)), &mut r.cx);
+        assert!(r.ui.chat.unfolded.is_empty(), "`chat-more last` is the newest long message laid out");
+    }
+
+    /// The terminal holds what Claude Code drew; a click on a message scrolls the terminal to it and selects its lines,
+    /// with the keyboard left in the terminal. A message Claude Code does not draw, or one the history does not hold,
+    /// says so in the panel.
+    #[test]
+    fn a_click_scrolls_the_terminal_to_the_message_or_says_why_it_cannot() {
+        let text = user("an older turn") + &conversation();
+        let mut r = window("chat-jump", &text);
+        let welcome: rustam_proto::Welcome = serde_json::from_str(&format!("{{\"proto\":{}}}", rustam_proto::PROTO)).unwrap();
+        let mut screen = String::from("❯ first question\r\n\r\n● first answer\r\n\r\n● Bash(ls)\r\n  ⎿  a.txt\r\n\r\n● second answer\r\n\r\n");
+        for i in 0..200 { screen.push_str(&format!("output line {i}\r\n")); }
+        screen.push_str("❯ second question\r\n\r\n● last answer\r\n\r\n❯ ");
+        {
+            let pane = &mut r.ui.pane.as_mut().expect("the session's terminal").pane;
+            for message in [Message::Welcome(welcome), Message::SnapshotEnd, Message::Output(screen.into_bytes())] { pane.test_receive(message, &mut r.cx); }
+        }
+        open(&mut r);
+        click(&mut r, sort_key(Sort::Thinking));
+        click(&mut r, sort_key(Sort::You));
+        click(&mut r, sort_key(Sort::You));
+        r.ui.run_script(crate::ui::ScriptAction::Chat(Step::Scroll(-100_000)), &mut r.cx);
+        // Block 1 is "first question" (block 0 is the older turn the terminal does not hold).
+        click(&mut r, message_key(1));
+        let (selected, offset) = r.ui.pane.as_ref().unwrap().pane.marked_for_tests();
+        assert_eq!(selected.as_deref().map(str::trim_end), Some("❯ first question"));
+        assert!(offset > 0, "the terminal scrolled up into its history");
+        assert!(r.ui.chat.note.is_none());
+        assert!(r.ui.term_keys(), "the keyboard stays in the terminal");
+        assert_eq!(r.ui.chat.marked, Some(1));
+        click(&mut r, message_key(2));
+        assert!(r.ui.chat.note.as_deref().is_some_and(|n| n.contains("does not draw")), "{:?}", r.ui.chat.note);
+        assert!(r.ui.laid.get(note_key()).is_some(), "the note is in the panel");
+        click(&mut r, message_key(0));
+        assert!(r.ui.chat.note.as_deref().is_some_and(|n| n.contains("not in the terminal's history")), "{:?}", r.ui.chat.note);
+        click(&mut r, message_key(3));
+        let (selected, _) = r.ui.pane.as_ref().unwrap().pane.marked_for_tests();
+        assert_eq!(selected.as_deref().map(str::trim_end), Some("● first answer"));
+        assert!(r.ui.chat.note.is_none(), "a place found takes the note away");
+    }
+
+    /// One panel at a time: the chat closes when the reports open and the other way round.
+    #[test]
+    fn the_chat_and_the_reports_take_each_others_place() {
+        let mut r = window("chat-reports", &conversation());
+        open(&mut r);
+        click(&mut r, super::super::report::button_key());
+        assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.laid.get(super::super::report::panel_key()).is_some());
+        open(&mut r);
+        assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(super::super::report::panel_key()).is_none());
+    }
+
+    /// The panel's parts fit its height: the view the pager is given is the scroll's own.
+    #[test]
+    fn the_view_the_pager_is_given_is_the_scrolls_height_at_every_width() {
+        let many: String = (0..80).map(|i| user(&format!("question {i}")) + &answer(&format!("answer {i}"))).collect();
+        let mut r = window("chat-height", &many);
+        open(&mut r);
+        for w in [1500, 900, 500] {
+            r.ui.resize(crate::app::Size { w, h: 1000 }, 120, &mut r.cx);
+            let Some(scroll) = r.ui.laid.get(scroll_key()) else { continue };
+            assert_eq!(scroll.inner.h, r.ui.chat.viewport, "{w} px");
+        }
+    }
+
+    /// Only the kinds the conversation has get a switch, each with its count; a kind chosen but absent stays chosen, and
+    /// gets its switch when its first message comes.
+    #[test]
+    fn only_the_kinds_present_have_switches_with_their_counts_and_an_absent_choice_is_kept() {
+        let mut r = window("chat-present", &(user("one") + &answer("two") + &user("three")));
+        r.ui.chat.set_kinds(Some(&["you".to_owned(), "claude".to_owned(), "thinking".to_owned()]));
+        open(&mut r);
+        let words = |r: &Rig, sort: Sort| -> Option<String> {
+            fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+            match &find(&r.ui.root, sort_key(sort).child_text("label"))?.kind { Kind::Leaf(Leaf::Text(s)) => Some(s.spans.iter().map(|s| s.text.as_str()).collect()), _ => None }
+        };
+        assert_eq!(words(&r, Sort::You).as_deref(), Some("✓ You 2"));
+        assert_eq!(words(&r, Sort::Claude).as_deref(), Some("✓ Claude 1"));
+        for sort in [Sort::Thinking, Sort::Tools, Sort::Output, Sort::Other] { assert!(r.ui.laid.get(sort_key(sort)).is_none(), "{sort:?} has no switch"); }
+        assert_eq!(r.ui.chat.rows.len(), 1, "two switches take one row");
+        // A script's click on a switch that is not there changes nothing.
+        r.ui.run_script(crate::ui::ScriptAction::Chat(Step::Kind(2)), &mut r.cx);
+        assert!(r.ui.chat.shows(Sort::Thinking), "the choice of an absent kind is kept");
+        let generation = r.ui.chat.generation;
+        r.ui.chat.inbox.borrow_mut().push((generation, News::Added(vec![Block { role: Role::Thinking, time: None, text: "hmm".into() }])));
+        r.ui.take_chat(&mut r.cx);
+        assert_eq!(words(&r, Sort::Thinking).as_deref(), Some("✓ Thinking 1"));
+        assert_eq!(cards(&r).last().map(String::as_str), Some("hmm"));
+        // Every kind there hidden: the panel says so.
+        for sort in [Sort::You, Sort::Claude, Sort::Thinking] { click(&mut r, sort_key(sort)); }
+        assert!(r.ui.laid.get(Key::from_text("chat-empty")).is_some());
+    }
+
+    /// A drag over the messages selects their text (the Reports panel's code): the release puts it on PRIMARY and clicks
+    /// no message, Ctrl+C copies it; a click on a message then scrolls the terminal and gives it the keyboard back.
+    #[test]
+    fn a_drag_over_the_messages_selects_their_text_and_a_click_still_jumps() {
+        use crate::app::Board;
+        use crate::wl::input::Modifiers;
+        let mut r = window("chat-select", &conversation());
+        open(&mut r);
+        let centre = |r: &Rig, key: Key| { let i = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is laid")).inner; (f64::from(i.x + i.w / 2), f64::from(i.y + i.h / 2)) };
+        let (ax, ay) = centre(&r, message_key(7).child_text("text"));
+        let (bx, by) = centre(&r, message_key(0).child_text("text"));
+        r.ui.event(InputEvent::PointerMove { x: ax, y: ay }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x: ax, y: ay, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerMove { x: bx, y: by }, &mut r.cx);
+        assert!(r.ui.state.tree.pressed.is_none(), "the drag lets the tree's press go");
+        r.cx.take_copies();
+        r.ui.event(InputEvent::PointerButton { x: bx, y: by, button: 0x110, pressed: false }, &mut r.cx);
+        let copies = r.cx.take_copies();
+        let [(Board::Primary, text)] = copies.as_slice() else { panic!("one copy to PRIMARY: {copies:?}") };
+        // In the rig a place in a text is its end: from the end of message 0 to the end of message 7.
+        assert!(!text.contains("first question") && text.contains("first answer") && text.contains("second answer") && text.ends_with("second question"), "{text:?}");
+        assert_eq!(r.ui.chat.marked, None, "the drag scrolled the terminal nowhere");
+        assert!(!r.ui.term_keys(), "the selection has the keyboard, so Ctrl+C copies it");
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        for pressed in [true, false] {
+            r.ui.event(InputEvent::Key { raw: 46, keysym: 0x63, unshifted: 0x63, base: 0x63, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
+        }
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, text.clone())], "Ctrl+C copies it");
+        click(&mut r, message_key(2).child_text("text"));
+        assert_eq!(r.ui.chat.marked, Some(2), "a click is still a click on the message");
+        assert_eq!(r.ui.chat.select.selected(), None, "and takes the selection away");
+        assert!(r.ui.term_keys(), "the terminal has the keyboard again");
+    }
+
+    #[test]
+    fn the_script_names_the_steps() {
+        assert_eq!(parse_step("chat-toggle"), Some(Ok(Step::Toggle)));
+        assert_eq!(parse_step("chat-kind 3"), Some(Ok(Step::Kind(3))));
+        assert!(matches!(parse_step("chat-kind 9"), Some(Err(_))));
+        assert_eq!(parse_step("chat-click 2"), Some(Ok(Step::Click(2))));
+        assert_eq!(parse_step("chat-scroll -40"), Some(Ok(Step::Scroll(-40))));
+        assert_eq!(parse_step("chat-more last"), Some(Ok(Step::More(usize::MAX))));
+        assert_eq!(parse_step("report-toggle"), None);
+    }
+}

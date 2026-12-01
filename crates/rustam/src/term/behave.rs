@@ -3,16 +3,16 @@
 //! `claude-hub/app/src/ui/terminal.rs`; the line of the original is in each comment.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use calloop::LoopHandle;
 use rustam_inputbox::{self as inputbox, LaidRow, SelectBox};
 use rustam_keys::MouseMode;
-use rustam_term::{Link, RowChar, SelectKind};
+use rustam_openpath::Target;
+use rustam_term::{RowChar, SelectKind};
 use rustam_tree::Cursor;
 
 use super::input::cell_at;
+use super::open::{Answer, Job, Opener, PathText, Search};
 use super::{Pane, PaneState, Pending, glyphs_at};
 use crate::app::{Board, Cx, Pasted};
 use crate::wl::input::InputEvent;
@@ -28,20 +28,10 @@ const CTRL_W: &[u8] = b"\x17";
 /// xterm-style Ctrl+Delete: Claude Code deletes the word after the cursor. (original :21)
 const CTRL_DELETE: &[u8] = b"\x1b[3;5~";
 const CTRL_A: &[u8] = b"\x01";
-/// The owner's opener of paths and URLs; one for the crate (the reader's Ctrl+Shift+O uses it too). It is
-/// `$HOME/.local/bin/open-path`, worked out once from the environment; without `HOME` it is `open-path`, which the
-/// `PATH` finds.
-pub(crate) fn open_path() -> &'static str {
-    static OPENER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    OPENER.get_or_init(|| match std::env::var_os("HOME") {
-        Some(home) => Path::new(&home).join(".local/bin/open-path").to_string_lossy().into_owned(),
-        None => "open-path".to_owned(),
-    })
-}
-/// The characters of a path word, `PATH_REGEX` of the original without the brackets. (original :24-25)
-const WORD_CHARS: &str = "@-./_~?&=%+#:";
 /// How many rows on each side of the clicked line may hold more of a path the program wrapped itself.
 const GLUE_ROWS: usize = 4;
+/// How many words on each side of the clicked one may belong to a name with blanks in it.
+const SPACED_WORDS: usize = 3;
 /// What open-path opens without looking for a file: no file says whether a glued reading of such a word is right.
 const WEB_WORDS: [&str; 3] = ["http://", "https://", "mailto:"];
 /// A press and release further apart than this (logical px) is a drag, not a click. (original :494)
@@ -67,17 +57,18 @@ pub const INPUT_BOX_EMPTY: &str = "The input box is empty";
 /// A paste found a picture on the board of a type the window cannot read.
 pub const PICTURE_UNREADABLE: &str = "Could not read the image: its type is not supported";
 
-/// The items of the terminal's context menu. (original `show_context_menu`, :451-487)
+/// The items of the terminal's context menu. (original `show_context_menu`, :451-487; the path's items are open-path's
+/// own menu: "Open", "Show in file manager", "Copy path")
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAct {
-    /// `open-path --reveal` with the menu's target.
+    /// The menu's target shown in the file manager.
     ShowLocation,
-    /// `open-path` with the menu's target.
+    /// The menu's target opened.
     Open,
+    /// The menu's target (its path or address, as resolved) put on the clipboard.
+    CopyPath,
     Copy,
     Paste,
-    /// `open-path --menu` with the selected text (Ctrl+Shift+Alt+O).
-    OpenSelection,
     SelectAll,
 }
 
@@ -87,8 +78,13 @@ pub enum MenuAct {
 pub enum Ask {
     /// A message of the window (its toast).
     Toast(&'static str),
+    /// A message of the window made at run time (its toast): "Nothing to open: …", a program that did not start.
+    Say(String),
     /// The context menu at a point (device pixels of the window): each item's label, act and whether it works.
     Menu { at: (i32, i32), items: Vec<(&'static str, MenuAct, bool)> },
+    /// More items for the node's context menu opened at `at`, when it is still open: the path's items, which come
+    /// after the menu, with the worker's answer. A menu that closed, or another one, takes nothing.
+    MenuMore { at: (i32, i32), items: Vec<(&'static str, MenuAct, bool)> },
     /// A picture pasted from the board (no text there): the window saves it as a file and gives its path back
     /// (`Pane::paste_picture_file`).
     Picture { mime: String, bytes: Vec<u8> },
@@ -256,25 +252,14 @@ pub(super) fn shell_quote(path: &Path) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// A character of a path word: anything but a blank, a control character, the brackets and quotes that enclose a path
+/// in a text, and the box-drawing frames a program draws around text. A name in any script (Cyrillic, CJK) is taken
+/// whole; open-path's token is `[^\s<>\]\[()]`, and it trims the quotes and the punctuation around what it is given.
 fn is_path_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || WORD_CHARS.contains(c)
-}
-
-/// The cells of the path word under a column, as the original's `PATH_REGEX` match. (original :25, :113) The
-/// characters' columns are the core's (`TermCore::row_cells`), so a wide character before the word does not shift it.
-fn word_span(cells: &[RowChar], col: u16) -> Option<(usize, usize)> {
-    let at = cells.iter().position(|c| col >= c.col && col < c.col + c.width.max(1))?;
-    if !is_path_char(cells[at].c) {
-        return None;
-    }
-    let from = cells[..at].iter().rposition(|c| !is_path_char(c.c)).map_or(0, |i| i + 1);
-    let to = cells[at..].iter().position(|c| !is_path_char(c.c)).map_or(cells.len(), |i| at + i);
-    Some((from, to))
-}
-
-#[cfg(test)]
-fn word_in_row(cells: &[RowChar], col: u16) -> Option<String> {
-    word_span(cells, col).map(|(from, to)| cells[from..to].iter().map(|c| c.c).collect())
+    !(rustam_openpath::resolve::py_isspace(c)
+        || c.is_control()
+        || matches!(c, '<' | '>' | '[' | ']' | '(' | ')' | '{' | '}' | '"' | '\'' | '`' | '“' | '”' | '‘' | '’' | '«' | '»')
+        || ('\u{2500}'..='\u{259F}').contains(&c))
 }
 
 /// Where the text of a line begins: the cell after its indent.
@@ -295,20 +280,52 @@ fn head_piece(cells: &[RowChar]) -> (String, bool) {
     (cells[from..to].iter().map(|c| c.c).collect(), to == cells.len())
 }
 
-/// A text of the screen that may name a path: the word under the pointer or the selected text, and the word's
-/// readings together with the pieces a program that wraps its own text (Claude Code breaks a long path and indents
-/// the rest) left on the lines around it, the longest first. Only a file that exists says which reading is the path,
-/// and open-path is the one that looks.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct PathText {
-    pub(super) text: String,
-    pub(super) glued: Vec<String>,
+/// The runs of the word `k` of a line with up to `SPACED_WORDS` words on each side, the longest first (of two as long,
+/// the one that reaches further back), the word alone left out: a name with blanks in it (`my notes.txt`) reads as
+/// words to the eye, and only a file that exists says how far it goes. `words` are the words' cells on the line; only
+/// blanks may stand between two words of a run.
+fn spaced_runs(line: &[RowChar], words: &[(usize, usize)], k: usize) -> Vec<String> {
+    let blanks = |a: usize, b: usize| line[a..b].iter().all(|c| c.c == ' ');
+    let first = (k.saturating_sub(SPACED_WORDS)..=k).rev().take_while(|&i| i == k || blanks(words[i].1, words[i + 1].0)).last().unwrap_or(k);
+    let last = (k..words.len().min(k + SPACED_WORDS + 1)).take_while(|&j| j == k || blanks(words[j - 1].1, words[j].0)).last().unwrap_or(k);
+    let mut runs: Vec<(usize, usize)> = (first..=k).flat_map(|i| (k..=last).map(move |j| (i, j))).filter(|&run| run != (k, k)).collect();
+    runs.sort_by_key(|&(i, j)| (std::cmp::Reverse(j - i), i));
+    runs.into_iter().map(|(i, j)| line[words[i].0..words[j].1].iter().map(|c| c.c).collect()).collect()
 }
 
-impl PathText {
-    fn plain(text: String) -> Self {
-        Self { text, glued: Vec::new() }
+/// The cells of each word of a line: the runs of path characters.
+fn words_of(line: &[RowChar]) -> Vec<(usize, usize)> {
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at < line.len() {
+        if !is_path_char(line[at].c) {
+            at += 1;
+            continue;
+        }
+        let to = line[at..].iter().position(|c| !is_path_char(c.c)).map_or(line.len(), |i| at + i);
+        words.push((at, to));
+        at = to;
     }
+    words
+}
+
+/// Whether a line's text reaches the right edge of the screen: its last cell stands in the last column of its last row
+/// (`rows` rows of `cols` columns, the line's cells counted on from row to row). Claude Code breaks a word longer than
+/// its width — a long web address — at the edge and goes on after an indent on the next row: a row filled to the
+/// edge is the sign that the piece on the next row is the same word (recorded from Claude Code 2.1.322).
+fn fills_the_row(line: &[RowChar], rows: u16, cols: u16) -> bool {
+    line.last().is_some_and(|c| u32::from(c.col) + u32::from(c.width.max(1)) >= u32::from(rows) * u32::from(cols))
+}
+
+/// Whether `piece`, the text a row begins with at the column `start` (after its indent), may go on a web address that
+/// the row above broke at the right edge, the address having begun at the column `began` of its row. Kept on the safe
+/// side, as an address that only happens to end at the edge must not take the next row's first word: only the
+/// characters an address is written with, not indented deeper than the address began (a new paragraph, an item of a
+/// list; Claude Code goes on at its indent, under the address), not a capitalised word (the next sentence).
+fn continues_address(piece: &str, start: u16, began: u16) -> bool {
+    let address_char = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c);
+    let capitalised = piece.chars().next().is_some_and(char::is_uppercase) && piece.chars().all(char::is_alphabetic);
+    !piece.is_empty() && start <= began && piece.chars().all(address_char) && !capitalised
 }
 
 /// The readings of `word` glued to the pieces before it (`before`, the nearest first) and after it (`after`, the
@@ -336,80 +353,9 @@ fn lines_without_indent(text: &str) -> String {
     text.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-/// Start a helper with `ask` and, when it has answered, start it again with what `next` makes of its answer (`None`:
-/// it exited without success). Nothing waits: the second start is the event of the first one's exit on `handle`
-/// (`proc::spawn_answering`), and the second helper is collected as any helper the node does not wait for.
-fn ask_then_act<'l, Data: 'l>(
-    handle: &LoopHandle<'l, Data>,
-    helper: impl Fn(&[String]) -> Command + 'l,
-    ask: &[String],
-    next: impl FnOnce(Option<&str>) -> Vec<String> + 'l,
-) -> std::io::Result<()> {
-    let then = handle.clone();
-    let asked = helper(ask);
-    rustam_data::sys::proc::spawn_answering(handle, asked, move |answer| {
-        if let Err(error) = rustam_data::sys::proc::spawn_detached(&then, helper(&next(answer.as_deref()))) {
-            eprintln!("rustam: a helper after its answer: {error}");
-        }
-    })?;
-    Ok(())
-}
-
-/// What is done with a path text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PathAct {
-    Open,
-    /// open-path's own menu at the pointer.
-    Menu,
-    /// Shown in the file manager.
-    Reveal,
-}
-
-/// open-path's arguments for a text it resolves itself.
-fn plain_args(act: PathAct, text: &str) -> Vec<String> {
-    match act {
-        PathAct::Open => vec![text.to_owned()],
-        PathAct::Menu => vec!["--menu".to_owned(), text.to_owned()],
-        PathAct::Reveal => vec!["--reveal".to_owned(), text.to_owned()],
-    }
-}
-
-/// open-path's arguments that ask which of the glued readings exists: the first that does is printed as `path\tline`.
-/// open-path also reads a path out of a part of a text (`README.md/etc/hosts` holds `/etc/hosts`); `--near` with the
-/// word under the pointer leaves only the readings of a text that have this word in them, as the kitty kitten asks.
-fn resolve_args(cwd: Option<&Path>, word: &str, glued: &[String]) -> Vec<String> {
-    let mut args = vec!["--resolve".to_owned()];
-    if let Some(cwd) = cwd {
-        args.extend(["--cwd".to_owned(), cwd.to_string_lossy().into_owned()]);
-    }
-    args.extend(["--near".to_owned(), word.to_owned(), "--".to_owned()]);
-    args.extend(glued.iter().cloned());
-    args
-}
-
-/// open-path's arguments once it answered about the glued readings: `found` is its `path\tline` line (the line field
-/// empty without one), `None` when no reading exists — then the word alone, as without neighbours.
-fn args_after_resolve(act: PathAct, found: Option<&str>, word: &str) -> Vec<String> {
-    let Some((path, line)) = found.map(|f| f.trim_end_matches('\n')).and_then(|f| f.split_once('\t')).filter(|(path, _)| !path.is_empty()) else {
-        return plain_args(act, word);
-    };
-    match act {
-        PathAct::Open if line.is_empty() => vec!["--exact".to_owned(), path.to_owned()],
-        PathAct::Open => vec!["--exact".to_owned(), path.to_owned(), "--line".to_owned(), line.to_owned()],
-        PathAct::Menu if line.is_empty() => plain_args(act, path),
-        PathAct::Menu => plain_args(act, &format!("{path}:{line}")),
-        PathAct::Reveal => plain_args(act, path),
-    }
-}
-
-/// The text a link's spans cover on screen.
-fn span_text(rows: &[Vec<RowChar>], link: &Link) -> String {
-    let mut out = String::new();
-    for &(row, from, to) in &link.spans {
-        let Some(cells) = rows.get(usize::from(row)) else { continue };
-        out.extend(cells.iter().filter(|c| c.col >= from && c.col < to).map(|c| c.c));
-    }
-    out
+/// What an OSC 8 link opens: a `file://` link the path it names (opened or shown as a file), any other its address.
+fn link_target(url: String) -> Target {
+    Target { path: file_uri_path(&url).unwrap_or(url), line: None }
 }
 
 /// A row of the core as the input box's rules read it: the core's columns and widths.
@@ -473,14 +419,23 @@ pub(super) struct Local {
     /// Key symbols whose press a chord took: their release is not the program's either.
     swallowed: Vec<u32>,
     pub(super) cwd: Option<PathBuf>,
+    /// Where a relative name is looked for after the session's folder and the home: the session's project and the
+    /// project roots of the settings, as the window gave them (`Pane::set_roots`).
+    roots: Vec<PathBuf>,
     /// The number of the last text this node asked its session to paste (`Message::Paste`).
     pub(super) pastes: u64,
-    /// The target of the context menu the node asked for last ("Show location", "Open"): set when it is asked for.
-    menu_target: Option<PathText>,
+    /// What the context menu shown last acts on ("Open", "Show in file manager", "Copy path"): the path or address its
+    /// text resolved to, set when the menu opens.
+    menu_target: Option<Target>,
+    /// The number of the context menu asked for last: only its answer opens a menu (an older one is late).
+    menu_serial: u64,
+    /// The way to the worker that resolves and opens paths (`open.rs`), made at the first job.
+    opener: Option<Opener>,
     /// What the node asks of the window and the window has not taken yet.
     asks: Vec<Ask>,
+    /// The jobs a test node would have given its worker.
     #[cfg(test)]
-    pub(super) launched: Vec<(String, Vec<String>)>,
+    pub(super) jobs: Vec<Job>,
 }
 
 impl Local {
@@ -512,70 +467,70 @@ impl Pane {
         (cell, within * 2 >= self.image.cell_w)
     }
 
-    /// Start a helper without waiting for it. (original `spawn_detached`, :368)
-    fn launch(&mut self, program: &str, args: &[&str]) {
-        if self.record_launch(program, args) {
-            return;
+    /// Give a job to the worker that resolves and opens paths, with the session's folder (`open.rs`): the disk, the
+    /// programs and the bus are its, and its answer comes back as an event (`take_opened`). `false`: no worker can
+    /// take it (the node has no loop yet).
+    fn start_job(&mut self, job: Job) -> bool {
+        if self.record_job(&job) {
+            return true;
         }
-        let mut command = Command::new(program);
-        command.args(args);
-        if let Some(cwd) = &self.local.cwd {
-            command.current_dir(cwd);
+        if self.local.opener.is_none() {
+            self.local.opener = self.handle.as_ref().and_then(Opener::new);
         }
-        let Some(handle) = &self.handle else {
-            eprintln!("rustam: {program}: the node has no event loop yet");
-            return;
+        let Some(opener) = &self.local.opener else {
+            eprintln!("rustam: opening a path: the node has no event loop yet");
+            return false;
         };
-        if let Err(error) = rustam_data::sys::proc::spawn_detached(handle, command) {
-            eprintln!("{program}: {error}");
-        }
+        opener.start(job, Search { cwd: self.local.cwd.clone(), roots: self.local.roots.clone() });
+        true
     }
 
-    /// open-path with a text of the screen. A word with glued readings: open-path is first asked which of them
-    /// exists (`--resolve`), and when it has answered — the event of its exit, nothing waits — the next open-path
-    /// acts on the path it named, or on the word alone when it named none.
-    fn open_path(&mut self, act: PathAct, target: &PathText) {
-        if target.glued.is_empty() {
-            let args = plain_args(act, &target.text);
-            self.launch(open_path(), &args.iter().map(String::as_str).collect::<Vec<_>>());
-            return;
-        }
-        let args = resolve_args(self.local.cwd.as_deref(), &target.text, &target.glued);
-        if self.record_launch(open_path(), &args.iter().map(String::as_str).collect::<Vec<_>>()) {
-            return;
-        }
-        let Some(handle) = self.handle.clone() else {
-            eprintln!("rustam: {}: the node has no event loop yet", open_path());
-            return;
-        };
-        let cwd = self.local.cwd.clone();
-        let helper = move |args: &[String]| {
-            let mut command = Command::new(open_path());
-            command.args(args);
-            if let Some(cwd) = &cwd {
-                command.current_dir(cwd);
-            }
-            command
-        };
-        let word = target.text.clone();
-        if let Err(error) = ask_then_act(&handle, helper, &args, move |found| args_after_resolve(act, found, &word)) {
-            eprintln!("{}: {error}", open_path());
-        }
+    /// The search roots of the node's paths (`Local::roots`), from the window: the session's project, then the project
+    /// roots of the settings.
+    pub fn set_roots(&mut self, roots: Vec<PathBuf>) {
+        self.local.roots = roots;
     }
 
     #[cfg(test)]
-    fn record_launch(&mut self, program: &str, args: &[&str]) -> bool {
-        use super::Sink;
-        if !matches!(self.sink, Sink::Record(_)) {
+    fn record_job(&mut self, job: &Job) -> bool {
+        if !matches!(self.sink, super::Sink::Record(_)) {
             return false;
         }
-        self.local.launched.push((program.to_owned(), args.iter().map(|a| (*a).to_owned()).collect()));
+        self.local.jobs.push(job.clone());
         true
     }
 
     #[cfg(not(test))]
-    fn record_launch(&mut self, _program: &str, _args: &[&str]) -> bool {
+    fn record_job(&mut self, _job: &Job) -> bool {
         false
+    }
+
+    /// The worker's answers that came: a message is the window's toast; the context menu asked last opens with the
+    /// target its text resolved to (an older menu's answer is late and dropped).
+    pub(super) fn take_opened(&mut self) {
+        let answers = self.local.opener.as_ref().map(Opener::take).unwrap_or_default();
+        for answer in answers {
+            self.opened(answer);
+        }
+    }
+
+    /// One answer of the worker (`take_opened`; a test gives it directly). The answer of the menu asked last that found
+    /// a path or an address adds the path's items to that menu; an older menu's answer is late and dropped.
+    pub(super) fn opened(&mut self, answer: Answer) {
+        match answer {
+            Answer::Say(text) => self.local.asks.push(Ask::Say(text)),
+            Answer::Menu { at, serial, target: Some(target) } if serial == self.local.menu_serial => {
+                let web = WEB_WORDS.iter().any(|w| target.path.starts_with(w));
+                let mut items = vec![("Open", MenuAct::Open, true)];
+                if !web {
+                    items.push(("Show in file manager", MenuAct::ShowLocation, true));
+                }
+                items.push((if web { "Copy link" } else { "Copy path" }, MenuAct::CopyPath, true));
+                self.local.menu_target = Some(target);
+                self.local.asks.push(Ask::MenuMore { at, items });
+            }
+            Answer::Menu { .. } => {}
+        }
     }
 
     // ---- the input box highlight (Ctrl+Shift+A) ----
@@ -729,13 +684,19 @@ impl Pane {
         self.unconsumed = true;
     }
 
-    /// Ctrl+Shift+O on a piece of text: open-path with the text, its lines trimmed. (original `open_path_text`, :380)
+    /// Ctrl+Shift+O on a piece of text: what the text names is opened, its lines trimmed; with Alt, the context menu
+    /// for it at the pointer (open-path's own menu was Open, Show in file manager, Copy path). (original
+    /// `open_path_text`, :380)
     fn open_path_text(&mut self, text: &str, menu: bool) {
         let text = lines_without_indent(text);
         if text.is_empty() {
             return;
         }
-        self.open_path(if menu { PathAct::Menu } else { PathAct::Open }, &PathText::plain(text));
+        if menu {
+            self.context_menu_for(vec![PathText::plain(text)]);
+        } else {
+            self.start_job(Job::Open(PathText::plain(text)));
+        }
     }
 
     /// Backspace / Delete / typed text with a selection standing in the typed text of the input box: the arrows and
@@ -925,11 +886,12 @@ impl Pane {
         match (button, pressed) {
             (BTN_LEFT, true) => self.left_press(cx.now()),
             (BTN_LEFT, false) => self.left_release(cx),
-            // middle button: open-path --menu with the word under the pointer (original :118-123)
+            // middle button: the menu of the path under the pointer, as open-path --menu gave it (original :118-123)
             (BTN_MIDDLE, true) => {
                 let ((col, row), _) = self.cell_and_half(self.pointer);
-                if let Some(word) = self.word_at(row as u16, col as u16) {
-                    self.open_path(PathAct::Menu, &word);
+                if let Some(text) = self.pointer_target(row as u16, col as u16) {
+                    self.drop_box_selection();
+                    self.context_menu_for(vec![text]);
                 }
                 true
             }
@@ -947,55 +909,63 @@ impl Pane {
 
     // ---- the context menu (right button, long touch) ----
 
-    /// What the menu acts on, from the cell under the pointer: an OSC 8 `file://` link's path, else a path word that is
-    /// not a web address. (original `context_menu`, :429-439)
+    /// The text under the pointer that may name a path: the address of an OSC 8 link on the cell (a `file://` link's
+    /// path), else the path word with its readings. (original `context_menu`, :429-439)
     fn pointer_target(&self, row: u16, col: u16) -> Option<PathText> {
-        if let Some(url) = self.explicit_link_at(row, col) {
-            return file_uri_path(&url).map(PathText::plain);
+        if let Some(link) = self.core.explicit_link(row, col) {
+            return Some(PathText::plain(link_target(link.url).path));
         }
-        self.word_at(row, col).filter(|w| !w.text.starts_with("http://") && !w.text.starts_with("https://"))
+        self.word_at(row, col)
     }
 
-    /// The menu at the pointer: the target under it ("Show location" and "Open"), else the selected text ("Show
-    /// location" only), else none; then Copy, Paste, Open selection…, Select all. (original :429-487)
+    /// The menu at the pointer for the text under it, else the selected text. (original :429-487)
     pub(super) fn context_menu(&mut self) {
         // any press takes the input box highlight away (:161-162); it is not a selection of the original
         self.drop_box_selection();
         let ((col, row), _) = self.cell_and_half(self.pointer);
-        let from_pointer = self.pointer_target(row as u16, col as u16);
-        let selected = self.core.has_selection();
-        let mut items = Vec::new();
-        self.local.menu_target = if let Some(target) = from_pointer {
-            items.extend([("Show location", MenuAct::ShowLocation, true), ("Open", MenuAct::Open, true)]);
-            Some(target)
-        } else {
-            let text = self.core.selection_text().map(|t| lines_without_indent(&t)).filter(|t| !t.is_empty());
-            if text.is_some() {
-                items.push(("Show location", MenuAct::ShowLocation, true));
-            }
-            text.map(PathText::plain)
-        };
-        items.extend([
-            ("Copy", MenuAct::Copy, selected),
-            ("Paste", MenuAct::Paste, true),
-            ("Open selection…", MenuAct::OpenSelection, selected),
-            ("Select all", MenuAct::SelectAll, true),
-        ]);
-        let at = (self.pointer.0.round() as i32, self.pointer.1.round() as i32);
-        self.local.asks.push(Ask::Menu { at, items });
+        let selected = self.core.selection_text().map(|t| lines_without_indent(&t)).filter(|t| !t.is_empty());
+        let texts = self.pointer_target(row as u16, col as u16).into_iter().chain(selected.map(PathText::plain)).collect();
+        self.context_menu_for(texts);
     }
 
-    /// An item of the menu: each runs the action the node already has for it.
+    /// The menu at the pointer at once — Copy, Paste and Select all do not wait for the disk — and, for the first of
+    /// `texts` that names a path or an address, the path's items later: the worker resolves the texts (the disk is its)
+    /// and its answer adds them to this menu (`opened`). Each menu has its number: only the last one's answer counts.
+    fn context_menu_for(&mut self, texts: Vec<PathText>) {
+        let at = (self.pointer.0.round() as i32, self.pointer.1.round() as i32);
+        self.local.menu_serial += 1;
+        let serial = self.local.menu_serial;
+        self.local.menu_target = None;
+        self.local.asks.push(Ask::Menu {
+            at,
+            items: vec![
+                ("Copy", MenuAct::Copy, self.core.has_selection()),
+                ("Paste", MenuAct::Paste, true),
+                ("Select all", MenuAct::SelectAll, true),
+            ],
+        });
+        if !texts.is_empty() {
+            self.start_job(Job::Menu { at, serial, texts });
+        }
+    }
+
+    /// An item of the menu: each runs the action the node already has for it. The path's items act on the target the
+    /// menu was made for, as it was resolved: it is not read again, so a name with a blank stays whole.
     pub fn menu_act(&mut self, act: MenuAct, cx: &mut Cx) {
         match act {
             MenuAct::ShowLocation => {
                 if let Some(target) = self.local.menu_target.clone() {
-                    self.open_path(PathAct::Reveal, &target);
+                    self.start_job(Job::RevealTarget(target));
                 }
             }
             MenuAct::Open => {
                 if let Some(target) = self.local.menu_target.clone() {
-                    self.open_path(PathAct::Open, &target);
+                    self.start_job(Job::OpenTarget(target));
+                }
+            }
+            MenuAct::CopyPath => {
+                if let Some(target) = &self.local.menu_target {
+                    cx.copy(Board::Clipboard, target.path.clone());
                 }
             }
             MenuAct::Copy => {
@@ -1003,9 +973,6 @@ impl Pane {
             }
             MenuAct::Paste => {
                 self.run_chord(Chord::Paste, cx);
-            }
-            MenuAct::OpenSelection => {
-                self.run_chord(Chord::OpenSelection { menu: true }, cx);
             }
             MenuAct::SelectAll => {
                 self.drop_box_selection();
@@ -1230,54 +1197,76 @@ impl Pane {
     /// line, after an indent, and nothing on the screen says the two belong together: a word that ends its line gets
     /// the piece the next line begins with as a glued reading, a word that begins its line's text the piece the line
     /// above ends with, and on over the lines a piece fills.
+    ///
+    /// The word's runs with the words beside it go with it (`spaced_runs`): a name with blanks. A web address is
+    /// opened as written and no file says how far it goes: the pieces around it are its own only where Claude Code
+    /// broke it at the right edge (`fills_the_row`), and that reading comes first.
     fn word_at(&self, row: u16, col: u16) -> Option<PathText> {
         let (cols, rows) = self.core.size();
         let (first, last, line) = self.line_of(row);
-        let (from, to) = word_span(&line, col.saturating_add((row - first).saturating_mul(cols)))?;
+        let at = usize::from(col.saturating_add((row - first).saturating_mul(cols)));
+        let words = words_of(&line);
+        let k = words.iter().position(|&(from, to)| (from..to).any(|i| at >= usize::from(line[i].col) && at < usize::from(line[i].col) + usize::from(line[i].width.max(1))))?;
+        let (from, to) = words[k];
         let text: String = line[from..to].iter().map(|c| c.c).collect();
+        // (piece, whether the row before it in reading order reaches the right edge)
+        // A piece glues to a web address across a row the program filled to the edge only when it may go on the
+        // address (`continues_address`): the text that goes on, at the start of its row, and the column where the
+        // address began on the row above.
+        let column = |cells: &[RowChar], i: usize| cells.get(i).map_or(0, |c| c.col % cols.max(1));
         let mut before = Vec::new();
         let mut above = first;
         let mut reaches = from == text_start(&line);
+        let (mut going_on, mut going_on_at) = (text.clone(), column(&line, from));
         while reaches && above > 0 && before.len() < GLUE_ROWS {
-            let (start, _, cells) = self.line_of(above - 1);
+            let (start, end, cells) = self.line_of(above - 1);
             let (piece, whole) = tail_piece(&cells);
             if piece.is_empty() {
                 break;
             }
-            before.push(piece);
+            let began = column(&cells, cells.len() - piece.chars().count());
+            let full = fills_the_row(&cells, end - start + 1, cols) && continues_address(&going_on, going_on_at, began);
+            (going_on, going_on_at) = (piece.clone(), began);
+            before.push((piece, full));
             (above, reaches) = (start, whole);
         }
         let mut after = Vec::new();
         let mut below = last;
+        let mut full = fills_the_row(&line, last - first + 1, cols);
+        let mut began = column(&line, from);
         let mut reaches = to == line.len();
         while reaches && below + 1 < rows && after.len() < GLUE_ROWS {
-            let (_, end, cells) = self.line_of(below + 1);
+            let (start, end, cells) = self.line_of(below + 1);
             let (piece, whole) = head_piece(&cells);
             if piece.is_empty() {
                 break;
             }
-            after.push(piece);
+            let at = column(&cells, text_start(&cells));
+            after.push((piece.clone(), full && continues_address(&piece, at, began)));
+            full = fills_the_row(&cells, end - start + 1, cols);
+            began = at;
             (below, reaches) = (end, whole);
         }
-        let glued = glued_readings(&text, &before, &after);
-        Some(PathText { text, glued })
+        let pieces = |list: &[(String, bool)]| list.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+        let mut glued = glued_readings(&text, &pieces(&before), &pieces(&after));
+        let edge = |list: &[(String, bool)]| list.iter().take_while(|(_, full)| *full).map(|(p, _)| p.clone()).collect::<Vec<_>>();
+        let (to_edge_before, to_edge_after) = (edge(&before), edge(&after));
+        let address: String = to_edge_before.iter().rev().map(String::as_str).chain([text.as_str()]).chain(to_edge_after.iter().map(String::as_str)).collect();
+        if address != text && WEB_WORDS.iter().any(|w| address.contains(w)) {
+            glued.insert(0, address);
+        }
+        let web = WEB_WORDS.iter().any(|w| text.contains(w));
+        let spaced = if web { Vec::new() } else { spaced_runs(&line, &words, k) };
+        Some(PathText { text, glued, spaced })
     }
 
-    /// An explicit link (OSC 8) of the cell: the core also finds addresses written in the text, and those are
-    /// path words for the original (its `check_hyperlink_at` knows only OSC 8). A link whose text on screen is
-    /// not its address is explicit.
-    fn explicit_link_at(&self, row: u16, col: u16) -> Option<String> {
-        let link = self.core.link_at(row, col)?;
-        let rows: Vec<Vec<RowChar>> = (0..self.core.size().1).map(|r| self.core.row_cells(r)).collect();
-        (span_text(&rows, &link) != link.url).then_some(link.url)
-    }
-
-    /// Ctrl+left: the link of the cell with `xdg-open`, else the path word with open-path. (original :110-117)
+    /// Ctrl+left: the address of the OSC 8 link the program put on the cell, as it is and before any reading of the
+    /// text; else what the text under the pointer names. (original :110-117)
     fn open_under_pointer(&mut self, row: u16, col: u16) {
-        if let Some(url) = self.explicit_link_at(row, col) {
-            self.launch("xdg-open", &[&url]);
+        if let Some(link) = self.core.explicit_link(row, col) {
+            self.start_job(Job::OpenTarget(link_target(link.url)));
         } else if let Some(word) = self.word_at(row, col) {
-            self.open_path(PathAct::Open, &word);
+            self.start_job(Job::Open(word));
         }
     }
 }
@@ -1357,66 +1346,47 @@ mod unit {
         assert_eq!(lines_without_indent(" \n\t\n"), "");
     }
 
-    #[test]
-    fn the_answer_about_the_glued_readings_names_the_next_command() {
-        let own = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
-        assert_eq!(
-            resolve_args(Some(Path::new("/w")), "b", &own(&["ab", "bc"])),
-            own(&["--resolve", "--cwd", "/w", "--near", "b", "--", "ab", "bc"])
-        );
-        assert_eq!(resolve_args(None, "a", &own(&["ab"])), own(&["--resolve", "--near", "a", "--", "ab"]));
-        let after = |act, found: Option<&str>| args_after_resolve(act, found, "word");
-        assert_eq!(after(PathAct::Open, Some("/w/a.rs\t12\n")), own(&["--exact", "/w/a.rs", "--line", "12"]));
-        assert_eq!(after(PathAct::Open, Some("/w/a b.rs\t\n")), own(&["--exact", "/w/a b.rs"]));
-        assert_eq!(after(PathAct::Menu, Some("/w/a.rs\t12\n")), own(&["--menu", "/w/a.rs:12"]));
-        assert_eq!(after(PathAct::Menu, Some("/w/a.rs\t\n")), own(&["--menu", "/w/a.rs"]));
-        assert_eq!(after(PathAct::Reveal, Some("/w/a.rs\t12\n")), own(&["--reveal", "/w/a.rs"]));
-        // no reading exists, or an answer that is no answer: the word alone, as a word without neighbours
-        assert_eq!(after(PathAct::Open, None), own(&["word"]));
-        assert_eq!(after(PathAct::Menu, None), own(&["--menu", "word"]));
-        assert_eq!(after(PathAct::Reveal, Some("")), own(&["--reveal", "word"]));
-        assert_eq!(after(PathAct::Open, Some("\t\n")), own(&["word"]));
+    fn narrow(text: &str) -> Vec<RowChar> {
+        text.chars().zip(0..).map(|(c, col)| RowChar { c, col, width: 1 }).collect()
     }
 
-    /// The two starts for real, on a loop of the test: a stand-in for open-path that answers `--resolve` and writes the
-    /// arguments of its second start down.
+    fn word_texts(text: &str) -> Vec<String> {
+        let line = narrow(text);
+        words_of(&line).into_iter().map(|(from, to)| line[from..to].iter().map(|c| c.c).collect()).collect()
+    }
+
+    /// RU-132: a word is bounded by blanks, brackets, quotes and frames, not by a list of Latin characters.
     #[test]
-    fn the_helper_is_asked_and_started_again_with_its_answer_when_it_has_exited() {
-        use std::os::unix::fs::PermissionsExt;
-        let own = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
-        let dir = rustam_testdir::TestDir::new("term", "ask-then-act");
-        std::fs::create_dir_all(dir.path()).unwrap();
-        let program = dir.path().join("opener");
-        let script = "#!/bin/sh\nif [ \"$1\" = --resolve ]; then\n  [ \"$5\" = known ] || exit 1\n  printf '/w/a.rs\\t12\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"$OUT.part\" && mv \"$OUT.part\" \"$OUT\"\n";
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
-        for (reading, wanted) in [("known", "--exact\n/w/a.rs\n--line\n12\n"), ("unknown", "word\n")] {
-            let written = dir.path().join(format!("{reading}.args"));
-            let (program, out) = (program.clone(), written.clone());
-            let helper = move |args: &[String]| {
-                let mut command = Command::new(&program);
-                command.args(args).env("OUT", &out);
-                command
-            };
-            let next = |found: Option<&str>| args_after_resolve(PathAct::Open, found, "word");
-            ask_then_act(&event_loop.handle(), helper, &own(&["--resolve", "--near", "word", "--", reading]), next).unwrap();
-            let until = Instant::now() + Duration::from_secs(20);
-            while !written.exists() {
-                assert!(Instant::now() < until, "the second start for `{reading}` never came");
-                event_loop.dispatch(Some(Duration::from_millis(50)), &mut ()).unwrap();
-            }
-            assert_eq!(std::fs::read_to_string(&written).unwrap(), wanted, "{reading}");
-        }
+    fn a_word_is_taken_whole_in_any_script() {
+        assert_eq!(word_texts("see /tmp/a.rs: now"), ["see", "/tmp/a.rs:", "now"]);
+        assert_eq!(word_texts("открой ~/Документы/отчёт.md, потом"), ["открой", "~/Документы/отчёт.md,", "потом"]);
+        assert_eq!(word_texts("│ (/w/日本/a.txt) «/w/б» `x` \"y\" 'z' │"), ["/w/日本/a.txt", "/w/б", "x", "y", "z"]);
+        assert_eq!(word_texts("❯\u{a0}/tmp/x\u{3000}y"), ["❯", "/tmp/x", "y"]);
+    }
+
+    #[test]
+    fn the_runs_with_blanks_go_from_the_longest_to_the_shortest() {
+        let line = narrow("cat /w/my notes.txt (x) a  b");
+        let words = words_of(&line);
+        let runs = |k| spaced_runs(&line, &words, k);
+        // `notes.txt` is the third word: the words before it are joined by blanks only, `(` ends the run after it
+        assert_eq!(runs(2), ["cat /w/my notes.txt", "/w/my notes.txt"]);
+        assert_eq!(runs(1), ["cat /w/my notes.txt", "cat /w/my", "/w/my notes.txt"]);
+        assert_eq!(runs(4), ["a  b"], "the blanks are kept as written");
+        assert!(runs(3).is_empty(), "a word between brackets has no runs");
+    }
+
+    #[test]
+    fn a_row_filled_to_the_edge_is_told() {
+        let line = narrow("abcd");
+        assert!(fills_the_row(&line, 1, 4));
+        assert!(!fills_the_row(&line, 1, 5));
+        assert!(!fills_the_row(&line, 2, 4), "a line over two rows ends in the second");
+        assert!(!fills_the_row(&[], 1, 4));
     }
 
     #[test]
     fn words_and_quotes() {
-        let narrow = |text: &str| -> Vec<RowChar> {
-            text.chars().zip(0..).map(|(c, col)| RowChar { c, col, width: 1 }).collect()
-        };
-        assert_eq!(word_in_row(&narrow("see /tmp/a.rs: now"), 6).as_deref(), Some("/tmp/a.rs:"));
-        assert_eq!(word_in_row(&narrow("see /tmp/a.rs: now"), 3), None);
         assert_eq!(shell_quote(Path::new("/a/b c")), "'/a/b c'");
         assert_eq!(shell_quote(Path::new("/a/it's")), "'/a/it'\\''s'");
         assert_eq!(shell_quote(Path::new("/a/b")), "/a/b");

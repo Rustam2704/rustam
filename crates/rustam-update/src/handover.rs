@@ -19,9 +19,12 @@ pub const READY: u8 = b'R';
 /// The child has made itself the installed build (`current`).
 pub const COMMITTED: u8 = b'C';
 /// The child has the window but could not make itself the installed build (it says why in its own journal).
-/// The three marks are the whole alphabet of this stream; it is an interface between two different builds and does not
-/// change once a release is out.
+/// The marks are the whole alphabet of this stream; it is an interface between two different builds, and a release only
+/// adds to it (a supervisor that does not know a mark takes it as a failure of the target and returns, as at its end).
 pub const NOT_INSTALLED: u8 = b'F';
+/// The child's window was closed at the user's word (Quit, a signal) after `R` and before its commit was done: it left on
+/// purpose, nothing is to be returned to.
+pub const LEFT: u8 = b'Q';
 
 /// How the supervisor starts and stops a build's window; the window crate implements it with systemd, tests with
 /// threads.
@@ -55,6 +58,17 @@ pub enum Verdict {
     Returned { why: String },
     /// Neither came up. `why` names both failures.
     Lost { why: String },
+    /// The window that was started was closed at the user's word before it had made itself the installed build: no
+    /// window is wanted. A switch it made is taken back unless it was the installed build before.
+    Closed,
+}
+
+/// How one attempt failed.
+enum Failure {
+    /// The reason it did not come up, one phrase.
+    Failed(String),
+    /// It was closed at the user's word (`LEFT`).
+    Closed,
 }
 
 /// What one read of a mark came to.
@@ -95,11 +109,12 @@ fn secs(duration: Duration) -> String { format!("{}", duration.as_secs_f64()) }
 /// One attempt to hand the window to `exe`. `Ok`: it has the window, and whether it made itself the installed build.
 /// `Err` is the reason it did not come up, one phrase.
 fn attempt(plan: &Plan, windows: &mut dyn Windows, exe: &Path, failed: Option<&str>,
-    release: &mut dyn FnMut() -> Result<(), String>, say: &mut dyn FnMut(&str)) -> Result<bool, String> {
-    let (mut parent, child) = UnixStream::pair().map_err(|e| format!("could not make the socket pair: {e}"))?;
+    release: &mut dyn FnMut() -> Result<(), String>, say: &mut dyn FnMut(&str)) -> Result<bool, Failure> {
+    let fail = |text: String| Failure::Failed(text);
+    let (mut parent, child) = UnixStream::pair().map_err(|e| fail(format!("could not make the socket pair: {e}")))?;
     let began = Instant::now();
     // `start` takes the child's end: the parent keeps no copy of it, or EOF would never come.
-    let started = windows.start(exe, child.into(), failed).map_err(|e| format!("could not be started: {e}"))?;
+    let started = windows.start(exe, child.into(), failed).map_err(|e| fail(format!("could not be started: {e}")))?;
     say(&format!("started {started} for {}", exe.display()));
     let ms = |began: Instant| began.elapsed().as_millis();
     match read_mark(&mut parent, Some(began + plan.deadline)) {
@@ -109,24 +124,25 @@ fn attempt(plan: &Plan, windows: &mut dyn Windows, exe: &Path, failed: Option<&s
             match read_mark(&mut parent, None) {
                 Mark::Byte(COMMITTED) => { say(&format!("{started}: installed after {} ms", ms(began))); Ok(true) }
                 Mark::Byte(NOT_INSTALLED) => { say(&format!("{started}: has the window but did not make itself the installed build (after {} ms)", ms(began))); Ok(false) }
+                Mark::Byte(LEFT) => { say(&format!("{started}: was closed at the user's word before it was installed (after {} ms)", ms(began))); wait_for_end(&mut parent); Err(Failure::Closed) }
                 // the wait has no deadline here, so `Deadline` cannot come; it reads like the end of the stream
-                Mark::Eof | Mark::Deadline => Err("exited after taking over".into()),
-                Mark::Byte(other) => { windows.stop(&started); wait_for_end(&mut parent); Err(format!("answered with an unknown mark ({other:#04x}) after taking over")) }
-                Mark::Failed(e) => Err(e),
+                Mark::Eof | Mark::Deadline => Err(fail("exited after taking over".into())),
+                Mark::Byte(other) => { windows.stop(&started); wait_for_end(&mut parent); Err(fail(format!("answered with an unknown mark ({other:#04x}) after taking over"))) }
+                Mark::Failed(e) => Err(fail(e)),
             }
         }
-        Mark::Eof => Err("exited before its window was ready".into()),
+        Mark::Eof => Err(fail("exited before its window was ready".into())),
         Mark::Deadline => {
             windows.stop(&started);
             wait_for_end(&mut parent);
-            Err(format!("was not ready within {} s (it shows its window and attaches a session before it takes over)", secs(plan.deadline)))
+            Err(fail(format!("was not ready within {} s (it shows its window and attaches a session before it takes over)", secs(plan.deadline))))
         }
         Mark::Byte(other) => {
             windows.stop(&started);
             wait_for_end(&mut parent);
-            Err(format!("answered with an unknown mark ({other:#04x})"))
+            Err(fail(format!("answered with an unknown mark ({other:#04x})")))
         }
-        Mark::Failed(e) => { windows.stop(&started); wait_for_end(&mut parent); Err(e) }
+        Mark::Failed(e) => { windows.stop(&started); wait_for_end(&mut parent); Err(fail(e)) }
     }
 }
 
@@ -149,10 +165,18 @@ pub fn supervise(plan: &Plan, windows: &mut dyn Windows, release: &mut dyn FnMut
     // The target was the installed build before the attempt (the same build restarted): its failure is not a switch
     // there is to take back.
     let was_current = layout::current(plan.dirs).as_deref() == Some(plan.target);
-    let first = match attempt(plan, windows, &target_exe, None, release, say) {
+    // The name is let go once: at the target's `R`, or, when the target never said it, before the way back starts (that
+    // window takes the name before it says `R`, so a launch that took the free name meanwhile is never answered by two).
+    let mut released = false;
+    let mut once = || -> Result<(), String> { if released { return Ok(()) } released = true; release() };
+    let first = match attempt(plan, windows, &target_exe, None, &mut once, say) {
         Ok(true) => return Verdict::TookOver,
         Ok(false) => return Verdict::TookOverNotInstalled,
-        Err(reason) => reason,
+        Err(Failure::Closed) => {
+            if !was_current { undo(plan.dirs, plan.target, say); }
+            return Verdict::Closed;
+        }
+        Err(Failure::Failed(reason)) => reason,
     };
     say(&format!("{}: {first}", plan.target));
     let trouble = if was_current { None } else { undo(plan.dirs, plan.target, say) };
@@ -162,12 +186,46 @@ pub fn supervise(plan: &Plan, windows: &mut dyn Windows, release: &mut dyn FnMut
     };
     let own = plan.own_id.map_or_else(|| plan.own_exe.display().to_string(), str::to_owned);
     say(&format!("returning to {own}"));
-    match attempt(plan, windows, plan.own_exe, Some(plan.target), release, say) {
+    if let Err(e) = once() { say(&format!("letting the bus name go failed: {e} (it leaves with this process anyway)")) }
+    match attempt(plan, windows, plan.own_exe, Some(plan.target), &mut once, say) {
         Ok(_) => Verdict::Returned { why: format!("Build {} {first}; build {own} has the window again.", plan.target) },
-        Err(second) => {
+        Err(Failure::Closed) => Verdict::Closed,
+        Err(Failure::Failed(second)) => {
             say(&format!("{own}: {second}"));
             Verdict::Lost { why: format!("Build {} {first}, and build {own} {second}.", plan.target) }
         }
+    }
+}
+
+/// The way back of the guard of a build on trial (`rustam --guard`): build `failed` had made itself the installed one,
+/// and its window ended before it was confirmed (no clean exit, not used yet). Under the lock `current` goes back to the
+/// previous build (`undo_switch`) and `failed` is recorded (`mark_failed`, so the menu does not offer it as a plain
+/// update again); then the window of the build that is current again is started as a hand-over returns, told which build
+/// did not come up, and watched up to its `R` as a hand-over's way back is. `None`: there is nothing to take back
+/// (`current` names another build: somebody switched since, and that build is the one to start).
+pub fn restore(dirs: &Dirs, failed: &str, deadline: Duration, windows: &mut dyn Windows, say: &mut dyn FnMut(&str)) -> Option<Verdict> {
+    let lost = |why: String| Some(Verdict::Lost { why });
+    let back = {
+        let lock = match Lock::take(dirs) {
+            Ok(lock) => lock,
+            Err(e) => { say(&format!("the install lock: {e}")); return lost(format!("Build {failed} closed unexpectedly, and the install lock could not be taken: {e}.")) }
+        };
+        match layout::undo_switch(dirs, &lock, failed) {
+            Ok(true) => {}
+            Ok(false) => { say(&format!("{failed} is not current: nothing to take back")); return None }
+            Err(e) => { say(&format!("taking back {failed} failed: {e}")); return lost(format!("Build {failed} closed unexpectedly, and it could not be taken back: {e}.")) }
+        }
+        if let Err(e) = layout::mark_failed(dirs, &lock, failed) { say(&format!("recording {failed} as failed: {e}")) }
+        layout::current(dirs)
+    };
+    let Some(back) = back else { return lost(format!("Build {failed} closed unexpectedly, and no build is current after taking it back.")) };
+    say(&format!("{failed} closed unexpectedly: current is {back} again; starting its window"));
+    let exe = dirs.version(&back).join("rustam");
+    let plan = Plan { dirs, target: failed, own_exe: &exe, own_id: Some(&back), deadline };
+    // Nothing holds the name: the window that had it is gone.
+    match attempt(&plan, windows, &exe, Some(failed), &mut || Ok(()), say) {
+        Ok(_) | Err(Failure::Closed) => Some(Verdict::Returned { why: format!("Build {failed} closed unexpectedly after it started; build {back} has the window again.") }),
+        Err(Failure::Failed(e)) => { say(&format!("{back}: {e}")); lost(format!("Build {failed} closed unexpectedly after it started, and build {back} {e}.")) }
     }
 }
 
@@ -185,6 +243,8 @@ mod tests {
     enum Child {
         /// Writes `R`, waits for the release, writes `C`.
         Comes,
+        /// Writes `R`, waits for the release, writes `Q` (closed at the user's word) and drops the socket.
+        Leaves,
         /// Drops the socket at once.
         Dies,
         /// Writes nothing and holds the socket until it is stopped.
@@ -206,12 +266,14 @@ mod tests {
         began: Vec<Instant>,
         stop_tx: Arc<Mutex<Option<Sender<()>>>>,
         release_tx: Arc<Mutex<Option<Sender<()>>>>,
+        /// The name was let go: a stand-in started after that does not wait for it.
+        name_free: Arc<std::sync::atomic::AtomicBool>,
         threads: Vec<JoinHandle<()>>,
     }
 
     impl Stand {
         fn new(script: Vec<Child>) -> Stand {
-            Stand { script, started: vec![], stopped: vec![], began: vec![], stop_tx: Arc::default(), release_tx: Arc::default(), threads: vec![] }
+            Stand { script, started: vec![], stopped: vec![], began: vec![], stop_tx: Arc::default(), release_tx: Arc::default(), name_free: Arc::default(), threads: vec![] }
         }
         fn join(self) { for t in self.threads { t.join().unwrap(); } }
     }
@@ -228,10 +290,12 @@ mod tests {
             let (stop_tx, stop_rx) = channel();
             let (release_tx, release_rx) = channel();
             *self.stop_tx.lock().unwrap() = Some(stop_tx);
+            if self.name_free.load(std::sync::atomic::Ordering::SeqCst) { release_tx.send(()).unwrap(); }
             *self.release_tx.lock().unwrap() = Some(release_tx);
             let mut stream = UnixStream::from(socket);
             self.threads.push(thread::spawn(move || match child {
                 Child::Comes => { stream.write_all(&[READY]).unwrap(); wait(&release_rx); stream.write_all(&[COMMITTED]).unwrap(); }
+                Child::Leaves => { stream.write_all(&[READY]).unwrap(); wait(&release_rx); stream.write_all(&[LEFT]).unwrap(); }
                 Child::Dies => drop(stream),
                 Child::Silent => { let _ = stop_rx.recv(); }
                 Child::Unknown => { stream.write_all(b"X").unwrap(); let _ = stop_rx.recv(); }
@@ -277,11 +341,17 @@ mod tests {
         let own = dirs.version("old").join("rustam");
         let plan = Plan { dirs, target: "new", own_exe: &own, own_id: Some("old"), deadline };
         let release_tx = stand.release_tx.clone();
+        let name_free = stand.name_free.clone();
         let mut released = 0;
         let mut said = Vec::new();
         let verdict = {
             let stand_ptr = &mut stand;
-            let mut release = || { released += 1; if let Some(tx) = release_tx.lock().unwrap().take() { let _ = tx.send(()); } Ok(()) };
+            let mut release = || {
+                released += 1;
+                name_free.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(tx) = release_tx.lock().unwrap().take() { let _ = tx.send(()); }
+                Ok(())
+            };
             let mut say = |line: &str| said.push(line.to_owned());
             supervise(&plan, stand_ptr, &mut release, &mut say)
         };
@@ -416,6 +486,86 @@ mod tests {
         let e = layout::undo_switch(&dirs, &lock, "old").unwrap_err();
         assert!(e.to_string().contains("no previous build"), "{e}");
         assert_eq!(layout::current(&dirs).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn the_name_is_let_go_before_the_way_back_starts_and_only_once() {
+        let td = TestDir::new("handover", "name-before-back");
+        let dirs = layout_with(&td);
+        let r = run(&dirs, vec![Child::Dies, Child::Comes], LONG);
+        assert!(matches!(r.verdict, Verdict::Returned { .. }), "{:?}", r.verdict);
+        assert_eq!(r.released, 1, "once, before the way back: that window takes the name before it says R");
+        let at = r.said.iter().position(|l| l == "returning to old").unwrap();
+        assert!(r.said[at + 1].starts_with("started stand-in-1"), "{:?}", r.said);
+        r.stand.join();
+    }
+
+    #[test]
+    fn a_target_closed_at_the_users_word_is_not_followed_by_the_way_back() {
+        let td = TestDir::new("handover", "closed");
+        let dirs = layout_with(&td);
+        let r = run(&dirs, vec![Child::Leaves], LONG);
+        assert_eq!(r.verdict, Verdict::Closed);
+        assert_eq!(r.stand.started.len(), 1, "no window is started again: the user closed it");
+        assert_eq!(layout::current(&dirs).as_deref(), Some("old"));
+        r.stand.join();
+    }
+
+    /// A trial: `new` made itself current over `old` and its window is gone.
+    fn trial(td: &TestDir) -> Dirs {
+        let dirs = layout_with(td);
+        let lock = Lock::take(&dirs).unwrap();
+        layout::switch(&dirs, &lock, "new").unwrap();
+        dirs
+    }
+
+    fn run_restore(dirs: &Dirs, script: Vec<Child>) -> (Option<Verdict>, Stand, Vec<String>) {
+        let mut stand = Stand::new(script);
+        stand.name_free.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut said = Vec::new();
+        let verdict = restore(dirs, "new", LONG, &mut stand, &mut |line| said.push(line.to_owned()));
+        (verdict, stand, said)
+    }
+
+    #[test]
+    fn the_guard_takes_a_failed_trial_back_records_it_and_starts_the_previous_window() {
+        let td = TestDir::new("handover", "restore");
+        let dirs = trial(&td);
+        assert!(layout::failed(&dirs).is_none());
+        let (verdict, stand, said) = run_restore(&dirs, vec![Child::Comes]);
+        let Some(Verdict::Returned { why }) = &verdict else { panic!("{verdict:?} {said:?}") };
+        assert!(why.contains("closed unexpectedly"), "{why}");
+        assert_eq!(layout::current(&dirs).as_deref(), Some("old"));
+        assert!(layout::previous(&dirs).is_none(), "the failed build is never the one to go back to");
+        assert_eq!(layout::failed(&dirs).map(|f| f.id).as_deref(), Some("new"));
+        assert_eq!(stand.started, vec![(dirs.version("old").join("rustam").display().to_string(), Some("new".to_owned()))], "the way back is told which build failed");
+        // The record goes when that build is confirmed later, and only for that build.
+        let lock = Lock::take(&dirs).unwrap();
+        assert!(!layout::clear_failed(&dirs, &lock, "old").unwrap());
+        assert!(layout::clear_failed(&dirs, &lock, "new").unwrap());
+        assert!(layout::failed(&dirs).is_none());
+        drop(lock);
+        stand.join();
+    }
+
+    #[test]
+    fn the_guard_does_nothing_when_another_build_is_current() {
+        let td = TestDir::new("handover", "restore-else");
+        let dirs = layout_with(&td);
+        let (verdict, stand, _) = run_restore(&dirs, vec![]);
+        assert_eq!(verdict, None);
+        assert!(stand.started.is_empty());
+        assert!(layout::failed(&dirs).is_none());
+    }
+
+    #[test]
+    fn the_guard_says_lost_when_the_previous_window_does_not_come_up_either() {
+        let td = TestDir::new("handover", "restore-lost");
+        let dirs = trial(&td);
+        let (verdict, stand, _) = run_restore(&dirs, vec![Child::Dies]);
+        assert!(matches!(&verdict, Some(Verdict::Lost { why }) if why.contains("exited before its window was ready")), "{verdict:?}");
+        assert_eq!(layout::current(&dirs).as_deref(), Some("old"), "the taking back stays");
+        stand.join();
     }
 
     #[test]

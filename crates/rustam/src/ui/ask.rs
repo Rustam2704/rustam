@@ -694,7 +694,9 @@ impl Ui {
         self.questions.showing = open;
         // The reports stand in the same place when the questions do not (`report.rs`).
         self.report_prepare(session.as_deref());
-        self.state.ask_open = open || self.reports.showing;
+        // So does the chat when neither does (`chat.rs`).
+        self.chat_prepare(session.as_deref());
+        self.state.ask_open = open || self.reports.showing || self.chat.showing;
         // The owner's own asking for a panel holds while that session's panel is open: closed by whatever way, it is
         // forgotten, so a panel that opens by itself later gives way as before (`ViewState::room`).
         let insisted = std::mem::take(&mut self.state.ask_insisted);
@@ -711,6 +713,8 @@ impl Ui {
         if !self.questions.showing && self.ask_spot().is_some() { self.rest_keys(); }
         self.reports.showing &= stands;
         if let Some(s) = session.as_deref().filter(|_| self.reports.showing) { self.reports.mark_read(s); }
+        self.chat.showing &= stands;
+        self.chat_frame(cx);
         let Some(session) = session.filter(|_| open && stands) else { return };
         self.questions.own_mut(&session);
         let scale = self.state.scale120;
@@ -770,8 +774,9 @@ impl Ui {
         if was_open && !self.questions.showing { self.ask_insist(&session); return true; }
         self.questions.toggle(&session);
         if was_open { self.ask_to_terminal(); return true; }
-        // Opened, the questions take the place of the reports.
+        // Opened, the questions take the place of the reports and the chat.
         self.report_close(&session);
+        self.chat_close(&session);
         self.ask_insist(&session);
         if self.questions.count(&session) == 0 && self.questions.own_mut(&session).cards.is_empty() { self.own_add(cx); }
         true
@@ -973,6 +978,7 @@ impl Ui {
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn ask_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         if let Some(done) = self.report_click(key, cx) { return Some(done); }
+        if let Some(done) = self.chat_click(key, cx) { return Some(done); }
         if key == button_key() || key == close_key() { return Some(self.ask_toggle(cx)); }
         let session = self.questions.shown.clone()?;
         if let Some((paths, at)) = self.questions.image_at(&session, key) { self.gallery_open(paths, at, cx); return Some(true); }

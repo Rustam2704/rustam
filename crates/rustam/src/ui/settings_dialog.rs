@@ -393,7 +393,12 @@ pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120:
         Ask::Empty(sizes) => ("Empty the hub trash?".to_owned(), format!("{} copies ({}) are removed for good.", sizes.entries, human_size(sizes.bytes)), "Empty", true),
         Ask::Back => {
             let label = page.about.back.as_ref().map_or("", |(_, label)| label.as_str());
-            (format!("Go back to rustam {label}?"), "The window restarts; sessions keep running.".to_owned(), "Go back", false)
+            let body = match page.about.back_newer {
+                0 => "The window restarts; sessions keep running.".to_owned(),
+                1 => format!("The window restarts; sessions keep running. 1 session was started by a newer rustam; {label} may not show it until it is ended and resumed."),
+                n => format!("The window restarts; sessions keep running. {n} sessions were started by a newer rustam; {label} may not show them until they are ended and resumed."),
+            };
+            (format!("Go back to rustam {label}?"), body, "Go back", false)
         }
     };
     let key = question_key();
@@ -414,7 +419,7 @@ impl super::Ui {
     /// "Settings…": the page opens (the menus close) and the trash is counted.
     pub(super) fn open_settings(&mut self, cx: &mut crate::app::Cx) {
         self.close_chrome();
-        self.open_dialog(Dialog::Settings(Box::new(Page::open(&self.trash, &self.settings, self.update.about()))), cx);
+        self.open_dialog(Dialog::Settings(Box::new(Page::open(&self.trash, &self.settings, self.settings_about()))), cx);
         self.trash.ask(Job::Count);
         // A job that could not start has answered already.
         self.take_trash(cx);

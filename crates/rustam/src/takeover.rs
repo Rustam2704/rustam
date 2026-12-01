@@ -17,10 +17,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use rustam_client::window_unit::{self, Bus};
-use rustam_update::handover::{self, COMMITTED, NOT_INSTALLED as NOT_INSTALLED_MARK, Plan, READY, Verdict, Windows};
+use rustam_update::handover::{self, COMMITTED, LEFT as LEFT_MARK, NOT_INSTALLED as NOT_INSTALLED_MARK, Plan, READY, Verdict, Windows};
 use rustam_update::layout::{self, Dirs, Lock, Origin};
 use rustam_instance::{Command, Request};
 use crate::app::HandOverAsk;
@@ -135,6 +136,7 @@ pub fn hand_over(ask: HandOverAsk, token: Option<String>, release: &mut dyn FnMu
         Ok(Verdict::TookOver) => Ok(()),
         Ok(Verdict::TookOverNotInstalled) => Err(format!("{NOT_INSTALLED}build {id} has the window, but it could not make itself the installed build (its journal says why); the next start is the build before it")),
         Ok(Verdict::Returned { why }) => Err(why.clone()),
+        Ok(Verdict::Closed) => Err(format!("build {id} was closed before it had made itself the installed build; no window is open")),
         Ok(Verdict::Lost { why }) => {
             eprintln!("rustam: hand-over: no window is left: {why}");
             Err(why.clone())
@@ -160,8 +162,15 @@ fn pass_on(verdict: &Result<Verdict, String>, rest: Vec<Command>, send: &mut dyn
         Ok(Verdict::TookOver | Verdict::TookOverNotInstalled | Verdict::Returned { .. }) => {
             if let Err(error) = send(Request { commands: rest, activation_token: None }) { eprintln!("rustam: hand-over: the commands queued behind it were not delivered: {error}"); }
         }
-        Ok(Verdict::Lost { .. }) | Err(_) => eprintln!("rustam: hand-over: no window is left; these commands are lost: {rest:?}"),
+        Ok(Verdict::Lost { .. } | Verdict::Closed) | Err(_) => eprintln!("rustam: hand-over: no window is left; these commands are lost: {rest:?}"),
     }
+}
+
+/// How the guard starts the window of the build it goes back to (`crate::guard`): as a hand-over's way back, told the
+/// failed build's unit and `why`.
+pub(crate) fn way_back_windows(failed: &str, unit: Option<String>, why: String) -> Result<impl Windows, String> {
+    let story = Story { target: failed.to_owned(), unit, why: Some(why) };
+    Ok(Units { connection: window_unit::connect()?, token: None, starts: 0, story: Rc::new(RefCell::new(story)) })
 }
 
 /// The supervisor's verdict, or why it could not start.
@@ -218,7 +227,7 @@ pub fn receive() -> Result<Received, String> {
 
 /// A copy of the socket on `fd` with close-on-exec set, on a descriptor above 2. Anything that is not a socket (a
 /// terminal, a pipe, a file: the owner typed the key) is the error that says what the key is for.
-fn dup_socket(fd: RawFd) -> Result<UnixStream, String> {
+pub(crate) fn dup_socket(fd: RawFd) -> Result<UnixStream, String> {
     // SAFETY: `stat` is plain data that `fstat` fills; `fcntl` only reads the descriptor and returns a new one that is owned here.
     unsafe {
         let mut stat: libc::stat = std::mem::zeroed();
@@ -266,6 +275,59 @@ pub fn commit_layout() -> Result<(), String> {
 
 /// The work of the commit: what `C` or `F` waits for. It runs on a thread of its own.
 type Commit = Box<dyn FnOnce() -> Result<(), String> + Send>;
+/// Starts the guard of this build on trial when there is one to start (`start_guard`), after a commit that made the build
+/// the installed one; returns this window's end of the guard's socket.
+type Arm = Box<dyn FnOnce() -> Option<UnixStream> + Send>;
+
+/// The guard of a build on trial as this window sees it: the one owner of "confirmed" is `Child` (on the window's
+/// thread); the install thread hands it the guard's socket once the guard runs.
+enum Guarding {
+    /// No guard yet, and not confirmed.
+    Unknown,
+    /// The guard runs and waits for the window's word.
+    Watching(UnixStream),
+    /// Confirmed (or left cleanly): a guard that comes later is told so at once.
+    Done,
+}
+
+/// Starts `rustam --guard <id> <unit>` of this build in a transient unit of its own, when this window runs from the
+/// install as its current build and a previous build that can take the window over is there to go back to. The guard
+/// gets the other end of the socket as its standard input (`crate::guard`). `None`: nothing to guard, or the guard could
+/// not be started (said in the journal).
+pub fn start_guard() -> Option<UnixStream> {
+    let dirs = Dirs::from_env(&|name| std::env::var_os(name)).ok()?;
+    let exe = std::env::current_exe().ok()?;
+    let Origin::Managed { id, .. } = layout::origin(&dirs, &exe) else { return None };
+    if layout::current(&dirs).as_deref() != Some(id.as_str()) { return None }
+    let previous = layout::previous(&dirs)?;
+    if !layout::takes_over(&dirs, &previous) {
+        eprintln!("rustam: guard: the previous build {previous} cannot take the window over: this build is not guarded");
+        return None;
+    }
+    let unit = own_unit().unwrap_or_default();
+    let started = (|| -> Result<UnixStream, String> {
+        let (ours, theirs) = UnixStream::pair().map_err(|e| format!("the socket pair: {e}"))?;
+        let connection = window_unit::connect()?;
+        let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let name = format!("rustam-guard-{seconds}-{}.service", std::process::id());
+        window_unit::start(&connection, &name, &dirs.version(&id).join("rustam"), &["--guard", &id, &unit], &[], theirs.into())?;
+        Ok(ours)
+    })();
+    started.inspect_err(|e| eprintln!("rustam: guard: could not be started: {e}")).ok()
+}
+
+/// The systemd unit this process runs in: the last part of its cgroup path, when it names a service.
+fn own_unit() -> Option<String> {
+    unit_of_cgroup(&std::fs::read_to_string("/proc/self/cgroup").ok()?)
+}
+
+fn unit_of_cgroup(text: &str) -> Option<String> {
+    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    path.rsplit('/').find(|part| part.ends_with(".service")).map(str::to_owned)
+}
+
+/// One byte to the guard; a guard that is gone is no error.
+fn tell_guard(stream: &UnixStream, byte: u8) { write_mark(stream, byte) }
 
 /// The new window's side of the marks. It is told three facts, in any order, each when it becomes true: the first frame is
 /// drawn and committed to the compositor (`frame_drawn`), the content says it is ready (`content_ready`), and the bus gave
@@ -275,24 +337,69 @@ type Commit = Box<dyn FnOnce() -> Result<(), String> + Send>;
 /// the last mark: `C` when the build is the installed one (or has nothing to install), `F` when it could not make itself
 /// that (the old window waits for the mark or for the end of this process, and the window is up). A peer that is gone (the
 /// old window died first) is not an error: the window goes on alone.
+///
+/// A build that made itself the installed one is on trial until it is confirmed: its guard (`crate::guard`, started by
+/// the commit when there is a previous build to go back to) takes it back and starts the previous window if this process
+/// ends before that. Confirmed = every session of the start's list is settled (`Content::settled`) and the user has done
+/// something (a key, a click, the wheel) whose pass was drawn; or the window left through `leave` (Quit, the close
+/// button, a signal, a hand-over). This struct is the one owner of that state; the guard only hears it.
 pub struct Child {
-    /// Both ends of the commit hold it; the socket closes when the thread that wrote `C` is done.
+    /// The window's end of the marks; the commit's thread holds it too. It closes with the process.
     stream: Option<Arc<UnixStream>>,
     commit: Option<Commit>,
+    arm: Option<Arm>,
+    /// The commit's mark (`C` or `F`) is decided: from then on a closing says nothing to the old window.
+    finished: Arc<AtomicBool>,
+    guard: Arc<Mutex<Guarding>>,
     frame: bool,
     content: bool,
     name: bool,
     ready_sent: bool,
-    /// This window is the old build coming back: `R` does not wait for the content.
+    /// This window is the old build coming back: `R` does not wait for the content, but it does wait for the name (a
+    /// launch that took the free name meanwhile keeps its window, and this one never says it is ready).
     back: bool,
+    acted: bool,
+    settled: bool,
+    confirmed: bool,
 }
 
 impl Child {
-    /// The window of `--take-over`: `commit_layout` is its commit.
-    pub fn new(received: Received) -> Child { Child::with_commit(received.stream, received.failed.is_some(), commit_layout) }
+    /// The window of `--take-over`: `commit_layout` is its commit, `start_guard` its guard (none on the way back: that
+    /// build ran a moment ago).
+    pub fn new(received: Received) -> Child {
+        let back = received.failed.is_some();
+        let arm: Arm = if back { Box::new(|| None) } else { Box::new(start_guard) };
+        Child::with_commit(received.stream, back, commit_layout, arm)
+    }
 
-    fn with_commit(stream: UnixStream, back: bool, commit: impl FnOnce() -> Result<(), String> + Send + 'static) -> Child {
-        Child { stream: Some(Arc::new(stream)), commit: Some(Box::new(commit)), frame: false, content: false, name: false, ready_sent: false, back }
+    fn with_commit(stream: UnixStream, back: bool, commit: impl FnOnce() -> Result<(), String> + Send + 'static, arm: Arm) -> Child {
+        Child {
+            stream: Some(Arc::new(stream)), commit: Some(Box::new(commit)), arm: Some(arm), finished: Arc::default(),
+            guard: Arc::new(Mutex::new(Guarding::Unknown)), frame: false, content: false, name: false, ready_sent: false, back,
+            acted: false, settled: false, confirmed: false,
+        }
+    }
+
+    /// The user did something and its pass is drawn.
+    pub fn acted(&mut self) { self.acted = true; self.check_confirmed(); }
+    /// Every session of the start's list is settled.
+    pub fn settled(&mut self) { self.settled = true; self.check_confirmed(); }
+    fn check_confirmed(&mut self) { if self.acted && self.settled { self.confirm(); } }
+
+    /// The build is proven: the guard (now or once it runs) is told and ends.
+    fn confirm(&mut self) {
+        if self.confirmed { return }
+        self.confirmed = true;
+        let Ok(mut slot) = self.guard.lock() else { return };
+        if let Guarding::Watching(stream) = std::mem::replace(&mut *slot, Guarding::Done) { tell_guard(&stream, crate::guard::CONFIRMED); }
+    }
+
+    /// The window leaves through `leave` (Quit, the close button, a signal, a hand-over): a window that said `R` and whose
+    /// commit is not decided tells the old window it was closed on purpose (`Q`: nothing is to be returned to), and the
+    /// build counts as confirmed (it ended by its own door).
+    pub fn left(&mut self) {
+        if self.ready_sent && !self.finished.load(Ordering::SeqCst) && let Some(stream) = &self.stream { write_mark(stream, LEFT_MARK); }
+        self.confirm();
     }
 
     /// The first frame is drawn and committed to the compositor.
@@ -306,7 +413,7 @@ impl Child {
     pub fn waits_for_content(&self) -> bool { !self.back && !self.content && !self.ready_sent }
 
     fn advance(&mut self) {
-        if !self.ready_sent && self.frame && (self.content || self.back) {
+        if !self.ready_sent && self.frame && (if self.back { self.name } else { self.content }) {
             self.ready_sent = true;
             if let Some(stream) = &self.stream { write_mark(stream, READY); }
         }
@@ -314,19 +421,38 @@ impl Child {
     }
 
     fn commit(&mut self, commit: Commit) {
-        let Some(stream) = self.stream.take() else { return };
+        let Some(stream) = self.stream.clone() else { return };
         let theirs = stream.clone();
-        let job = move || match commit() {
-            Ok(()) => write_mark(&theirs, COMMITTED),
-            Err(error) => {
-                eprintln!("rustam: install: {error}");
-                write_mark(&theirs, NOT_INSTALLED_MARK);
+        let arm = self.arm.take();
+        let (finished, slot) = (self.finished.clone(), self.guard.clone());
+        let job = move || {
+            let installed = match commit() {
+                Ok(()) => true,
+                Err(error) => { eprintln!("rustam: install: {error}"); false }
+            };
+            // The guard runs before `C` and is armed by a byte after it: a window that dies before `C` is the old
+            // window's to bring back, one that dies after it the guard's; never both.
+            let guard = if installed { arm.and_then(|arm| arm()) } else { None };
+            finished.store(true, Ordering::SeqCst);
+            write_mark(&theirs, if installed { COMMITTED } else { NOT_INSTALLED_MARK });
+            let Some(guard) = guard else { return };
+            tell_guard(&guard, crate::guard::ARM);
+            #[cfg(debug_assertions)]
+            if std::env::var_os("RUSTAM_TEST_CRASH_ON_TRIAL").is_some() {
+                eprintln!("rustam: RUSTAM_TEST_CRASH_ON_TRIAL: this build ends itself now");
+                std::process::abort();
+            }
+            let Ok(mut slot) = slot.lock() else { return };
+            match &*slot {
+                Guarding::Done => tell_guard(&guard, crate::guard::CONFIRMED),
+                _ => *slot = Guarding::Watching(guard),
             }
         };
         // The thread is not waited for: it ends with this process at the latest.
         if let Err(error) = std::thread::Builder::new().name("install".into()).spawn(job) {
             // The commit did not run: the build is not the installed one.
             eprintln!("rustam: install: {error}");
+            self.finished.store(true, Ordering::SeqCst);
             write_mark(&stream, NOT_INSTALLED_MARK);
         }
     }
@@ -420,8 +546,97 @@ mod tests {
     fn pair_on(back: bool, commit: Result<(), String>) -> (Child, UnixStream, mpsc::Receiver<Option<String>>) {
         let (ours, peer) = UnixStream::pair().unwrap();
         let (told, ran) = mpsc::channel();
-        let child = Child::with_commit(ours, back, move || { told.send(std::thread::current().name().map(str::to_owned)).unwrap(); commit });
+        let child = Child::with_commit(ours, back, move || { told.send(std::thread::current().name().map(str::to_owned)).unwrap(); commit }, Box::new(|| None));
         (child, peer, ran)
+    }
+
+    /// A child whose commit succeeds and whose guard is the returned stream's other end.
+    fn guarded() -> (Child, UnixStream, UnixStream, mpsc::Receiver<()>) {
+        let (ours, peer) = UnixStream::pair().unwrap();
+        let (window_end, guard_end) = UnixStream::pair().unwrap();
+        let (told, ran) = mpsc::channel();
+        let child = Child::with_commit(ours, false, move || { told.send(()).unwrap(); Ok(()) }, Box::new(move || Some(window_end)));
+        (child, peer, guard_end, ran)
+    }
+
+    fn up(child: &mut Child) { child.frame_drawn(); child.content_ready(); child.name_acquired(); }
+
+    #[test]
+    fn the_guard_is_armed_after_c_and_told_when_the_build_is_confirmed() {
+        let (mut child, mut peer, mut guard, ran) = guarded();
+        up(&mut child);
+        ran.recv().unwrap();
+        let mut mark = [0u8; 2];
+        peer.read_exact(&mut mark).unwrap();
+        assert_eq!(&mark, b"RC");
+        let mut byte = [0u8];
+        guard.read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0], crate::guard::ARM, "armed after C");
+        // The install thread hands the guard over; then the two halves of "confirmed" come, in either order.
+        while matches!(*child.guard.lock().unwrap(), Guarding::Unknown) { std::thread::yield_now(); }
+        child.acted();
+        assert!(available(&mut guard).is_empty(), "used, but the sessions are not all settled yet");
+        child.settled();
+        assert_eq!(available(&mut guard), [crate::guard::CONFIRMED]);
+        child.acted();
+        child.left();
+        drop(child);
+        let mut rest = Vec::new();
+        guard.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "told once: {rest:?}");
+    }
+
+    #[test]
+    fn a_window_that_dies_unconfirmed_leaves_the_guard_armed_with_no_word() {
+        let (mut child, _peer, mut guard, ran) = guarded();
+        up(&mut child);
+        ran.recv().unwrap();
+        while matches!(*child.guard.lock().unwrap(), Guarding::Unknown) { std::thread::yield_now(); }
+        drop(child);
+        let mut heard = Vec::new();
+        guard.read_to_end(&mut heard).unwrap();
+        assert_eq!(heard, [crate::guard::ARM], "the end of the stream after A: the guard takes the build back");
+    }
+
+    #[test]
+    fn confirmed_before_the_guard_runs_is_told_to_it_at_once() {
+        let (mut child, _peer, mut guard, _ran) = guarded();
+        child.settled();
+        child.acted();
+        up(&mut child);
+        let mut heard = [0u8; 2];
+        guard.read_exact(&mut heard).unwrap();
+        assert_eq!(heard, [crate::guard::ARM, crate::guard::CONFIRMED]);
+    }
+
+    #[test]
+    fn closing_between_ready_and_the_commit_says_q_and_after_it_nothing() {
+        let (mut child, mut peer, _ran) = pair(Ok(()));
+        child.frame_drawn();
+        child.content_ready();
+        child.left();
+        assert_eq!(available(&mut peer), b"RQ", "closed on purpose: the old window starts nothing again");
+        let (mut child, mut peer, ran) = pair(Ok(()));
+        up(&mut child);
+        ran.recv().unwrap();
+        while !child.finished.load(Ordering::SeqCst) { std::thread::yield_now(); }
+        child.left();
+        drop(child);
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"RC", "after the commit's mark nothing more");
+        // A window that never said R says nothing either (the old window sees its end).
+        let (mut child, mut peer, _ran) = pair(Ok(()));
+        child.left();
+        assert!(available(&mut peer).is_empty());
+    }
+
+    #[test]
+    fn the_unit_is_read_from_the_cgroup() {
+        assert_eq!(unit_of_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-rustam@1-2.service\n").as_deref(), Some("app-rustam@1-2.service"));
+        assert_eq!(unit_of_cgroup("0::/user.slice/user@1000.service/app.slice/app-rustam@1-2.service/main\n").as_deref(), Some("app-rustam@1-2.service"));
+        assert_eq!(unit_of_cgroup("0::/\n"), None);
+        assert_eq!(unit_of_cgroup("12:pids:/x\n"), None);
     }
     fn available(peer: &mut UnixStream) -> Vec<u8> {
         peer.set_nonblocking(true).unwrap();
@@ -483,13 +698,14 @@ mod tests {
     }
 
     #[test]
-    fn a_window_on_the_way_back_writes_ready_at_its_first_frame_and_never_asks_its_content() {
+    fn a_window_on_the_way_back_writes_ready_at_its_first_frame_with_the_name_and_never_asks_its_content() {
         let (mut child, mut peer, ran) = pair_on(true, Ok(()));
         assert!(!child.waits_for_content(), "the way back is never gated on sessions");
         assert!(available(&mut peer).is_empty());
         child.frame_drawn();
-        assert_eq!(available(&mut peer), b"R", "R at the first frame, with no content ready");
+        assert!(available(&mut peer).is_empty(), "not before it has the name: a launch may have taken the free name");
         child.name_acquired();
+        assert_eq!(available(&mut peer), b"R", "R at the first frame and the name, with no content ready");
         ran.recv().unwrap();
         drop(child);
         let mut rest = Vec::new();

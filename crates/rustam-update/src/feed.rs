@@ -61,6 +61,24 @@ pub trait Transport {
     /// Calls `sink` with the body's bytes as they come; more than `limit` bytes is [`Trouble::TooBig`]. The whole call
     /// (connecting, the answer, every byte of the body) may take `within` and no longer: later is `Slow`.
     fn get(&self, url: &str, limit: u64, within: Duration, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), Trouble>;
+
+    /// [`Transport::get`] of the part of the body that starts at byte `from`, for a download that was cut. `start(at)`
+    /// is called exactly once, before the first `sink` call, with the offset the body really begins at: `from` when
+    /// the server honoured the range, `0` when it sent the whole file again. `limit` is the most bytes wanted after
+    /// `from`; a body that begins at 0 may be `from + limit` bytes long. The default knows no ranges: it always
+    /// begins at 0.
+    fn get_from(
+        &self,
+        url: &str,
+        from: u64,
+        limit: u64,
+        within: Duration,
+        start: &mut dyn FnMut(u64) -> std::io::Result<()>,
+        sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> Result<(), Trouble> {
+        start(0).map_err(|e| Trouble::Other(e.to_string()))?;
+        self.get(url, limit.saturating_add(from), within, sink)
+    }
 }
 
 /// Why a GET failed, as far as the user can act on it.

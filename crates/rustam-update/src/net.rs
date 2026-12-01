@@ -5,11 +5,12 @@
 //! store gives no certificate at all, the roots compiled into `ureq` are used instead. The proxy is the environment's
 //! (`ureq`'s default); redirects are followed (GitHub sends a download through two hops), but from an `https://`
 //! address never to `http://`. The clocks are the connect time, the time without a byte, and the budget of the whole
-//! call that the caller names: a peer that drips a byte now and then ends at that budget.
+//! call that the caller names: a peer that drips a byte now and then ends at that budget. A cut download is continued
+//! with a `Range` request; the body tells where it really begins (a server that ignores ranges sends the whole file).
 
 use crate::feed::{Transport, Trouble};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::time::Duration;
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
@@ -129,15 +130,55 @@ fn drain(reader: &mut dyn Read, limit: u64, sink: Sink, on_error: &dyn Fn(&io::E
     }
 }
 
+fn wrong_range(why: &str) -> Trouble { Trouble::Other(format!("the server answered the range wrongly ({why})")) }
+
+/// The first number of a `Content-Range: bytes 100-199/200`; `None` for any other form (`bytes */200`).
+fn range_start(value: &str) -> Option<u64> { value.trim().strip_prefix("bytes ")?.split('-').next()?.trim().parse().ok() }
+
 impl Transport for Net {
     fn get(&self, url: &str, limit: u64, within: Duration, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
+        self.get_from(url, 0, limit, within, &mut |_| Ok(()), sink)
+    }
+
+    fn get_from(
+        &self,
+        url: &str,
+        from: u64,
+        limit: u64,
+        within: Duration,
+        start: &mut dyn FnMut(u64) -> io::Result<()>,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<(), Trouble> {
+        let started = |at: u64, start: &mut dyn FnMut(u64) -> io::Result<()>| start(at).map_err(|error| Trouble::Other(error.to_string()));
+        // a body that begins at 0 is the whole file: `from` bytes more than the tail that was asked for
+        let whole = limit.saturating_add(from);
         if let Some(path) = url.strip_prefix("file://") {
             let mut file = open_regular(path)?;
-            return drain(&mut file, limit, sink, &|error| Trouble::Other(error.to_string()));
+            let length = file.metadata().map_err(|e| Trouble::Other(format!("{path}: {e}")))?.len();
+            let at = if from > 0 && from <= length { from } else { 0 };
+            if at > 0 { file.seek(SeekFrom::Start(at)).map_err(|e| Trouble::Other(format!("{path}: {e}")))?; }
+            started(at, start)?;
+            return drain(&mut file, if at == 0 { whole } else { limit }, sink, &|error| Trouble::Other(error.to_string()));
         }
         let within = self.cap.map_or(within, |cap| cap.min(within));
-        let request = self.agent.get(url).config().timeout_global(Some(within)).https_only(url.starts_with("https://")).build();
-        let mut response = request.call().map_err(|error| trouble_of(&error))?;
+        let mut builder = self.agent.get(url);
+        if from > 0 { builder = builder.header("Range", format!("bytes={from}-")) }
+        let request = builder.config().timeout_global(Some(within)).https_only(url.starts_with("https://")).build();
+        let mut response = request.call().map_err(|error| match error {
+            ureq::Error::StatusCode(416) if from > 0 => wrong_range("the part is beyond the file"),
+            error => trouble_of(&error),
+        })?;
+        let at = if response.status().as_u16() == 206 {
+            let first = response.headers().get("content-range").and_then(|value| value.to_str().ok()).and_then(range_start);
+            match first {
+                Some(first) if from > 0 && first == from => from,
+                _ => return Err(wrong_range("it began somewhere else")),
+            }
+        } else {
+            0
+        };
+        started(at, start)?;
+        let limit = if at == 0 { whole } else { limit };
         let mut reader = response.body_mut().with_config().limit(limit).reader();
         drain(&mut reader, limit, sink, &read_trouble)
     }
@@ -311,6 +352,122 @@ mod tests {
         assert_eq!(got.len(), 4999);
         let (result, _) = collect(&net, &format!("file://{}", dir.join("nothing").display()), 10);
         assert!(matches!(result, Err(Trouble::Other(_))), "{result:?}");
+    }
+
+    /// How the range server answers a `Range` request.
+    #[derive(Clone, Copy)]
+    enum Ranges {
+        /// 206 with the right `Content-Range`.
+        Honour,
+        /// 200 with the whole body.
+        Ignore,
+        /// 206 that begins one byte after what was asked.
+        Wrong,
+    }
+
+    /// Serves `body` to one request as `ranges` says; the second value is the `Range` header the request carried.
+    fn serve_range(body: Vec<u8>, ranges: Ranges) -> (u16, std::sync::mpsc::Receiver<Option<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut text = Vec::new();
+            let mut byte = [0u8; 1];
+            while !text.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|got| got == 1) { text.push(byte[0]) }
+            let text = String::from_utf8_lossy(&text).into_owned();
+            let range = text.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("range:").map(|value| value.trim().to_string()));
+            let _ = seen.send(range.clone());
+            let total = body.len();
+            let first: usize = range.as_deref().and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok()).unwrap_or(0);
+            let (head, tail) = match (ranges, range.is_some()) {
+                (Ranges::Honour, true) => (format!("HTTP/1.1 206 X\r\nContent-Range: bytes {first}-{}/{total}\r\n", total - 1), &body[first..]),
+                (Ranges::Wrong, true) => (format!("HTTP/1.1 206 X\r\nContent-Range: bytes {}-{}/{total}\r\n", first + 1, total - 1), &body[first + 1..]),
+                _ => ("HTTP/1.1 200 X\r\n".to_string(), &body[..]),
+            };
+            let head = format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n", tail.len());
+            let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(tail));
+        });
+        (port, heard)
+    }
+
+    /// What `get_from` gave: its result, the offsets `start` was told (it must be once), the bytes.
+    fn collect_from(net: &Net, url: &str, from: u64, limit: u64) -> (Result<(), Trouble>, Vec<u64>, Vec<u8>) {
+        let (mut starts, mut got) = (Vec::new(), Vec::new());
+        let result = net.get_from(url, from, limit, Duration::from_secs(60), &mut |at| {
+            starts.push(at);
+            Ok(())
+        }, &mut |chunk| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        });
+        (result, starts, got)
+    }
+
+    fn pattern(len: u32) -> Vec<u8> { (0..len).map(|n| (n % 251) as u8).collect() }
+
+    #[test]
+    fn a_range_answered_206_gives_the_tail_from_where_it_was_asked() {
+        let body = pattern(10_000);
+        let (port, heard) = serve_range(body.clone(), Ranges::Honour);
+        let (result, starts, got) = collect_from(&plain(READ_GAP), &format!("http://127.0.0.1:{port}/a"), 4000, 6000);
+        assert_eq!(result, Ok(()));
+        assert_eq!(starts, [4000]);
+        assert_eq!(got, body[4000..]);
+        assert_eq!(heard.recv().unwrap().as_deref(), Some("bytes=4000-"));
+    }
+
+    #[test]
+    fn a_server_without_ranges_sends_the_whole_body_and_start_says_zero() {
+        let body = pattern(10_000);
+        let (port, heard) = serve_range(body.clone(), Ranges::Ignore);
+        // 6000 bytes were wanted after 4000: the whole file of 10 000 is within that
+        let (result, starts, got) = collect_from(&plain(READ_GAP), &format!("http://127.0.0.1:{port}/a"), 4000, 6000);
+        assert_eq!(result, Ok(()));
+        assert_eq!(starts, [0]);
+        assert_eq!(got, body);
+        assert_eq!(heard.recv().unwrap().as_deref(), Some("bytes=4000-"));
+        // and a body longer than that is still too big
+        let (port, _) = serve_range(pattern(10_001), Ranges::Ignore);
+        let (result, _, got) = collect_from(&plain(READ_GAP), &format!("http://127.0.0.1:{port}/a"), 4000, 6000);
+        assert_eq!(result, Err(Trouble::TooBig));
+        assert!(got.len() <= 10_000);
+    }
+
+    #[test]
+    fn a_range_that_begins_elsewhere_or_is_refused_is_an_error_and_nothing_starts() {
+        let (port, _) = serve_range(pattern(10_000), Ranges::Wrong);
+        let (result, starts, got) = collect_from(&plain(READ_GAP), &format!("http://127.0.0.1:{port}/a"), 4000, 6000);
+        assert!(matches!(&result, Err(Trouble::Other(why)) if why.contains("wrongly")), "{result:?}");
+        assert!(starts.is_empty() && got.is_empty());
+        let port = serve(1, |_| Reply::Status(416));
+        let (result, starts, _) = collect_from(&plain(READ_GAP), &format!("http://127.0.0.1:{port}/a"), 4000, 6000);
+        assert!(matches!(&result, Err(Trouble::Other(why)) if why.contains("wrongly")), "{result:?}");
+        assert!(starts.is_empty());
+        // without `from` there is no Range header, and the plain body is the answer
+        let (port, heard) = serve_range(pattern(100), Ranges::Honour);
+        let (result, starts, got) = collect_from(&plain(READ_GAP), &format!("http://127.0.0.1:{port}/a"), 0, 100);
+        assert_eq!((result, starts, got.len()), (Ok(()), vec![0], 100));
+        assert_eq!(heard.recv().unwrap(), None);
+    }
+
+    #[test]
+    fn a_local_file_is_read_from_an_offset_or_from_the_start_when_the_offset_is_past_its_end() {
+        let dir = TestDir::new("net", "file-from");
+        let body = pattern(5000);
+        std::fs::write(dir.join("a"), &body).unwrap();
+        let url = format!("file://{}", dir.join("a").display());
+        let net = plain(READ_GAP);
+        let (result, starts, got) = collect_from(&net, &url, 3000, 2000);
+        assert_eq!((result, starts), (Ok(()), vec![3000]));
+        assert_eq!(got, body[3000..]);
+        // the whole length is nothing left to read
+        let (result, starts, got) = collect_from(&net, &url, 5000, 0);
+        assert_eq!((result, starts, got.len()), (Ok(()), vec![5000], 0));
+        // past the end: the file is read again from its start
+        let (result, starts, got) = collect_from(&net, &url, 6000, 100);
+        assert_eq!((result, starts), (Ok(()), vec![0]));
+        assert_eq!(got, body);
     }
 
     #[test]

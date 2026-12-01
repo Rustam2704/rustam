@@ -12,6 +12,7 @@ rustam-panel = { path = "../rustam-panel" }
 rustam-client = { path = "../rustam-client" }
 rustam-proto = { path = "../rustam-proto" }
 rustam-inputbox = { path = "../rustam-inputbox" }
+rustam-openpath = { path = "../rustam-openpath" }
 xkbcommon = { workspace = true }
 unicode-segmentation = "1.13"
 # The build of the window that handed over travels in the environment of the next one as JSON (`takeover.rs`).

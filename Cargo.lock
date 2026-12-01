@@ -1870,6 +1870,7 @@ dependencies = [
  "rustam-inputbox",
  "rustam-instance",
  "rustam-keys",
+ "rustam-openpath",
  "rustam-pager",
  "rustam-panel",
  "rustam-proto",
@@ -1966,6 +1967,15 @@ dependencies = [
 [[package]]
 name = "rustam-keys"
 version = "0.1.0"
+
+[[package]]
+name = "rustam-openpath"
+version = "0.2.2"
+dependencies = [
+ "libc",
+ "rustam-testdir",
+ "zbus",
+]
 
 [[package]]
 name = "rustam-pager"

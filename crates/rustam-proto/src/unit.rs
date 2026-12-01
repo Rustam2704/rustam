@@ -69,6 +69,19 @@ pub struct SessionUnit<'a> {
     /// The whole session is heavy work (Codex, a shell): its unit lives in the work slice, under the memory budget.
     /// A Claude Code session is not: it stays in the sessions slice, and only its commands are heavy (`rustam-work`).
     pub heavy: bool,
+    /// The manager knows `DelegateSubgroup=` (systemd 254 and later; see [`supports_delegate_subgroup`]). An older one
+    /// refuses the whole unit for an unknown property, so there it is not sent and the session makes its `main/` itself.
+    pub delegate_subgroup: bool,
+}
+
+/// The first systemd that has `DelegateSubgroup=`.
+const DELEGATE_SUBGROUP_SINCE: u64 = 254;
+
+/// Whether a manager of this `Version` string (`"257.5-1-arch"`, `"252.30-1~deb12u2"`, `"249"`) takes `DelegateSubgroup=`.
+/// A version that cannot be read is taken to be a new one: that is what was always sent.
+pub fn supports_delegate_subgroup(version: &str) -> bool {
+    let digits: String = version.trim().trim_start_matches('v').chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().map_or(true, |major| major >= DELEGATE_SUBGROUP_SINCE)
 }
 
 pub fn session_properties(input: SessionUnit<'_>) -> Option<Vec<(String, PropValue)>> {
@@ -96,12 +109,14 @@ pub fn session_properties(input: SessionUnit<'_>) -> Option<Vec<(String, PropVal
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     use PropValue::{Bool, Micros, String as S, Strings};
-    Some(vec![
+    let mut properties = vec![
         ("Type".into(), S("notify".into())),
         ("Slice".into(), S(if input.heavy { names::WORK_SLICE } else { names::SESSIONS_SLICE }.into())),
         ("MemoryAccounting".into(), Bool(true)),
         ("Delegate".into(), Bool(true)),
-        ("DelegateSubgroup".into(), S("main".into())),
+    ];
+    if input.delegate_subgroup { properties.push(("DelegateSubgroup".into(), S("main".into()))); }
+    properties.extend([
         ("OOMPolicy".into(), S("continue".into())),
         ("KillMode".into(), S("control-group".into())),
         ("TimeoutStopUSec".into(), Micros(5_000_000)),
@@ -112,7 +127,8 @@ pub fn session_properties(input: SessionUnit<'_>) -> Option<Vec<(String, PropVal
         ("Description".into(), S(input.launch_name.into())),
         ("Environment".into(), Strings(env)),
         ("ExecStart".into(), Strings(input.command.to_vec())),
-    ])
+    ]);
+    Some(properties)
 }
 
 #[cfg(test)]
@@ -131,9 +147,11 @@ mod tests {
                 "abc123def456".into(),
             ],
             heavy: false,
+            delegate_subgroup: true,
         })
         .unwrap();
         let get = |key| &props.iter().find(|(name, _)| name == key).unwrap().1;
+        assert_eq!(get("DelegateSubgroup"), &PropValue::String("main".into()));
         let PropValue::Strings(env) = get("Environment") else {
             panic!("Environment type")
         };
@@ -151,7 +169,7 @@ mod tests {
     fn a_heavy_session_lives_in_the_work_slice_and_a_claude_one_does_not() {
         let slice = |heavy| {
             let props = session_properties(SessionUnit { id: "abc123def456", project_dir: "/p", launch_name: "n", inherited_env: &[],
-                command: &["/bin/x".into()], heavy }).unwrap();
+                command: &["/bin/x".into()], heavy, delegate_subgroup: true }).unwrap();
             props.into_iter().find(|(name, _)| name == "Slice").unwrap().1
         };
         assert_eq!(slice(true), PropValue::String("rustamwork.slice".into()));
@@ -161,10 +179,27 @@ mod tests {
     fn a_launch_names_the_work_slice_over_what_it_inherited() {
         let inherited = [("RUSTAM_WORK_SLICE".to_owned(), "app-rustam-work.slice".to_owned())];
         let props = session_properties(SessionUnit { id: "abc123def456", project_dir: "/p", launch_name: "n", inherited_env: &inherited,
-            command: &["/bin/x".into()], heavy: false }).unwrap();
+            command: &["/bin/x".into()], heavy: false, delegate_subgroup: true }).unwrap();
         let Some((_, PropValue::Strings(env))) = props.into_iter().find(|(name, _)| name == "Environment") else { panic!("Environment") };
         let said: Vec<&String> = env.iter().filter(|line| line.starts_with("RUSTAM_WORK_SLICE=")).collect();
         assert_eq!(said, [&"RUSTAM_WORK_SLICE=rustamwork.slice".to_owned()], "a session started from inside an older one is a new session");
+    }
+    #[test]
+    fn delegate_subgroup_is_sent_only_when_the_manager_knows_it() {
+        let has = |delegate_subgroup| {
+            let props = session_properties(SessionUnit { id: "abc123def456", project_dir: "/p", launch_name: "n", inherited_env: &[],
+                command: &["/bin/x".into()], heavy: false, delegate_subgroup }).unwrap();
+            props.iter().any(|(name, _)| name == "DelegateSubgroup")
+        };
+        assert!(has(true));
+        assert!(!has(false), "systemd before 254 refuses the whole unit for it");
+    }
+    #[test]
+    fn manager_versions() {
+        for (version, expected) in [("257.5-1-arch", true), ("254", true), ("254.1", true), ("253.9-1", false), ("252.30-1~deb12u2", false),
+            ("249", false), ("249.11-0ubuntu3.12", false), ("v256.2", true), ("1000", true), ("", true), ("unknown", true)] {
+            assert_eq!(supports_delegate_subgroup(version), expected, "{version:?}");
+        }
     }
     #[test]
     fn limits_of_a_machine() {
