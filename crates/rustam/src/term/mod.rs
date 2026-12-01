@@ -580,7 +580,7 @@ impl Pane {
 
     /// The text of every line the terminal holds, its history first (`TermCore::all_lines`): where the chat panel looks
     /// for a message of the conversation.
-    pub fn all_lines(&self) -> Vec<String> { self.core.all_lines() }
+    pub fn all_lines(&self) -> Vec<(String, bool)> { self.core.all_lines() }
     /// The selected text and how far the view is scrolled up (tests of the chat panel's jump).
     #[cfg(test)]
     pub(crate) fn marked_for_tests(&self) -> (Option<String>, usize) { (self.core.selection_text(), self.core.display_offset()) }

@@ -672,15 +672,17 @@ impl Screen {
         self.term.selection = Some(selection);
     }
 
-    /// The text of every line the terminal holds: the oldest line of the history first, the screen's last row last, each
-    /// without its trailing blanks (as `row_text`). Its index is what `show_lines` takes.
-    pub fn all_lines(&self) -> Vec<String> {
+    /// The text of every row the terminal holds: the oldest row of the history first, the screen's last row last, and
+    /// whether the row goes on in the next one (the program's line was longer than the terminal is wide: a soft wrap).
+    /// A row that ends its line is without its trailing blanks (as `row_text`). Its index is what `show_lines` takes.
+    pub fn all_lines(&self) -> Vec<(String, bool)> {
         let grid = self.term.grid();
         let (top, bottom) = (grid.topmost_line().0, grid.bottommost_line().0);
+        let columns = usize::from(self.cols).min(grid.columns());
         (top..=bottom).map(|line| {
             let row = &grid[Line(line)];
             let mut text = String::new();
-            for col in 0..usize::from(self.cols).min(grid.columns()) {
+            for col in 0..columns {
                 let cell = &row[Column(col)];
                 if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                     continue;
@@ -690,8 +692,11 @@ impl Screen {
                     text.extend(extra);
                 }
             }
-            text.truncate(text.trim_end().len());
-            text
+            let wraps = columns > 0 && row[Column(grid.columns() - 1)].flags.contains(Flags::WRAPLINE);
+            if !wraps {
+                text.truncate(text.trim_end().len());
+            }
+            (text, wraps)
         }).collect()
     }
 
@@ -1204,7 +1209,7 @@ impl TermCore {
         self.read(|s| s.row_text(row))
     }
     /// See `Screen::all_lines`.
-    pub fn all_lines(&self) -> Vec<String> {
+    pub fn all_lines(&self) -> Vec<(String, bool)> {
         self.read(Screen::all_lines)
     }
     /// See `Screen::show_lines`.
@@ -1352,8 +1357,14 @@ mod tests {
         }
         let lines = term.all_lines();
         assert_eq!(lines.len(), term.history_len() + 8);
-        assert_eq!(lines[0], "line 0");
-        assert_eq!(lines[10], "line 10");
+        assert_eq!(lines[0], ("line 0".to_owned(), false));
+        assert_eq!(lines[10], ("line 10".to_owned(), false));
+        // A line longer than the terminal is wide goes on in the next row: the row says so.
+        term.feed(b"abcdefghijklmnopqrstuvwxyz\r\n");
+        let wrapped = term.all_lines();
+        let at = wrapped.iter().position(|(text, _)| text.starts_with("abcdefghij")).expect("the long line");
+        assert_eq!(wrapped[at], ("abcdefghijklmnopqrst".to_owned(), true));
+        assert_eq!(wrapped[at + 1], ("uvwxyz".to_owned(), false));
         assert!(term.show_lines(10, 11));
         assert_eq!(term.row_text(2), "line 10", "a quarter of 8 rows down");
         assert_eq!(term.selection_text().as_deref(), Some("line 10\nline 11\n"));

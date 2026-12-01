@@ -56,12 +56,33 @@ pub enum Missing {
     NotFound,
 }
 
-/// The lines of the terminal a message stands on: its first line and the last line marked with it.
+/// The rows of the terminal a message stands on: its first row and the last row marked with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place { pub first: usize, pub last: usize }
 
 /// A line drawn with a sign: its index, its sign and the key of its text with the indented lines under it.
 struct Mark { line: usize, sign: Sign, key: String }
+
+/// The program's lines in the terminal's rows (`TermCore::all_lines`: each row's text and whether it goes on in the next):
+/// the rows a line was soft-wrapped over are joined again, since a terminal made narrower after Claude Code drew a turn
+/// rewraps it at its own width, and the start of the turn's text is no longer on its first row. Each line with the
+/// range of its rows.
+fn joined(rows: &[(String, bool)]) -> (Vec<String>, Vec<(usize, usize)>) {
+    let (mut lines, mut spans) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    while at < rows.len() {
+        let (first, mut text) = (at, String::new());
+        while at < rows.len() {
+            let (row, wraps) = &rows[at];
+            text.push_str(row);
+            at += 1;
+            if !wraps { break; }
+        }
+        lines.push(text);
+        spans.push((first, at - 1));
+    }
+    (lines, spans)
+}
 
 fn marks(lines: &[String]) -> Vec<Mark> {
     let mut out = Vec::new();
@@ -85,11 +106,14 @@ fn continued(lines: &[String], line: usize) -> impl Iterator<Item = usize> + '_ 
     })
 }
 
-/// The place of message `target` of `messages` (the conversation's blocks in order, each its kind and text) in `lines`.
-pub fn find(lines: &[String], messages: &[(Role, &str)], target: usize) -> Result<Place, Missing> {
+/// The place of message `target` of `messages` (the conversation's blocks in order, each its kind and text) in the
+/// terminal's `rows`.
+pub fn find(rows: &[(String, bool)], messages: &[(Role, &str)], target: usize) -> Result<Place, Missing> {
     let Some(&(role, text)) = messages.get(target) else { return Err(Missing::NotFound) };
     let (Some(sign), key) = (sign_of(role), message_key(role, text)) else { return Err(Missing::NotDrawn) };
     if key.is_empty() { return Err(Missing::NotFound); }
+    let (lines, spans) = joined(rows);
+    let lines = lines.as_slice();
     let marks = marks(lines);
     let fits = |mark: &Mark, sign: Sign, key: &str| mark.sign == sign && mark.key.starts_with(key);
     // The newest turns and answers after the target, each above the one after it: the target is above them all.
@@ -102,8 +126,9 @@ pub fn find(lines: &[String], messages: &[(Role, &str)], target: usize) -> Resul
     }
     let k = marks[..bound].iter().rposition(|m| fits(m, sign, &key)).ok_or(Missing::NotFound)?;
     let first = marks[k].line;
-    let last = continued(lines, first).last().unwrap_or(first).min(first + MARK_LINES - 1);
-    Ok(Place { first, last })
+    let last = continued(lines, first).last().unwrap_or(first);
+    let first_row = spans[first].0;
+    Ok(Place { first: first_row, last: spans[last].1.min(first_row + MARK_LINES - 1) })
 }
 
 #[cfg(test)]
@@ -122,52 +147,69 @@ mod tests {
             (Role::Assistant, "Goodbye, see you!"), (Role::Thinking, "the user wants a goodbye")]
     }
     /// The recording fed into a core of its own size (100×30), then the core resized to `cols` (the core reflows its lines).
-    fn screen_lines(cols: u16, rows: u16) -> Vec<String> {
+    fn screen_rows(cols: u16, rows: u16) -> Vec<(String, bool)> {
         let mut core = rustam_term::TermCore::new(100, 30, 10_000, crate::term::palette::palette());
         core.feed(RECORDING);
         core.resize(cols, rows);
         core.all_lines()
     }
+    /// The rows' texts, and the rows for `find`.
+    fn screen_lines(cols: u16, rows: u16) -> (Vec<String>, Vec<(String, bool)>) {
+        let rows = screen_rows(cols, rows);
+        (rows.iter().map(|(text, _)| text.clone()).collect(), rows)
+    }
 
     #[test]
     fn each_turn_is_found_on_its_newest_drawing_with_its_wrapped_lines() {
-        let lines = screen_lines(100, 30);
+        let (lines, rows) = screen_lines(100, 30);
         let messages = messages();
-        let place = find(&lines, &messages, 0).expect("the first turn is in the terminal");
+        let place = find(&rows, &messages, 0).expect("the first turn is in the terminal");
         assert!(lines[place.first].trim_start().starts_with('❯') && lines[place.first].contains("Please answer"), "{:?}", lines[place.first]);
         assert!(lines[place.last].contains("wraps in the terminal"), "the wrapped line is marked too: {:?}", &lines[place.first..=place.last]);
         // The conversation is drawn twice in the recording: the newest drawing is the one shown.
         let drawn: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.contains("Please answer in one short")).map(|(i, _)| i).collect();
         assert_eq!(drawn.last(), Some(&place.first), "{drawn:?}");
-        let second = find(&lines, &messages, 2).unwrap();
+        let second = find(&rows, &messages, 2).unwrap();
         assert!(lines[second.first].contains("Use the Bash tool") && second.first > place.first);
-        let answer = find(&lines, &messages, 5).unwrap();
+        let answer = find(&rows, &messages, 5).unwrap();
         assert!(lines[answer.first].trim_start().starts_with('●') && lines[answer.first].contains("printed 1 entry"), "{:?}", lines[answer.first]);
-        let four = find(&lines, &messages, 1).unwrap();
+        let four = find(&rows, &messages, 1).unwrap();
         assert!(four.first > place.first && four.first < second.first, "the short answer «4» is the one between its turns: {four:?}");
-        let last = find(&lines, &messages, 7).unwrap();
+        let last = find(&rows, &messages, 7).unwrap();
         assert!(lines[last.first].contains("Goodbye"));
     }
 
     #[test]
     fn what_claude_code_does_not_draw_or_drew_folded_says_so() {
-        let lines = screen_lines(100, 30);
+        let rows = screen_rows(100, 30);
         let messages = messages();
-        assert_eq!(find(&lines, &messages, 8), Err(Missing::NotDrawn), "thinking");
+        assert_eq!(find(&rows, &messages, 8), Err(Missing::NotDrawn), "thinking");
         // The command was drawn folded ("Listed 1 directory"): its own line is not there.
-        assert_eq!(find(&lines, &messages, 3), Err(Missing::NotFound));
+        assert_eq!(find(&rows, &messages, 3), Err(Missing::NotFound));
         // A conversation whose start the terminal does not hold (resumed, cleared): not found, never another line.
         let mut resumed = messages.clone();
         resumed.insert(0, (Role::User, "an older turn from before the resume"));
-        assert_eq!(find(&lines, &resumed, 0), Err(Missing::NotFound));
+        assert_eq!(find(&rows, &resumed, 0), Err(Missing::NotFound));
         assert!(find(&[], &messages, 0).is_err());
+    }
+
+    /// A terminal made so narrow after the turn was drawn (the chat panel opened beside it) that the first row of the
+    /// turn holds less than its key: the rows it was rewrapped over are read as the one line Claude Code drew.
+    #[test]
+    fn a_turn_rewrapped_narrower_than_its_key_is_found_on_its_rows() {
+        let (lines, rows) = screen_lines(40, 30);
+        let place = find(&rows, &messages(), 0).expect("found at 40 columns");
+        assert!(lines[place.first].starts_with("❯ Please answer"), "{:?}", lines[place.first]);
+        assert!(place.last > place.first, "the rows it goes on over are marked too");
+        let last = find(&rows, &messages(), 7).expect("the last answer");
+        assert!(lines[last.first].contains("Goodbye"));
     }
 
     /// A terminal made narrower after the turn was drawn wraps it over more lines: it is found and marked all the same.
     #[test]
     fn a_narrow_terminal_finds_the_same_turn() {
-        let lines = screen_lines(60, 30);
-        let place = find(&lines, &messages(), 0).expect("found at 60 columns");
+        let (lines, rows) = screen_lines(60, 30);
+        let place = find(&rows, &messages(), 0).expect("found at 60 columns");
         assert!(lines[place.first].contains("Please answer"));
     }
 }
