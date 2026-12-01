@@ -221,7 +221,21 @@ fn run(name: Option<String>, project: Option<String>, detach: bool, nested: bool
         cols: size.cols, rows: size.rows, cell_w: size.cell_w, cell_h: size.cell_h,
         colors: Default::default(), plugin_dirs: extra_plugin_dirs, resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude }).map_err(|e| e.to_string())?;
     print_id(&id, &mut std::io::stdout())?;
+    if let Some(line) = slice_note(rustam_instance::running(None)) { eprintln!("{line}") }
     if detach { Ok(0) } else { session::attach(&id, &session::AttachOptions { resize: true, no_take: false, nested }) }
+}
+
+/// What `run` says of the work slice. Its CPU class and memory limits are the main window's to set: it sets them at its
+/// start, on the slice as it is, sessions already in it included. A session started with no main window (before it, after
+/// a reboot) runs its heavy work without them until then, and `run` does not set them itself (a launch under another
+/// `HOME` would put that home's budget over the owner's): it says so.
+fn slice_note(window: Result<bool, String>) -> Option<String> {
+    const UNTIL: &str = "the work slice has no CPU class and no memory limits until the main window starts (it sets them then, for this session too)";
+    match window {
+        Ok(true) => None,
+        Ok(false) => Some(format!("rustam-ctl: no rustam window is running: {UNTIL}")),
+        Err(why) => Some(format!("rustam-ctl: whether a rustam window runs could not be asked ({why}); if none does, {UNTIL}")),
+    }
 }
 
 /// `ask`: the set read from `source` (`-` is `input`) is written under the root `env` gives, for the session given or
@@ -384,6 +398,13 @@ mod tests {
         assert!(is_claude("/usr/bin/claude"));
         assert!(is_claude("claude"));
         assert!(!is_claude("claude-code"));
+    }
+    #[test]
+    fn a_session_started_with_no_main_window_is_told_the_slice_has_no_limits_yet() {
+        assert_eq!(slice_note(Ok(true)), None, "the main window runs and has set them");
+        let alone = slice_note(Ok(false)).unwrap();
+        assert!(alone.contains("no rustam window is running") && alone.contains("no CPU class and no memory limits until the main window starts"), "{alone}");
+        assert!(slice_note(Err("no bus".into())).unwrap().contains("(no bus)"));
     }
     #[test]
     fn extra_environment_survives_claude_cleanup() {
