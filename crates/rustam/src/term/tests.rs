@@ -434,6 +434,8 @@ fn pane_sized(cols: u32, rows: u32) -> (Pane, Cx) {
     p.set_rect(Rect::new(0, 0, (m.cell_w * cols) as i32 + scrollbar::width(120), (m.cell_h * rows) as i32), 120, &mut cx);
     sent(&mut p).clear();
     go_live(&mut p, &mut cx);
+    // the window's tab runs Claude Code: the node has its input box (the tests of a program that is not set it back)
+    p.set_claude(true);
     (p, cx)
 }
 
@@ -822,13 +824,105 @@ fn text_from_the_input_method_replaces_a_selection_in_the_box() {
     assert!(!p.core.has_selection());
 }
 
+/// Claude Code 2.1.322's own bytes (recorded 01.12 like `claude_draft`): `first line here`, Shift+Enter,
+/// `second line with words`, Shift+Enter, `third one` — rows 9-11, the caret after `one` (row 11, column 11).
+fn claude_three_lines() -> (Pane, Cx) {
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_three_lines_2_1_322.bin"));
+    assert_eq!(p.core.row_text(10), "  second line with words");
+    assert_eq!(p.core.cursor_cell(), Some((11, 11)));
+    sent(&mut p).clear();
+    (p, cx)
+}
+
+/// A plain click without a drag: press and release on one cell.
+fn click(p: &mut Pane, cx: &mut Cx, col: u32, row: u32) -> Vec<Vec<u8>> {
+    sent(p).clear();
+    p.local.clicks = None;
+    let at = pt(p, col, row, false);
+    press(p, cx, at, 0x110, true);
+    press(p, cx, at, 0x110, false);
+    inputs(p)
+}
+
+fn rights(n: usize) -> Vec<u8> {
+    "\x1b[C".repeat(n).into_bytes()
+}
+
+/// Owner 01.12: a click on the typed text of the box puts Claude Code's caret on the clicked character. The keys were
+/// sent to the program itself (01.12, a bare pty): `#` typed after them stood where the click was — `seco#nd`.
+#[test]
+fn a_click_on_the_middle_line_of_a_real_draft_carries_the_caret_across_the_line_breaks() {
+    let (mut p, mut cx) = claude_three_lines();
+    // on the n of "second": "third one", its break, "nd line with words", the break = 28 Left
+    assert_eq!(click(&mut p, &mut cx, 6, 10), vec![arrows(28, 0)]);
+    // past the end of the first row: to the end of "first line here"
+    assert_eq!(click(&mut p, &mut cx, 50, 9), vec![arrows(33, 0)]);
+    // on the ❯ mark: to the start of the draft (48 characters)
+    assert_eq!(click(&mut p, &mut cx, 0, 9), vec![arrows(48, 0)]);
+    // on the caret's own place or past the end of the last row: nothing to move
+    assert!(click(&mut p, &mut cx, 11, 11).is_empty());
+    assert!(click(&mut p, &mut cx, 60, 11).is_empty());
+    // the rules, the status line and the output above are not the draft
+    for (col, row) in [(6, 8), (6, 12), (6, 13), (6, 2)] {
+        assert!(click(&mut p, &mut cx, col, row).is_empty(), "cell {col},{row}");
+    }
+}
+
+/// The same with a word wrap: Claude Code wrapped a 136-character line at the blank before `seventeen` (100 columns),
+/// so the wrap counts one key. Sent to the program 01.12: `se#venteen`, `two #three`, `se%venteen` as clicked.
+#[test]
+fn a_click_on_a_real_wrapped_line_counts_the_blank_the_wrap_swallowed() {
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_wrapped_2_1_322.bin"));
+    assert_eq!(p.core.row_text(8), "  seventeen eighteen nineteen twenty");
+    assert_eq!(p.core.cursor_cell(), Some((9, 6)));
+    assert_eq!(click(&mut p, &mut cx, 4, 8), vec![arrows(37, 0)]);
+    assert_eq!(click(&mut p, &mut cx, 10, 7), vec![arrows(128, 0)]);
+    // from there (the program moved its caret) forward across the wrap: Right only
+    out(&mut p, &mut cx, b"\x1b[8;11H");
+    assert_eq!(click(&mut p, &mut cx, 4, 8), vec![rights(91)]);
+}
+
+/// A real hand trembles between the press and the release: a move of a pixel or two within the click's slop is still
+/// a click — the caret goes there and no selection is left behind (a left selection would take the next typed
+/// character's place: the clicked letter was replaced instead of the caret standing before it).
+#[test]
+fn a_click_with_a_trembling_pointer_moves_the_caret_and_leaves_no_selection() {
+    let (mut p, mut cx) = claude_three_lines();
+    let m = p.glyphs.metrics();
+    let x = f64::from(6 * m.cell_w + m.cell_w / 2) - 1.0;
+    let y = f64::from(10 * m.cell_h + 1);
+    press(&mut p, &mut cx, (x, y), 0x110, true);
+    p.event(InputEvent::PointerMove { x: x + 2.0, y: y + 1.0 }, &mut cx);
+    press(&mut p, &mut cx, (x + 2.0, y + 1.0), 0x110, false);
+    assert!(!p.core.has_selection(), "{:?}", p.core.selection_text());
+    // the typed character goes in as it is: no Delete of a selected letter before it
+    p.event(key('#'), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(28, 0), b"#".to_vec()]);
+}
+
 #[test]
 fn a_selection_begun_in_the_output_above_the_box_leaves_the_draft_alone() {
     let (mut p, mut cx) = claude_draft();
     drag(&mut p, &mut cx, (0, 2), (12, 6));
     p.event(named(BACKSPACE, false, false, false), &mut cx);
     assert_eq!(inputs(&mut p), vec![vec![0x7fu8]]);
+    // RU-122(1): the key went to the program as usual, and the selection goes, as any terminal drops it on typing
+    assert!(!p.core.has_selection(), "the highlight does not stay after the key");
+}
+
+/// A key the program gets ends a selection anywhere on screen; a modifier alone (Shift for a Shift+click) does not.
+#[test]
+fn a_key_for_the_program_drops_the_selection_and_a_modifier_does_not() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"hello world");
+    drag(&mut p, &mut cx, (0, 0), (4, 0));
+    p.event(named(0xffe1, false, true, false), &mut cx); // Shift_L
     assert!(p.core.has_selection());
+    p.event(key('x'), &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"x".to_vec()]);
+    assert!(!p.core.has_selection());
 }
 
 #[test]
@@ -864,14 +958,39 @@ fn ctrl_shift_a_highlights_the_box_and_ctrl_c_copies_its_text() {
     assert_eq!(highlighted(&p), None);
 }
 
+/// RU-122(2): idle Claude Code still writes (recorded 01.12 on 2.1.322: a mark on its status line comes and goes, the
+/// box is drawn again with the same text). That output took the highlight away, and Backspace a moment after
+/// Ctrl+Shift+A went to the program as one plain DEL instead of removing the draft.
+#[test]
+fn output_that_leaves_the_box_as_it_was_keeps_the_highlight_for_backspace() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    p.event(letter('a', true, true, false), &mut cx);
+    // a spinner on the status line, then the box drawn again with the same text, the caret back in place
+    out(&mut p, &mut cx, "\x1b[?25l\x1b[6;30H\u{25d0}\x1b[4;14H\x1b[?25h".as_bytes());
+    out(&mut p, &mut cx, "\x1b[?25l\x1b[4;1H\u{276F} hello world\x1b[K\x1b[4;14H\x1b[?25h".as_bytes());
+    assert!(p.local.box_sel.is_some(), "the draft is the same: the highlight stays");
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    let sent = inputs(&mut p);
+    assert_eq!(sent.len(), 1);
+    assert_ne!(sent[0], vec![0x7fu8], "the draft is removed, not one character");
+    assert!(p.local.box_sel.is_none());
+    // output that moves the box (a new line of output scrolls the screen) takes the highlight away
+    box_screen(&mut p, &mut cx);
+    p.event(letter('a', true, true, false), &mut cx);
+    assert!(p.local.box_sel.is_some());
+    out(&mut p, &mut cx, b"\x1b[6;1H\r\nnew output");
+    assert!(p.local.box_sel.is_none());
+}
+
 /// Owner 27.11: the highlighted draft is edited as a text field with all its text selected — Backspace and Delete
 /// remove it, a typed character and what Ctrl+V brings take its place. Before, the key only took the highlight away.
 #[test]
 fn the_highlighted_draft_is_removed_by_backspace_and_replaced_by_typing_and_by_ctrl_v() {
     let (mut p, mut cx) = pane_sized(40, 6);
     box_screen(&mut p, &mut cx);
-    // one row of typed text: Claude Code's line removal, two presses each way
-    let all = [rustam_inputbox::KILL_TO_LINE_END.repeat(2), rustam_inputbox::KILL_TO_LINE_START.repeat(2)].concat().into_bytes();
+    // "hello world", the caret at its end: one DEL a character (no Ctrl+K/Ctrl+U, whose text Ctrl+Y brings back)
+    let all = arrows(0, 11);
     p.event(letter('a', true, true, false), &mut cx);
     p.event(named(BACKSPACE, false, false, false), &mut cx);
     assert_eq!(inputs(&mut p), vec![all.clone()], "Backspace: the whole draft, and the key itself is not sent after it");
@@ -948,6 +1067,39 @@ fn ctrl_shift_a_lays_the_old_hubs_translucent_layer_over_the_box_rows() {
     p.event(key('x'), &mut cx);
     assert!(cx.take_marks(Rect::new(0, 0, 4000, 4000)).contains(&row), "the row is drawn again when it goes");
     assert_eq!(paint(&mut p, &mut fonts), before);
+}
+
+/// RU-130(1): a program that is not Claude Code, with a screen like its box (a `❯` prompt over a `─` rule), gets no keys
+/// of the box: Ctrl+Shift+A is Ctrl+A, a click is a click, Backspace with a selection there is a plain Backspace.
+#[test]
+fn a_program_that_is_not_claude_code_gets_no_keys_of_the_box() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    p.set_claude(false);
+    box_screen(&mut p, &mut cx);
+    p.event(letter('a', true, true, false), &mut cx);
+    assert!(p.local.box_sel.is_none(), "no highlight: the screen only looks like the box");
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![1u8], vec![0x7fu8]], "Ctrl+A, then Backspace as it is: no Ctrl+K/Ctrl+U");
+    assert!(click(&mut p, &mut cx, 5, 3).is_empty(), "a click sends no arrows");
+    p.local.clicks = None;
+    drag(&mut p, &mut cx, (5, 3), (9, 3));
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![0x7fu8]], "no arrows and DEL for the selection");
+    // the window learns that the tab runs Claude Code: the box is its
+    p.set_claude(true);
+    p.event(letter('a', true, true, false), &mut cx);
+    assert!(p.local.box_sel.is_some());
+}
+
+/// RU-130(4): Ctrl+Shift+A and Backspace on Claude Code's real draft (172 characters, the caret at its end) remove it
+/// with DEL, not with Ctrl+K/Ctrl+U: 2.1.322 put what those removed in its kill ring and Ctrl+Y brought it back
+/// (recorded 01.12). The DELs were sent to the program the same day: the box was empty and Ctrl+Y brought nothing.
+#[test]
+fn the_highlighted_real_draft_goes_by_del_which_ctrl_y_cannot_bring_back() {
+    let (mut p, mut cx) = claude_draft();
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(0, 172)]);
 }
 
 #[test]

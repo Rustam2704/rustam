@@ -299,9 +299,12 @@ impl Ui {
     /// The node of this session takes the redo key: its program is a `claude` (the tab of the state file says so) and the
     /// input-redo plugin is in the hub's data folder. Worked out again whenever a node is made: the tab keeps nothing.
     pub(super) fn redo_for(&mut self, session: &str) -> bool {
-        let claude = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == session).map(|t| t.program.clone()))
-            .is_some_and(|program| tab_runs_claude(&program, &self.settings.claude_bin));
-        claude && self.plugin_there()
+        self.runs_claude(session) && self.plugin_there()
+    }
+    /// Whether the tab of `session` runs Claude Code (`tab_runs_claude`): its node sends the keys of the input box.
+    pub(super) fn runs_claude(&self, session: &str) -> bool {
+        self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == session).map(|t| t.program.clone()))
+            .is_some_and(|program| tab_runs_claude(&program, &self.settings.claude_bin))
     }
     /// Whether the input-redo plugin is in the hub's data folder: the last launch's answer (`take_trusts`), else the
     /// answer of its own check. The check compares and writes files, so it is asked of the trust's worker (the first node
@@ -330,6 +333,7 @@ impl Ui {
         self.state.set_projects_column(Column::restored(saved.project_width, saved.project_folded, defaults.project_width));
         self.state.set_sessions_column(Column::restored(saved.session_width, saved.session_folded, defaults.session_width));
         self.state.ask_width = saved.ask_width.filter(|w| w.is_finite() && *w >= super::ask::MIN_WIDTH).unwrap_or(super::ask::WIDTH);
+        self.drafts.restore(saved.draft_height);
         self.state.projects_hidden = saved.projects_hidden;
         self.link.store = Some(store);
         self.link.notes.open = error;
@@ -551,7 +555,9 @@ impl Ui {
     }
     /// A change of the state: into the memory at once, into the file at the save time (`SAVE_DELAY` after the last
     /// change). True when the state changed.
-    fn write(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
+    /// The draft of `session` as the state file keeps it (`draft.rs`).
+    pub(super) fn saved_draft(&self, session: &str) -> Option<String> { self.link.store.as_ref()?.state().drafts.get(session).cloned() }
+    pub(super) fn write(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
         let Some(store) = self.link.store.as_mut() else { return false };
         let changed = store.change(change);
         // The save time goes from this change: the earlier one is dropped, the new one is set at the end of the pass.
@@ -1158,6 +1164,7 @@ impl Ui {
             if let SessionEvent::Pasted(id, answer) = event {
                 let (ask, refused) = (answer.id, answer.refused.is_some());
                 self.ask_pasted(&id, &answer, cx);
+                self.draft_pasted(&id, &answer, cx);
                 self.paste_answered(&id, answer, cx);
                 self.reader_sent_answered(&id, ask, refused, cx);
             }
@@ -1197,7 +1204,8 @@ impl Ui {
                     if waiting.kind == TabKind::New { out.started = Some((waiting.dir.clone(), waiting.launch_name.clone())); }
                     let tab = Tab { session: id.clone(), project: waiting.dir, launch_name: waiting.launch_name, program: waiting.program.join(" "), claude_session_id: welcome.claude_session_id.clone().or(waiting.resume), kind: waiting.kind, position: 0 };
                     for old in &waiting.replaces {
-                        self.write(|w| w.remove_tab(old));
+                        // The draft of the tab it resumes goes over to it (`draft.rs`).
+                        self.write(|w| { w.carry_draft(old, id); w.remove_tab(old); });
                         self.link.dead.retain(|d| d.tab.session != *old);
                     }
                     // A new tab takes the place after the last one (`put_tab`), as the old hub appends its page.
@@ -1280,6 +1288,7 @@ impl Ui {
                 self.state.bars.forget(id);
                 self.state.memory.forget_session(id);
                 self.ask_session_gone(id);
+                self.drafts.session_gone(id);
                 // The owner closed it from this window: its tab goes with it, as a closed reader tab goes. No last screen
                 // and no card stay; its conversation is in the column's saved ones, read only when the owner picks it.
                 if by_owner {
@@ -1399,7 +1408,8 @@ impl Ui {
         // The node made at the click is kept (the row has the same id) and connects now, with the redo key of its program.
         if let Some(id) = absorbed.up && self.pane.as_ref().is_some_and(|open| open.session == id && open.pane.is_held()) {
             let redo = self.redo_for(&id);
-            self.with_pane(cx, |pane, cx| { pane.set_redo(redo); pane.release(cx); });
+            let claude = self.runs_claude(&id);
+            self.with_pane(cx, |pane, cx| { pane.set_redo(redo); pane.set_claude(claude); pane.release(cx); });
         }
         if absorbed.changed || self.state.note != *note_before { self.rebuild(cx); }
     }

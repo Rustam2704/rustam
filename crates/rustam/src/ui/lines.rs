@@ -4,6 +4,8 @@
 //! the caret and the input method's preview (`overview::edit_spans_with`), the pointer of a text view (`reader::ViewPointer`)
 //! and the input method's box (`caret::ime_area`). The fit is the composer's (`Composer::fit`), for any text size.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 use rustam_edit::Editor;
 use rustam_tree::{Behave, Caret, Color, Cursor, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Offset, Point, ScrollAxis, ScrollOffsets, ScrollSpec, Span, Stroke, TextSpec, logical_px};
@@ -54,13 +56,16 @@ pub(in crate::ui) struct LinesField {
     seen: (u64, rustam_edit::Pos),
     /// The height of the box, logical points (from the last `fit`; 0 before the first).
     box_h: f32,
+    /// The height of each line of the text on screen by its text, for the width, scale and size (its bits) they were measured
+    /// at; only the lines of the text as it is now are kept.
+    heights: ((i32, u32, u32), HashMap<u64, i32>),
 }
 #[allow(dead_code)] // used by the ask panel
 impl LinesField {
     pub fn new(text: &str) -> Self {
         let mut editor = Editor::new();
         editor.set_text(text);
-        Self { editor, pointer: ViewPointer::default(), top: 0, seen: (u64::MAX, rustam_edit::Pos::START), box_h: 0.0 }
+        Self { editor, pointer: ViewPointer::default(), top: 0, seen: (u64::MAX, rustam_edit::Pos::START), box_h: 0.0, heights: ((0, 0, 0), HashMap::new()) }
     }
     pub fn text(&self) -> String { self.editor.text() }
     /// The height of the box from the last `fit`, logical points.
@@ -93,20 +98,64 @@ impl LinesField {
     /// the caret with the preview; the scroll follows the caret only when the text or the caret moved. `size`: the text's size,
     /// the same as `node`'s.
     pub fn fit(&mut self, key: Key, width_px: i32, scale120: u32, size: f32, scroll: &mut ScrollOffsets, m: &dyn Measure) -> f32 {
+        self.fit_to(key, width_px, scale120, size, None, scroll, m)
+    }
+    /// `fit` in a box whose height its holder gives (`box_h`, logical points, the padding in it: the draft panel's editor,
+    /// as high as the panel): the text scrolls in it to keep the caret in view, a wheel turn's scroll stays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_in(&mut self, key: Key, width_px: i32, box_h: f32, scale120: u32, size: f32, scroll: &mut ScrollOffsets, m: &dyn Measure) -> f32 {
+        self.fit_to(key, width_px, scale120, size, Some(box_h), scroll, m)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn fit_to(&mut self, key: Key, width_px: i32, scale120: u32, size: f32, given: Option<f32>, scroll: &mut ScrollOffsets, m: &dyn Measure) -> f32 {
         let scale = scale120.max(1);
         let width = width_px.max(1);
-        let total = m.text(&wrapped(self.spans(size, CLEAR)), Some(width), scale).h;
         let line_h = m.text(&wrapped((vec![Span::plain("Mg", TEXT, size)], None)), Some(width), scale).h.max(1);
-        let lines = |n: usize| i32::try_from(n).unwrap_or(i32::MAX).saturating_mul(line_h);
-        self.box_h = logical(total.clamp(lines(MIN_LINES), lines(MAX_LINES)), scale) + 2.0 * PAD_Y;
-        let visible = (px(self.box_h, scale) - px(2.0 * PAD_Y, scale)).max(1);
+        // The text's height is the sum of its lines' (a line break starts a new line on screen), each line measured once for
+        // this width and size and kept by its text (`heights`): a key in a draft of thousands of lines measures the line it
+        // changed, not the whole text. The caret's line is measured with the preview of the input method in it.
         let text_lines = self.editor.lines();
-        let full = text_lines.join("\n");
-        let at = text_offset(text_lines, self.editor.caret()).min(full.len());
-        let mut head = full[..at].to_string();
-        if let Some((preview, _)) = self.editor.preedit() { head.push_str(preview); }
+        let caret_pos = self.editor.caret();
+        let preview = self.editor.preedit().map(|(p, _)| p.to_owned());
+        let measure = |line: &str| m.text(&wrapped((vec![Span::plain(line, TEXT, size)], None)), Some(width), scale).h.max(line_h);
+        let for_now = (width, scale, size.to_bits());
+        let kept = if self.heights.0 == for_now { std::mem::take(&mut self.heights.1) } else { HashMap::new() };
+        let mut heights = HashMap::with_capacity(kept.len());
+        let (mut total, mut above) = (0, 0);
+        for (i, line) in text_lines.iter().enumerate() {
+            let h = if i == caret_pos.line && preview.is_some() {
+                let mut shown = line.clone();
+                let at = text_offset(std::slice::from_ref(line), rustam_edit::Pos { line: 0, col: caret_pos.col }).min(line.len());
+                shown.insert_str(at, preview.as_deref().unwrap_or(""));
+                measure(&shown)
+            } else {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                line.hash(&mut hasher);
+                let id = hasher.finish();
+                let h = kept.get(&id).or_else(|| heights.get(&id)).copied().unwrap_or_else(|| measure(line));
+                heights.insert(id, h);
+                h
+            };
+            if i < caret_pos.line { above += h; }
+            total += h;
+        }
+        self.heights = (for_now, heights);
+        let lines = |n: usize| i32::try_from(n).unwrap_or(i32::MAX).saturating_mul(line_h);
+        self.box_h = match given {
+            Some(h) => h.max(logical(line_h, scale) + 2.0 * PAD_Y),
+            None => logical(total.clamp(lines(MIN_LINES), lines(MAX_LINES)), scale) + 2.0 * PAD_Y,
+        };
+        let visible = (px(self.box_h, scale) - px(2.0 * PAD_Y, scale)).max(1);
+        // The wheel scrolls the field's own scroll in the tree: the text stays where the wheel left it until the text or the
+        // caret moves (then it follows the caret again, below).
+        if let Some(wheeled) = scroll.get(&scroll_key(key)) { self.top = wheeled.y; }
+        // The caret's bottom: the lines above it and its own line up to it.
+        let line = text_lines.get(caret_pos.line).map_or("", String::as_str);
+        let at = text_offset(std::slice::from_ref(&line.to_owned()), rustam_edit::Pos { line: 0, col: caret_pos.col }).min(line.len());
+        let mut head = line[..at].to_string();
+        if let Some(preview) = &preview { head.push_str(preview); }
         let caret = Caret { span: 1, at: 0, color: CLEAR, size, scroll: None, selection: None };
-        let caret_bottom = m.text(&wrapped((vec![Span::plain(head, TEXT, size)], Some(caret))), Some(width), scale).h;
+        let caret_bottom = above + m.text(&wrapped((vec![Span::plain(head, TEXT, size)], Some(caret))), Some(width), scale).h;
         let mark = (self.editor.revision(), self.editor.caret());
         if mark != self.seen {
             self.seen = mark;
@@ -241,6 +290,48 @@ mod tests {
         f.editor.move_caret(Move::TextStart, false);
         f.fit(key(), 40, 120, SIZE, &mut scroll, &Stub);
         assert_eq!((f.top, scroll.get(&scroll_key(key())).map(|o| o.y)), (0, Some(0)), "the caret at the start: the text follows");
+    }
+    /// A box of a given height (the draft panel's): the text scrolls in it after the caret; a wheel turn (the tree's scroll of
+    /// the field) stays where it went until the caret moves, then the caret is followed again.
+    #[test]
+    fn a_box_of_a_given_height_follows_the_caret_and_keeps_where_the_wheel_put_it() {
+        let mut scroll = ScrollOffsets::new();
+        let mut f = LinesField::new(&(0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n"));
+        f.editor.move_caret(Move::TextEnd, false);
+        let box_h = 5.0 * 16.0 + 2.0 * PAD_Y;
+        assert_eq!(f.fit_in(key(), 400, box_h, 120, SIZE, &mut scroll, &Stub), box_h, "the holder's height, not the lines'");
+        assert_eq!(f.top, 40 * 16 - 5 * 16, "the caret on the last line is in view");
+        scroll.insert(scroll_key(key()), rustam_tree::Offset { x: 0, y: 64 });
+        f.fit_in(key(), 400, box_h, 120, SIZE, &mut scroll, &Stub);
+        assert_eq!((f.top, scroll.get(&scroll_key(key())).map(|o| o.y)), (64, Some(64)), "the wheel's place stays");
+        f.editor.move_caret(Move::Left, false);
+        f.fit_in(key(), 400, box_h, 120, SIZE, &mut scroll, &Stub);
+        assert_eq!(f.top, 40 * 16 - 5 * 16, "the caret moved: it is in view again");
+    }
+    /// A key in a long text measures the line it changed, the caret's head and the one line of "Mg", not the whole text
+    /// (before: two layouts of the whole text at every key, 1.3 s a key in a draft of 3000 lines in a debug build); the
+    /// heights are the same as the whole text's.
+    #[test]
+    fn a_key_in_a_long_text_measures_only_what_changed() {
+        struct Counting(std::cell::Cell<usize>);
+        impl Measure for Counting {
+            fn text(&self, spec: &TextSpec, width: Option<i32>, scale120: u32) -> SizePx { self.0.set(self.0.get() + 1); Stub.text(spec, width, scale120) }
+            fn image(&self, _: &rustam_tree::ImageSpec, _: u32) -> SizePx { SizePx { w: 0, h: 0 } }
+        }
+        let mut scroll = ScrollOffsets::new();
+        let text = (0..3000).map(|i| format!("line {i} of a long text that wraps in a narrow box")).collect::<Vec<_>>().join("\n");
+        let mut f = LinesField::new(&text);
+        let m = Counting(std::cell::Cell::new(0));
+        f.fit_in(key(), 200, 300.0, 120, SIZE, &mut scroll, &m);
+        let whole = Stub.text(&wrapped((vec![Span::plain(text.as_str(), TEXT, SIZE)], None)), Some(200), 120).h;
+        let visible = px(300.0, 120) - px(2.0 * PAD_Y, 120);
+        f.editor.move_caret(Move::TextEnd, false);
+        f.fit_in(key(), 200, 300.0, 120, SIZE, &mut scroll, &m);
+        assert_eq!(f.top, whole - visible, "the end of the whole text is in view: the sum of the lines is the whole text's height");
+        m.0.set(0);
+        f.editor.insert("x");
+        f.fit_in(key(), 200, 300.0, 120, SIZE, &mut scroll, &m);
+        assert_eq!(m.0.get(), 3, "Mg, the changed line and the caret's head");
     }
     #[test]
     fn enter_splits_the_line_and_the_panels_keys_are_not_taken() {
