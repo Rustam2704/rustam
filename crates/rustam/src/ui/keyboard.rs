@@ -131,7 +131,8 @@ impl Ui {
     pub(super) fn sync_keys(&mut self, cx: &mut Cx) {
         self.layer_gives_keys_back();
         let left = self.keys != Holder::Overview && self.end_edit(true, cx);
-        let focused = self.win_focus && self.term_keys() && self.pane.is_some() && self.dialog.is_none();
+        // Under a layer (a dialog, a menu, a popup) the terminal keeps the holder's place but not the node's focus.
+        let focused = self.win_focus && self.pane.is_some() && self.keyboard() == Keyboard::Has(Holder::Terminal);
         if !focused { self.tell_pane_focus(false, cx); }
         if left || self.keys_told != self.keys {
             self.keys_told = self.keys;
@@ -154,7 +155,14 @@ impl Ui {
             self.keys_left = None;
             return;
         }
-        if std::mem::take(&mut self.layer_open) && self.keys == Holder::Window && matches!(self.layer_back, Holder::Terminal | Holder::Reader(_)) { self.give_keys(self.layer_back); }
+        // Any place that still stands: the overview's field (saved when it lost the keyboard) and the questions panel's
+        // places (their drafts were written) are not taken back into an edit.
+        let stands = match self.layer_back {
+            Holder::Terminal | Holder::Reader(_) => true,
+            Holder::Search | Holder::Results => self.laid.get(super::search::field_key()).is_some(),
+            Holder::Window | Holder::Questions(_) | Holder::Overview => false,
+        };
+        if std::mem::take(&mut self.layer_open) && self.keys == Holder::Window && stands { self.give_keys(self.layer_back); }
         // The gesture that took the keyboard opened no layer and is over once its button is up.
         if !self.route.grab && !self.route.tree_grab { self.keys_left = None; }
     }
@@ -228,6 +236,12 @@ pub(super) mod tests {
         r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
     }
     const TERMINAL: Keyboard = Keyboard::Has(Holder::Terminal);
+    /// The window's own nodes have the keyboard, as after Tab out of the search field: the state the Tab walk starts from
+    /// (a press on a row or a button no longer puts the keyboard there: it leaves it with the terminal).
+    fn into_the_walk(r: &mut Rig) {
+        r.ui.give_keys(Holder::Window);
+        r.ui.sync_keys(&mut r.cx);
+    }
 
     /// hour-crit-05 B5: the field that takes the keyboard from the terminal keeps the input method — the terminal lets it
     /// go before the layout places it at the field's caret, not after.
@@ -260,7 +274,8 @@ pub(super) mod tests {
         click(&mut r, TERM_VIEW);
         assert_eq!(one_holder(&r.ui), TERMINAL, "a click in the terminal");
         click(&mut r, project_key(0));
-        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "a click on the project list");
+        assert_eq!(one_holder(&r.ui), TERMINAL, "a click on the project list leaves the keyboard with the terminal");
+        into_the_walk(&mut r);
         key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
         key(&mut r, 0xfe20, Modifiers { shift: true, ..ctrl() });
         assert_eq!(r.ui.state.selected_session, Some(13));
@@ -277,6 +292,7 @@ pub(super) mod tests {
         let mut r = rig();
         assert!(ringed(&r.ui).is_empty(), "no ring at the start");
         click(&mut r, project_key(0));
+        into_the_walk(&mut r);
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window));
         assert!(ringed(&r.ui).is_empty(), "a click on a row: no ring, as GTK after a click");
         plain(&mut r, 0xff09);
@@ -293,6 +309,7 @@ pub(super) mod tests {
         assert_eq!(r.ui.state.tree.focus, Some(project_key(1)));
         assert_eq!(r.ui.laid.get(project_key(1)).and_then(|i| i.ring).map(|ring| ring.outset), Some(0), "inside a plain row");
         click(&mut r, project_key(0));
+        into_the_walk(&mut r);
         assert!(ringed(&r.ui).is_empty(), "a click takes the ring away");
         // The walk goes on over the rows to the bar's buttons; each step rings only its node.
         use super::super::bar::Tool;
@@ -313,6 +330,7 @@ pub(super) mod tests {
         assert_eq!(one_holder(&r.ui), TERMINAL);
         assert!(ringed(&r.ui).is_empty(), "the terminal has the keyboard: no ring");
         click(&mut r, project_key(0));
+        into_the_walk(&mut r);
         plain(&mut r, 0xff09);
         assert_eq!(ringed(&r.ui).len(), 1);
         key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
@@ -330,6 +348,7 @@ pub(super) mod tests {
         let field = crate::ui::search::field_key();
         let mut r = rig();
         click(&mut r, project_key(0));
+        into_the_walk(&mut r);
         for _ in 0..100 {
             if one_holder(&r.ui) == Keyboard::Has(Holder::Search) { break; }
             key(&mut r, 0xfe20, Modifiers { shift: true, ..Modifiers::default() });
@@ -363,6 +382,7 @@ pub(super) mod tests {
         let selected = |r: &Rig, id: u64| r.ui.laid.get(project_key(id)).is_some_and(|i| i.behave.selected);
         let mut r = rig();
         click(&mut r, project_key(0));
+        into_the_walk(&mut r);
         assert!(selected(&r, 0));
         while r.ui.state.tree.focus != Some(project_key(1)) { plain(&mut r, 0xff09); }
         assert!(!selected(&r, 1), "the walk only moves the focus");
@@ -370,13 +390,15 @@ pub(super) mod tests {
         assert!(selected(&r, 1) && !selected(&r, 0), "Enter: the focused row is chosen, as a click on it");
         // Space on the next row; the focus is still shown on it.
         click(&mut r, project_key(0));
-        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "the click on the row");
+        into_the_walk(&mut r);
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "the window's nodes have the keyboard");
         plain(&mut r, 0xff09);
         while r.ui.state.tree.focus != Some(project_key(1)) { plain(&mut r, 0xff09); }
         plain(&mut r, 0x20);
         assert!(selected(&r, 1), "Space: the same");
         // A click takes the ring away: Enter does not activate the focus no one sees.
         click(&mut r, project_key(0));
+        into_the_walk(&mut r);
         assert!(ringed(&r.ui).is_empty() && r.ui.state.tree.focus.is_some());
         plain(&mut r, 0xff0d);
         assert!(selected(&r, 0) && !selected(&r, 1), "no ring: Enter clicks nothing");
@@ -453,22 +475,86 @@ pub(super) mod tests {
             assert_eq!(one_holder(&r.ui), TERMINAL, "the button pressed again: the terminal has the keyboard");
         }
     }
-    /// The keyboard is given back only to the place that had it: a layer opened while the window's own nodes had the
-    /// keyboard (the walk of Tab) leaves them with it, and one whose closing opened a field leaves the field with it.
+    /// The keyboard is given back only to the place that had it, whichever it was (the terminal, a field), and never over
+    /// a new holder: the window's own nodes that had it (the walk of Tab) keep it, and a layer whose closing opened a
+    /// field leaves the field with it.
     #[test]
     fn a_layer_gives_the_keyboard_back_only_to_who_had_it_and_never_over_a_new_holder() {
+        // The search field had it before the popup opened: it has it again once the popup is closed.
         let mut r = rig();
-        click_at(&mut r, 1.0, 1.0, 0x110);
-        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "a press on the margin takes it from the terminal");
+        key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search));
+        let (x, y) = centre(&r, crate::ui::usage::ring_key());
+        click_at(&mut r, x, y, 0x110);
+        assert!(r.ui.usage.open);
+        plain(&mut r, 0xff1b);
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search), "the field had it before the popup: the field again");
+        // The window's nodes had it (the Tab walk out of the field): they have it after the popup.
+        plain(&mut r, 0xff09);
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "Tab leaves the field for the walk");
         let (x, y) = centre(&r, crate::ui::usage::ring_key());
         click_at(&mut r, x, y, 0x110);
         plain(&mut r, 0xff1b);
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "the window's nodes had it: they have it");
+        // A closing that opens a field leaves the field with it.
         let mut r = rig();
         let (x, y) = centre(&r, crate::ui::usage::ring_key());
         click_at(&mut r, x, y, 0x110);
         key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search), "Ctrl+Shift+F over the popup closes it and opens the search: the field has it");
+    }
+    /// A press outside the terminal that takes no keyboard itself leaves the keyboard with the terminal: the action runs and
+    /// the next key goes to the session (the owner's "extra click into the input area"). A press on the blank margin, on
+    /// each divider, on the bar's icon button and on the Questions and Reports toggles.
+    #[test]
+    fn a_press_on_a_plain_thing_leaves_the_keyboard_with_the_terminal() {
+        use crate::ui::bar::Tool;
+        let things: [(&str, Key); 4] = [
+            ("copy reference", Tool::CopyReference.key()), ("project divider", Key::from_text("project-divider")),
+            ("session divider", Key::from_text("session-divider")), ("reports toggle", crate::ui::report::button_key()),
+        ];
+        let mut r = rig();
+        click_at(&mut r, 1.0, 1.0, 0x110);
+        assert_eq!(one_holder(&r.ui), TERMINAL, "the blank margin");
+        for (what, k) in things {
+            let mut r = rig();
+            let (x, y) = centre(&r, k);
+            click_at(&mut r, x, y, 0x110);
+            assert!(r.ui.dialog.is_none() && r.ui.menu.is_none(), "{what}: no layer");
+            assert_eq!(one_holder(&r.ui), TERMINAL, "{what}: the terminal still has the keyboard");
+            assert!(r.ui.term_keys() && r.ui.pane_focus_told, "{what}: the next key goes to the session");
+        }
+        // The Questions toggle opens a panel whose first field takes the keyboard itself (the one place where a button's
+        // press does): then the toggle again closes the panel and the keyboard is the terminal's.
+        let mut r = rig();
+        click(&mut r, crate::ui::ask::button_key());
+        assert!(r.ui.ask_keys(), "the panel's field has it while the panel shows");
+        click(&mut r, crate::ui::ask::button_key());
+        assert_eq!(one_holder(&r.ui), TERMINAL, "the panel closed: the terminal");
+    }
+    /// A click on a session row ends with that session's terminal holding the keyboard, and one on a project row leaves it
+    /// where it was; Tab goes to the terminal while it holds the keyboard and walks the window's nodes after the search
+    /// field gave them the keyboard.
+    #[test]
+    fn a_session_row_ends_with_its_terminal_and_the_tab_walk_starts_from_the_field() {
+        let mut r = rig();
+        click(&mut r, project_key(0));
+        assert_eq!(one_holder(&r.ui), TERMINAL, "a click on the shown session's project row leaves the keyboard with the terminal");
+        let before = r.ui.state.tree.focus;
+        plain(&mut r, 0xff09);
+        assert_eq!(r.ui.state.tree.focus, before, "Tab with the terminal holding the keyboard is the session's, not the walk's");
+        // The walk: out of the search field.
+        key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
+        plain(&mut r, 0xff09);
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "Tab out of the field: the walk");
+        plain(&mut r, 0xff09);
+        assert!(r.ui.state.tree.focus.is_some(), "the walk moves its focus");
+        // A click on the row of another session with a terminal: that session's terminal has the keyboard.
+        let (id, key_of) = [13u64, 14, 15].into_iter().map(|id| (id, crate::ui::view::session_key(id))).find(|(id, k)| r.ui.state.selected_session != Some(*id) && r.ui.laid.get(*k).is_some()).expect("another session row on screen");
+        click(&mut r, key_of);
+        assert_eq!(r.ui.state.selected_session, Some(id), "the row is chosen");
+        assert!(r.ui.pane.is_some(), "it has a node");
+        assert_eq!(one_holder(&r.ui), TERMINAL, "the chosen session's terminal holds the keyboard");
     }
     /// Losing the window's keyboard takes it from the search field (the old hub's entry lost its focus with the window);
     /// the terminal keeps it inside the window and is told the window has none.

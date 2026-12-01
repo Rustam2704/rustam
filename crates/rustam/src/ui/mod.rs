@@ -999,14 +999,18 @@ impl Ui {
             if self.search_event(&ev, cx) { return; }
             if self.report_event(&ev, cx) { return; }
             if self.reader_key(&ev, cx) { return; }
-            if self.bar_enter(&ev, cx) { return; }
+            if self.bar_enter(&ev, cx) || self.bar_escape(&ev, cx) { return; }
         }
         let menu = !matches!(self.keyboard(), Keyboard::Has(_));
         // The pointer, the fingers and a drop go by the route's rules (the same as in `--attach`): inside the terminal's
         // rectangle, a held button on its side, a finger where it went down; a press decides where the keyboard goes.
         let inside = node_host::point_of(&ev).is_some_and(|(x, y)| self.in_term(x, y));
         let routed = self.route.route(&ev, inside, menu);
-        match routed.and_then(|r| r.focus) { Some(true) => self.give_keys(Holder::Terminal), Some(false) => self.keys_off_terminal(), None => {} }
+        // A press inside the terminal gives it the keyboard. A press outside it takes the keyboard from it only where the
+        // pressed thing takes the keyboard itself (a field, the reports' text, a layer: the places above and `keyboard.rs`);
+        // a button, a toggle, a divider, a bar, a list row or a blank place leaves it where it was, so the next key goes on
+        // to the session without an extra click into it. (The old hub's GTK buttons took the focus; the owner asked for this.)
+        if routed.and_then(|r| r.focus) == Some(true) { self.give_keys(Holder::Terminal); }
         let to_pane = match &ev {
             // Window focus never comes here: `event` turns it into the node's focus through `sync_keys`.
             InputEvent::KeyboardFocus(_) => false,

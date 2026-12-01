@@ -1007,7 +1007,7 @@ impl Ui {
                     if self.ask_spot().is_some() { self.ask_focus(None); self.rebuild(cx); }
                     return false;
                 }
-                self.keys_off_terminal();
+                // Only a field of the panel takes the keyboard (`ask_focus`); a button of it leaves it where it was.
                 let Some(spot) = self.questions.field_in(&session, &hits) else { return false };
                 self.ask_focus(Some(spot));
                 let (now, shift, scale) = (cx.now(), self.fields.shift(), self.state.scale120);
