@@ -1323,6 +1323,103 @@ fn an_address_that_ends_at_the_edge_takes_the_next_row_only_when_it_may_go_on() 
     assert!(!read(4, 1).contains(&format!("{address}Then")), "nor from the next sentence");
 }
 
+use rustam_tree::Cursor;
+
+fn move_to(p: &mut Pane, cx: &mut Cx, col: u32, row: u32) {
+    let at = pt(p, col, row, false);
+    p.event(InputEvent::PointerMove { x: at.0, y: at.1 }, cx);
+}
+
+/// Ctrl held over a word asks the worker once whether it names something; a move within the word asks nothing, a move
+/// to another word asks again with a higher number. The answer of the last ask underlines the word and makes the
+/// pointer the hand; an older answer is late; Ctrl let go takes both away.
+#[test]
+fn ctrl_over_a_word_asks_once_and_the_last_answer_underlines_it() {
+    use super::open::{Answer, Job};
+    let (mut p, mut cx) = pane_sized(40, 5);
+    out(&mut p, &mut cx, b"see /tmp/a.rs and more");
+    move_to(&mut p, &mut cx, 5, 0);
+    assert!(p.local.jobs.is_empty() && p.local.hover.is_none(), "no Ctrl, nothing asked");
+    p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
+    let serial = match std::mem::take(&mut p.local.jobs).as_slice() {
+        [Job::Hover { serial, texts }] if texts[0].text == "/tmp/a.rs" => *serial,
+        jobs => panic!("Ctrl down over a resting pointer asks: {jobs:?}"),
+    };
+    move_to(&mut p, &mut cx, 11, 0);
+    assert!(p.local.jobs.is_empty(), "the same word: {:?}", p.local.jobs);
+    move_to(&mut p, &mut cx, 15, 0);
+    let newer = match std::mem::take(&mut p.local.jobs).as_slice() {
+        [Job::Hover { serial, texts }] if texts[0].text == "and" => *serial,
+        jobs => panic!("{jobs:?}"),
+    };
+    assert!(newer > serial);
+    p.opened(Answer::Hover { serial, found: true });
+    assert!(p.local.hover.as_ref().is_some_and(|h| !h.found), "an older answer is late");
+    assert_eq!(p.pointer_shape(), Cursor::Text);
+    p.opened(Answer::Hover { serial: newer, found: true });
+    assert_eq!(p.pointer_shape(), Cursor::Hand);
+    assert_eq!(p.local.hover.as_ref().map(|h| h.spans.clone()), Some(vec![(0, 14, 17)]));
+    p.event(InputEvent::Modifiers(mods(false, false, false)), &mut cx);
+    assert!(p.local.hover.is_none());
+    assert_eq!(p.pointer_shape(), Cursor::Text);
+    assert!(p.local.jobs.is_empty());
+}
+
+/// An OSC 8 link under Ctrl is a link at once: no job, its cells underlined. The mark goes when the pointer leaves,
+/// when a button goes down and when output puts another text under the pointer — without asking again.
+#[test]
+fn an_osc8_link_under_ctrl_needs_no_job_and_leaving_a_press_or_new_output_drop_the_mark() {
+    use super::open::{Answer, Job};
+    let (mut p, mut cx) = pane_sized(40, 5);
+    out(&mut p, &mut cx, b"\x1b]8;;https://example.org/\x1b\\click me\x1b]8;;\x1b\\ /tmp/a.rs");
+    p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
+    move_to(&mut p, &mut cx, 6, 0);
+    assert!(p.local.jobs.is_empty(), "{:?}", p.local.jobs);
+    assert!(p.local.hover.as_ref().is_some_and(|h| h.found && h.spans == [(0, 0, 8)]), "{:?}", p.local.hover);
+    assert_eq!(p.pointer_shape(), Cursor::Hand);
+    p.event(InputEvent::PointerLeave, &mut cx);
+    assert!(p.local.hover.is_none());
+    let word = |p: &mut Pane, cx: &mut Cx| {
+        move_to(p, cx, 11, 0);
+        let serial = match std::mem::take(&mut p.local.jobs).as_slice() {
+            [Job::Hover { serial, .. }] => *serial,
+            jobs => panic!("{jobs:?}"),
+        };
+        p.opened(Answer::Hover { serial, found: true });
+        assert!(p.local.hover.as_ref().is_some_and(|h| h.found && h.spans == [(0, 9, 18)]), "{:?}", p.local.hover);
+    };
+    word(&mut p, &mut cx);
+    let at = pt(&p, 11, 0, false);
+    press(&mut p, &mut cx, at, 0x110, true);
+    assert!(p.local.hover.is_none(), "a press");
+    press(&mut p, &mut cx, at, 0x110, false);
+    p.local.jobs.clear();
+    p.local.clicks = None;
+    move_to(&mut p, &mut cx, 0, 1);
+    p.local.jobs.clear();
+    word(&mut p, &mut cx);
+    out(&mut p, &mut cx, b"\r\x1b[2Kother words here");
+    assert!(p.local.hover.is_none(), "output changed the text under it");
+    assert!(p.local.jobs.is_empty(), "output asks nothing: {:?}", p.local.jobs);
+    assert_eq!(p.pointer_shape(), Cursor::Text);
+}
+
+/// A word the terminal wrapped is marked on both of its rows.
+#[test]
+fn the_mark_of_a_wrapped_word_covers_its_cells_on_both_rows() {
+    use super::open::{Answer, Job};
+    let (mut p, mut cx) = pane_sized(10, 4);
+    out(&mut p, &mut cx, b"ab /tmp/abcdefgh.rs");
+    p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
+    move_to(&mut p, &mut cx, 2, 1);
+    let serial = match std::mem::take(&mut p.local.jobs).as_slice() {
+        [Job::Hover { serial, texts }] if texts[0].text == "/tmp/abcdefgh.rs" => *serial,
+        jobs => panic!("{jobs:?}"),
+    };
+    p.opened(Answer::Hover { serial, found: true });
+    assert_eq!(p.local.hover.as_ref().map(|h| h.spans.clone()), Some(vec![(0, 3, 10), (1, 0, 9)]));
+}
+
 // ---- input method and dropped files ----
 
 fn whole() -> Rect {

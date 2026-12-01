@@ -392,6 +392,24 @@ pub(super) struct BoxSelection {
     pub(super) draft: String,
 }
 
+/// Cells of the visible screen: `(row, from column, to column exclusive)` for each row, as `rustam_term::Link` has them.
+type Spans = Vec<(u16, u16, u16)>;
+
+/// What a Ctrl+click under the resting pointer would act on, shown while Ctrl is held (`Pane::hover_sync`): the cells of
+/// the path word or of the OSC 8 link, and whether it names something (only then they are underlined and the pointer
+/// is the hand).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HoverMark {
+    /// `(visible row, from column, to column exclusive)` for each row the word or the link lies on.
+    pub(super) spans: Spans,
+    /// The word's text (a link's address): the same cells holding another text are another word.
+    text: String,
+    /// The number of the hover job asked for these cells (0: an OSC 8 link, asked of nobody).
+    serial: u64,
+    /// The worker said the text names something (a link: at once).
+    pub(super) found: bool,
+}
+
 impl Local {
     /// The rows `first..=last` are to be drawn again (joined with any rows still waiting).
     fn mark_box_rows(&mut self, first: u16, last: u16) {
@@ -429,6 +447,10 @@ pub(super) struct Local {
     menu_target: Option<Target>,
     /// The number of the context menu asked for last: only its answer opens a menu (an older one is late).
     menu_serial: u64,
+    /// What Ctrl over the cells shows a click would open (`Pane::hover_sync` owns it).
+    pub(super) hover: Option<HoverMark>,
+    /// The number of the hover job asked for last: only its answer underlines (an older one is late).
+    hover_serial: u64,
     /// The way to the worker that resolves and opens paths (`open.rs`), made at the first job.
     opener: Option<Opener>,
     /// What the node asks of the window and the window has not taken yet.
@@ -530,6 +552,7 @@ impl Pane {
                 self.local.asks.push(Ask::MenuMore { at, items });
             }
             Answer::Menu { .. } => {}
+            Answer::Hover { serial, found } => self.hover_answer(serial, found),
         }
     }
 
@@ -1011,7 +1034,7 @@ impl Pane {
             return Cursor::Arrow;
         }
         let ((col, row), _) = self.cell_and_half(self.pointer);
-        if self.core.link_at(row as u16, col as u16).is_some() {
+        if self.local.hover.as_ref().is_some_and(|h| h.found) || self.core.link_at(row as u16, col as u16).is_some() {
             Cursor::Hand
         } else if self.core.modes().mouse != MouseMode::Off {
             Cursor::Arrow
@@ -1206,7 +1229,7 @@ impl Pane {
         let (first, last, line) = self.line_of(row);
         let at = usize::from(col.saturating_add((row - first).saturating_mul(cols)));
         let words = words_of(&line);
-        let k = words.iter().position(|&(from, to)| (from..to).any(|i| at >= usize::from(line[i].col) && at < usize::from(line[i].col) + usize::from(line[i].width.max(1))))?;
+        let k = word_under(&line, &words, at)?;
         let (from, to) = words[k];
         let text: String = line[from..to].iter().map(|c| c.c).collect();
         // (piece, whether the row before it in reading order reaches the right edge)
@@ -1269,6 +1292,123 @@ impl Pane {
             self.start_job(Job::Open(word));
         }
     }
+
+    // ---- Ctrl over the cells: what a click opens ----
+
+    /// The cells of the path word under a cell — `word_at`'s word, without its readings — as `(visible row, from,
+    /// to)` for each row of the wrapped line it lies on, with its text.
+    fn word_span(&self, row: u16, col: u16) -> Option<(Spans, String)> {
+        let cols = self.core.size().0.max(1);
+        let (first, _, line) = self.line_of(row);
+        let at = usize::from(col.saturating_add((row - first).saturating_mul(cols)));
+        let words = words_of(&line);
+        let (from, to) = words[word_under(&line, &words, at)?];
+        let text = line[from..to].iter().map(|c| c.c).collect();
+        let (start, end) = (line[from].col, line[to - 1].col.saturating_add(line[to - 1].width.max(1)));
+        let spans = (start / cols..=(end - 1) / cols)
+            .map(|r| {
+                let base = r.saturating_mul(cols);
+                (first.saturating_add(r), start.max(base) - base, end.min(base.saturating_add(cols)) - base)
+            })
+            .collect();
+        Some((spans, text))
+    }
+
+    /// What a Ctrl+click at the pointer would act on, while Ctrl is held over the cells and no button is: an OSC 8
+    /// link's cells with its address (`true`: a link, no need to ask), else the path word's cells with its text.
+    fn hover_under_pointer(&self) -> Option<(Spans, String, bool)> {
+        let held = self.local.left != Left::None || self.held.is_some() || self.bar_pressed.is_some();
+        let (x, y) = (self.pointer.0 - f64::from(self.rect.x0), self.pointer.1 - f64::from(self.rect.y0));
+        let inside = x >= 0.0 && y >= 0.0 && x < self.image.width() as f64 && y < self.image.height() as f64;
+        if !self.mods.ctrl || !self.pointer_in || held || !inside || self.over_bar() {
+            return None;
+        }
+        let ((col, row), _) = self.cell_and_half(self.pointer);
+        let (row, col) = (row as u16, col as u16);
+        if let Some(link) = self.core.explicit_link(row, col) {
+            return Some((link.spans, link.url, true));
+        }
+        let (spans, text) = self.word_span(row, col)?;
+        Some((spans, text, false))
+    }
+
+    /// The one owner of the hover mark. The mark stays while Ctrl is held and the pointer rests over the same cells
+    /// holding the same text; anything else drops it — Ctrl let go, the pointer gone or on another word, a button held,
+    /// output or a scroll that put another text under it (`settle` checks after every call into the node, `ask` false).
+    /// On an event of the pointer or of the modifiers (`ask`), new cells are asked about: an OSC 8 link is a link at
+    /// once, a word goes to the worker (`Job::Hover`) and is underlined when its answer says it names something. A
+    /// move within the same word asks nothing.
+    pub(super) fn hover_sync(&mut self, ask: bool) {
+        if !ask && self.local.hover.is_none() {
+            return;
+        }
+        let now = self.hover_under_pointer();
+        let same = match (&self.local.hover, &now) {
+            (Some(mark), Some((spans, text, _))) => mark.spans == *spans && mark.text == *text,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.drop_hover();
+        let Some((spans, text, link)) = now.filter(|_| ask) else { return };
+        if link {
+            self.local.hover = Some(HoverMark { spans, text, serial: 0, found: true });
+            self.mark_hover_rows();
+            return;
+        }
+        let ((col, row), _) = self.cell_and_half(self.pointer);
+        let Some(word) = self.word_at(row as u16, col as u16) else { return };
+        self.local.hover_serial += 1;
+        let serial = self.local.hover_serial;
+        self.local.hover = Some(HoverMark { spans, text, serial, found: false });
+        self.start_job(Job::Hover { serial, texts: vec![word] });
+    }
+
+    /// The node's input events that move the hover: the pointer left or a button went down drop it; Ctrl and the
+    /// pointer's moves ask about the cells under it (`hover_sync`).
+    pub(super) fn hover_event(&mut self, ev: &InputEvent) {
+        match ev {
+            InputEvent::PointerLeave | InputEvent::PointerButton { pressed: true, .. } => self.drop_hover(),
+            InputEvent::Modifiers(_) | InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. } => self.hover_sync(true),
+            _ => {}
+        }
+    }
+
+    /// The worker's answer for hover `serial`: the cells asked last that name something are underlined; an older
+    /// answer is late and dropped.
+    fn hover_answer(&mut self, serial: u64, found: bool) {
+        if !found || serial != self.local.hover_serial {
+            return;
+        }
+        if let Some(mark) = self.local.hover.as_mut().filter(|m| m.serial == serial) {
+            mark.found = true;
+            self.mark_hover_rows();
+        }
+    }
+
+    /// The hover mark goes; its underline, if it was drawn, is drawn away.
+    fn drop_hover(&mut self) {
+        if self.local.hover.as_ref().is_some_and(|m| m.found) {
+            self.mark_hover_rows();
+        }
+        self.local.hover = None;
+    }
+
+    /// The rows of the hover mark are drawn again (as the input box highlight's are).
+    fn mark_hover_rows(&mut self) {
+        let Some(mark) = &self.local.hover else { return };
+        let rows = mark.spans.iter().map(|s| s.0);
+        if let (Some(first), Some(last)) = (rows.clone().min(), rows.max()) {
+            self.local.mark_box_rows(first, last);
+        }
+    }
+}
+
+/// The word of `words` (index ranges of `line`) whose cells hold the line column `at`.
+fn word_under(line: &[RowChar], words: &[(usize, usize)], at: usize) -> Option<usize> {
+    words.iter().position(|&(from, to)| (from..to).any(|i| at >= usize::from(line[i].col) && at < usize::from(line[i].col) + usize::from(line[i].width.max(1))))
 }
 
 #[cfg(test)]
