@@ -28,15 +28,20 @@ const CTRL_W: &[u8] = b"\x17";
 /// xterm-style Ctrl+Delete: Claude Code deletes the word after the cursor. (original :21)
 const CTRL_DELETE: &[u8] = b"\x1b[3;5~";
 const CTRL_A: &[u8] = b"\x01";
-/// The owner's opener of paths and URLs; one for the crate (the reader's Ctrl+Shift+O uses it too). It is
-/// `$HOME/.local/bin/open-path`, worked out once from the environment; without `HOME` it is `open-path`, which the
-/// `PATH` finds.
+/// The opener of paths and URLs; one for the crate (the reader's Ctrl+Shift+O uses it too), worked out once from the
+/// environment: `$HOME/.local/bin/open-path` where that file exists and can be run (the owner's own helper), otherwise the
+/// desktop's `xdg-open`.
 pub(crate) fn open_path() -> &'static str {
     static OPENER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    OPENER.get_or_init(|| match std::env::var_os("HOME") {
-        Some(home) => Path::new(&home).join(".local/bin/open-path").to_string_lossy().into_owned(),
-        None => "open-path".to_owned(),
-    })
+    OPENER.get_or_init(|| opener_for(std::env::var_os("HOME").as_deref().map(Path::new), |file| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }))
+}
+/// The opener for a user whose home is `home` (`None`: no `HOME`); `runnable` says whether a file can be run.
+fn opener_for(home: Option<&Path>, runnable: impl Fn(&Path) -> bool) -> String {
+    home.map(|home| home.join(".local/bin/open-path")).filter(|helper| runnable(helper))
+        .map_or_else(|| "xdg-open".to_owned(), |helper| helper.to_string_lossy().into_owned())
 }
 /// The characters of a path word, `PATH_REGEX` of the original without the brackets. (original :24-25)
 const WORD_CHARS: &str = "@-./_~?&=%+#:";
@@ -1238,6 +1243,15 @@ impl Pane {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn the_own_helper_when_it_can_be_run_else_xdg_open() {
+        let helper = Path::new("/home/someone/.local/bin/open-path");
+        assert_eq!(opener_for(Some(Path::new("/home/someone")), |file| file == helper), "/home/someone/.local/bin/open-path");
+        assert_eq!(opener_for(Some(Path::new("/home/someone")), |_| false), "xdg-open", "no such file, or not to be run");
+        assert_eq!(opener_for(Some(Path::new("/home/other")), |file| file == helper), "xdg-open", "the helper of another home is not used");
+        assert_eq!(opener_for(None, |_| true), "xdg-open", "without HOME there is no helper to look for");
+    }
 
     #[test]
     fn chord_table_follows_the_original() {
