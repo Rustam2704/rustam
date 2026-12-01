@@ -303,14 +303,20 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     let mut icon = Node::new(Key::from_text("ov-icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: super::icons::source(&p.name, p.icon.as_deref()), tint: None, round: true })));
     icon.size.w = fixed(48.0); icon.size.h = fixed(48.0);
     head.children.push(icon);
-    head.children.push(match editing(Field::Title) {
+    let title = match editing(Field::Title) {
         Some(e) => framed(title_key(), edit_spans(&e.editor, 18.0), false, true, true),
         None => {
             let mut title = text(title_key(), p.name.as_str(), TEXT, 22.0, true);
             if writable { title.behave.click = true; title.behave.hover = true; title.behave.cursor = rustam_tree::Cursor::Arrow; }
             title
         }
-    });
+    };
+    // The title gives up its room first: in a clip it asks the row for no least width (a bare name stays at its first
+    // letters and "…"), so in a narrow work area the buttons beside it keep theirs and none passes the window's edge.
+    let mut title_clip = Node::new(Key::from_text("ov-title-clip"), Kind::Clip);
+    title_clip.size.w = fill();
+    title_clip.children.push(title);
+    head.children.push(title_clip);
     // The old hub's `project_controls` (a flow of Pin, Archive and the trash beside the title, `project_page.rs:304-323`).
     let mut controls = flow("ov-controls", 12.0);
     controls.children.push(pin_button(p.pinned, off));
@@ -957,6 +963,32 @@ mod tests {
     fn disabled(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some_and(|i| i.behave.disabled) }
     fn with_model(r: &mut Rig, row: ProjectRow) { let mut next = r.ui.model.clone(); next.projects = vec![row]; r.ui.apply_model(next, &mut r.cx); }
     fn calls(r: &Rig) -> Vec<String> { r.calls.borrow().clone() }
+    /// The window at 350 to 500 points (the columns on their rails, the work area right of them): Pin, Archive and the
+    /// trash beside the title stay inside the window, the title giving up its room first.
+    #[test]
+    fn at_350_to_500_points_the_top_right_buttons_stay_inside_the_window() {
+        use rustam_tree::{ImageSpec, Measure, ScrollOffsets, SizePx, TextSpec};
+        // A measure with a width for every letter (the tests' own gives text none, and a title then never crowds the buttons).
+        struct Letters;
+        impl Measure for Letters {
+            fn text(&self, spec: &TextSpec, width: Option<i32>, _: u32) -> SizePx {
+                let w = spec.spans.iter().map(|s| s.text.chars().count() as f32 * s.size * 0.6).sum::<f32>() as i32;
+                SizePx { w: width.map_or(w, |limit| w.min(limit)), h: 20 }
+            }
+            fn image(&self, _: &ImageSpec, _: u32) -> SizePx { SizePx { w: 16, h: 16 } }
+        }
+        let project = ProjectRow { name: "Rustam".into(), ..project(false, "old summary") };
+        // The work area at the window's widths 350 to 500 with the two columns on their rails (about 110 points).
+        for work in [170, 180, 200, 220, 240, 270, 290, 320, 350, 390] {
+            let page = page(&project, &Overview::default(), Some("sample data"), None);
+            let laid = rustam_tree::layout(&page, SizePx { w: work, h: 900 }, 120, &Letters, &ScrollOffsets::new());
+            for key in [pin_key(), archive_key(), delete_key()] {
+                let b = laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+                assert!(b.x >= 0 && b.right() <= work, "at a work area of {work}: {key:?} {b:?} passes the edge");
+                assert!(b.w >= 26, "at {work}: {key:?} {b:?} is not squeezed to a sliver");
+            }
+        }
+    }
     /// w65e: in a narrow work area the page's buttons go on to more lines (the old hub's `GtkFlowBox` rows), and one
     /// wider than the line is narrowed to it: none passes the work area's edge, and what follows a row comes under it.
     #[test]

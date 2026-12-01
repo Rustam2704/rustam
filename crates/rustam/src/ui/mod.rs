@@ -663,7 +663,7 @@ impl Ui {
         tree.children.extend(self.quick_branch());
         // The picture viewer over the work area (`gallery.rs`).
         tree.children.extend(self.gallery_branch());
-        tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120));
+        tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120, self.state.logical_width()));
         tree.children.extend(self.account.menu_branch(&self.account_rows(), &self.header_items(), projects_folded));
         // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself); a
         // branch painted after the modal one takes the pointer, so a click closes that toast as anywhere else.
