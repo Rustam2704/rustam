@@ -580,17 +580,35 @@ impl Pane {
 
     // ---- the input box highlight (Ctrl+Shift+A) ----
 
-    /// The highlight is gone: output, scrolling, a press or any other key. (original `clear_box_selection`, :159-162)
+    /// The highlight is gone: output that changed the box (`box_after_output`), scrolling, a press or any other key.
+    /// (original `clear_box_selection`, :159-162)
     pub(super) fn drop_box_selection(&mut self) {
         if let Some(sel) = self.local.box_sel.take() {
             self.local.mark_box_rows(sel.first, sel.last);
         }
     }
 
+    /// Output came. The highlight stands for the draft, so it stays while the box holds the same draft on the same
+    /// rows and goes when either changed. Idle Claude Code (2.1.322, recorded 01.12) still writes: a mark on its status
+    /// line comes and goes, and it draws its box again with the same text; dropping the highlight on any output left
+    /// Backspace a plain key a moment after Ctrl+Shift+A (RU-122(2)). The original dropped it on any output.
+    pub(super) fn box_after_output(&mut self) {
+        let Some(sel) = &self.local.box_sel else { return };
+        let same = match inputbox::select_box(&self.screen_rows()) {
+            SelectBox::Rows { first, last, draft } => usize::from(sel.first) == first && usize::from(sel.last) == last && draft == sel.draft,
+            SelectBox::SendCtrlA | SelectBox::Empty => false,
+        };
+        if !same {
+            self.drop_box_selection();
+        }
+    }
+
     /// Ctrl+Shift+A. (original `select_input_box`, :303)
     fn select_input_box(&mut self, cx: &mut Cx) {
         let rows = self.screen_rows();
-        match inputbox::select_box(&rows) {
+        // a program that is not Claude Code has no input box, whatever its screen looks like (RU-130(1))
+        let found = if self.claude { inputbox::select_box(&rows) } else { SelectBox::SendCtrlA };
+        match found {
             SelectBox::SendCtrlA => self.send_input(CTRL_A.to_vec(), cx),
             SelectBox::Empty => self.local.asks.push(Ask::Toast(INPUT_BOX_EMPTY)),
             SelectBox::Rows { first, last, draft } => {
@@ -724,6 +742,9 @@ impl Pane {
     /// DEL that remove it. (original `delete_selection_in_box`, :847; there the place of the selection was looked up
     /// by its text around the press, here the core names its cells)
     pub(super) fn delete_selection_in_box(&mut self, cx: &mut Cx) -> bool {
+        if !self.claude {
+            return false;
+        }
         let cell = |(row, col): (u16, u16)| (usize::from(row), usize::from(col));
         let span = self.core.selection_span().map(|(from, to)| (cell(from), cell(to)));
         let rows = self.screen_rows();
@@ -742,7 +763,8 @@ impl Pane {
     /// highlight goes. `false`: nothing was sent (no highlight, or the box is not what it was).
     fn delete_draft(&mut self, cx: &mut Cx) -> bool {
         if self.local.box_sel.is_none() { return false; }
-        let Some(bytes) = inputbox::delete_draft(&self.screen_rows()) else { return false };
+        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
+        let Some(bytes) = inputbox::delete_draft(&self.screen_rows(), usize::from(self.core.size().0), caret) else { return false };
         self.send_input(bytes, cx);
         self.drop_box_selection();
         true
@@ -867,6 +889,14 @@ impl Pane {
     /// The claude of this node was started with the input-redo plugin: Ctrl+Shift+Z gives the redo key.
     pub fn set_redo(&mut self, redo: bool) {
         self.redo = redo;
+    }
+
+    /// The program of this node is Claude Code (the window's tab says so): the input box is its, and its keys go.
+    pub fn set_claude(&mut self, claude: bool) {
+        self.claude = claude;
+        if !claude {
+            self.drop_box_selection();
+        }
     }
     #[cfg(test)]
     pub fn redo(&self) -> bool {
@@ -1167,6 +1197,9 @@ impl Pane {
     /// A plain click on a typed row of the input box: the arrows that carry Claude Code's caret there.
     /// (original `move_caret_to_click`, :769)
     fn click_to_move(&mut self, row: usize, col: usize, cx: &mut Cx) {
+        if !self.claude {
+            return;
+        }
         let rows = self.screen_rows();
         let cols = usize::from(self.core.size().0);
         let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
