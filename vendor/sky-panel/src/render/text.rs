@@ -43,6 +43,9 @@ pub struct TextStyle {
     /// `font.bold` (weight 700): the family's bold file when one is loaded (see [`TextEngine::file_for`]), else synthesised by
     /// `FT_GlyphSlot_Embolden` for a face without a bold style.
     pub bold: bool,
+    /// `font.italic`: the family's italic (or oblique) file when one is loaded, else the upright face slanted by
+    /// `FT_GlyphSlot_Oblique` (what Qt does for a face without an italic style).
+    pub italic: bool,
     /// Device pixels per logical pixel (`QT_SCALE_FACTOR` / the output scale).
     pub dpr: f64,
     /// Item opacity (`Item.opacity`): Qt multiplies the pen alpha by `(int)(opacity * 256) / 256`.
@@ -110,12 +113,15 @@ impl Run {
     }
 }
 
+/// What a drawn face is made for: the loaded file, the pixel size, the settings, bold, italic.
+type FaceKey = (usize, u32, EngineSettings, bool, bool);
+
 /// Loaded fonts plus the glyph caches.
 pub struct TextEngine {
     fs: FontSystem,
     swash: SwashCache,
     files: Vec<LoadedFile>,
-    faces: Vec<((usize, u32, EngineSettings, bool), QtFace)>,
+    faces: Vec<(FaceKey, QtFace)>,
     fallback: HashMap<char, Option<usize>>,
     /// The fontconfig configuration the settings are asked from (`FcConfig::current()` = what Qt uses).
     fc: FcConfig,
@@ -220,7 +226,7 @@ impl TextEngine {
             .iter()
             .enumerate()
             .filter(|(_, f)| f.family == style.family)
-            .min_by_key(|(i, f)| (f.bold != style.bold, f.italic, f.weight.abs_diff(target), *i))
+            .min_by_key(|(i, f)| (f.bold != style.bold, f.italic != style.italic, f.weight.abs_diff(target), *i))
             .map(|(i, _)| i)
     }
 
@@ -239,7 +245,7 @@ impl TextEngine {
 
     fn face_index_for_file(&mut self, file: usize, style: &TextStyle) -> Option<usize> {
         let engine = self.font_settings(file, style.size_px).resolve(style.dpr);
-        let key = (file, style.size_px.to_bits(), engine, style.bold);
+        let key = (file, style.size_px.to_bits(), engine, style.bold, style.italic);
         if let Some(i) = self.faces.iter().position(|(k, _)| *k == key) {
             return Some(i);
         }
@@ -250,7 +256,9 @@ impl TextEngine {
             engine,
             style.bold,
         )
-        .ok()?;
+        .ok()?
+        // an italic style drawn with a face that is not italic: the upright glyphs slanted
+        .with_oblique(style.italic && !self.files[file].italic);
         self.faces.push((key, face));
         Some(self.faces.len() - 1)
     }
@@ -958,6 +966,7 @@ mod tests {
             colour: [255, 255, 255, 255],
             tabular_figures: false,
             bold: false,
+            italic: false,
             dpr: 1.0,
             opacity: 1.0,
         };
@@ -1087,6 +1096,7 @@ mod tests {
             colour: [255, 255, 255, 255],
             tabular_figures: false,
             bold,
+            italic: false,
             dpr: 1.0,
             opacity: 1.0,
         }

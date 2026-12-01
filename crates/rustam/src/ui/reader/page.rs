@@ -257,7 +257,9 @@ impl Ready {
     pub(super) fn reshow(&mut self) {
         self.shown = (0..self.blocks.len()).filter(|&i| self.shown_block(i)).collect();
         // The search finds in the text shown (its Markdown rendered): its hits are on the words seen.
-        let items = self.shown.iter().map(|&i| Item { id: i as u64, kind: self.blocks[i].role as u8, text: markdown::parse(&self.blocks[i].text).into_text() }).collect();
+        let began = crate::timing::on().then(std::time::Instant::now);
+        let items: Vec<Item> = self.shown.iter().map(|&i| Item { id: i as u64, kind: self.blocks[i].role as u8, text: markdown::parse(&self.blocks[i].text).into_text() }).collect();
+        if let Some(at) = began { crate::timing::mark(format_args!("reader search list: {} paragraphs in {:.1} ms", items.len(), at.elapsed().as_secs_f64() * 1000.0)); }
         self.pager.set_items(items);
         if !self.query.is_empty() { self.pager.search(&self.query, false); }
     }
@@ -1463,6 +1465,29 @@ mod tests {
         ui.tick(now + Interval::from_millis(300), &mut cx);
         ui.tick(now + Interval::from_millis(600), &mut cx);
         assert_eq!(ready_of(&ui).pager.offset(), lifted, "the reader did not move after the last move");
+    }
+    /// What the search list costs to rebuild (the switch, a refresh) for a conversation of 6200 records with about 2.5 MB of
+    /// Markdown text: `cargo test --release -p rustam search_list_rebuild -- --ignored --nocapture` with `RUSTAM_TIMING=1`
+    /// (measured 01.12: 11.5 ms in a release build, 182 ms in a debug one).
+    #[test]
+    #[ignore]
+    fn search_list_rebuild_time_of_a_long_conversation() {
+        let blocks = (0..6200).map(|i| {
+            let role = match i % 3 { 0 => Role::User, 1 => Role::Assistant, _ => Role::ToolResult };
+            let text = match role {
+                Role::User => format!("Question {i}: why does *the reader* keep `the_word` in every message? See https://example.com/{i}"),
+                Role::Assistant => format!("## Answer {i}\n\nThe **cause** is in `reader/page.rs`. A list:\n\n- first item {i}\n- second item with [a link](https://example.com)\n- third\n\n```rust\nfn main() {{ println!(\"{i}\"); }}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n{}", "A longer paragraph of the answer, made to wrap over several lines. ".repeat(4)),
+                _ => format!("line one of the output {i}\nline two of the output\n{}", "the sample output ends here ".repeat(8)),
+            };
+            Block { role, time: None, text }
+        }).collect();
+        let t = Transcript { blocks, previous: None, truncated: false, total_lines: 6200 };
+        let began = std::time::Instant::now();
+        let mut r = Ready::new(t, 1.0, (11.0, None));
+        let new = began.elapsed();
+        let began = std::time::Instant::now();
+        r.reshow();
+        eprintln!("{} blocks: Ready::new {:.1} ms (it shows once), reshow {:.1} ms", r.blocks.len(), new.as_secs_f64() * 1000.0, began.elapsed().as_secs_f64() * 1000.0);
     }
     /// A paragraph's Markdown is shown rendered; the search finds the words shown (a word inside `**…**` included, its hit
     /// where the rendered text has it), and a copy gives the text as written.

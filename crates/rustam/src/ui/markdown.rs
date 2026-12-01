@@ -44,6 +44,10 @@ pub(in crate::ui) struct Doc {
     blocks: Vec<Range<usize>>,
     /// The links' ranges of `text` and their addresses.
     links: Vec<(Range<usize>, String)>,
+    /// The source's bytes before the first cell and after the last cell of each table row (the outer pipes and the blanks by
+    /// them), in order: a copy that begins or ends in one leaves it out.
+    lead: Vec<Range<usize>>,
+    trail: Vec<Range<usize>>,
     src_len: usize,
 }
 
@@ -65,10 +69,17 @@ impl Doc {
     pub(in crate::ui) fn link_at(&self, at: usize) -> Option<&str> { self.links().iter().find(|(r, _)| r.start <= at && at <= r.end).map(|(_, url)| url.as_str()) }
     /// The bytes of the source the bytes `from..to` of the text shown came from: a start goes to the smallest source byte
     /// that shows there, an end to the largest (a selection of `bold` copies `**bold**`, of the whole text the whole
-    /// source).
+    /// source). A table row is copied as its cells with the `|` between them, not the outer pipes: a copy that begins in the
+    /// blanks and the pipe before a row's first cell begins at the cell, one that ends after its last cell ends there. The rows
+    /// between the ends of a copy keep their pipes.
     pub(in crate::ui) fn source_range(&self, from: usize, to: usize) -> Range<usize> {
         let (from, to) = (from.min(to), from.max(to));
-        self.source_at(from, true)..self.source_at(to, false)
+        let mut r = self.source_at(from, true)..self.source_at(to, false);
+        if r.start < r.end {
+            if let Some(lead) = self.lead.iter().find(|l| l.start <= r.start && r.start < l.end) { r.start = lead.end.min(r.end); }
+            if let Some(trail) = self.trail.iter().find(|t| t.start < r.end && r.end <= t.end) { r.end = trail.start.max(r.start); }
+        }
+        r
     }
     fn source_at(&self, p: usize, start: bool) -> usize {
         let first = self.segs.partition_point(|s| s.out.end < p);
@@ -330,6 +341,12 @@ fn table(doc: &mut Doc, src: &str, lines: &[Line]) {
     let total = widths.iter().sum::<usize>() + 3 * cols.saturating_sub(1);
     for (k, line) in lines.iter().enumerate() {
         doc.line_sep(line.sep.clone(), body);
+        // What stands outside the cells of the row in the source (the outer pipes and the blanks by them).
+        let edge = cells(src, line.body.clone());
+        if let (Some(first), Some(last)) = (edge.first(), edge.last()) {
+            if line.body.start < first.start { doc.lead.push(line.body.start..first.start); }
+            if last.end < line.body.end { doc.trail.push(last.end..line.body.end); }
+        }
         let Some(row) = &rows[k] else { doc.put(&"─".repeat(total.max(3)), line.body.clone(), bar); continue };
         let style = if k == 0 { head } else { body };
         doc.skip(line.body.start..row[0].start);
@@ -556,9 +573,28 @@ mod tests {
         let d = parse(src);
         assert_eq!(d.text(), "a   │ bb\n────────\nccc │ d\nafter");
         assert!(styled(&d, "a").table && styled(&d, "bb").strong && styled(&d, "ccc").table && !styled(&d, "after").table);
-        assert_eq!(copied(src, &d, "ccc │ d"), "| ccc | d |", "the padding and the bar copy the pipes they stand for, the ends the pipes around");
-        assert_eq!(copied(src, &d, "────────"), "|---|:-:|");
+        assert_eq!(copied(src, &d, "ccc │ d"), "ccc | d", "the padding and the bar copy the pipes they stand for, the ends not the pipes around");
+        assert_eq!(copied(src, &d, "a   │ bb"), "a | **bb**");
+        assert_eq!(copied(src, &d, "────────"), "---|:-:");
         assert_eq!(parse("a | b\nnot a delimiter").text(), "a | b\nnot a delimiter");
+    }
+
+    /// A selected table row copies as its cells with the `|` between them: no pipe at either end, and none of the blanks by
+    /// them. A selection of several rows ends in rows too, and keeps what stands between: the pipes of the rows inside.
+    #[test]
+    fn a_selected_table_row_copies_without_its_outer_pipes() {
+        let src = "before\n  | a | b |  \n|---|---|\n| ccc | **d** |\nafter";
+        let d = parse(src);
+        let first = d.text().find("a   │ b").unwrap();
+        assert_eq!(copied(src, &d, "a   │ b"), "a | b");
+        let row = d.text().find("ccc").unwrap();
+        assert_eq!(&src[d.source_range(row, row + "ccc │ d".len())], "ccc | **d**");
+        assert_eq!(&src[d.source_range(first, row + "ccc │ d".len())], "a | b |  \n|---|---|\n| ccc | **d**", "the ends are cut, the rows between keep their pipes");
+        assert_eq!(&src[d.source_range(first, first)], "", "an empty selection stays empty");
+        assert_eq!(&src[d.source_range(0, d.text().len())], src, "a selection that begins and ends outside the table copies the table whole");
+        // a row without outer pipes has nothing to cut
+        let plain = "x | y\n--|--\n1 | 2";
+        assert_eq!(copied(plain, &parse(plain), "1 │ 2"), "1 | 2");
     }
 
     #[test]

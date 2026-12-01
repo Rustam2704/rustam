@@ -198,33 +198,39 @@ impl Piece {
 fn piece_key(value: &str, style: &TextStyle) -> u64 {
     let mut h = Fx::default();
     value.hash(&mut h);
-    (&style.family, style.size_px.to_bits(), style.colour, style.tabular_figures, style.bold, style.dpr.to_bits(), style.opacity.to_bits()).hash(&mut h);
+    (&style.family, style.size_px.to_bits(), style.colour, style.tabular_figures, style.bold, style.italic, style.dpr.to_bits(), style.opacity.to_bits()).hash(&mut h);
     h.finish()
 }
 
-/// What shapes a run: the text, the resolved family, the size, bold, the tabular digits and the device pixel ratio (the
-/// colour and the opacity do not).
+/// What shapes a run: the text, the resolved family, the size, bold, italic, the tabular digits and the device pixel ratio
+/// (the colour and the opacity do not).
 #[derive(PartialEq, Eq, Hash)]
-struct RunKey { text: Box<str>, family: Box<str>, size_bits: u32, bold: bool, tabular: bool, dpr_bits: u64 }
+struct RunKey { text: Box<str>, family: Box<str>, size_bits: u32, bold: bool, italic: bool, tabular: bool, dpr_bits: u64 }
+impl RunKey {
+    fn of(value: &str, style: &TextStyle) -> Self {
+        Self { text: value.into(), family: style.family.as_str().into(), size_bits: style.size_px.to_bits(), bold: style.bold, italic: style.italic,
+            tabular: style.tabular_figures, dpr_bits: style.dpr.to_bits() }
+    }
+}
 /// How many runs one generation of `Fonts::runs` holds (at most twice as many are kept).
 const RUNS_GENERATION: usize = 8192;
 /// The runs' map hashes its key (a text and a family) with the text keys' hasher: it is asked for every piece of every frame.
 type FxBuild = std::hash::BuildHasherDefault<Fx>;
 
-/// A face of a font file: its index in the file, its first family name (the engine's name of it) and whether it is bold
-/// (weight 700 or more, the engine's rule).
-struct Face { index: i32, family: String, bold: bool }
+/// A face of a font file: its index in the file, its first family name (the engine's name of it), whether it is bold
+/// (weight 700 or more, the engine's rule) and whether it is italic or oblique.
+struct Face { index: i32, family: String, bold: bool, italic: bool }
 
 /// The faces of `path`, in the order the engine loads them.
 fn faces_of(path: &Path) -> Vec<Face> {
     let mut db = cosmic_text::fontdb::Database::new();
     if db.load_font_file(path).is_err() { return Vec::new(); }
-    db.faces().filter_map(|f| Some(Face { index: f.index as i32, family: f.families.first()?.0.clone(), bold: f.weight.0 >= 700 })).collect()
+    db.faces().filter_map(|f| Some(Face { index: f.index as i32, family: f.families.first()?.0.clone(), bold: f.weight.0 >= 700, italic: f.style != cosmic_text::fontdb::Style::Normal })).collect()
 }
 
-/// The face `engine` draws `family` in boldness `bold` with (file and index): the engine's own answer.
-fn engine_choice(engine: &TextEngine, family: &str, bold: bool) -> Option<(PathBuf, i32)> {
-    engine.face_for(&TextStyle { family: family.into(), size_px: 13.0, colour: [0; 4], tabular_figures: false, bold, dpr: 1.0, opacity: 1.0 })
+/// The face `engine` draws `family` in boldness `bold` and slant `italic` with (file and index): the engine's own answer.
+fn engine_choice(engine: &TextEngine, family: &str, bold: bool, italic: bool) -> Option<(PathBuf, i32)> {
+    engine.face_for(&TextStyle { family: family.into(), size_px: 13.0, colour: [0; 4], tabular_figures: false, bold, italic, dpr: 1.0, opacity: 1.0 })
 }
 
 impl Fonts {
@@ -251,30 +257,40 @@ impl Fonts {
         let config = fc::FcConfig::current();
         let regular = fc::match_pattern(&config, family)?;
         let name = faces_of(&regular.file).into_iter().find(|f| f.index == regular.index)?.family;
-        let mut files = self.files.clone();
-        if !files.contains(&regular.file) { files.push(regular.file.clone()); }
-        // the bold face fontconfig gives the name, when it is of this family (else the engine thickens the regular one)
-        let bold = fc::match_pattern(&config, &format!("{family}:bold"))
-            .filter(|b| faces_of(&b.file).iter().any(|f| f.index == b.index && f.family == name && f.bold));
-        if let Some(b) = &bold && !files.contains(&b.file) { files.push(b.file.clone()); }
-        // the engine with the files added, asked which faces it would draw; kept only when they are fontconfig's
-        let candidate = if files == self.files { None } else {
-            let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
-            Some(TextEngine::new(&paths).ok()?)
-        };
-        let engine = candidate.as_ref().unwrap_or(&self.engine);
-        let wanted_bold = bold.map_or_else(|| engine_choice(engine, &name, false), |b| Some((b.file, b.index)));
-        if engine_choice(engine, &name, false) != Some((regular.file, regular.index)) || engine_choice(engine, &name, true) != wanted_bold {
-            eprintln!("rustam: the font \"{family}\" ({name}) is not used: the text engine would draw it with other faces than fontconfig chose");
-            return None;
+        // The faces fontconfig gives the name in bold, in italic and in both, when they are of this family and are what was asked
+        // for (else the engine thickens the regular one, and slants it for italic).
+        let styled = |pattern: &str, bold: bool, italic: bool| fc::match_pattern(&config, &format!("{family}:{pattern}"))
+            .filter(|m| faces_of(&m.file).iter().any(|f| f.index == m.index && f.family == name && f.bold == bold && f.italic == italic))
+            .map(|m| (bold, italic, m));
+        let upright: Vec<_> = styled("bold", true, false).into_iter().collect();
+        let slanted: Vec<_> = [styled("italic", false, true), styled("bold:italic", true, true)].into_iter().flatten().collect();
+        // The engine with the files added, asked which faces it would draw; kept only when they are fontconfig's. An engine
+        // that would draw the italic faces otherwise is no reason to refuse the family: it goes without them (and slants).
+        for with_slanted in [true, false] {
+            if with_slanted && slanted.is_empty() { continue; }
+            let found: Vec<_> = upright.iter().chain(slanted.iter().filter(|_| with_slanted)).collect();
+            let mut files = self.files.clone();
+            for file in std::iter::once(&regular.file).chain(found.iter().map(|(_, _, m)| &m.file)) {
+                if !files.contains(file) { files.push(file.clone()); }
+            }
+            let candidate = if files == self.files { None } else {
+                let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+                Some(TextEngine::new(&paths).ok()?)
+            };
+            let engine = candidate.as_ref().unwrap_or(&self.engine);
+            let regular_ok = engine_choice(engine, &name, false, false) == Some((regular.file.clone(), regular.index));
+            let bold_ok = !upright.is_empty() || engine_choice(engine, &name, true, false) == engine_choice(engine, &name, false, false);
+            if !(regular_ok && bold_ok && found.iter().all(|(bold, italic, m)| engine_choice(engine, &name, *bold, *italic) == Some((m.file.clone(), m.index)))) { continue; }
+            if let Some(engine) = candidate {
+                // Another engine may draw a style with another face: what the old one drew and measured goes.
+                self.forget_pieces(); self.runs.clear();
+                self.engine = engine;
+                self.files = files;
+            }
+            return Some(name);
         }
-        if let Some(engine) = candidate {
-            // Another engine may draw a style with another face: what the old one drew and measured goes.
-            self.forget_pieces(); self.runs.clear();
-            self.engine = engine;
-            self.files = files;
-        }
-        Some(name)
+        eprintln!("rustam: the font \"{family}\" ({name}) is not used: the text engine would draw it with other faces than fontconfig chose");
+        None
     }
     /// `style` with its family put as the engine names it.
     fn resolve(&mut self, style: &mut TextStyle) {
@@ -285,8 +301,7 @@ impl Fonts {
     pub fn shape(&mut self, value: &str, style: &TextStyle) -> Rc<Run> {
         let mut style = style.clone();
         self.resolve(&mut style);
-        let key = RunKey { text: value.into(), family: style.family.as_str().into(), size_bits: style.size_px.to_bits(), bold: style.bold,
-            tabular: style.tabular_figures, dpr_bits: style.dpr.to_bits() };
+        let key = RunKey::of(value, &style);
         if let Some(run) = self.runs.get(&key) { return run.clone(); }
         // A control character is shaped as the face's sign of it (`Signs`), never looked up in another font.
         let shown = if may_carry_controls(value) { self.signs_of(&style).and_then(|signs| signs.shown(value)) } else { None };
@@ -309,9 +324,7 @@ impl Fonts {
     pub fn shaped(&mut self, value: &str, style: &TextStyle) -> bool {
         let mut style = style.clone();
         self.resolve(&mut style);
-        let key = RunKey { text: value.into(), family: style.family.as_str().into(), size_bits: style.size_px.to_bits(), bold: style.bold,
-            tabular: style.tabular_figures, dpr_bits: style.dpr.to_bits() };
-        self.runs.get(&key).is_some()
+        self.runs.get(&RunKey::of(value, &style)).is_some()
     }
     /// The width and height of one line of `value` in `style` (its `dpr` set by the caller), in logical pixels.
     pub fn extent(&mut self, value: &str, style: &TextStyle) -> (f64, f64) {
@@ -412,7 +425,7 @@ mod tests {
     #[test]
     fn a_run_is_shaped_once_per_text_and_style() {
         let mut fonts = Fonts::new(None).unwrap();
-        let style = TextStyle { family: UI.into(), size_px: 13.0, colour: [255; 4], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
+        let style = TextStyle { family: UI.into(), size_px: 13.0, colour: [255; 4], tabular_figures: false, bold: false, italic: false, dpr: 1.0, opacity: 1.0 };
         let shaped = fonts.shape("conversation", &style);
         assert_eq!(fonts.extent("conversation", &style), (shaped.width, shaped.height));
         assert_eq!(fonts.extent("conversation", &TextStyle { colour: [1, 2, 3, 255], ..style.clone() }), (shaped.width, shaped.height));
@@ -427,7 +440,7 @@ mod tests {
     #[test]
     fn drawn_pieces_are_kept_by_text_style_and_scale_within_their_limits() {
         let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
-        let style = TextStyle { family: UI.into(), size_px: 13.0, colour: [200, 100, 50, 255], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
+        let style = TextStyle { family: UI.into(), size_px: 13.0, colour: [200, 100, 50, 255], tabular_figures: false, bold: false, italic: false, dpr: 1.0, opacity: 1.0 };
         let first = fonts.drawn("conversation", &style).map(|p| p.pixels.as_ptr()).unwrap();
         assert_eq!(fonts.drawn("conversation", &style).map(|p| p.pixels.as_ptr()), Some(first), "kept, not drawn again");
         fonts.drawn("conversation", &TextStyle { colour: [1, 2, 3, 255], ..style.clone() }).unwrap();
@@ -458,7 +471,7 @@ mod tests {
     #[test]
     fn a_piece_drawn_on_every_frame_stays_while_new_ones_come_and_go_within_the_bytes() {
         let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
-        let style = TextStyle { family: UI.into(), size_px: 13.0, colour: [200, 100, 50, 255], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
+        let style = TextStyle { family: UI.into(), size_px: 13.0, colour: [200, 100, 50, 255], tabular_figures: false, bold: false, italic: false, dpr: 1.0, opacity: 1.0 };
         let size = fonts.drawn("wwww", &style).unwrap().bytes();
         // a generation of about three pieces
         fonts.pictures = Recent::weighed(size * 3);
@@ -518,7 +531,7 @@ mod tests {
         if !inter.is_file() { return; }
         let config = fc::FcConfig::current();
         let alone = TextEngine::new(&[inter]).unwrap();
-        let (drawn, drawn_bold) = (engine_choice(&alone, "Inter", false), engine_choice(&alone, "Inter", true));
+        let (drawn, drawn_bold) = (engine_choice(&alone, "Inter", false, false), engine_choice(&alone, "Inter", true, false));
         let regular = fc::match_pattern(&config, "Inter").map(|m| (m.file, m.index));
         let bold = fc::match_pattern(&config, "Inter:bold").map(|m| (m.file, m.index));
         eprintln!("Inter: the engine's faces {drawn:?} {drawn_bold:?}, fontconfig's {regular:?} {bold:?}");
@@ -538,13 +551,71 @@ mod tests {
         if !fonts_present() { eprintln!("skipped: DejaVu fonts missing"); return; }
         let fonts = Fonts::new(None).unwrap();
         assert_eq!(fonts.ui(), "DejaVu Sans");
-        let file = |bold: bool| engine_choice(&fonts.engine, "DejaVu Sans", bold).map(|(path, index)| (path.file_name().unwrap().to_string_lossy().into_owned(), index));
+        let file = |bold: bool| engine_choice(&fonts.engine, "DejaVu Sans", bold, false).map(|(path, index)| (path.file_name().unwrap().to_string_lossy().into_owned(), index));
         assert_eq!(file(false), Some(("DejaVuSans.ttf".into(), 0)));
         assert_eq!(file(true), Some(("DejaVuSans-Bold.ttf".into(), 0)));
     }
 
     fn style_of(family: &str, bold: bool) -> TextStyle {
-        TextStyle { family: family.into(), size_px: 13.0, colour: [216, 216, 216, 255], tabular_figures: false, bold, dpr: 1.0, opacity: 1.0 }
+        TextStyle { family: family.into(), size_px: 13.0, colour: [216, 216, 216, 255], tabular_figures: false, bold, italic: false, dpr: 1.0, opacity: 1.0 }
+    }
+
+    /// `*italic*` was drawn upright: the style had no italic at all. An italic style is now drawn with the family's italic
+    /// file when it has one, in bold too, and a run of it is shaped and drawn apart from the upright one; a family without an
+    /// italic file is slanted by the engine.
+    #[test]
+    fn an_italic_style_is_drawn_with_the_italic_face_of_the_family() {
+        if !fonts_present() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
+        let name = |face: Option<(PathBuf, i32)>| face.unwrap().0.file_name().unwrap().to_string_lossy().into_owned();
+        for (family, files) in [("DejaVu Sans", ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf", "DejaVuSans-BoldOblique.ttf"]),
+            ("DejaVu Sans Mono", ["DejaVuSansMono.ttf", "DejaVuSansMono-Bold.ttf", "DejaVuSansMono-Oblique.ttf", "DejaVuSansMono-BoldOblique.ttf"])] {
+            let engine_name = fonts.find(family).unwrap();
+            for (bold, italic, file) in [(false, false, files[0]), (true, false, files[1]), (false, true, files[2]), (true, true, files[3])] {
+                assert_eq!(name(engine_choice(&fonts.engine, &engine_name, bold, italic)), file, "{family} bold {bold} italic {italic}");
+            }
+        }
+        let upright = style_of(UI, false);
+        let slanted = TextStyle { italic: true, ..upright.clone() };
+        fonts.shape("conversation", &upright);
+        fonts.shape("conversation", &slanted);
+        assert_eq!(fonts.runs.len(), 2, "an italic run is shaped apart from the upright one");
+        let ink = |fonts: &mut Fonts, style: &TextStyle| { let p = fonts.drawn("conversation", style).unwrap(); (p.width, p.pixels.clone()) };
+        assert_ne!(ink(&mut fonts, &upright), ink(&mut fonts, &slanted), "the italic face draws other pixels");
+        assert_eq!(fonts.pictures.len(), 2, "and is kept apart");
+    }
+
+    /// A family with no italic file is slanted by the engine: the same face and the same advances as the upright style, other
+    /// pixels, and the glyphs lean to the right (the top of the ink is further right than its bottom).
+    #[test]
+    fn a_face_without_an_italic_is_slanted() {
+        let path = Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf");
+        if !path.is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
+        // an engine of the upright file alone, as a family without an italic would be
+        fonts.engine = TextEngine::new(&[path]).unwrap();
+        fonts.files = vec![path.to_path_buf()];
+        fonts.forget_pieces();
+        fonts.runs.clear();
+        fonts.found.clear();
+        let upright = TextStyle { size_px: 40.0, ..style_of(UI, false) };
+        let slanted = TextStyle { italic: true, ..upright.clone() };
+        let (a, b) = (fonts.shape("l", &upright), fonts.shape("l", &slanted));
+        assert_eq!(fonts.engine.face_for(&TextStyle { family: "DejaVu Sans".into(), ..upright.clone() }), fonts.engine.face_for(&TextStyle { family: "DejaVu Sans".into(), ..slanted.clone() }), "no italic file: the same face");
+        assert_eq!(a.width, b.width, "a slant leaves the advance");
+        let centre = |fonts: &mut Fonts, run: &Run, style: &TextStyle, rows: std::ops::Range<usize>| {
+            let mut pixmap = Pixmap::new(run.width.ceil() as u32 + 20, run.height.ceil() as u32 + 4).unwrap();
+            fonts.draw(&mut pixmap, run, style);
+            let w = pixmap.width() as usize;
+            let (mut sum, mut n) = (0.0, 0.0);
+            for y in rows { for x in 0..w { let a = f64::from(pixmap.data()[(y * w + x) * 4 + 3]); sum += a * x as f64; n += a; } }
+            sum / n
+        };
+        let h = a.height.ceil() as usize + 4;
+        let (top_up, bottom_up) = (centre(&mut fonts, &a, &upright, h / 4..h / 2), centre(&mut fonts, &a, &upright, h / 2..3 * h / 4));
+        let (top_sl, bottom_sl) = (centre(&mut fonts, &b, &slanted, h / 4..h / 2), centre(&mut fonts, &b, &slanted, h / 2..3 * h / 4));
+        assert!((top_up - bottom_up).abs() < 0.5, "an upright l is upright: {top_up} {bottom_up}");
+        assert!(top_sl - bottom_sl > 2.0, "a slanted l leans right: {top_sl} {bottom_sl}");
     }
 
     /// A family fontconfig does not know is drawn in what fontconfig matches for it, never in nothing.

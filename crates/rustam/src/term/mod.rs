@@ -1126,6 +1126,7 @@ fn label_style(size_px: f32) -> TextStyle {
         colour: [230, 239, 245, 255],
         tabular_figures: false,
         bold: false,
+        italic: false,
         dpr: 1.0,
         opacity: 1.0,
     }
