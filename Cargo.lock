@@ -1968,6 +1968,15 @@ name = "rustam-keys"
 version = "0.1.0"
 
 [[package]]
+name = "rustam-openpath"
+version = "0.2.2"
+dependencies = [
+ "libc",
+ "rustam-testdir",
+ "zbus",
+]
+
+[[package]]
 name = "rustam-pager"
 version = "0.1.0"
 

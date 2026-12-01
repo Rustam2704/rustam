@@ -1,0 +1,15 @@
+[package]
+name = "rustam-openpath"
+version.workspace = true
+edition.workspace = true
+description = "Open, reveal or copy the path or address a text of the terminal names: a translation of the open-path tool"
+
+[dependencies]
+zbus.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+rustam-testdir = { path = "../rustam-testdir" }
+
+[lints]
+workspace = true
