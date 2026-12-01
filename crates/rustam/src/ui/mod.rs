@@ -46,6 +46,7 @@ mod header_menu;
 mod quick_ref;
 mod reader;
 mod read_select;
+mod markdown;
 mod registry;
 mod reorder;
 mod script;

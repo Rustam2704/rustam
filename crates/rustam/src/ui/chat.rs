@@ -31,7 +31,8 @@ use rustam_data::store::transcript::{self, Block, Role, Transcript};
 use rustam_pager::{Item, Pager};
 use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Measure, Node, Offset, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, logical_px};
 use super::{Holder, Ui};
-use super::read_select::{Join, ReadSelect};
+use super::markdown::{self, Doc};
+use super::read_select::{CopyOf, Join, ReadSelect};
 use super::report::Right;
 use super::text::{MeasureCache, TextMeasure, rgba};
 use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, icon_button, panel, text};
@@ -160,6 +161,9 @@ pub struct Chat {
     rows: Vec<Vec<Sort>>,
     /// The selection of the messages' text (`read_select.rs`, as the Reports panel's).
     pub(super) select: ReadSelect,
+    /// The Markdown of the messages measured or built (only the pager's window), by (id, folded), with the plates under
+    /// their code; emptied where the blocks go (`show`, `park`, `replace`, `keep_newest`).
+    parsed: Parsing,
     /// The session whose conversation the fields above hold (`Chat::show`).
     session: Option<String>,
     /// The conversations of the other sessions the panel was open for, each with its follow, kept while the session's
@@ -183,7 +187,7 @@ impl Default for Chat {
         Self { opened: BTreeSet::new(), showing: false, sorts: DEFAULT_SORTS, source: None, follow: None, generation: 0, tx: None, inbox: Rc::default(),
             body: Body::Reading, blocks: Vec::new(), first: 0, pager: Pager::new(0, 0), unfolded: BTreeSet::new(), note: None, marked: None,
             to_end: false, frame: Frame::default(), scale: 0, width: 0, viewport: 0, keys_at_press: None, note_h: 0, counts: [0; SORTS.len()], rows: Vec::new(),
-            select: ReadSelect::default(), session: None, parked: HashMap::new(), partial: false, unseen: 0 }
+            select: ReadSelect::default(), parsed: RefCell::default(), session: None, parked: HashMap::new(), partial: false, unseen: 0 }
     }
 }
 
@@ -207,22 +211,59 @@ fn shown_text(block: &Block, unfolded: bool) -> (String, usize) {
     (cut, hidden)
 }
 fn long(block: &Block) -> bool { block.text.chars().count() > FOLD }
-/// The text of a message: its label line (who, and the local time) and its text.
-fn spec_of(block: &Block, body: String) -> TextSpec {
+/// The label line of a message: who, and the local time.
+fn label_of(block: &Block) -> String {
     let sort = Sort::of(block.role);
-    let label = match block.time {
+    match block.time {
         Some(t) => format!("{} · {}\n", sort.label(), t.with_timezone(&Local).format("%H:%M")),
         None => format!("{}\n", sort.label()),
-    };
-    let (label_color, color, italic) = match sort {
+    }
+}
+/// The text of a message: its label line and its body's Markdown rendered (`markdown.rs`, as the reader shows it).
+fn spec_of(block: &Block, doc: &Doc) -> TextSpec {
+    let (label_color, color, italic) = match Sort::of(block.role) {
         Sort::You => (ACCENT, TEXT, false),
         Sort::Claude => (TEXT, TEXT, false),
         Sort::Thinking => (MUTED, MUTED, true),
         Sort::Tools | Sort::Output => (MUTED, MUTED, false),
         Sort::Other => (MUTED, MUTED, true),
     };
-    let span = |text: String, color, weight, italic| Span { text, color, size: SIZE, weight, italic, image: None, family: None };
-    TextSpec { spans: vec![span(label, label_color, 700, false), span(body, color, 400, italic)], wrap: true, ellipsis: false, selectable: false, caret: None }
+    let mut spans = vec![Span { text: label_of(block), color: label_color, size: SIZE, weight: 700, italic: false, image: None, family: None }];
+    spans.extend(markdown::spans(doc, &markdown::Base { size: SIZE, color, family: None, italic }));
+    TextSpec { spans, wrap: true, ellipsis: false, selectable: false, caret: None }
+}
+/// A message's body as the panel shows it: its text (the start of it while folded), its Markdown, and the plates under its
+/// code at a text width and scale (device px).
+struct Parsed { body: Rc<str>, doc: Rc<Doc>, plates: Option<(i32, u32, Rc<Vec<Plate>>)> }
+/// A plate under code, device px inside the message's text: a code block's spans the text's width.
+#[derive(Clone, Copy)]
+struct Plate { x: i32, y: i32, w: i32, h: i32, block: bool }
+/// The bodies parsed, by (message id, folded).
+type Parsing = RefCell<HashMap<(u64, bool), Parsed>>;
+/// The body of message `id` (`folded`: its start) and its Markdown: parsed the first time it is measured or built, then
+/// kept while the panel keeps its blocks.
+fn parsed(cache: &Parsing, id: u64, block: &Block, folded: bool) -> (Rc<str>, Rc<Doc>) {
+    let mut cache = cache.borrow_mut();
+    let p = cache.entry((id, folded)).or_insert_with(|| {
+        let body: Rc<str> = shown_text(block, !folded).0.into();
+        let doc = Rc::new(markdown::parse(&body));
+        Parsed { body, doc, plates: None }
+    });
+    (p.body.clone(), p.doc.clone())
+}
+/// The plates under the code of a message's text `spec` (its label `at` bytes long) `width` device px wide.
+fn plates_of(spec: &TextSpec, at: usize, doc: &Doc, (width, scale): (i32, u32), cx: &Cx) -> Vec<Plate> {
+    let blocks = doc.code_blocks().len();
+    let ranges: Vec<(usize, usize)> = doc.code_blocks().iter().cloned().chain(doc.inline_code()).map(|r| (r.start + at, r.end + at)).collect();
+    if ranges.is_empty() { return Vec::new(); }
+    let boxes = super::reader::range_boxes(spec, (width, scale), cx, &ranges);
+    let mut plates = Vec::new();
+    for k in 0..blocks {
+        let lines = boxes.iter().filter(|b| b.0 == k);
+        if let (Some(top), Some(bottom)) = (lines.clone().map(|b| b.2).min(), lines.map(|b| b.2 + b.4).max()) { plates.push(Plate { x: 0, y: top, w: width, h: bottom - top, block: true }); }
+    }
+    plates.extend(boxes.iter().filter(|b| b.0 >= blocks).map(|&(_, x, y, w, h)| Plate { x: (x - 2).max(0), y, w: w + 4, h, block: false }));
+    plates
 }
 /// The words of a kind's switch: a tick when it is on, its label, and how many messages of it there are (dimmer).
 fn chip_spec(sort: Sort, on: bool, count: usize) -> TextSpec {
@@ -300,6 +341,8 @@ impl Chat {
             unfolded: std::mem::take(&mut self.unfolded), counts: std::mem::take(&mut self.counts), partial: std::mem::take(&mut self.partial),
             scale: self.scale, width: std::mem::take(&mut self.width), queued: Vec::new(),
         };
+        // The parses are of this conversation's ids: another one's are other messages.
+        self.parsed.get_mut().clear();
         self.note = None;
         self.marked = None;
         self.unseen = 0;
@@ -356,6 +399,7 @@ impl Chat {
     /// the view goes to the end.
     fn replace(&mut self, blocks: Vec<Block>, partial: bool) {
         self.blocks = blocks;
+        self.parsed.get_mut().clear();
         self.first = 0;
         self.keep_newest();
         self.unfolded.clear();
@@ -378,6 +422,7 @@ impl Chat {
         let over = self.blocks.len().saturating_sub(KEEP);
         if over == 0 { return false; }
         self.blocks.drain(..over);
+        self.parsed.get_mut().clear();
         self.first += over as u64;
         true
     }
@@ -411,15 +456,40 @@ impl Chat {
         if std::mem::take(&mut self.to_end) { self.pager.scroll_to_end(self.viewport); }
         let (blocks, first) = (&self.blocks, self.first);
         let (pad, more) = (px(2.0 * CARD_PAD, scale), px(MORE, scale));
-        // A message's text is its item's (folded or whole, `Chat::item`): the height of the text shown.
+        // A message's text is its item's (folded or whole, `Chat::item`) with its Markdown rendered: the height of the text
+        // shown. Only the messages measured are parsed (the pager's window), each once (`Chat::parsed`).
+        let (docs, unfolded) = (&self.parsed, &self.unfolded);
         let mut measure = |item: &Item, w: i32| {
             let Some(block) = item.id.checked_sub(first).and_then(|i| usize::try_from(i).ok()).and_then(|i| blocks.get(i)) else { return 0 };
-            m.text(&spec_of(block, item.text.clone()), Some(w), scale).h + pad + if long(block) { more } else { 0 }
+            let (_, doc) = parsed(docs, item.id, block, long(block) && !unfolded.contains(&item.id));
+            m.text(&spec_of(block, &doc), Some(w), scale).h + pad + if long(block) { more } else { 0 }
         };
         let window = self.pager.window(self.viewport, px(MARGIN, scale), &mut measure);
         scroll.insert(scroll_key(), Offset { x: 0, y: i32::try_from(window.offset).unwrap_or(i32::MAX) });
         let cards = window.items.iter().map(|p| Card { id: self.pager.item(p.index).id, height: p.height }).collect();
         self.frame = Frame { scale, first_y: window.items.first().map_or(0, |p| p.y), total: window.total, cards };
+        // The plates under the code of the messages laid out, made once for a width and scale.
+        for card in &self.frame.cards {
+            let Some(block) = self.block(card.id) else { continue };
+            let folded = self.folded(card.id, block);
+            let (_, doc) = parsed(&self.parsed, card.id, block, folded);
+            if doc.code_blocks().is_empty() && doc.inline_code().is_empty() { continue; }
+            let mut docs = self.parsed.borrow_mut();
+            let Some(entry) = docs.get_mut(&(card.id, folded)) else { continue };
+            if entry.plates.as_ref().is_some_and(|(w, s, _)| (*w, *s) == (self.width, scale)) { continue; }
+            let plates = plates_of(&spec_of(block, &doc), label_of(block).len(), &doc, (self.width, scale), cx);
+            entry.plates = Some((self.width, scale, Rc::new(plates)));
+        }
+    }
+    /// Whether message `id` shows only its start.
+    fn folded(&self, id: u64, block: &Block) -> bool { long(block) && !self.unfolded.contains(&id) }
+    /// The address of the link the last press on message `id`'s text was on (`ReadSelect::pressed`).
+    fn link_pressed(&self, id: u64) -> Option<String> {
+        let end = self.select.pressed().filter(|e| e.key == message_key(id).child_text("text"))?;
+        let block = self.block(id)?;
+        let at = end.at.checked_sub(label_of(block).len())?;
+        let (_, doc) = parsed(&self.parsed, id, block, self.folded(id, block));
+        doc.link_at(at).map(str::to_owned)
     }
     /// The wheel or the bar moved the panel's scroll: the pager follows the tree.
     fn scrolled(&mut self, y: i32) {
@@ -509,7 +579,10 @@ impl Chat {
         let sort = Sort::of(block.role);
         let key = message_key(card.id);
         let unfolded = self.unfolded.contains(&card.id);
-        let (body, hidden) = shown_text(block, unfolded);
+        let folded = self.folded(card.id, block);
+        let (body, doc) = parsed(&self.parsed, card.id, block, folded);
+        // `shown_text`: the characters cut, the "…" put after the start.
+        let hidden = if folded { (block.text.chars().count() + 1).saturating_sub(body.chars().count()) } else { 0 };
         let mut slot = Node::new(key.child_text("slot"), Kind::Col);
         slot.size.w = fill(); slot.size.h = fixed(logical(card.height + gap, scale));
         slot.style.padding.bottom = logical(gap, scale);
@@ -520,10 +593,36 @@ impl Chat {
         n.style.fill = Some(Fills { normal: plate_of(sort), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
         if self.marked == Some(card.id) { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.5 }); }
         n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Show in the terminal".into()), ..Behave::default() };
-        let mut words = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(spec_of(block, body))));
+        let mut words = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(spec_of(block, &doc))));
         words.size.w = fill(); words.size.h = fill();
-        // Named to the selection in the panel's order: a drag selects over messages, a copy puts a line between them.
-        n.children.push(self.select.text(words, Join::Line));
+        // Named to the selection in the panel's order: a drag selects over messages, a copy puts a line between them. The
+        // places count in the text shown; a copy gives the label as shown and the message as written (its Markdown).
+        let label = label_of(block);
+        let copy: CopyOf = { let doc = doc.clone(); Rc::new(move |from, to| markdown::copy_with_label(&label, &doc, &body, from, to)) };
+        let words = self.select.text_mapped(words, Join::Line, copy);
+        // The plates under its code (`prepare`), in layers under the text as the reader's boxes (`reader/page.rs`).
+        let plates = self.parsed.borrow().get(&(card.id, folded)).and_then(|p| p.plates.clone()).filter(|(w, s, plates)| (*w, *s) == (self.width, scale) && !plates.is_empty());
+        match plates {
+            Some((_, _, plates)) => {
+                let mut stack = Node::new(key.child_text("code"), Kind::Stack);
+                stack.size.w = fill(); stack.size.h = fill();
+                for (i, p) in plates.iter().enumerate() {
+                    let mut layer = Node::new(key.child_text("plate").child_number(i as u64), Kind::Col);
+                    layer.size.w = fill(); layer.size.h = fill();
+                    layer.flex.align = Align::Start;
+                    layer.style.padding = Edges { left: logical(p.x, scale), top: logical(p.y, scale), right: 0.0, bottom: 0.0 };
+                    let mut plate = Node::new(key.child_text("plate-box").child_number(i as u64), Kind::Col);
+                    plate.size.w = fixed(logical(p.w, scale)); plate.size.h = fixed(logical(p.h, scale));
+                    plate.style.radius = if p.block { 4.0 } else { 3.0 };
+                    plate.style.fill = Some(Fills { normal: if p.block { rgba(13, 16, 19) } else { rgba(40, 46, 52) }, hover: None, pressed: None, disabled: None, selected: None });
+                    layer.children.push(plate);
+                    stack.children.push(layer);
+                }
+                stack.children.push(words);
+                n.children.push(stack);
+            }
+            None => n.children.push(words),
+        }
         if long(block) {
             let mut more = Node::new(more_key(card.id), Kind::Row);
             more.size.w = content_w(); more.size.h = fixed(MORE);
@@ -780,6 +879,13 @@ impl Ui {
                 return Some(true);
             }
             if key == message_key(id) || key == message_key(id).child_text("text") {
+                // A click on a link of the message opens its address; the terminal stays where it is.
+                if let Some(url) = self.chat.link_pressed(id) {
+                    let mut command = std::process::Command::new("xdg-open");
+                    command.arg(&url);
+                    if let Err(e) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { self.toast_error(format!("Could not open the link: {e}"), cx); }
+                    return Some(true);
+                }
                 self.chat_jump(id, cx);
                 return Some(true);
             }
@@ -1244,5 +1350,45 @@ mod tests {
         assert_eq!(parse_step("chat-more last"), Some(Ok(Step::More(usize::MAX))));
         assert_eq!(parse_step("chat-newest"), Some(Ok(Step::Newest)));
         assert_eq!(parse_step("report-toggle"), None);
+    }
+
+    /// A message's Markdown is shown rendered: no markers in its text, its strong words bold and its code monospace; a
+    /// selection of all of it copies the message as written, markers and all.
+    #[test]
+    fn a_message_shows_its_markdown_rendered_and_a_copy_gives_it_as_written() {
+        let source = "**Bold** and `code`";
+        let mut r = window("chat-md", &user(source));
+        open(&mut r);
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let Some(Kind::Leaf(Leaf::Text(spec))) = find(&r.ui.root, message_key(0).child_text("text")).map(|n| &n.kind) else { panic!("the message's text is laid out") };
+        let shown: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(shown.ends_with("\nBold and code") && !shown.contains("**") && !shown.contains('`'), "{shown:?}");
+        assert!(spec.spans.iter().any(|s| s.text == "Bold" && s.weight == 700), "a bold span");
+        assert!(spec.spans.iter().any(|s| s.text == "code" && s.family.as_deref() == Some("monospace")), "a monospace span");
+        assert!(r.ui.chat.select.select_all());
+        let copied = r.ui.chat.select.selected().expect("all of it is selected");
+        assert!(copied.starts_with("You") && copied.ends_with(&format!("\n{source}")), "{copied:?}");
+        // A part of the text shown copies the part of the message it came from.
+        let key = message_key(0).child_text("text");
+        let bold = shown.find("Bold").unwrap();
+        r.ui.chat.select.select(read_select_end(key, bold), read_select_end(key, bold + 4));
+        assert_eq!(r.ui.chat.select.selected().as_deref(), Some("**Bold**"));
+    }
+    fn read_select_end(key: Key, at: usize) -> super::super::read_select::End { super::super::read_select::End { key, at } }
+
+    /// A click on a link of a message opens its address with `xdg-open` and leaves the terminal where it is; a click on a
+    /// message elsewhere is still a click on the message.
+    #[test]
+    fn a_click_on_a_link_opens_it_and_leaves_the_terminal_alone() {
+        let mut r = window("chat-link", &(user("a question") + &answer("see [the docs](https://example.com/a)")));
+        open(&mut r);
+        // In the rig a place in a text is its end: the press is on the link's last letter.
+        click(&mut r, message_key(1).child_text("text"));
+        assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec!["https://example.com/a".to_string()])]);
+        assert_eq!(r.ui.chat.marked, None, "the terminal was not scrolled");
+        assert!(r.ui.chat.note.is_none());
+        click(&mut r, message_key(0).child_text("text"));
+        assert_eq!(r.ui.chat.marked, Some(0), "no link under the press: a click on the message");
+        assert_eq!(r.spawned.borrow().len(), 1);
     }
 }
