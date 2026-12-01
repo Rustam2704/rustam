@@ -121,8 +121,10 @@ pub fn over_work(mut content: Node, panel: Option<Node>) -> Node {
 fn work_column_key() -> Key { Key::from_text("work-column") }
 /// The work area with the hidden columns over it (`ViewState::columns_over`): the columns from its left edge as the room
 /// gives them, their dividers still, and beside them a dimmed rest of the work area that closes them on a click.
+/// The columns over the work area with the dimmed rest beside them (`with_columns_over`).
+pub fn columns_over_key() -> Key { Key::from_text("columns-over") }
 pub fn with_columns_over(work: Node, side: Vec<Node>) -> Node {
-    let mut row = Node::new(Key::from_text("columns-over"), Kind::Row);
+    let mut row = Node::new(columns_over_key(), Kind::Row);
     row.size.w = fill(); row.size.h = fill();
     row.children = side.into_iter().map(|n| if n.behave.drag { still(n) } else { n }).collect();
     let mut scrim = Node::new(scrim_key(), Kind::Col);
@@ -253,6 +255,49 @@ mod tests {
         assert_eq!((room.projects, room.sessions, room.ask), owner, "nothing of the fold was kept");
         assert!(!room.over && !room.hidden && room.bar == BarFit::Labels);
         assert_eq!((state.projects_column(), state.sessions_column(), state.ask_width), owner, "the owner's widths were never changed");
+    }
+
+    /// The whole way at 200 points with the sample's data: the handle opens the columns over the work area, a session
+    /// chosen there closes them and fills the work area, «⋯» lists the bar's buttons inside the window and a click on one
+    /// closes the list; wide again, the columns stand beside and nothing of the fold is left.
+    #[test]
+    fn at_200_points_the_handle_and_the_more_list_reach_everything_inside_the_window() {
+        use crate::app::{Content, Cx, Size};
+        use crate::wl::input::InputEvent;
+        use super::super::{Ui, UiStats, bar, model::Model, view};
+        fn click(ui: &mut Ui, cx: &mut Cx, key: Key) {
+            let r = ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+            let (x, y) = (f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
+            ui.event(InputEvent::PointerMove { x, y }, cx);
+            ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, cx);
+            ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, cx);
+        }
+        let inside = |ui: &Ui, key: Key| ui.laid.get(key).is_some_and(|i| i.rect.x >= 0 && i.rect.x + i.rect.w <= 200);
+        let mut ui = Ui::new(Model::sample(), std::sync::Arc::new(UiStats::default()), std::sync::Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 200, h: 800 }, 120, &mut cx);
+        assert!(ui.laid.get(Key::from_text("projects-panel")).is_none() && inside(&ui, handle_key()), "the columns hide behind the handle");
+        click(&mut ui, &mut cx, handle_key());
+        assert!(ui.state.columns_over, "the handle shows the columns over the work area");
+        // A row the list shows whole.
+        let seen = |ui: &Ui, key: Key| ui.laid.get(key).is_some_and(|i| i.rect.intersect(i.clip) == i.rect);
+        let id = ui.model.sessions.iter().find(|s| s.project_id == ui.state.selected_project && seen(&ui, view::session_key(s.id))).expect("a session's row in view").id;
+        let row = view::session_key(id);
+        assert!(inside(&ui, row));
+        click(&mut ui, &mut cx, row);
+        assert_eq!(ui.state.selected_session, Some(id), "chosen");
+        assert!(!ui.state.columns_over && ui.laid.get(row).is_none(), "a session chosen: the columns go back behind the handle");
+        // The sample's live tab (the rig's `select-session 13`).
+        ui.select_session(13, &mut cx);
+        ui.rebuild(&mut cx);
+        assert!(inside(&ui, view::TERM_VIEW) && inside(&ui, bar::more_key()), "the tab fills the work area, its bar keeps «⋯»");
+        click(&mut ui, &mut cx, bar::more_key());
+        let rename = bar::Tool::Rename.key();
+        assert!(inside(&ui, bar::more_branch_key()) && inside(&ui, rename), "the list of the bar's buttons stands inside the window");
+        click(&mut ui, &mut cx, rename);
+        assert!(!ui.state.bar_more && ui.laid.get(bar::more_branch_key()).is_none(), "a click on an item is its button's and closes the list: {} {:?}", ui.state.bar_more, ui.dialog.is_some());
+        ui.resize(Size { w: 1405, h: 800 }, 120, &mut cx);
+        assert!(ui.laid.get(handle_key()).is_none() && ui.laid.get(row).is_some() && ui.laid.get(bar::more_key()).is_none(), "wide again: the columns beside, the bar whole");
     }
 
     #[test]

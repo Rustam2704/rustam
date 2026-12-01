@@ -632,7 +632,9 @@ impl Ui {
         let inside = |r: RectPx| p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom();
         // What is painted over the terminal takes the pointer for its buttons: the strip "Session ended" over its bottom,
         // and the toast, which stands over the bottom of the work area — the terminal's own place when a tab is shown.
-        let over = [bar::ended_key(), toast::toast_key(), draft::panel_key()];
+        // In a narrow window the fold lays more over it (`fold.rs`): the list of the bar's «⋯», the right panel, the
+        // columns the handle opened.
+        let over = [bar::ended_key(), toast::toast_key(), draft::panel_key(), bar::more_branch_key(), ask::panel_key(), report::panel_key(), chat::panel_key(), fold::columns_over_key()];
         inside(r) && !over.into_iter().any(|key| self.laid.get(key).is_some_and(|item| inside(item.rect)))
     }
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
