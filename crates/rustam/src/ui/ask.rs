@@ -27,7 +27,6 @@ use rustam_data::ask::{self as store, Answer, AskChange, AskSet, AskWatch, Draft
 use rustam_tree::{Align, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Stroke};
 use super::{Holder, Ui};
 use super::lines::LinesField;
-use super::text::TextMeasure;
 use super::widgets::{ACCENT, CHOICE_BG, HOVER, MUTED, PRESSED, TEXT, fill, fixed, icon_button, panel, text, text_button};
 use crate::app::{Board, Content, Cx, Pasted};
 use crate::wl::Win;
@@ -35,6 +34,7 @@ use crate::wl::input::InputEvent;
 
 mod picture;
 mod voice;
+pub(in crate::ui) use voice::Target as VoiceTarget;
 
 /// The panel's width when the owner has not set one (logical points), and the least it is made.
 pub const WIDTH: f32 = 380.0;
@@ -175,6 +175,8 @@ impl Questions {
     pub(super) fn dictating(&self) -> bool { self.voice.is_running() }
     #[cfg(test)]
     pub(super) fn pretend_dictating(&mut self) { self.voice.pretend_running(); }
+    /// A field that takes dictation as drawn: with the level line while Space is held in it (`Voice::with_meter`).
+    pub(super) fn voice_meter(&self, session: &str, target: &VoiceTarget, field: Node) -> Node { self.voice.with_meter(session, target, field) }
     pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
     /// The session whose terminal the work area showed at the last layout: the one the right panel is for.
     pub(super) fn shown_session(&self) -> Option<&str> { self.shown.as_deref() }
@@ -739,13 +741,13 @@ impl Ui {
         let scale = self.state.scale120;
         let inner = self.state.shown_ask() - 2.0 * PAD - 2.0 * CARD_PAD - 2.0 * super::lines::PAD_X;
         let width = rustam_tree::logical_px(inner.max(20.0), scale);
-        let measure = TextMeasure::new(cx, &self.measures);
+        let measure = |s: &str, st: &crate::panel_render::text::TextStyle| cx.measure_text(s, st);
         let scroll = &mut self.state.tree.scroll;
         for shown in self.questions.sets.get_mut(&session).into_iter().flatten() {
-            for (q, card) in shown.cards.iter_mut().enumerate() { card.field.fit(field_key(&shown.set.id, q), width, scale, SIZE, scroll, &measure); }
+            for (q, card) in shown.cards.iter_mut().enumerate() { card.field.fit(field_key(&shown.set.id, q), width, scale, SIZE, scroll, measure); }
         }
         for card in self.questions.own.get_mut(&session).into_iter().flat_map(|o| o.cards.iter_mut()) {
-            card.field.fit(own_field_key(card.n), width, scale, SIZE, scroll, &measure);
+            card.field.fit(own_field_key(card.n), width, scale, SIZE, scroll, measure);
         }
     }
     /// The panel and the button over the terminal, for the view: the button stands for every live session shown.
@@ -1157,8 +1159,7 @@ impl Ui {
             Step::VoiceHold(i) => {
                 let (Some(session), Some(n)) = (self.questions.shown.clone(), self.own_number(i)) else { return (0, 0) };
                 self.ask_focus(Some(Spot::Own(n)));
-                self.questions.voice.inert();
-                self.voice_begin(&session, Spot::Own(n), cx);
+                self.voice_hold_inert(&session, voice::Target::Own(n), cx);
                 true
             }
             Step::VoiceHeard(level, text) => {

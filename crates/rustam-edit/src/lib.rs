@@ -43,6 +43,18 @@ pub enum Move {
     PageDown(usize),
 }
 
+/// How many changes of the lines the editor remembers for its views (`splices_since`); a view further behind measures anew.
+const MAX_SPLICES: usize = 64;
+
+/// One change of the text's lines: from line `at`, the `removed` lines of the text before it became `inserted` lines. A
+/// view that keeps something per line (the window's wrapped rows) follows the text by these, not by comparing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Splice {
+    pub at: usize,
+    pub removed: usize,
+    pub inserted: usize,
+}
+
 /// A position in lines and line bytes: it does not depend on how graphemes merge after an edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Bp {
@@ -88,6 +100,8 @@ pub struct Editor {
     /// (text, the cursor position in it in bytes, as the input method gives it)
     preedit: Option<(String, Option<usize>)>,
     revision: u64,
+    /// the last changes of the lines, one per revision, the last made at `revision` (`splices_since`)
+    splices: VecDeque<Splice>,
     /// the view's scroll of a one-line field (`scroll`)
     scroll: i32,
 }
@@ -165,8 +179,17 @@ impl Editor {
             open: false,
             preedit: None,
             revision: 0,
+            splices: VecDeque::new(),
             scroll: 0,
         }
+    }
+
+    /// The changes of the lines from the text at `revision` to the text now, in order; `None` when the editor no longer knows
+    /// them (the whole text was set since, or more changes were made than it remembers): the view takes every line anew.
+    pub fn splices_since(&self, revision: u64) -> Option<Vec<Splice>> {
+        let behind = usize::try_from(self.revision.checked_sub(revision)?).ok()?;
+        let from = self.splices.len().checked_sub(behind)?;
+        Some(self.splices.iter().skip(from).copied().collect())
     }
 
     /// How far the view of a one-line field scrolls its text to the left, device pixels (GTK's `GtkText::scroll_offset`): kept
@@ -319,6 +342,8 @@ impl Editor {
         self.redo.clear();
         self.open = false;
         self.revision += 1;
+        // A new text: the changes before it lead to no lines of it.
+        self.splices.clear();
     }
 
     /// An insertion replaces the selection; `\r\n` and `\r` become `\n`.
@@ -533,8 +558,13 @@ impl Editor {
         joined.push_str(ins);
         joined.push_str(&self.lines[end.line][end.byte..]);
         let new: Vec<String> = joined.split('\n').map(String::from).collect();
+        let change = Splice { at: start.line, removed: end.line - start.line + 1, inserted: new.len() };
         self.lines.splice(start.line..=end.line, new);
         self.revision += 1;
+        self.splices.push_back(change);
+        if self.splices.len() > MAX_SPLICES {
+            self.splices.pop_front();
+        }
         removed
     }
 

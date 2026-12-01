@@ -71,6 +71,8 @@ impl Ui {
         if from == to { return; }
         // The questions panel's own exit and entry (`ask.rs`).
         if let Holder::Questions(spot) = from { self.ask_left(spot); } else if matches!(to, Holder::Questions(_)) { self.ask_entered(); }
+        // A dictation into the draft editor ends with its keyboard; one held over from elsewhere ends as the editor takes it.
+        if from == Holder::Draft || to == Holder::Draft { self.voice_cancel(); }
         // The reader that gives the keyboard up remembers where it had it, for its tab.
         if let (Holder::Reader(focus), false) = (from, matches!(to, Holder::Reader(_))) { self.reader.remember(focus); }
         self.keys = to;

@@ -59,9 +59,16 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     let caret = spec.caret;
     let caret_h = caret.map_or(0, |c| measure("Mg", &style(&Span::plain("", c.color, c.size), 1.0)).h as i32);
     let mut placed: Option<(i32, i32)> = None;
-    // The caret stands here (the layout is at the byte `$b` of the span `$i`).
+    // The caret stands here (the layout is at the byte `$b` of the span `$i`): before what comes next, so it is placed where
+    // that next piece goes (`pending`) — at the start of the next line on screen when the text wraps there, as a text view
+    // shows a caret at a soft wrap (the place after the blank where a line wraps is the next line's start, not the end of
+    // the line before it). A new line or the end of the text places it where the layout stands.
+    let mut pending = false;
     macro_rules! here { ($i:expr, $b:expr) => {
-        if placed.is_none() && caret.is_some_and(|c| c.span == $i && c.at == $b) { placed = Some((x, y)); line_h = line_h.max(caret_h); }
+        if placed.is_none() && caret.is_some_and(|c| c.span == $i && c.at == $b) { pending = true; }
+    } }
+    macro_rules! settle { ($at:expr) => {
+        if std::mem::take(&mut pending) && placed.is_none() { placed = Some($at); line_h = line_h.max(caret_h); }
     } }
     // The first piece of each span (and the end): the selected spans' pieces are `firsts[from]..firsts[to]`.
     let mut firsts = Vec::with_capacity(spec.spans.len() + 1);
@@ -77,6 +84,7 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
         if let Some(image) = &span.image {
             let (w, h) = (rustam_tree::logical_px(image.width, scale120), rustam_tree::logical_px(image.height, scale120));
             if spec.wrap && x > 0 && x + w > limit { max_w = max_w.max(x); x = 0; y += line_h; line_h = 0; }
+            settle!((x, y));
             pieces.push(Piece { x, y, span: span.clone(), text: String::new() });
             x += w + rustam_tree::logical_px(PICTURE_GAP, scale120); line_h = line_h.max(h);
             continue;
@@ -91,21 +99,26 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
                 let clean = part.trim_end_matches('\n');
                 let first = pieces.len();
                 if !clean.is_empty() { push_token(clean, span, &st, limit, spec.wrap, &mut measure, &mut pieces, &mut x, &mut y, &mut line_h, &mut max_w, empty_h); }
-                // The caret inside the text just laid out (or at its end, before its new line): after the text before it.
-                if placed.is_none() && let Some(c) = caret.filter(|c| c.span == i && c.at > b && c.at <= b + clean.len()) {
+                // A caret waiting before this text: at its first piece, where the wrap put it.
+                if let Some(p) = pieces.get(first) { settle!((p.x, p.y)); }
+                // The caret inside the text just laid out (or at its end before its new line; at the end of a part that goes
+                // on, it is the next part's start): after the text before it.
+                let inside = |at: usize| at > b && (at < b + clean.len() || (at == b + clean.len() && part.ends_with('\n')));
+                if placed.is_none() && let Some(c) = caret.filter(|c| c.span == i && inside(c.at)) {
                     let (rel, mut o) = (c.at - b, 0);
                     for p in &pieces[first..] {
                         if rel <= o + p.text.len() { placed = Some((p.x + measure(p.text.get(..rel - o).unwrap_or(&p.text), &st).w as i32, p.y)); break; }
                         o += p.text.len();
                     }
                 }
-                if part.ends_with('\n') { max_w = max_w.max(x); x = 0; y += line_h.max(empty_h); line_h = 0; }
+                if part.ends_with('\n') { settle!((x, y)); max_w = max_w.max(x); x = 0; y += line_h.max(empty_h); line_h = 0; }
                 b += part.len();
             }
         }
         here!(i, text.len());
     }
     here!(spec.spans.len(), 0);
+    settle!((x, y));
     firsts.push(pieces.len());
     // A one-line field with the keyboard (`Caret::scroll`) is not shortened: its text scrolls so that the caret is inside its
     // width, as `gtk_text_adjust_scroll` does it: the scroll it had, held between no scroll and the end of the text (with room
