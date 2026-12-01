@@ -583,6 +583,25 @@ impl Pane {
         x >= f64::from(r.x0) && x < f64::from(r.x1) && y >= f64::from(r.y0) && y < f64::from(r.y1)
     }
 
+    /// The text of every line the terminal holds, its history first (`TermCore::all_lines`): where the chat panel looks
+    /// for a message of the conversation.
+    pub fn all_lines(&self) -> Vec<(String, bool)> { self.core.all_lines() }
+    /// The selected text and how far the view is scrolled up (tests of the chat panel's jump).
+    #[cfg(test)]
+    pub(crate) fn marked_for_tests(&self) -> (Option<String>, usize) { (self.core.selection_text(), self.core.display_offset()) }
+    /// Lines `first..=last` of `all_lines` brought into the view and marked (`TermCore::show_lines`), drawn at once.
+    /// False when there is no such line.
+    pub fn show_lines(&mut self, first: usize, last: usize, cx: &mut Cx) -> bool {
+        self.stop_fling();
+        self.drop_box_selection();
+        let shown = self.core.show_lines(first, last);
+        if shown {
+            self.unconsumed = true;
+            self.settle(cx);
+        }
+        shown
+    }
+
     pub(crate) fn size_message(&self) -> Resize {
         let (cols, rows) = self.core.size();
         Resize { cols, rows, cell_w: self.image.cell_w as u16, cell_h: self.image.cell_h as u16 }

@@ -71,6 +71,10 @@ pub struct WindowState {
     /// means the default. Written only when set, so a window that does not know the field reads the file as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_width: Option<f32>,
+    /// The kinds of messages the chat panel shows (`you`, `claude`, `thinking`, `tools`, `output`, `other`), one choice
+    /// for every session; none means the default (`you`, `claude`). Written only once chosen, as `ask_width`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_kinds: Option<Vec<String>>,
     /// The height of the draft panel over the bottom of the window, logical points, once the owner has dragged its edge;
     /// none means the default. Written only when set (a window that does not know the field reads the file as before).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,6 +140,7 @@ impl Default for WindowState {
             window_size: None,
             overview_active: false,
             ask_width: None,
+            chat_kinds: None,
             draft_height: None,
             drafts: BTreeMap::new(),
         }

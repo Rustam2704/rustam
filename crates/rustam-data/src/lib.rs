@@ -6,6 +6,7 @@ pub mod sys {
 
 pub mod ask;
 mod files;
+pub mod follow;
 mod item_watch;
 pub mod report;
 pub mod import;
