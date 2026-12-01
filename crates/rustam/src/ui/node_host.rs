@@ -143,7 +143,7 @@ impl Overlays<'_> {
     pub(super) fn click(&mut self, key: Key, now: Instant) -> Option<Picked> {
         if key == toast::toast_key() { return Some(Picked::Changed(self.toasts.dismiss(now))); }
         let menu = self.menu.as_ref()?;
-        let item = menu.items.get(menu::item_index(key, menu.items.len())?)?;
+        let item = menu::item_at(menu, key)?;
         let Some(act) = item.act else {
             let Some(why) = item.why else { return Some(Picked::Changed(false)) };
             self.toasts.push_with(why, false, None, now);

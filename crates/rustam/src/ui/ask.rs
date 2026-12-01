@@ -206,7 +206,20 @@ impl Questions {
         let Some(root) = self.root.clone() else { return Vec::new() };
         let mut names: BTreeSet<String> = store::sessions(&root).into_iter().collect();
         names.extend(self.sets.keys().cloned());
+        // A session with no folder has no set the owner could have closed the panel for (the memory of the run before).
+        self.closed.retain(|(s, _)| names.contains(s));
         names.into_iter().map(|s| { let news = self.reread(&s); (s, news) }).collect()
+    }
+    /// The sets the owner closed the panel for, by session, as the window's state file keeps them.
+    fn closed_by_session(&self) -> BTreeMap<String, Vec<String>> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (session, id) in &self.closed { out.entry(session.clone()).or_default().push(id.clone()); }
+        out
+    }
+    /// The window started: the sets the owner closed the panel for in the run before (the first read of the sets drops the
+    /// ones that are gone).
+    pub(super) fn restore_closed(&mut self, saved: &BTreeMap<String, Vec<String>>) {
+        self.closed.extend(saved.iter().flat_map(|(session, ids)| ids.iter().map(|id| (session.clone(), id.clone()))));
     }
     fn list(&self, session: &str) -> &[Shown] { self.sets.get(session).map_or(&[], Vec::as_slice) }
     /// The number of questions the session's sets hold.
@@ -678,6 +691,10 @@ impl Ui {
     /// Before each layout: the view's copy of what the panel shows (the counts of the rows, whether the panel stands), the
     /// drafts of the session that is no longer shown written, and the fields measured for the panel's width.
     pub(super) fn ask_prepare(&mut self, cx: &mut Cx) {
+        // The owner's closing of the panel survives a restart: the file follows `Questions.closed` (a write that changes
+        // nothing is no write).
+        let closed = self.questions.closed_by_session();
+        self.write(|w| w.ask_closed = closed);
         self.state.asks = self.questions.sets.keys().map(|s| (s.clone(), self.questions.count(s))).collect();
         self.report_links();
         let session = self.ask_session();
@@ -1312,6 +1329,37 @@ mod tests {
         click(&mut r, button_key());
         click(&mut r, button_key());
         assert!(r.ui.laid.get(panel_key()).is_some());
+    }
+
+    /// RU-106 (3): the sets the owner closed the panel for are in the window's state file; a window that starts again reads
+    /// them, so the panel stays closed for those sets, opens for a new one, and a reopened panel is forgotten in the file.
+    #[test]
+    fn a_panel_closed_by_the_owner_stays_closed_after_a_restart() {
+        let (mut r, root, _) = window("ask-closed-restart");
+        let file = r.scratch.join("window.json");
+        let id = ask(&mut r, &root, "s1", &input());
+        let restart = |root: &PathBuf, file: &PathBuf| {
+            let mut next = Ui::new(super::super::model::Model::sample(), std::sync::Arc::default(), std::sync::Arc::default(), Vec::new());
+            next.set_ask_root(Some(root.clone()));
+            next.open_state(file.clone());
+            next.questions.reread_all();
+            next
+        };
+        r.ui.flush_state();
+        assert!(restart(&root, &file).questions.open_for("s1"), "not closed: the panel opens for its set");
+        click(&mut r, button_key());
+        r.ui.flush_state();
+        let saved = rustam_state::Store::open(file.clone()).0.state().ask_closed.clone();
+        assert_eq!(saved.get("s1"), Some(&vec![id.clone()]), "the file says which set");
+        let mut next = restart(&root, &file);
+        assert!(!next.questions.open_for("s1"), "closed for that set before the restart: closed after it");
+        let new = Input { title: None, questions: vec![q("More?", &[], false)] };
+        store::write_set(&root, "s1", &new, SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        next.questions.reread("s1");
+        assert!(next.questions.open_for("s1"), "a set that came after is one the owner has not closed it for");
+        click(&mut r, button_key());
+        r.ui.flush_state();
+        assert!(rustam_state::Store::open(file).0.state().ask_closed.is_empty(), "opened again: nothing is kept");
     }
 
     #[test]
