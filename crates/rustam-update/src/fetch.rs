@@ -8,14 +8,18 @@
 //! archive.
 //!
 //! One update runs at a time: whoever fetches holds the [`UpdateLock`] of the cache folder for the whole run. The
-//! archive is one open file, created new under a name nobody else uses: it is written, read back through the same
-//! descriptor for its size and hash, and unpacked from that same descriptor. No path of it is ever opened twice.
+//! archive is one open file with one name per release (version and the start of its checksum): it is written, read
+//! back through the same descriptor for its size and hash, and unpacked from that same descriptor. Its path is opened
+//! once, and only what is ours (a private regular file) is taken; anything else in its place is removed first.
+//!
+//! A download that was cut (the window closed, Ctrl+C) leaves its part in the cache: the next fetch of the same
+//! release asks the server for the rest with a `Range` request and checks the whole file as always. Every other
+//! failure, and success, removes the part; parts of other releases are removed by the next fetch.
 
 use crate::feed::{Release, Transport, Trouble};
 use crate::layout::{self, Dirs, Hold, Lock, MANIFEST, Package};
 use flate2::read::GzDecoder;
 use ring::digest;
-use ring::rand::{SecureRandom, SystemRandom};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::OFlags;
 use rustix::io::Errno;
@@ -27,7 +31,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -188,18 +192,20 @@ impl UpdateLock {
     /// The folder this lock is for.
     pub fn cache(&self) -> &Path { &self.cache }
 
-    /// Every entry whose name ends `.part` or `.dir` is what a killed fetch left; each goes by its exact path.
+    /// Every entry whose name ends `.dir` is an unpacking a killed fetch left; each goes by its exact path. A `.part`
+    /// is not touched here: it is the download that was cut, and the next fetch of its release continues it (`fetch`
+    /// itself removes the parts of other releases).
     fn clear_leftovers(&self) {
         let Ok(entries) = fs::read_dir(&self.cache) else { return };
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !(name.ends_with(".part") || name.ends_with(".dir")) { continue }
-            let path = entry.path();
-            let is_folder = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-            let _ = if is_folder { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+            if entry.file_name().to_string_lossy().ends_with(".dir") { let _ = remove_path(&entry.path()); }
         }
     }
+}
+
+/// Removes `path` itself: a real folder with what is in it, anything else (a link included) as the one entry it is.
+fn remove_path(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) { fs::remove_dir_all(path) } else { fs::remove_file(path) }
 }
 
 // ---- space ----
@@ -234,15 +240,17 @@ fn check_space(release: &Release, dirs: &Dirs, cache: &Path) -> Result<(), Fetch
 
 // ---- the download ----
 
-/// Removes the download and its unpacked folder when it goes, whichever way `fetch` ends.
+/// Removes the unpacked folder and, unless `keep` was set, the download when it goes, whichever way `fetch` ends.
+/// `keep` is set when the transport cut the download: the part is the pause, the next fetch continues it.
 struct Cleanup<'a> {
     part: &'a Path,
     dir: &'a Path,
+    keep: Cell<bool>,
 }
 
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.part);
+        if !self.keep.get() { let _ = fs::remove_file(self.part); }
         let _ = fs::remove_dir_all(self.dir);
     }
 }
@@ -252,45 +260,124 @@ fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collec
 /// The whole call may take this long: a minute and the time the archive needs at the slowest line that is let through.
 fn download_budget(size: u64) -> Duration { DOWNLOAD_BASE + Duration::from_secs(size / SLOWEST) }
 
-/// A new file for the archive in `cache`, named for nobody else: version, process, random number. 0600, never a
-/// symbolic link, never an old file.
-fn create_part(cache: &Path, version: &str) -> Result<(File, PathBuf), FetchError> {
-    let mut random = [0u8; 8];
-    SystemRandom::new().fill(&mut random).map_err(|_| FetchError::Io("no random numbers for a file name".into()))?;
-    let part = cache.join(format!("{version}.{}.{}.part", std::process::id(), hex(&random)));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-        .open(&part)
-        .map_err(|e| io_error("creating", &part, e))?;
-    Ok((file, part))
+/// The name of the release's part: its version and the first 16 hex digits of its checksum, so that another version
+/// or another archive never meets this part. `None` when either cannot make such a name.
+fn part_name(release: &Release) -> Option<String> {
+    let sha = release.artifact.sha256.get(..16)?;
+    if !layout::valid_id(&release.version) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) { return None }
+    Some(format!("{}-{sha}.part", release.version))
 }
 
-/// Writes the body to `file` (new and empty), then reads it back from its start through the same descriptor: that
-/// size and that hash are the ones that count, and the descriptor is left for the unpacking.
+/// How much of the release's download is kept in `cache`: the length of its part when that is a regular file with
+/// something in it. It takes no lock and changes nothing; the caller decides whether to continue.
+pub fn paused(cache: &Path, release: &Release) -> Option<u64> {
+    let meta = fs::symlink_metadata(cache.join(part_name(release)?)).ok()?;
+    (meta.is_file() && meta.len() > 0).then_some(meta.len())
+}
+
+/// Every `.part` of `cache` but `keep`: other releases' downloads and the old random names. Each goes by its exact
+/// path, a link as the link itself.
+fn remove_other_parts(cache: &Path, keep: &str) {
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".part") && name != keep { let _ = remove_path(&entry.path()); }
+    }
+}
+
+/// The file of the download is ours when it is a regular file of this user, private, with no other name.
+fn is_ours(file: &File) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    Ok(meta.is_file() && meta.uid() == rustix::process::getuid().as_raw() && meta.nlink() == 1 && meta.mode() & 0o077 == 0)
+}
+
+fn open_part_file(path: &Path, fresh: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).mode(0o600).custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    if fresh { options.create_new(true) } else { options.create(true).truncate(false) };
+    options.open(path)
+}
+
+/// The file for the archive in `cache`: the one of an earlier, cut download when it is ours, else a new one. 0600,
+/// never opened through a link or a pipe. Whatever else is at that path (a link, a folder, a pipe, a file of
+/// somebody else or one others can read) is taken away and a new file made.
+fn open_part(cache: &Path, name: &str) -> Result<(File, PathBuf), FetchError> {
+    let part = cache.join(name);
+    // a link (`O_NOFOLLOW`) and a folder cannot be opened as the file: they are in its place, not the file
+    let foreign_open = |error: &io::Error| [Errno::LOOP, Errno::ISDIR].iter().any(|errno| error.raw_os_error() == Some(errno.raw_os_error()));
+    let ready = |file: File| -> Result<File, FetchError> {
+        // reads and writes of a file must not be non-blocking
+        let flags = rustix::fs::fcntl_getfl(&file).map_err(|e| io_error("opening", &part, io::Error::from(e)))?;
+        rustix::fs::fcntl_setfl(&file, flags - OFlags::NONBLOCK).map_err(|e| io_error("opening", &part, io::Error::from(e)))?;
+        Ok(file)
+    };
+    match open_part_file(&part, false) {
+        Ok(file) => match is_ours(&file) {
+            Ok(true) => return Ok((ready(file)?, part)),
+            Ok(false) => drop(file),
+            Err(error) => return Err(io_error("reading", &part, error)),
+        },
+        Err(error) if foreign_open(&error) => {}
+        Err(error) => return Err(io_error("opening", &part, error)),
+    }
+    remove_path(&part).map_err(|e| io_error("removing", &part, e))?;
+    let file = open_part_file(&part, true).map_err(|e| io_error("creating", &part, e))?;
+    if !is_ours(&file).map_err(|e| io_error("reading", &part, e))? {
+        return Err(FetchError::Io(format!("creating {}: the new file is not private", part.display())));
+    }
+    Ok((ready(file)?, part))
+}
+
+/// Writes the body to `file` (empty, or holding the first `have` bytes of a cut download, which the server is asked to
+/// continue), then reads it back from its start through the same descriptor: that size and that hash are the ones
+/// that count, and the descriptor is left for the unpacking.
 fn download(transport: &dyn Transport, release: &Release, file: &mut File, part: &Path, progress: &mut dyn FnMut(Stage)) -> Result<(), FetchError> {
     let artifact = &release.artifact;
-    let (mut done, mut told) = (0u64, 0u64);
-    let mut write_error = None;
-    progress(Stage::Downloading { done: 0, total: artifact.size });
-    let got = transport.get(&artifact.url, artifact.size, download_budget(artifact.size), &mut |chunk| {
-        if let Err(error) = file.write_all(chunk) {
+    let mut have = file.metadata().map_err(|e| io_error("reading", part, e))?.len();
+    if have > artifact.size {
+        // longer than the archive can be: not part of it
+        file.set_len(0).map_err(|e| io_error("writing", part, e))?;
+        have = 0;
+    }
+    progress(Stage::Downloading { done: have, total: artifact.size });
+    if have < artifact.size {
+        let file: &File = file;
+        let (done, told) = (Cell::new(have), Cell::new(have));
+        let write_error = Cell::new(None);
+        let failed = |error: io::Error| {
             let again = io::Error::new(error.kind(), error.to_string());
-            write_error = Some(error);
-            return Err(again);
-        }
-        done += chunk.len() as u64;
-        if done - told >= REPORT_EVERY {
-            told = done;
-            progress(Stage::Downloading { done, total: artifact.size });
-        }
-        Ok(())
-    });
-    if let Some(error) = write_error { return Err(io_error("writing", part, error)) }
-    got.map_err(FetchError::Transport)?;
+            write_error.set(Some(error));
+            again
+        };
+        let got = transport.get_from(
+            &artifact.url,
+            have,
+            artifact.size - have,
+            download_budget(artifact.size - have),
+            &mut |at| {
+                let mut file = file;
+                // the whole file came again: what was kept is not part of it
+                if at == 0 && have > 0 { file.set_len(0).map_err(&failed)? }
+                file.seek(SeekFrom::Start(at)).map_err(&failed)?;
+                done.set(at);
+                told.set(at);
+                Ok(())
+            },
+            &mut |chunk| {
+                let mut file = file;
+                file.write_all(chunk).map_err(&failed)?;
+                done.set(done.get() + chunk.len() as u64);
+                if done.get() - told.get() >= REPORT_EVERY {
+                    told.set(done.get());
+                    progress(Stage::Downloading { done: done.get(), total: artifact.size });
+                }
+                Ok(())
+            },
+        );
+        if let Some(error) = write_error.take() { return Err(io_error("writing", part, error)) }
+        got.map_err(FetchError::Transport)?;
+    }
     progress(Stage::Checking);
     file.flush().map_err(|e| io_error("writing", part, e))?;
     file.seek(SeekFrom::Start(0)).map_err(|e| io_error("reading", part, e))?;
@@ -550,13 +637,19 @@ fn fetch_bounded(
     if !layout::valid_id(&release.version) {
         return Err(FetchError::WrongBuild(format!("{:?} cannot name a build", release.version)));
     }
+    let name = part_name(release).ok_or_else(|| FetchError::WrongBuild("its checksum is not a hex number".into()))?;
     check_space(release, dirs, cache)?;
     let folder = cache.join(format!("{}.dir", release.version));
-    let (mut file, part) = create_part(cache, &release.version)?;
-    let _cleanup = Cleanup { part: &part, dir: &folder };
+    remove_other_parts(cache, &name);
+    let (mut file, part) = open_part(cache, &name)?;
+    let cleanup = Cleanup { part: &part, dir: &folder, keep: Cell::new(false) };
     let _ = fs::remove_dir_all(&folder);
 
-    download(transport, release, &mut file, &part, progress)?;
+    if let Err(error) = download(transport, release, &mut file, &part, progress) {
+        // a cut download is a pause: what came is kept for the next fetch; with nothing in it there is nothing to keep
+        if matches!(error, FetchError::Transport(_)) && file.metadata().is_ok_and(|m| m.len() > 0) { cleanup.keep.set(true) }
+        return Err(error);
+    }
     progress(Stage::Unpacking);
     unpack(&file, &folder, release.artifact.unpacked)?;
 
@@ -1127,8 +1220,6 @@ mod tests {
         let stand = stand("lock");
         fs::create_dir_all(stand.cache.join("0.1.0.dir/inside")).unwrap();
         fs::write(stand.cache.join("0.1.0.dir/inside/x"), "x").unwrap();
-        fs::write(stand.cache.join("0.1.0.tar.gz.part"), "x").unwrap();
-        fs::write(stand.cache.join("0.9.9.77.abcd.part"), "x").unwrap();
         fs::write(stand.cache.join("notes.txt"), "keep").unwrap();
         let lock = UpdateLock::try_take(&stand.cache).unwrap().expect("free");
         let mut left: Vec<String> = fs::read_dir(&stand.cache).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -1263,5 +1354,235 @@ mod tests {
         let got = fetch(&asks, &release, &stand.dirs, &stand.cache, &lock, &mut |_| {});
         assert!(got.is_err());
         assert_eq!(asks.0.get(), Some(Duration::from_secs(170)));
+    }
+
+    // ---- a cut download is continued ----
+
+    /// A server that knows ranges (or, with `honours` off, does not): records the `from` of every request, can cut
+    /// the line after some bytes of a body, and can be forbidden to be asked at all.
+    struct Ranged {
+        body: Vec<u8>,
+        cut_after: Option<usize>,
+        honours: bool,
+        never: bool,
+        asked: std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl Ranged {
+        fn new(body: &[u8]) -> Ranged { Ranged { body: body.to_vec(), cut_after: None, honours: true, never: false, asked: Default::default() } }
+        fn cut(mut self, after: usize) -> Ranged {
+            self.cut_after = Some(after);
+            self
+        }
+        fn asked(&self) -> Vec<u64> { self.asked.borrow().clone() }
+    }
+
+    impl Transport for Ranged {
+        fn get(&self, _url: &str, _limit: u64, _within: Duration, _sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
+            panic!("a download of a release goes through get_from")
+        }
+
+        fn get_from(
+            &self,
+            _url: &str,
+            from: u64,
+            limit: u64,
+            _within: Duration,
+            start: &mut dyn FnMut(u64) -> io::Result<()>,
+            sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+        ) -> Result<(), Trouble> {
+            assert!(!self.never, "a request was made although the part was whole");
+            self.asked.borrow_mut().push(from);
+            let at = if self.honours { from } else { 0 };
+            let other = |e: io::Error| Trouble::Other(e.to_string());
+            start(at).map_err(other)?;
+            let rest = &self.body[at as usize..];
+            assert!(rest.len() as u64 <= limit.saturating_add(from), "more than the limit was served");
+            let sent = self.cut_after.map_or(rest.len(), |n| n.min(rest.len()));
+            for chunk in rest[..sent].chunks(1000) { sink(chunk).map_err(other)? }
+            if sent < rest.len() { return Err(Trouble::Offline("the line was cut".into())) }
+            Ok(())
+        }
+    }
+
+    fn archive_stand(name: &str) -> (Stand, Vec<u8>, Release) {
+        let stand = stand(name);
+        let made = package(stand.td.path(), "0.3.0", GOOD_CTL, true);
+        let list = entries(&made);
+        let archive = pack(&list);
+        let release = release_of("0.3.0", &archive, &list);
+        (stand, archive, release)
+    }
+
+    fn go(stand: &Stand, release: &Release, transport: &dyn Transport) -> (Result<String, FetchError>, Vec<Stage>) {
+        let mut stages = Vec::new();
+        let lock = UpdateLock::acquire(&stand.cache).unwrap();
+        let result = fetch(transport, release, &stand.dirs, &stand.cache, &lock, &mut |stage| stages.push(stage));
+        (result.map(|fetched| fetched.id), stages)
+    }
+
+    fn parts_in(stand: &Stand) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(&stand.cache).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".part")).collect();
+        found.sort();
+        found
+    }
+
+    /// A private file `name` in the cache with `bytes` in it, as a cut fetch leaves it.
+    fn plant(stand: &Stand, name: &str, bytes: &[u8]) -> PathBuf {
+        fs::create_dir_all(&stand.cache).unwrap();
+        let path = stand.cache.join(name);
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        file.write_all(bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_cut_download_is_kept_and_the_next_fetch_asks_for_the_rest() {
+        let (stand, archive, release) = archive_stand("resume");
+        let name = part_name(&release).unwrap();
+        assert_eq!(name, format!("0.3.0-{}.part", &release.artifact.sha256[..16]));
+        let cut = archive.len() / 2;
+        let first = Ranged::new(&archive).cut(cut);
+        assert!(matches!(failed(go(&stand, &release, &first).0), FetchError::Transport(Trouble::Offline(_))));
+        assert_eq!(first.asked(), [0]);
+        assert_eq!(fs::read(stand.cache.join(&name)).unwrap(), archive[..cut]);
+        assert_eq!(paused(&stand.cache, &release), Some(cut as u64));
+        // the rest arrives; the whole file is checked and installed
+        let second = Ranged::new(&archive);
+        let (result, stages) = go(&stand, &release, &second);
+        assert_eq!(result, Ok("0.3.0".to_string()));
+        assert_eq!(second.asked(), [cut as u64]);
+        assert_eq!(stages.first(), Some(&Stage::Downloading { done: cut as u64, total: archive.len() as u64 }));
+        assert!(cache_is_empty(&stand));
+    }
+
+    #[test]
+    fn a_wrong_second_half_is_a_wrong_hash_and_the_part_is_gone() {
+        let (stand, archive, release) = archive_stand("resume-wrong");
+        let cut = archive.len() / 2;
+        assert!(go(&stand, &release, &Ranged::new(&archive).cut(cut)).0.is_err());
+        let mut bad = archive.clone();
+        bad[cut + 5] ^= 1;
+        let (result, stages) = go(&stand, &release, &Ranged::new(&bad));
+        assert_eq!(failed(result), FetchError::WrongHash);
+        assert!(!stages.contains(&Stage::Unpacking));
+        assert!(parts_in(&stand).is_empty());
+        assert_eq!(paused(&stand.cache, &release), None);
+        // the next attempt begins at 0 and no loop is left
+        let again = Ranged::new(&archive);
+        assert_eq!(go(&stand, &release, &again).0, Ok("0.3.0".to_string()));
+        assert_eq!(again.asked(), [0]);
+    }
+
+    #[test]
+    fn a_server_that_ignores_the_range_sends_the_whole_file_and_the_part_is_written_again() {
+        let (stand, archive, release) = archive_stand("resume-norange");
+        let cut = archive.len() / 3;
+        assert!(go(&stand, &release, &Ranged::new(&archive).cut(cut)).0.is_err());
+        let mut plain = Ranged::new(&archive);
+        plain.honours = false;
+        let (result, _) = go(&stand, &release, &plain);
+        assert_eq!(result, Ok("0.3.0".to_string()));
+        assert_eq!(plain.asked(), [cut as u64]);
+        assert!(cache_is_empty(&stand));
+    }
+
+    #[test]
+    fn the_parts_of_other_releases_are_removed_and_never_continued() {
+        let (stand, archive, release) = archive_stand("resume-others");
+        let sha = &release.artifact.sha256[..16];
+        plant(&stand, &format!("0.2.9-{sha}.part"), &archive[..100]);
+        plant(&stand, "0.3.0-0123456789abcdef.part", &archive[..100]);
+        plant(&stand, "0.3.0.77.abcd.part", &archive[..100]);
+        let cut = 50;
+        let first = Ranged::new(&archive).cut(cut);
+        assert!(go(&stand, &release, &first).0.is_err());
+        assert_eq!(first.asked(), [0]);
+        assert_eq!(parts_in(&stand), [part_name(&release).unwrap()]);
+        assert_eq!(fs::read(stand.cache.join(part_name(&release).unwrap())).unwrap(), archive[..cut]);
+    }
+
+    #[test]
+    fn a_part_longer_than_the_archive_is_begun_again() {
+        let (stand, archive, release) = archive_stand("resume-long");
+        plant(&stand, &part_name(&release).unwrap(), &vec![7u8; archive.len() + 10]);
+        let server = Ranged::new(&archive);
+        assert_eq!(go(&stand, &release, &server).0, Ok("0.3.0".to_string()));
+        assert_eq!(server.asked(), [0]);
+        assert!(cache_is_empty(&stand));
+    }
+
+    #[test]
+    fn a_part_that_is_the_whole_archive_needs_no_request() {
+        let (stand, archive, release) = archive_stand("resume-whole");
+        plant(&stand, &part_name(&release).unwrap(), &archive);
+        let mut server = Ranged::new(&archive);
+        server.never = true;
+        let (result, stages) = go(&stand, &release, &server);
+        assert_eq!(result, Ok("0.3.0".to_string()));
+        assert_eq!(stages.first(), Some(&Stage::Downloading { done: archive.len() as u64, total: archive.len() as u64 }));
+        assert!(cache_is_empty(&stand));
+    }
+
+    #[test]
+    fn a_link_a_folder_a_pipe_a_second_name_or_a_public_file_in_the_parts_place_is_replaced() {
+        for kind in ["link", "folder", "pipe", "hardlink", "public"] {
+            let (stand, archive, release) = archive_stand(&format!("foreign-{kind}"));
+            fs::create_dir_all(&stand.cache).unwrap();
+            let place = stand.cache.join(part_name(&release).unwrap());
+            let outside = stand.td.join("outside");
+            fs::write(&outside, "secret").unwrap();
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+            match kind {
+                "link" => std::os::unix::fs::symlink(&outside, &place).unwrap(),
+                "folder" => {
+                    fs::create_dir_all(place.join("sub")).unwrap();
+                    fs::write(place.join("sub/x"), "x").unwrap();
+                }
+                "pipe" => rustix::fs::mknodat(rustix::fs::CWD, &place, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0).unwrap(),
+                "hardlink" => fs::hard_link(&outside, &place).unwrap(),
+                _ => {
+                    fs::write(&place, &archive[..10]).unwrap();
+                    fs::set_permissions(&place, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+            }
+            let server = Ranged::new(&archive);
+            assert_eq!(go(&stand, &release, &server).0, Ok("0.3.0".to_string()), "{kind}");
+            assert_eq!(server.asked(), [0], "{kind}");
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "secret", "{kind}");
+            assert!(cache_is_empty(&stand), "{kind}");
+        }
+    }
+
+    #[test]
+    fn taking_the_update_lock_keeps_a_part_and_removes_an_unpacking() {
+        let stand = stand("lock-keeps");
+        let part = plant(&stand, "0.3.0-0123456789abcdef.part", b"half");
+        fs::create_dir_all(stand.cache.join("0.3.0.dir/inside")).unwrap();
+        let _lock = UpdateLock::try_take(&stand.cache).unwrap().expect("free");
+        assert_eq!(fs::read(&part).unwrap(), b"half");
+        assert!(!stand.cache.join("0.3.0.dir").exists());
+    }
+
+    #[test]
+    fn paused_tells_the_length_of_a_kept_part_and_nothing_else() {
+        let (stand, archive, release) = archive_stand("paused");
+        assert_eq!(paused(&stand.cache, &release), None);
+        let name = part_name(&release).unwrap();
+        let place = plant(&stand, &name, b"");
+        assert_eq!(paused(&stand.cache, &release), None);
+        fs::write(&place, &archive[..77]).unwrap();
+        assert_eq!(paused(&stand.cache, &release), Some(77));
+        // it changes nothing, and another release does not see it
+        assert_eq!(fs::read(&place).unwrap().len(), 77);
+        let mut other = release.clone();
+        other.artifact.sha256 = "f".repeat(64);
+        assert_eq!(paused(&stand.cache, &other), None);
+        // a link is not a part, whatever it points to
+        fs::remove_file(&place).unwrap();
+        let target = stand.td.join("target");
+        fs::write(&target, &archive).unwrap();
+        std::os::unix::fs::symlink(&target, &place).unwrap();
+        assert_eq!(paused(&stand.cache, &release), None);
     }
 }
