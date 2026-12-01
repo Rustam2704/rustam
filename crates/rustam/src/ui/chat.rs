@@ -494,7 +494,7 @@ pub enum Step {
     Kind(usize),
     /// `chat-click N`: a click on message N.
     Click(usize),
-    /// `chat-more N`: «Show all» / «Show less» of message N.
+    /// `chat-more N`: «Show all» / «Show less» of message N; `chat-more last`: of the newest long message shown.
     More(usize),
     /// `chat-scroll DY`: the panel scrolls by DY logical points (negative: up).
     Scroll(i32),
@@ -508,6 +508,7 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "chat-toggle" => Ok(Step::Toggle),
         "chat-kind" => number().and_then(|k| if k < SORTS.len() { Ok(Step::Kind(k)) } else { Err(format!("chat-kind: 0..{} expected", SORTS.len() - 1)) }),
         "chat-click" => number().map(Step::Click),
+        "chat-more" if rest == "last" => Ok(Step::More(usize::MAX)),
         "chat-more" => number().map(Step::More),
         "chat-scroll" => rest.parse::<i32>().map(Step::Scroll).map_err(|_| "chat-scroll: a number expected".to_owned()),
         _ => return None,
@@ -697,7 +698,11 @@ impl Ui {
     }
     /// A step of `--script`.
     pub(super) fn script_chat(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
-        let nth = |ui: &Ui, n: usize| (n < ui.chat.pager.len()).then(|| ui.chat.pager.item(n).id);
+        let nth = |ui: &Ui, n: usize| {
+            // `last`: the newest long message of the ones laid out now.
+            if n == usize::MAX { return ui.chat.frame.cards.iter().rev().map(|c| c.id).find(|&id| ui.chat.block(id).is_some_and(long)); }
+            (n < ui.chat.pager.len()).then(|| ui.chat.pager.item(n).id)
+        };
         let done = match step {
             Step::Toggle => self.chat_toggle(),
             Step::Kind(k) => self.chat_click_key(sort_key(SORTS[k]), cx).unwrap_or(false),
@@ -857,6 +862,8 @@ mod tests {
         assert!(r.ui.chat.unfolded.contains(&0));
         assert_eq!(r.ui.chat.pager.item(0).text, long, "unfolded, the whole text is laid out (and measured again)");
         assert!(r.ui.laid.get(more_key(0)).is_some(), "«Show less» folds it back");
+        r.ui.run_script(crate::ui::ScriptAction::Chat(Step::More(usize::MAX)), &mut r.cx);
+        assert!(r.ui.chat.unfolded.is_empty(), "`chat-more last` is the newest long message laid out");
     }
 
     /// The terminal holds what Claude Code drew; a click on a message scrolls the terminal to it and selects its lines,
@@ -991,6 +998,7 @@ mod tests {
         assert!(matches!(parse_step("chat-kind 9"), Some(Err(_))));
         assert_eq!(parse_step("chat-click 2"), Some(Ok(Step::Click(2))));
         assert_eq!(parse_step("chat-scroll -40"), Some(Ok(Step::Scroll(-40))));
+        assert_eq!(parse_step("chat-more last"), Some(Ok(Step::More(usize::MAX))));
         assert_eq!(parse_step("report-toggle"), None);
     }
 }

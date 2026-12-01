@@ -56,7 +56,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
         if let Some(step) = ask::parse_step(part) { return step.map(ScriptAction::Ask); }
         // `report-toggle`, `report-show PATH`, `report-section R S`, …: the reports panel (see `report.rs`).
         if let Some(step) = report::parse_step(part) { return step.map(ScriptAction::Report); }
-        // `chat-toggle`, `chat-kind K`, `chat-click N`, `chat-more N`, `chat-scroll DY`: the chat panel (see `chat.rs`).
+        // `chat-toggle`, `chat-kind K`, `chat-click N`, `chat-more N|last`, `chat-scroll DY`: the chat panel (see `chat.rs`).
         if let Some(step) = super::chat::parse_step(part) { return step.map(ScriptAction::Chat); }
         // `budget-state CUR HIGH [SWAP] [STALL] [kills=N]`, `budget-raise|list|dismiss`, `budget-pause N`, `budget-stop N`: the memory strip and list (see `memory.rs`).
         if let Some(step) = super::memory::parse_step(part) { return step.map(ScriptAction::Memory); }
