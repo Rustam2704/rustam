@@ -49,6 +49,9 @@ impl fmt::Debug for Net {
     }
 }
 
+/// The header names `Net::with_headers` takes: the one a redirect never carries on, and one that holds no secret.
+const HEADER_NAMES: [&str; 2] = ["Authorization", "Accept"];
+
 /// A complete origin prefix: only HTTPS, with a local HTTP exception for tests.
 fn valid_origin(origin: &str, local_http: bool) -> bool {
     let host = if let Some(host) = origin.strip_prefix("https://") {
@@ -86,9 +89,19 @@ impl Net {
         Net { agent: config.build().into(), headers: None, cap: None }
     }
 
-    /// Attach headers only to requests whose URL starts with one complete origin prefix.
+    /// Adds request headers for ONE origin (`https://<host>/`): a request carries them exactly when its URL starts
+    /// with that origin. Only two names are taken, and any other is an error here, because of what a redirect does:
+    /// `Authorization` — the one place for a secret: the agent never sends it on after a redirect, to any origin
+    /// (`RedirectAuthHeaders::Never`), so a download that GitHub's API redirects to its storage host arrives there
+    /// without it; `Accept` — not a secret, and it IS sent on after a redirect, as every other header would be:
+    /// that is why a key under any other name (`X-Api-Key`, `Private-Token`, …) is refused instead of leaked.
     pub fn with_headers(mut self, origin: &str, headers: &[(&str, &str)]) -> Result<Net, String> {
         if !valid_origin(origin, cfg!(test)) { return Err("The header origin must be a complete HTTPS origin ending in /".into()) }
+        if let Some((name, _)) = headers.iter().find(|(name, _)| !HEADER_NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))) {
+            // a name is not a secret; the value is never shown
+            let shown: String = name.chars().filter(|c| c.is_ascii_graphic()).take(40).collect();
+            return Err(format!("The request header {shown:?} is not one that may be set (only {})", HEADER_NAMES.join(" and ")));
+        }
         if headers.iter().any(|(name, value)| name.chars().any(char::is_control) || value.chars().any(char::is_control)) {
             return Err("A request header name or value contains a control character".into());
         }
@@ -318,6 +331,21 @@ mod tests {
         (result, got)
     }
 
+    /// The server is told exactly the agent text the caller gave; rustam's is `rustam/<the workspace's version>`.
+    #[test]
+    fn the_user_agent_sent_is_the_one_given() {
+        let agent = crate::app::RUSTAM.user_agent(&rustam_build::Build::own());
+        assert_eq!(agent, format!("rustam/{}", env!("CARGO_PKG_VERSION")));
+        let (sent, received) = std::sync::mpsc::channel();
+        let port = serve_request(1, move |request| {
+            sent.send(request.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("user-agent")).map(|(_, value)| value.clone())).unwrap();
+            Reply::Body(b"ok".to_vec())
+        });
+        let net = Net::with(READ_GAP, RootCerts::WebPki, false, &agent);
+        assert_eq!(collect(&net, &format!("http://127.0.0.1:{port}/"), 10).0, Ok(()));
+        assert_eq!(received.recv().unwrap(), Some(agent));
+    }
+
     #[test]
     fn unchanged_request_header_names() {
         let (sent, received) = std::sync::mpsc::channel();
@@ -369,14 +397,19 @@ mod tests {
         });
         let source = serve(1, move |_| Reply::Redirect(format!("http://127.0.0.1:{destination}/final")));
         let origin = format!("http://127.0.0.1:{source}/");
-        let net = plain(READ_GAP).with_headers(&origin, &[("Authorization", SECRET), ("X-Extra", "other-value")]).unwrap();
+        let net = plain(READ_GAP).with_headers(&origin, &[("Authorization", SECRET), ("Accept", "application/octet-stream")]).unwrap();
         assert!(!format!("{net:?}").contains(SECRET));
         let (result, body) = collect(&net, &format!("{origin}start"), 50);
         assert!(!format!("{result:?}").contains(SECRET));
         assert_eq!((result, body), (Ok(()), b"redirected".to_vec()));
         let headers = received.recv().unwrap();
         assert!(!headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization")));
-        assert!(headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("x-extra") && value == "other-value"));
+        // what is not a secret does cross: this is why no other name is taken
+        assert!(headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("accept") && value == "application/octet-stream"));
+        for name in ["X-Api-Key", "Private-Token", "Proxy-Authorization", "Cookie", "X-Extra"] {
+            let error = plain(READ_GAP).with_headers(&origin, &[(name, SECRET)]).unwrap_err();
+            assert!(error.contains(name) && !error.contains(SECRET), "{error}");
+        }
     }
 
     #[test]

@@ -46,6 +46,39 @@ pub const RUSTAM: App = App {
 };
 
 impl App {
+    /// What this program calls itself to a server: `<name>/<version of the build>`. The one place the text is made.
+    pub fn user_agent(&self, build: &rustam_build::Build) -> String { format!("{}/{}", self.name, build.version) }
+
+    /// Whether this value can be installed at all. A name is one path segment of `[0-9A-Za-z._-]` that starts with a
+    /// letter or a digit; so is every program, and the window's and the answering program are among them; a file of
+    /// `files` is a plain path under one of the folders a program may add to (`share/applications/`, `share/icons/`,
+    /// `share/metainfo/`, `share/systemd/user/`). Anything else could reach outside the program's own folders — into
+    /// another program's install (`share/<its name>/current`) — and is refused before anything is written.
+    pub fn check(&self) -> Result<(), String> {
+        fn segment(text: &str) -> bool {
+            let mut bytes = text.bytes();
+            text.len() <= 64
+                && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+                && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        }
+        const FOLDERS: [&str; 4] = ["share/applications/", "share/icons/", "share/metainfo/", "share/systemd/user/"];
+        if !segment(self.name) { return Err(format!("the program's name {:?} is not one plain path segment", self.name)) }
+        if self.binaries.is_empty() { return Err(format!("{} names no program", self.name)) }
+        for program in self.binaries {
+            if !segment(program) || *program == "BUILD.json" { return Err(format!("{}: the program {program:?} is not one plain file name", self.name)) }
+        }
+        for (what, program) in [("window", self.window), ("answering program", self.answers)] {
+            if !self.binaries.contains(&program) { return Err(format!("{}: the {what} {program:?} is not one of its programs", self.name)) }
+        }
+        for file in self.files {
+            let inside = FOLDERS.iter().find_map(|folder| file.strip_prefix(folder));
+            if !inside.is_some_and(|rest| !rest.is_empty() && rest.split('/').all(segment)) {
+                return Err(format!("{}: the file {file:?} is not a plain path under {}", self.name, FOLDERS.join(", ")));
+            }
+        }
+        Ok(())
+    }
+
     /// The compiled-in keys, one base64 minisign public key each; empty lines and `#` lines are skipped.
     pub fn keys(&self) -> Vec<&'static str> {
         self.keys.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect()
@@ -109,5 +142,36 @@ mod tests {
         let app = App { keys: "# one\n\n  KEYA  \n#KEYB\nKEYC\n", ..DAEMON };
         assert_eq!(app.keys(), ["KEYA", "KEYC"]);
         assert!(DAEMON.keys().is_empty());
+    }
+
+    #[test]
+    fn the_user_agent_is_the_name_and_the_version_of_the_build() {
+        // rustam's is `rustam/<the workspace's version>`, which is this crate's version too
+        assert_eq!(RUSTAM.user_agent(&rustam_build::Build::own()), format!("rustam/{}", env!("CARGO_PKG_VERSION")));
+        let build = rustam_build::Build { version: "1.2.3".into(), release: true, commit: None, commit_time: None, dirty: false };
+        assert_eq!(DAEMON.user_agent(&build), "daemon/1.2.3");
+    }
+
+    #[test]
+    fn a_value_that_could_reach_outside_its_own_folders_is_refused() {
+        assert_eq!(RUSTAM.check(), Ok(()));
+        assert_eq!(DAEMON.check(), Ok(()));
+        for name in ["", ".", "..", "rustam/versions", "a b", "-x", "/abs"] {
+            assert!(App { name, ..DAEMON }.check().is_err(), "{name:?}");
+        }
+        assert!(App { binaries: &[], ..DAEMON }.check().is_err());
+        let programs: [&'static [&'static str]; 4] = [&[""], &[".."], &["a/b"], &["BUILD.json"]];
+        for binaries in programs {
+            assert!(App { binaries, window: binaries[0], answers: binaries[0], ..DAEMON }.check().is_err(), "{binaries:?}");
+        }
+        assert!(App { window: "other", ..DAEMON }.check().is_err());
+        assert!(App { answers: "other", ..DAEMON }.check().is_err());
+        // another program's install, a path that climbs, a folder, a file outside the folders a program may add to
+        let bad: [&'static [&'static str]; 9] = [&["share/rustam/current"], &["share/daemon/versions/x"], &["share/systemd/user/../../rustam/current"],
+            &["share/systemd/user/"], &["share/systemd/user//x"], &["share/applications/./x"], &["bin/x"], &["/etc/x"], &["share/x"]];
+        for files in bad {
+            assert!(App { files, ..DAEMON }.check().is_err(), "{files:?}");
+        }
+        assert_eq!(App { files: &["share/systemd/user/daemon.service", "share/icons/hicolor/scalable/apps/daemon.svg"], ..DAEMON }.check(), Ok(()));
     }
 }

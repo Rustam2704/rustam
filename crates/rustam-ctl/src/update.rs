@@ -290,9 +290,9 @@ pub fn command(mode: Mode) -> Result<i32, String> {
     Ok(match mode {
         Mode::Back => back(&setup, asker, &mut out, &mut err),
         Mode::BackFromLauncher => back_from_launcher(&setup, asker, &post_notification, &exec_program, &mut out, &mut err),
-        Mode::Check => check_only(&setup, &feed::check(&rustam_update::net::Net::new(&format!("rustam/{}", env!("CARGO_PKG_VERSION"))), &address, &keys, &own, platform), platform, &mut out, &mut err),
+        Mode::Check => check_only(&setup, &feed::check(&rustam_update::net::Net::new(&rustam_update::app::RUSTAM.user_agent(&own)), &address, &keys, &own, platform), platform, &mut out, &mut err),
         Mode::Update => {
-            let net = rustam_update::net::Net::new(&format!("rustam/{}", env!("CARGO_PKG_VERSION")));
+            let net = rustam_update::net::Net::new(&rustam_update::app::RUSTAM.user_agent(&own));
             update(&setup, &|| feed::check(&net, &address, &keys, &own, platform), &net, platform, asker, &mut out, &mut err)
         }
     })

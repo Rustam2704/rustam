@@ -49,6 +49,12 @@ fn wrap(path: &Path, doing: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{doing} {}: {error}", path.display()))
 }
 
+/// A description that `App::check` refuses writes nothing and opens no package: every way into the install (the lock,
+/// the folders from the environment, sealing and opening a package) asks this first.
+fn checked(app: &App) -> io::Result<()> {
+    app.check().map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))
+}
+
 /// An id used as a path component: `[0-9A-Za-z][0-9A-Za-z._+-]*`, at most 64 bytes.
 pub fn valid_id(id: &str) -> bool {
     let mut bytes = id.bytes();
@@ -84,6 +90,7 @@ impl Dirs {
     /// an error (`Unsupported`): a stand that gives the window its own data folder would otherwise point the user's
     /// own links at the stand's build.
     pub fn from_env(app: &'static App, lookup: &dyn Fn(&str) -> Option<OsString>) -> io::Result<Dirs> {
+        checked(app)?;
         let home = lookup("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "HOME is not set to an absolute path, so the install folders cannot be found")
         })?;
@@ -126,6 +133,7 @@ impl Drop for Lock {
 
 impl Lock {
     fn open(dirs: &Dirs) -> io::Result<File> {
+        checked(dirs.app)?;
         let root = dirs.root();
         fs::create_dir_all(&root).map_err(|e| wrap(&root, "creating", e))?;
         let path = root.join("lock");
@@ -300,6 +308,7 @@ fn id_of(build: &Build, files: &[FileEntry]) -> io::Result<String> {
 impl Package {
     /// Writes `BUILD.json` for the files that are in `dir` (used by the build tool), then opens it.
     pub fn seal(app: &App, dir: &Path, build: &Build) -> io::Result<Package> {
+        checked(app)?;
         let (mut found, mut found_dirs) = (BTreeSet::new(), BTreeSet::new());
         scan(dir, "", &mut found, &mut found_dirs)?;
         found.remove(MANIFEST);
@@ -325,6 +334,7 @@ impl Package {
     /// Reads `BUILD.json` and checks the directory against it: every listed file is a regular file of that size and
     /// hash, all programs are listed, nothing else is in the directory, the schema is 1.
     pub fn open(app: &App, dir: &Path) -> io::Result<Package> {
+        checked(app)?;
         let manifest_path = dir.join(MANIFEST);
         let manifest = Self::read_manifest(&manifest_path)?;
         let mut previous: Option<&str> = None;

@@ -228,7 +228,7 @@ impl Update {
             Known { name: title, takes_over: dirs.as_ref().is_some_and(|dirs| layout::takes_over(dirs, id)) }
         }) };
         let check = Arc::new(move || {
-            let net = Net::new(&format!("rustam/{}", env!("CARGO_PKG_VERSION")));
+            let net = Net::new(&rustam_update::app::RUSTAM.user_agent(&Build::own()));
             feed::check(&net, &address, &rustam_update::app::RUSTAM.keys(), &Build::own(), feed::platform())
         });
         let fetch = {
@@ -238,7 +238,7 @@ impl Update {
                 let cache = cache.as_ref().map_err(|why| FetchError::Io(why.clone()))?;
                 // one update at a time, the window's and the command line's alike
                 let one = fetch::UpdateLock::acquire(cache)?;
-                let fetched = fetch::fetch(&Net::new(&format!("rustam/{}", env!("CARGO_PKG_VERSION"))), release, dirs, cache, &one, progress)?;
+                let fetched = fetch::fetch(&Net::new(&rustam_update::app::RUSTAM.user_agent(&Build::own())), release, dirs, cache, &one, progress)?;
                 Ok(Built::new(fetched.id, fetched.hold))
             })
         };
