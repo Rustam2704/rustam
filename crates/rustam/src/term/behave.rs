@@ -1107,6 +1107,14 @@ impl Pane {
         if self.local.left != Left::Select {
             return false;
         }
+        // A plain press is a click until the pointer leaves the click's slop: a hand's tremble between the press and
+        // the release selects nothing (a selection left by it took the place of the next typed character).
+        if let Some(press) = self.local.tap {
+            if self.within_click_slop(press) {
+                return true;
+            }
+            self.local.tap = None;
+        }
         let at = self.pointer;
         let ((col, mut row), half) = self.cell_and_half(at);
         let top = f64::from(self.rect.y0);
@@ -1140,14 +1148,20 @@ impl Pane {
             }
             Left::Reported => {}
         }
-        if let Some(press) = self.local.tap.take() {
-            let slop = CLICK_SLOP * f64::from(self.scale120) / 120.0;
-            if (self.pointer.0 - press.0).abs() <= slop && (self.pointer.1 - press.1).abs() <= slop {
-                let ((col, row), _) = self.cell_and_half(self.pointer);
-                self.click_to_move(row as usize, col as usize, cx);
-            }
+        // the cell of the press: a tremble within the slop does not choose another character
+        if let Some(press) = self.local.tap.take()
+            && self.within_click_slop(press)
+        {
+            let ((col, row), _) = self.cell_and_half(press);
+            self.click_to_move(row as usize, col as usize, cx);
         }
         state == Left::Select
+    }
+
+    /// The pointer stands within the click's slop of the press at `press` (device pixels).
+    fn within_click_slop(&self, press: (f64, f64)) -> bool {
+        let slop = CLICK_SLOP * f64::from(self.scale120) / 120.0;
+        (self.pointer.0 - press.0).abs() <= slop && (self.pointer.1 - press.1).abs() <= slop
     }
 
     /// A plain click on a typed row of the input box: the arrows that carry Claude Code's caret there.

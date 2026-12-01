@@ -822,6 +822,84 @@ fn text_from_the_input_method_replaces_a_selection_in_the_box() {
     assert!(!p.core.has_selection());
 }
 
+/// Claude Code 2.1.322's own bytes (recorded 01.12 like `claude_draft`): `first line here`, Shift+Enter,
+/// `second line with words`, Shift+Enter, `third one` — rows 9-11, the caret after `one` (row 11, column 11).
+fn claude_three_lines() -> (Pane, Cx) {
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_three_lines_2_1_322.bin"));
+    assert_eq!(p.core.row_text(10), "  second line with words");
+    assert_eq!(p.core.cursor_cell(), Some((11, 11)));
+    sent(&mut p).clear();
+    (p, cx)
+}
+
+/// A plain click without a drag: press and release on one cell.
+fn click(p: &mut Pane, cx: &mut Cx, col: u32, row: u32) -> Vec<Vec<u8>> {
+    sent(p).clear();
+    p.local.clicks = None;
+    let at = pt(p, col, row, false);
+    press(p, cx, at, 0x110, true);
+    press(p, cx, at, 0x110, false);
+    inputs(p)
+}
+
+fn rights(n: usize) -> Vec<u8> {
+    "\x1b[C".repeat(n).into_bytes()
+}
+
+/// Owner 01.12: a click on the typed text of the box puts Claude Code's caret on the clicked character. The keys were
+/// sent to the program itself (01.12, a bare pty): `#` typed after them stood where the click was — `seco#nd`.
+#[test]
+fn a_click_on_the_middle_line_of_a_real_draft_carries_the_caret_across_the_line_breaks() {
+    let (mut p, mut cx) = claude_three_lines();
+    // on the n of "second": "third one", its break, "nd line with words", the break = 28 Left
+    assert_eq!(click(&mut p, &mut cx, 6, 10), vec![arrows(28, 0)]);
+    // past the end of the first row: to the end of "first line here"
+    assert_eq!(click(&mut p, &mut cx, 50, 9), vec![arrows(33, 0)]);
+    // on the ❯ mark: to the start of the draft (48 characters)
+    assert_eq!(click(&mut p, &mut cx, 0, 9), vec![arrows(48, 0)]);
+    // on the caret's own place or past the end of the last row: nothing to move
+    assert!(click(&mut p, &mut cx, 11, 11).is_empty());
+    assert!(click(&mut p, &mut cx, 60, 11).is_empty());
+    // the rules, the status line and the output above are not the draft
+    for (col, row) in [(6, 8), (6, 12), (6, 13), (6, 2)] {
+        assert!(click(&mut p, &mut cx, col, row).is_empty(), "cell {col},{row}");
+    }
+}
+
+/// The same with a word wrap: Claude Code wrapped a 136-character line at the blank before `seventeen` (100 columns),
+/// so the wrap counts one key. Sent to the program 01.12: `se#venteen`, `two #three`, `se%venteen` as clicked.
+#[test]
+fn a_click_on_a_real_wrapped_line_counts_the_blank_the_wrap_swallowed() {
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_wrapped_2_1_322.bin"));
+    assert_eq!(p.core.row_text(8), "  seventeen eighteen nineteen twenty");
+    assert_eq!(p.core.cursor_cell(), Some((9, 6)));
+    assert_eq!(click(&mut p, &mut cx, 4, 8), vec![arrows(37, 0)]);
+    assert_eq!(click(&mut p, &mut cx, 10, 7), vec![arrows(128, 0)]);
+    // from there (the program moved its caret) forward across the wrap: Right only
+    out(&mut p, &mut cx, b"\x1b[8;11H");
+    assert_eq!(click(&mut p, &mut cx, 4, 8), vec![rights(91)]);
+}
+
+/// A real hand trembles between the press and the release: a move of a pixel or two within the click's slop is still
+/// a click — the caret goes there and no selection is left behind (a left selection would take the next typed
+/// character's place: the clicked letter was replaced instead of the caret standing before it).
+#[test]
+fn a_click_with_a_trembling_pointer_moves_the_caret_and_leaves_no_selection() {
+    let (mut p, mut cx) = claude_three_lines();
+    let m = p.glyphs.metrics();
+    let x = f64::from(6 * m.cell_w + m.cell_w / 2) - 1.0;
+    let y = f64::from(10 * m.cell_h + 1);
+    press(&mut p, &mut cx, (x, y), 0x110, true);
+    p.event(InputEvent::PointerMove { x: x + 2.0, y: y + 1.0 }, &mut cx);
+    press(&mut p, &mut cx, (x + 2.0, y + 1.0), 0x110, false);
+    assert!(!p.core.has_selection(), "{:?}", p.core.selection_text());
+    // the typed character goes in as it is: no Delete of a selected letter before it
+    p.event(key('#'), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(28, 0), b"#".to_vec()]);
+}
+
 #[test]
 fn a_selection_begun_in_the_output_above_the_box_leaves_the_draft_alone() {
     let (mut p, mut cx) = claude_draft();
