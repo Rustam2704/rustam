@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(short.size.w.rule, rustam_tree::SizeRule::Fixed(SHORT));
         if !std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
         let mut fonts = crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap();
-        let style = crate::panel_render::text::TextStyle { family: crate::fonts::UI.into(), size_px: 12.0, colour: [255; 4], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
+        let style = crate::panel_render::text::TextStyle { family: crate::fonts::UI.into(), size_px: 12.0, colour: [255; 4], tabular_figures: false, bold: false, italic: false, dpr: 1.0, opacity: 1.0 };
         for name in ["Claude+GPT Week", "Gemini Week", "Argon Week"] {
             let width = fonts.shape(name, &style).width;
             assert!(width <= f64::from(SHORT), "{name} is {width} px wide in a column of {SHORT} px");

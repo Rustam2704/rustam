@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn a_coloured_glyph_and_an_emoji_land_as_the_rgba_blend_with_red_and_blue_swapped() {
         let Ok(mut fonts) = Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
-        let style = text::TextStyle { family: "DejaVu Sans".into(), size_px: 18.0, colour: [230, 60, 20, 255], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
+        let style = text::TextStyle { family: "DejaVu Sans".into(), size_px: 18.0, colour: [230, 60, 20, 255], tabular_figures: false, bold: false, italic: false, dpr: 1.0, opacity: 1.0 };
         let glyphs = lands_as_the_rgba_blend(&mut fonts, "Ab\u{1F600}", &style, None);
         assert!(glyphs.data().as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[0] != p[2]), "the glyphs have colour");
     }
@@ -1110,9 +1110,9 @@ mod tests {
     #[test]
     fn kept_pieces_land_on_the_same_bytes_as_the_pixel_blend() {
         let Ok(mut fonts) = Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
-        let mono = text::TextStyle { family: "DejaVu Sans Mono".into(), size_px: 15.0, colour: [255, 255, 255, 200], tabular_figures: false, bold: true, dpr: 1.0, opacity: 1.0 };
+        let mono = text::TextStyle { family: "DejaVu Sans Mono".into(), size_px: 15.0, colour: [255, 255, 255, 200], tabular_figures: false, bold: true, italic: false, dpr: 1.0, opacity: 1.0 };
         lands_as_the_rgba_blend(&mut fonts, "fn main() { x }", &mono, None);
-        let small = text::TextStyle { family: "DejaVu Sans".into(), size_px: 11.0, colour: [40, 200, 120, 255], tabular_figures: true, bold: false, dpr: 1.0, opacity: 1.0 };
+        let small = text::TextStyle { family: "DejaVu Sans".into(), size_px: 11.0, colour: [40, 200, 120, 255], tabular_figures: true, bold: false, italic: false, dpr: 1.0, opacity: 1.0 };
         lands_as_the_rgba_blend(&mut fonts, "12:34 · Session", &small, Some(Rect::new(9, 6, 40, 11)));
         let dimmed = text::TextStyle { opacity: 0.45, ..small.clone() };
         lands_as_the_rgba_blend(&mut fonts, "12:34 · Session", &dimmed, None);

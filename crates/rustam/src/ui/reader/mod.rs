@@ -170,6 +170,8 @@ pub fn sample_transcript() -> Transcript {
             Role::ToolResult => format!("line one of the output {i}\nline two of the output {i}\nthe sample output ends here"),
             // One tall answer (a long list, as real ones have): the view can stand deep inside a paragraph.
             Role::Assistant if i % 60 == 1 => (0..90).fold(format!("Sample answer {i}, a long list:"), |text, k| format!("{text}\n- item {k} of the list in the sample answer {i}")),
+            // One answer with Markdown the panel and the reader show: italic words and a table.
+            Role::Assistant if i == 4 => "Sample answer 4 with *italic words*, **bold words** and ***both***.\n\n| name | shows |\n|---|---|\n| reader | *italic* words |\n| chat | a table row |".to_owned(),
             _ => format!("Sample answer {i}. {}", "This is a longer paragraph of the sample conversation, made to wrap over several lines of the work area. ".repeat(1 + (i % 4) as usize)),
         };
         Block { role, time: Some(now - Duration::minutes(300 - i64::from(i))), text }

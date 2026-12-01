@@ -78,6 +78,8 @@ pub struct QtFace {
     /// `setupFontEngine` result for this font at this DPR (fontconfig: `fc.rs`).
     settings: EngineSettings,
     embolden: bool,
+    /// An italic style drawn with an upright face: its glyphs are slanted by `FT_GlyphSlot_Oblique` (`with_oblique`).
+    oblique: bool,
     /// The face has colour glyphs (`FT_HAS_COLOR`): they are loaded with `FT_LOAD_COLOR`.
     colour: bool,
     /// A bitmap-only face (no outlines, fixed strikes: Noto Color Emoji's CBDT): the requested size over the selected strike's,
@@ -205,7 +207,14 @@ impl QtFace {
         let subpixel = settings.hint.subpixel_positions();
         let (ascender, descender, leading) = line_metrics(path, pixel_size, i64::from(face.em_size()), subpixel, ft);
         let colour = face.has_color();
-        Ok(QtFace { face, _lib: lib, hint: settings.hint, settings, embolden, colour, strike_scale, ascender, descender, leading })
+        Ok(QtFace { face, _lib: lib, hint: settings.hint, settings, embolden, oblique: false, colour, strike_scale, ascender, descender, leading })
+    }
+
+    /// The face with its glyphs slanted (`on`) as Qt slants an italic style for a face that has no italic: FreeType's shear
+    /// of the outline, which leaves the advances as they are. A bitmap-only face is not slanted.
+    pub fn with_oblique(mut self, on: bool) -> Self {
+        self.oblique = on && self.strike_scale.is_none();
+        self
     }
 
     /// A bitmap-only face whose strike is scaled to the run's size (its advances carry no GPOS kern).
@@ -308,10 +317,20 @@ impl QtFace {
         if self.embolden {
             unsafe { ffi::FT_GlyphSlot_Embolden(self.face.raw().glyph) }; // loadGlyph embolden also for the metrics-only path
         }
+        if self.oblique {
+            unsafe { ffi::FT_GlyphSlot_Oblique(self.face.raw().glyph) };
+        }
         let m = self.face.glyph().metrics();
         let k = self.strike_scale.unwrap_or(1.0);
         let scaled = |v: ffi::FT_Pos| (v as f64 * k) as i64;
-        let (bx, by, w, h) = (scaled(m.horiBearingX), scaled(m.horiBearingY), scaled(m.width), scaled(m.height));
+        let (mut bx, by, mut w, h) = (scaled(m.horiBearingX), scaled(m.horiBearingY), scaled(m.width), scaled(m.height));
+        if self.oblique {
+            // The shear moves a point by 0x0366A / 0x10000 of its height over the baseline: the box takes in the top of the glyph
+            // leaning right and its part below the baseline leaning left (FT_GlyphSlot_Oblique leaves the metrics as they were).
+            let shear = |y: i64| y * 0x0366A / 0x10000;
+            let (left, right) = (bx + shear(by - h).min(0), bx + w + shear(by).max(0));
+            (bx, w) = (left, right - left);
+        }
         let floor = |v: i64| v & !63;
         let ceil = |v: i64| (v + 63) & !63;
         let (left, right, bottom, top) = (floor(bx), ceil(bx + w), floor(by - h), ceil(by));
@@ -334,6 +353,9 @@ impl QtFace {
         if self.embolden {
             // FT_GlyphSlot_Embolden on the slot of the face just loaded
             unsafe { ffi::FT_GlyphSlot_Embolden(self.face.raw().glyph) };
+        }
+        if self.oblique {
+            unsafe { ffi::FT_GlyphSlot_Oblique(self.face.raw().glyph) };
         }
         let slot: &GlyphSlot = self.face.glyph();
         // `renderMode` of `loadGlyph` (`:1955`): LIGHT for `HintLight` (the engine's hint style, not the per-load one), MONO for the mono

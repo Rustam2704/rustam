@@ -2,7 +2,10 @@ The text module of the owner's panel (sky-panel), as rustam builds it (crate rus
 
   from     sky-panel, src/render/text.rs, src/render/text/fc.rs, src/render/text/ft.rs
   commit   6c53714684d8cc9aece23d21e7e9b430b57530c2 (2026-11-27)
-  changed  nothing: the three files are byte copies
+  changed  text.rs and text/ft.rs, 01.12: an italic style (`TextStyle::italic`). The engine picks the italic file of a family
+           when one is loaded (`file_for`), else slants the upright face with `FT_GlyphSlot_Oblique` (`QtFace::with_oblique`).
+           The panel's own tree does not have this yet; it is to be taken over there.
+           fc.rs is a byte copy.
 
 These files are the panel's: they are changed in the panel's tree and copied here again, never edited here.
 To take a newer state: copy the three files over these and write the panel's commit above.

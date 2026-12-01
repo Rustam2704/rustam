@@ -14,7 +14,7 @@ const PICTURE_GAP: f32 = 4.0;
 pub fn style(span: &Span, opacity: f32) -> TextStyle {
     TextStyle { family: span.family.as_deref().unwrap_or(crate::fonts::UI).into(), size_px: span.size,
         colour: [span.color.r, span.color.g, span.color.b, span.color.a],
-        tabular_figures: false, bold: span.weight >= 600, dpr: 1.0,
+        tabular_figures: false, bold: span.weight >= 600, italic: span.italic, dpr: 1.0,
         opacity: opacity as f64 }
 }
 
