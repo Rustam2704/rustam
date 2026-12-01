@@ -63,6 +63,7 @@ impl Ui {
     pub(super) fn give_keys(&mut self, to: Holder) {
         if to == Holder::Terminal && self.pane.is_none() { return; }
         if matches!(to, Holder::Reader(_)) && !self.reader.is_open() { return; }
+        if self.layer_open { self.layer_touched = true; }
         let from = self.keys;
         if from == to { return; }
         // The questions panel's own exit and entry (`ask.rs`).
@@ -105,7 +106,16 @@ impl Ui {
         if self.pane.is_some() { self.give_keys(Holder::Terminal); }
         else if self.reader_focus().is_none() { let to = self.reader.remembered(); self.give_keys(Holder::Reader(to)); }
     }
-    /// The terminal loses the keyboard to the window's own nodes (a press outside it); any other holder keeps it.
+    /// A place gives the keyboard up without naming who takes it (a press outside its field, a field or a panel that no
+    /// longer stands, Esc in the empty search field): the shown tab takes it, so the next key goes to the session without
+    /// a click into it; the window's own nodes take it only when no tab is shown. What it was taken from is remembered
+    /// for a layer the same press opens (`layer_gives_keys_back`).
+    pub(super) fn rest_keys(&mut self) {
+        let from = self.keys;
+        self.tab_keys();
+        if self.keys == from { self.give_keys(Holder::Window); } else { self.keys_left = Some(from); }
+    }
+    /// The terminal loses the keyboard to the window's own nodes (a press on the reports' text); any other holder keeps it.
     pub(super) fn keys_off_terminal(&mut self) {
         if self.keys == Holder::Terminal { self.give_keys(Holder::Window); }
     }
@@ -150,7 +160,7 @@ impl Ui {
     /// Runs at the end of every event, timer and wake-up, so no door is missed.
     fn layer_gives_keys_back(&mut self) {
         if !matches!(self.keyboard(), Keyboard::Has(_)) {
-            if !self.layer_open { self.layer_back = if self.keys == Holder::Window { self.keys_left.unwrap_or(Holder::Window) } else { self.keys }; }
+            if !self.layer_open { self.layer_back = self.keys_left.unwrap_or(self.keys); self.layer_touched = false; }
             self.layer_open = true;
             self.keys_left = None;
             return;
@@ -162,7 +172,7 @@ impl Ui {
             Holder::Search | Holder::Results => self.laid.get(super::search::field_key()).is_some(),
             Holder::Window | Holder::Questions(_) | Holder::Overview => false,
         };
-        if std::mem::take(&mut self.layer_open) && self.keys == Holder::Window && stands { self.give_keys(self.layer_back); }
+        if std::mem::take(&mut self.layer_open) && !std::mem::take(&mut self.layer_touched) && stands { self.give_keys(self.layer_back); }
         // The gesture that took the keyboard opened no layer and is over once its button is up.
         if !self.route.grab && !self.route.tree_grab { self.keys_left = None; }
     }
@@ -270,7 +280,7 @@ pub(super) mod tests {
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search), "Shift+Tab: the field again");
         plain(&mut r, 0xff1b);
         plain(&mut r, 0xff1b);
-        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "Esc clears, Esc again gives the field up");
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "Esc clears, Esc again gives the field up to the shown tab");
         click(&mut r, TERM_VIEW);
         assert_eq!(one_holder(&r.ui), TERMINAL, "a click in the terminal");
         click(&mut r, project_key(0));
@@ -480,6 +490,13 @@ pub(super) mod tests {
     /// field leaves the field with it.
     #[test]
     fn a_layer_gives_the_keyboard_back_only_to_who_had_it_and_never_over_a_new_holder() {
+        // No popup at all: a press aside from the field that holds the keyboard gives it to the shown tab, not to nobody.
+        let mut r = rig();
+        key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search));
+        click_at(&mut r, 1.0, 1.0, 0x110);
+        assert_eq!(one_holder(&r.ui), TERMINAL, "a press on the margin: the search field gives the keyboard to the terminal");
+        assert!(r.ui.pane_focus_told, "and the node knows it has the keyboard");
         // The search field had it before the popup opened: it has it again once the popup is closed.
         let mut r = rig();
         key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
@@ -495,7 +512,7 @@ pub(super) mod tests {
         let (x, y) = centre(&r, crate::ui::usage::ring_key());
         click_at(&mut r, x, y, 0x110);
         plain(&mut r, 0xff1b);
-        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "the window's nodes had it: they have it");
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "a press ends the walk of Tab: the shown tab has it after the popup");
         // A closing that opens a field leaves the field with it.
         let mut r = rig();
         let (x, y) = centre(&r, crate::ui::usage::ring_key());
@@ -567,6 +584,6 @@ pub(super) mod tests {
         r.ui.event(InputEvent::KeyboardFocus(true), &mut r.cx);
         key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
         r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
-        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window));
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "the search field gives it up to the shown tab");
     }
 }

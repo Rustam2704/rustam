@@ -283,6 +283,12 @@ pub struct Ui {
     /// when it closes (`layer_gives_keys_back`).
     layer_open: bool,
     layer_back: Holder,
+    /// A holder was named while the layer was open (a press in the terminal, a chord that opens a field, an item that
+    /// starts a session): the layer that closes gives the keyboard to nobody over it.
+    layer_touched: bool,
+    /// The key whose press a layer took: its release is the layer's too, though the layer closed on the press, so the
+    /// session never sees a release without its press.
+    layer_key: Option<u32>,
     /// The pointer's way between the terminal and the tree: a held button's side, the node's fingers, whether the
     /// pointer was last the node's (the rules are `node_host::PointerRoute`'s, the same as in `--attach`).
     route: node_host::PointerRoute,
@@ -427,7 +433,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -1011,6 +1017,11 @@ impl Ui {
         // a button, a toggle, a divider, a bar, a list row or a blank place leaves it where it was, so the next key goes on
         // to the session without an extra click into it. (The old hub's GTK buttons took the focus; the owner asked for this.)
         if routed.and_then(|r| r.focus) == Some(true) { self.give_keys(Holder::Terminal); }
+        // A press outside the terminal that no place took the keyboard for ends the hold of the window's own nodes (the
+        // walk of Tab, the reports' text of an earlier press): the shown tab has it again. A press on the reports' text
+        // keeps it there, for Ctrl+C of what it selects.
+        if let (InputEvent::PointerButton { x, y, pressed: true, .. }, false) = (&ev, menu)
+            && self.keys == Holder::Window && !self.in_term(*x, *y) && !self.report_at(*x, *y) { self.rest_keys(); }
         let to_pane = match &ev {
             // Window focus never comes here: `event` turns it into the node's focus through `sync_keys`.
             InputEvent::KeyboardFocus(_) => false,
@@ -1099,6 +1110,14 @@ impl Content for Ui {
         self.update.input(&ev);
         // A key or a press starts a gesture of its own: what an earlier one took the keyboard from is forgotten (`keyboard.rs`).
         if matches!(ev, InputEvent::Key { pressed: true, .. } | InputEvent::PointerButton { pressed: true, .. }) { self.keys_left = None; }
+        // The release of a key a layer took on its press is the layer's too when the press closed it (Esc on a popup): the
+        // session never sees a release without its press. A layer that stays open takes the release itself, and a window
+        // combination's release is taken where its press was (`swallowed`).
+        if let InputEvent::Key { raw, pressed, .. } = &ev {
+            let layer = !matches!(self.keyboard(), Keyboard::Has(_));
+            if *pressed { self.layer_key = layer.then_some(*raw); }
+            else if self.layer_key.take_if(|k| *k == *raw).is_some() && !layer && !self.swallowed.contains(raw) { return; }
+        }
         if matches!(ev, InputEvent::KeyboardFocus(false)) { self.voice_keyboard_left(); }
         if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel() | self.field_let_go(cx) | self.summary_let_go(cx)) { self.rebuild(cx); }
         if matches!(ev, InputEvent::PointerLeave) { self.route.let_go(); }
