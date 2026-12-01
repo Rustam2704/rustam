@@ -58,8 +58,9 @@ pub enum Holder {
     /// A command, by its name when it is known.
     Command(Option<String>),
     /// A command whose name is the shell's own: the shell's fork that has taken the terminal and not yet started its
-    /// program (job control gives the group the terminal before `exec`), or a shell run inside the shell.
-    Forked(String),
+    /// program (job control gives the group the terminal before `exec`), or a shell run inside the shell. `group` is its
+    /// process group: what tells one fork from the next one of the same command line.
+    Forked { name: String, group: u32 },
 }
 
 /// A shell's OSC 133 mark: where its command starts, or where its prompt is.
@@ -101,15 +102,17 @@ pub struct Activity {
     look_at: Option<Instant>,
     /// The look is due.
     look_due: bool,
-    /// A fork of the shell has had its one more look since the last line: the name it still has is its own.
-    fork_looked: bool,
+    /// The process group of the shell's fork that has had its one more look: found again, the name it still has is its
+    /// own (a shell run inside the shell). Another fork of the same command line (the next command of `a; b`, a loop,
+    /// a pipeline) is another group and has its own one more look. Cleared when the shell holds its terminal again.
+    looked_fork: Option<u32>,
     /// What the observers were last told.
     told: rustam_proto::Activity,
 }
 impl Activity {
     pub fn new(kind: Kind) -> Self {
         Self { kind, working: false, last_output: None, echo: 0, echo_until: None, marks: Marks::default(),
-            held: None, look_at: None, look_due: false, fork_looked: false, told: rustam_proto::Activity { working: false, command: None } }
+            held: None, look_at: None, look_due: false, looked_fork: None, told: rustam_proto::Activity { working: false, command: None } }
     }
     /// What the window is told in `Welcome`: `None` for a program that tells its own status.
     pub fn now(&self) -> Option<rustam_proto::Activity> { (self.kind != Kind::Claude).then(|| self.told.clone()) }
@@ -155,7 +158,6 @@ impl Activity {
         self.echo_until = Some(now + ECHO);
         if self.kind == Kind::Shell && bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
             self.look_at = Some(now + LINE_SETTLE);
-            self.fork_looked = false;
         }
     }
     /// The time the session must look again, if any.
@@ -183,6 +185,7 @@ impl Activity {
         self.look_at = None;
         self.look_due = false;
         self.held = None;
+        self.looked_fork = None;
         self.rest();
         self.news(Instant::now(), || Holder::Shell)
     }
@@ -190,14 +193,18 @@ impl Activity {
     fn rest(&mut self) { self.working = false; self.last_output = None; }
     /// A look at `now` found `holder`. A fork of the shell has not started its program yet: it holds the terminal
     /// without a name, and one more look `LINE_SETTLE` later reads the name of the program it started — or the shell's
-    /// own once more, for a shell run inside the shell.
+    /// own once more, for a shell run inside the shell. Each fork has its one more look: they are told apart by their
+    /// process group (a second fork of `a; b` found while its program has not started is not named after the shell).
     fn look(&mut self, holder: Holder, now: Instant) {
         self.held = match holder {
-            Holder::Shell => None,
+            Holder::Shell => {
+                self.looked_fork = None;
+                None
+            }
             Holder::Command(name) => Some(name),
-            Holder::Forked(name) if self.fork_looked => Some(Some(name)),
-            Holder::Forked(_) => {
-                self.fork_looked = true;
+            Holder::Forked { name, group } if self.looked_fork == Some(group) => Some(Some(name)),
+            Holder::Forked { group, .. } => {
+                self.looked_fork = Some(group);
                 self.look_at = Some(self.look_at.map_or(now + LINE_SETTLE, |t| t.min(now + LINE_SETTLE)));
                 // While the work goes on, the fork is the next command of the same command line (a loop): the name held
                 // stays until the one more look names its program, so the name does not blink to none and back.
@@ -240,7 +247,7 @@ fn canonical(master: &impl std::os::fd::AsRawFd) -> bool {
 fn holder_of(group: Option<u32>, shell: u32, name: impl Fn(u32) -> Option<String>) -> Holder {
     match group {
         Some(group) if group != shell => match name(group) {
-            Some(command) if name(shell).as_deref() == Some(command.as_str()) => Holder::Forked(command),
+            Some(command) if name(shell).as_deref() == Some(command.as_str()) => Holder::Forked { name: command, group },
             command => Holder::Command(command),
         },
         _ => Holder::Shell,
@@ -260,6 +267,7 @@ mod tests {
         Some(rustam_proto::Activity { working, command: command.map(String::from) })
     }
     fn command(name: &str) -> Holder { Holder::Command(Some(name.into())) }
+    fn fork(name: &str, group: u32) -> Holder { Holder::Forked { name: name.into(), group } }
     const MS: Duration = Duration::from_millis(1);
 
     #[test]
@@ -382,7 +390,7 @@ mod tests {
         a.input(b"sleep 5\r", t);
         a.due(t + LINE_SETTLE);
         // The look finds the fork before its `exec`: held, no name yet, and one more look.
-        assert_eq!(a.news(t + LINE_SETTLE, || Holder::Forked("sh".into())), None, "no name yet, the dot is at rest");
+        assert_eq!(a.news(t + LINE_SETTLE, || fork("sh", 40)), None, "no name yet, the dot is at rest");
         assert!(a.holds());
         assert_eq!(a.deadline(), Some(t + LINE_SETTLE * 2));
         a.due(t + LINE_SETTLE * 2);
@@ -392,9 +400,15 @@ mod tests {
         let t = t + Duration::from_secs(10);
         a.input(b"sh\r", t);
         a.due(t + LINE_SETTLE);
-        assert_eq!(a.news(t + LINE_SETTLE, || Holder::Forked("sh".into())), told(false, None));
+        assert_eq!(a.news(t + LINE_SETTLE, || fork("sh", 41)), told(false, None));
         a.due(t + LINE_SETTLE * 2);
-        assert_eq!(a.news(t + LINE_SETTLE * 2, || Holder::Forked("sh".into())), told(false, Some("sh")));
+        assert_eq!(a.news(t + LINE_SETTLE * 2, || fork("sh", 41)), told(false, Some("sh")));
+        assert_eq!(a.deadline(), None);
+        // A line typed into the inner shell, which is at its prompt again by the line's look: the same fork, named at
+        // once, not dropped to no name for one more look.
+        a.input(b"cd /\r", t + Duration::from_millis(500));
+        a.due(t + Duration::from_millis(500) + LINE_SETTLE);
+        assert_eq!(a.news(t + Duration::from_millis(500) + LINE_SETTLE, || fork("sh", 41)), None, "still sh");
         assert_eq!(a.deadline(), None);
         // Back at the outer prompt: the shell holds its terminal again, one look says so at once; the prompt is not work.
         a.output(b"$ ", t + Duration::from_secs(1), true);
@@ -413,10 +427,41 @@ mod tests {
         a.output(&b"x\r\n".repeat(40), t + MS * 2, false);
         assert_eq!(a.news(t + MS * 2, || command("echo")), told(true, Some("echo")));
         a.due(t + LINE_SETTLE);
-        assert_eq!(a.news(t + LINE_SETTLE, || Holder::Forked("bash".into())), None, "the fork keeps the name");
+        assert_eq!(a.news(t + LINE_SETTLE, || fork("bash", 40)), None, "the fork keeps the name");
         assert_eq!(a.deadline(), Some(t + LINE_SETTLE * 2));
         a.due(t + LINE_SETTLE * 2);
         assert_eq!(a.news(t + LINE_SETTLE * 2, || command("sleep")), told(true, Some("sleep")), "its program, named");
+    }
+
+    /// The previous executor's find (restsess-flaky, item 5): a second, different fork of the same command line, found
+    /// before its `exec` by a look the work's start asks for, was named after the shell at once, as the first fork had
+    /// had its one more look; the name stayed until the next look (the end of the work: a quiet spell or the prompt).
+    /// Each fork is its own process group: the second one keeps the name held and has its own one more look.
+    #[test]
+    fn a_second_fork_of_one_command_line_is_not_named_after_the_shell() {
+        let t = Instant::now();
+        let mut a = Activity::new(Kind::Shell);
+        // `sleep 1; ls -l; sleep 5`: the line's look finds the first fork before its `exec`.
+        a.input(b"sleep 1; ls -l; sleep 5\r", t);
+        a.due(t + LINE_SETTLE);
+        assert_eq!(a.news(t + LINE_SETTLE, || fork("bash", 40)), None);
+        a.due(t + LINE_SETTLE * 2);
+        assert_eq!(a.news(t + LINE_SETTLE * 2, || command("sleep")), told(false, Some("sleep")));
+        // `ls -l` writes and is gone; the work's start looks at the terminal while the shell's fork of `sleep 5` has it
+        // and has not started its program yet.
+        let w = t + Duration::from_secs(1);
+        a.output(&b"total 0\r\n".repeat(40), w, false);
+        assert_eq!(a.news(w, || fork("bash", 42)), told(true, Some("sleep")), "not bash: the name held stays");
+        assert_eq!(a.deadline(), Some(w + LINE_SETTLE), "its own one more look");
+        a.due(w + LINE_SETTLE);
+        assert_eq!(a.news(w + LINE_SETTLE, || command("sleep")), None, "the program it started: sleep");
+        // The outer prompt: the shell holds the terminal, the next line's fork is looked at once more again.
+        a.output(b"$ ", t + Duration::from_secs(7), true);
+        assert_eq!(a.news(t + Duration::from_secs(7), || Holder::Shell), told(false, None));
+        let t = t + Duration::from_secs(10);
+        a.input(b"sleep 9\r", t);
+        a.due(t + LINE_SETTLE);
+        assert_eq!(a.news(t + LINE_SETTLE, || fork("bash", 40)), None, "a group seen in an earlier line is new again");
     }
 
     /// p-crit4 B3: bash's prompt after a command (with its bracketed-paste codes, longer than any echo room) is written
@@ -463,7 +508,7 @@ mod tests {
     #[test]
     fn the_holder_is_the_foreground_group_named_by_its_leader() {
         let names = |pid: u32| match pid { 7 => Some("bash".to_string()), 40 => Some("sleep".to_string()), 42 => Some("bash".to_string()), _ => None };
-        assert_eq!(holder_of(Some(42), 7, names), Holder::Forked("bash".into()), "named like the shell: a fork or a shell inside");
+        assert_eq!(holder_of(Some(42), 7, names), fork("bash", 42), "named like the shell: a fork or a shell inside, by its group");
         assert_eq!(holder_of(Some(7), 7, |_| unreachable!()), Holder::Shell, "the shell's own group");
         assert_eq!(holder_of(None, 7, |_| unreachable!()), Holder::Shell, "no foreground group");
         assert_eq!(holder_of(Some(40), 7, names), command("sleep"));
