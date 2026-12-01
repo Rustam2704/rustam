@@ -36,6 +36,17 @@ pub(crate) fn connection() -> Result<Connection, String> { Connection::session()
 pub(crate) fn proxy(connection: &Connection) -> Result<Proxy<'static>, String> {
     Proxy::new(connection, BUS, PATH, IFACE).map_err(|e| e.to_string())
 }
+/// Whether the user manager takes `DelegateSubgroup=` (systemd 254 and later), by its `Version` property, asked once per
+/// process (the manager of a login does not change its version; a restart of it into a new package is one more process of
+/// the window). A version that cannot be read is not cached and counts as new, which is what was always sent.
+pub(crate) fn delegate_subgroup_supported(proxy: &Proxy<'_>) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(known) = SUPPORTED.get() { return *known; }
+    match proxy.get_property::<String>("Version") {
+        Ok(version) => *SUPPORTED.get_or_init(|| rustam_proto::unit::supports_delegate_subgroup(&version)),
+        Err(_) => true,
+    }
+}
 pub(crate) fn subscribe(proxy: &Proxy<'_>) -> Result<(), String> {
     proxy.call("Subscribe", &()).map_err(|e| e.to_string())
 }
@@ -260,7 +271,7 @@ mod tests {
         let command = vec!["/usr/bin/rustam-session".into(), "--id".into(), "abc123def456".into()];
         let inherited_env = vec![("PATH".into(), "/bin".into()), ("CLAUDE_SECRET".into(), "strip".into())];
         let props = rustam_proto::unit::session_properties(rustam_proto::unit::SessionUnit {
-            id: "abc123def456", project_dir: "/tmp", launch_name: "test", inherited_env: &inherited_env, command: &command, heavy: false,
+            id: "abc123def456", project_dir: "/tmp", launch_name: "test", inherited_env: &inherited_env, command: &command, heavy: false, delegate_subgroup: true,
         }).unwrap();
         let converted = dbus_properties(props).unwrap();
         let signatures: Vec<_> = converted.iter().map(|(name, value)| (name.as_str(), value.value_signature().to_string())).collect();

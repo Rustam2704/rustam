@@ -135,6 +135,11 @@ impl Attaching {
         let Some(listed) = &self.listed else { return false };
         listed.is_empty() || listed.values().any(|state| *state == Some(true))
     }
+    /// Every listed session is settled, attached or not (a failure is the session's, not the window's), or the bus could
+    /// not be reached at all: everything the start found has been gone through.
+    pub fn settled(&self) -> bool {
+        self.failed || self.listed.as_ref().is_some_and(|listed| listed.values().all(Option::is_some))
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +170,19 @@ mod attaching_tests {
         assert_eq!(run(vec![list(&["a", "b"]), added("a")]), [false, true]);
         // a silent session alone is not a session the window has talked to
         assert_eq!(run(vec![list(&["a"])]), [false]);
+    }
+
+    #[test]
+    fn settled_waits_for_every_listed_session_attached_or_failed() {
+        let settled = |events: Vec<SessionEvent>| {
+            let mut attaching = Attaching::default();
+            events.iter().map(|event| { attaching.event(event); attaching.settled() }).collect::<Vec<_>>()
+        };
+        assert!(!Attaching::default().settled());
+        assert_eq!(settled(vec![added("a"), list(&["a", "b"]), failed("b")]), [false, false, true], "settled before the list counts");
+        assert_eq!(settled(vec![list(&["a", "b"]), added("a")]), [false, false], "a silent session keeps it unsettled, unlike ready");
+        assert_eq!(settled(vec![list(&[])]), [true]);
+        assert_eq!(settled(vec![SessionEvent::UnitsReady(Err("no bus".into()))]), [true], "nothing can be gone through");
     }
 
     #[test]

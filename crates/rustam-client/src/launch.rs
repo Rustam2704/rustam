@@ -87,7 +87,8 @@ fn runnable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
-fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result<Vec<(String, PropValue)>, String> {
+/// `delegate_subgroup`: the manager takes `DelegateSubgroup=` (`units::delegate_subgroup_supported`).
+fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_subgroup: bool) -> Result<Vec<(String, PropValue)>, String> {
     let inherited_env = &inherited.utf8[..];
     if request.program.is_empty() { return Err("empty program".into()); }
     let project = request.project_dir.to_str().ok_or("project path is not UTF-8")?;
@@ -122,7 +123,7 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result
     command.extend(program);
     // A program that is not Claude Code (Codex, a shell) is heavy work whole: its unit is in the work slice.
     let mut properties = session_properties(SessionUnit { id, project_dir: project, launch_name: &request.launch_name,
-        inherited_env, command: &command, heavy: !request.claude }).ok_or("invalid session properties")?;
+        inherited_env, command: &command, heavy: !request.claude, delegate_subgroup }).ok_or("invalid session properties")?;
     add_environment(&mut properties, &extra_env)?;
     Ok(properties)
 }
@@ -195,9 +196,9 @@ fn remove_env_file(dir: &Path) {
 /// directory or file of this id that is there already belongs to someone else (a unit of that name is running, or its
 /// leftover is): the id is taken, which is `taken` — the same answer as a taken unit name, so the next id is tried —
 /// and what is there stays.
-fn attempt<T, E>(request: &SessionRequest, id: &str, inherited: &LaunchEnv, runtime_root: Option<&Path>,
+fn attempt<T, E>(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_subgroup: bool, runtime_root: Option<&Path>,
     taken: impl FnOnce() -> E, send: impl FnOnce(Vec<(String, PropValue)>) -> Result<T, E>) -> Result<Result<T, E>, String> {
-    let properties = prepared(request, id, inherited)?;
+    let properties = prepared(request, id, inherited, delegate_subgroup)?;
     let dir = if inherited.raw.is_empty() { None } else {
         let dir = session_dir(runtime_root.ok_or("XDG_RUNTIME_DIR is not set")?, id)?;
         match write_env_file(&dir, &inherited.raw) {
@@ -216,10 +217,11 @@ fn attempt<T, E>(request: &SessionRequest, id: &str, inherited: &LaunchEnv, runt
 fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest, mut next_id: impl FnMut() -> Result<String, String>) -> Result<(PendingSession, OwnedObjectPath), StartError> {
     let inherited_env = unit_env(env::vars_os());
     let runtime_root = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let delegate_subgroup = units::delegate_subgroup_supported(proxy);
     for attempt_no in 0..3 {
         let id = next_id()?;
         let unit = names::session_unit(&id).ok_or("invalid session id")?;
-        let sent = attempt(request, &id, &inherited_env, runtime_root.as_deref(), || StartError::NameTaken, |properties| {
+        let sent = attempt(request, &id, &inherited_env, delegate_subgroup, runtime_root.as_deref(), || StartError::NameTaken, |properties| {
             let properties = units::dbus_properties(properties)?;
             let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
             proxy.call::<_, _, OwnedObjectPath>("StartTransientUnit", &(unit.as_str(), "fail", properties, aux))
@@ -342,7 +344,7 @@ mod tests {
         let inherited = unit_env(vars);
         assert_eq!(inherited.utf8, vec![("PATH".to_owned(), "/bin".to_owned()), ("RUSTAM_PROJECT".to_owned(), "/w".to_owned())]);
         assert!(inherited.raw.is_empty());
-        let env = environment(&prepared(&request(false), "abc123def456", &inherited).unwrap());
+        let env = environment(&prepared(&request(false), "abc123def456", &inherited, true).unwrap());
         assert!(!env.iter().any(|entry| names::UNIT_ONLY_ENV.iter().any(|own| entry.starts_with(&format!("{own}=")))), "{env:?}");
     }
     /// A window or a `rustam-ctl run` started from inside Claude Code holds that program's own variables; a claude in
@@ -354,7 +356,7 @@ mod tests {
             ("CLAUDE_CODE_SESSION_ID".into(), "0b6f".into()), ("CLAUDE_CODE_ENTRYPOINT".into(), "cli".into()), ("CLAUDE_RAW".into(), bad())];
         let inherited = unit_env(vars);
         assert_eq!(inherited, LaunchEnv { utf8: vec![("PATH".to_owned(), "/bin".to_owned())], raw: Vec::new() });
-        let mut properties = prepared(&request(false), "abc123def456", &inherited).unwrap();
+        let mut properties = prepared(&request(false), "abc123def456", &inherited, true).unwrap();
         assert!(!environment(&properties).iter().any(|entry| entry.starts_with("CLAUDE")), "{:?}", environment(&properties));
         // What `prepared` adds for a claude of its own (`claude_command`) comes after the cleaning and stays.
         add_environment(&mut properties, &[("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN".into(), "1".into())]).unwrap();
@@ -379,7 +381,7 @@ mod tests {
         let (key, value) = shell_prefix_env(Path::new("/opt/rustam/bin/rustam-work")).unwrap();
         assert_eq!((key.as_str(), value.as_str()), ("CLAUDE_CODE_SHELL_PREFIX", "/opt/rustam/bin/rustam-work"));
         // It survives the cleaning of the launcher's own CLAUDE* variables: it is added after it, as the launch's own.
-        let mut properties = prepared(&request(false), "abc123def456", &unit_env(vec![("CLAUDE_CODE_SHELL_PREFIX".into(), "/x".into())])).unwrap();
+        let mut properties = prepared(&request(false), "abc123def456", &unit_env(vec![("CLAUDE_CODE_SHELL_PREFIX".into(), "/x".into())]), true).unwrap();
         assert!(!environment(&properties).iter().any(|e| e.starts_with("CLAUDE")), "inherited ones are dropped");
         add_environment(&mut properties, &[(key, value)]).unwrap();
         assert!(environment(&properties).contains(&"CLAUDE_CODE_SHELL_PREFIX=/opt/rustam/bin/rustam-work".to_owned()));
@@ -392,7 +394,7 @@ mod tests {
         let inherited = unit_env(vars);
         assert_eq!(inherited.utf8, vec![("PATH".to_owned(), "/bin".to_owned()), ("HOME".to_owned(), "/home/u".to_owned())]);
         assert_eq!(inherited.raw, vec![("BAD_VALUE".into(), bad()), (bad(), "x".into())]);
-        let properties = prepared(&request(false), "abc123def456", &inherited).unwrap();
+        let properties = prepared(&request(false), "abc123def456", &inherited, true).unwrap();
         let env = environment(&properties);
         assert!(env.contains(&"PATH=/bin".to_owned()) && env.contains(&"HOME=/home/u".to_owned()), "{env:?}");
         assert!(!env.iter().any(|entry| entry.starts_with("BAD_VALUE")), "{env:?}");
@@ -402,7 +404,7 @@ mod tests {
         assert!(!exec.iter().any(|a| a == "--env-hex" || a.contains("4241445f56414c5545") || a.contains("61ff62")), "{exec:?}");
         assert!(exec[..split].iter().all(|a| a.is_ascii()), "{exec:?}");
         // Nothing for the file: no key either.
-        let plain = prepared(&request(false), "abc123def456", &unit_env(vec![("PATH".into(), "/bin".into())])).unwrap();
+        let plain = prepared(&request(false), "abc123def456", &unit_env(vec![("PATH".into(), "/bin".into())]), true).unwrap();
         let Some((_, PropValue::Strings(exec))) = plain.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
         assert!(!exec.iter().any(|a| a == "--env-file" || a == "--env-hex"), "{exec:?}");
     }
@@ -413,7 +415,7 @@ mod tests {
         let root: &Path = &root_dir;
         let inherited = unit_env(vec![("PATH".into(), "/bin".into()), ("BAD_VALUE".into(), bad())]);
         let dir = root.join("rustam/s/abc123def456");
-        let sent = attempt(&request(false), "abc123def456", &inherited, Some(root), || "taken", |properties| {
+        let sent = attempt(&request(false), "abc123def456", &inherited, true, Some(root), || "taken", |properties| {
             // At the moment the unit is sent the file is there, for its owner only, and the command line has no value.
             let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!((mode(&dir), mode(&dir.join("env"))), (0o700, 0o600));
@@ -427,17 +429,17 @@ mod tests {
         assert_eq!(sent, Err("refused"));
         assert!(!dir.exists(), "the failed try left its directory");
         // A started unit owns the directory from then on: the window leaves it.
-        attempt(&request(false), "abc123def456", &inherited, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
+        attempt(&request(false), "abc123def456", &inherited, true, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
         assert!(dir.join("env").is_file());
         // A directory that is there already (a running unit of that id has it) is not touched and is no failure of the
         // start: the id is taken, so the next one is tried; nothing is sent, and the file there stays.
         let mut sent_to_systemd = false;
-        let again = attempt(&request(false), "abc123def456", &inherited, Some(root), || "taken", |_| { sent_to_systemd = true; Ok::<_, &str>(()) });
+        let again = attempt(&request(false), "abc123def456", &inherited, true, Some(root), || "taken", |_| { sent_to_systemd = true; Ok::<_, &str>(()) });
         assert_eq!(again, Ok(Err("taken")));
         assert!(!sent_to_systemd);
         assert_eq!(std::fs::read_to_string(dir.join("env")).unwrap(), "4241445f56414c5545=61ff62\n");
         // The next id starts, beside the directory that is there.
-        attempt(&request(false), "abc123def457", &inherited, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
+        attempt(&request(false), "abc123def457", &inherited, true, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
         assert!(root.join("rustam/s/abc123def457/env").is_file() && dir.join("env").is_file());
     }
     /// A launch killed between its file and its unit leaves the directory with the file and a free lock: the reset at
@@ -516,7 +518,7 @@ mod tests {
         let _stop = StopUnit(unit.clone());
         let connection = units::connection().unwrap();
         let proxy = units::proxy(&connection).unwrap();
-        let sent = attempt(&request, &id, &inherited, Some(&runtime_root), || "taken".to_owned(), |mut properties| {
+        let sent = attempt(&request, &id, &inherited, true, Some(&runtime_root), || "taken".to_owned(), |mut properties| {
             assert!(dir.join("env").is_file(), "the file is there before the unit starts");            let Some((_, PropValue::Strings(exec))) = properties.iter_mut().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
             // The session built beside the test, and its journal records to the test's socket.
             exec[0] = session_bin.to_str().unwrap().to_owned();
@@ -539,7 +541,7 @@ mod tests {
         let root_dir = rustam_testdir::TestDir::new("launch", "no-env-file");
         let root: &Path = &root_dir;
         let inherited = unit_env(vec![("PATH".into(), "/bin".into())]);
-        attempt(&request(false), "abc123def456", &inherited, Some(root), || (), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        attempt(&request(false), "abc123def456", &inherited, true, Some(root), || (), |_| Ok::<_, ()>(())).unwrap().unwrap();
         assert!(!root.join("rustam").exists());
     }
     #[test]

@@ -1,4 +1,5 @@
-//! Show the window of a foreign terminal (KWin script on Wayland, `xdotool` on X11) and open a process monitor.
+//! Show the window of a foreign terminal (KWin script, `hyprctl` or `swaymsg` on Wayland by the compositor, `xdotool` on
+//! X11) and open a process monitor.
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,10 +103,48 @@ fn activate_x11(pids: &[u32]) -> Result<(), String> {
 
 // original:`hub/sys/focus.rs:64`
 pub fn activate_window_for(pids: &[u32]) -> Result<(), String> { activate_window_on(pids, None) }
+const UNSUPPORTED: &str = "Showing another program's window is not supported on this desktop";
+
+/// How another program's window is brought to the front on this desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Method { X11, KWin, Hyprland, Sway, Unsupported }
+
+/// The method of the desktop the environment `var` (a lookup of the process's variables) describes. On Wayland each
+/// compositor has its own way: Hyprland and Sway say so by a variable of their own; KDE says so in `XDG_CURRENT_DESKTOP`
+/// (or `KDE_FULL_SESSION`); a session that says nothing about its desktop is tried with KWin as it always was. Any other
+/// desktop (GNOME…) does not let one program raise another's window.
+fn method_for(var: impl Fn(&str) -> Option<String>) -> Method {
+    let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
+    if !set("WAYLAND_DISPLAY") { return Method::X11; }
+    if set("HYPRLAND_INSTANCE_SIGNATURE") { return Method::Hyprland; }
+    if set("SWAYSOCK") { return Method::Sway; }
+    let desktop = var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    if desktop.is_empty() || set("KDE_FULL_SESSION") || desktop.split(':').any(|part| part.eq_ignore_ascii_case("KDE")) { Method::KWin }
+    else { Method::Unsupported }
+}
+
+/// Whether `hyprctl dispatch` did its work: it answers `ok` (or nothing), and an error as text with a zero exit status.
+fn hyprctl_done(exited_ok: bool, stdout: &str) -> bool { exited_ok && matches!(stdout.trim(), "" | "ok") }
+
+/// Runs `program args` for each pid in turn (`args` makes them) until one of them is done (`done`: exit status, stdout).
+fn activate_with(pids: &[u32], program: &str, args: impl Fn(u32) -> Vec<String>, done: impl Fn(bool, &str) -> bool) -> Result<(), String> {
+    for pid in pids {
+        let output = Command::new(program).args(args(*pid)).stdin(Stdio::null()).output().map_err(|e| format!("{program}: {e}"))?;
+        if done(output.status.success(), &String::from_utf8_lossy(&output.stdout)) { return Ok(()); }
+    }
+    Err("No window found for this process".into())
+}
+
 /// `activate_window_for` with KWin called on this bus connection (the window's one, `Sessions`); blocking, so it runs
-/// on a worker thread there.
+/// on a worker thread there. The way is the desktop's (`method_for`).
 pub fn activate_window_on(pids: &[u32], connection: Option<&Connection>) -> Result<(), String> {
-    if env::var_os("WAYLAND_DISPLAY").is_some() { activate_kwin(pids, connection) } else { activate_x11(pids) }
+    match method_for(|name| env::var(name).ok()) {
+        Method::X11 => activate_x11(pids),
+        Method::KWin => activate_kwin(pids, connection),
+        Method::Hyprland => activate_with(pids, "hyprctl", |pid| vec!["dispatch".into(), "focuswindow".into(), format!("pid:{pid}")], hyprctl_done),
+        Method::Sway => activate_with(pids, "swaymsg", |pid| vec![format!("[pid={pid}]"), "focus".into()], |exited_ok, _| exited_ok),
+        Method::Unsupported => Err(UNSUPPORTED.into()),
+    }
 }
 
 /// Process monitor for `pid`: btop when `btop_installed`, otherwise htop. Returns (program, args).
@@ -115,24 +154,43 @@ fn monitor_command(pid: u32, btop_installed: bool) -> (&'static str, Vec<String>
     if btop_installed { ("btop", vec!["--filter".into(), number]) } else { ("htop", vec!["-p".into(), number]) }
 }
 
-/// Terminal command line: kitty (`--title "<monitor> pid <pid>" <monitor> <args>`) or, as fallback, xterm (`-e <monitor> <args>`).
+/// Terminal command line of the terminal program `terminal` (its file name decides): `xdg-terminal-exec` takes the command
+/// as it is (`<monitor> <args>`), kitty `--title "<monitor> pid <pid>" <monitor> <args>`, gnome-terminal `-- <monitor> <args>`,
+/// any other (konsole, xterm, `x-terminal-emulator`, a `$TERMINAL`) `-e <monitor> <args>`.
 // original:`hub/sys/focus.rs:77-79,83-84`
 fn terminal_args(terminal: &str, pid: u32, monitor: &str, monitor_args: &[String]) -> Vec<String> {
-    let mut args = if terminal == "kitty" { vec!["--title".to_owned(), format!("{monitor} pid {pid}"), monitor.to_owned()] } else { vec!["-e".to_owned(), monitor.to_owned()] };
+    let name = Path::new(terminal).file_name().and_then(|name| name.to_str()).unwrap_or(terminal);
+    let mut args = match name {
+        "xdg-terminal-exec" => vec![monitor.to_owned()],
+        "kitty" => vec!["--title".to_owned(), format!("{monitor} pid {pid}"), monitor.to_owned()],
+        "gnome-terminal" => vec!["--".to_owned(), monitor.to_owned()],
+        _ => vec!["-e".to_owned(), monitor.to_owned()],
+    };
     args.extend(monitor_args.iter().cloned());
     args
 }
 
-/// The commands that open a process monitor filtered to `pid` in a new terminal, in the order to try: kitty, then
-/// xterm when kitty is not installed; btop when installed, otherwise htop. The caller launches the first one that
+/// The terminal programs to try, in order: the desktop's own way (`xdg-terminal-exec`), the user's choice (`terminal_env`,
+/// the variable `TERMINAL`, when it is set), Debian's alternative, then the well-known ones.
+fn terminal_programs(terminal_env: Option<&str>) -> Vec<String> {
+    let mut programs = vec!["xdg-terminal-exec".to_owned()];
+    programs.extend(terminal_env.map(str::trim).filter(|terminal| !terminal.is_empty()).map(str::to_owned));
+    for terminal in ["x-terminal-emulator", "kitty", "gnome-terminal", "konsole", "xterm"] {
+        if !programs.iter().any(|known| known == terminal) { programs.push(terminal.to_owned()); }
+    }
+    programs
+}
+
+/// The commands that open a process monitor filtered to `pid` in a new terminal, in the order to try
+/// (`terminal_programs`); btop when installed, otherwise htop. The caller launches the first one that
 /// starts through its own event loop (`rustam_data::sys::proc::spawn_detached`: the child is reaped by a pidfd
 /// source, no waiting thread) — this crate starts nothing itself.
 // original:`hub/sys/focus.rs:69`
 pub fn monitor_commands(pid: u32) -> Vec<Command> {
     let (monitor, monitor_args) = monitor_command(pid, which("btop"));
-    ["kitty", "xterm"].into_iter().map(|terminal| {
-        let mut command = Command::new(terminal);
-        command.args(terminal_args(terminal, pid, monitor, &monitor_args)).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+    terminal_programs(env::var("TERMINAL").ok().as_deref()).into_iter().map(|terminal| {
+        let mut command = Command::new(&terminal);
+        command.args(terminal_args(&terminal, pid, monitor, &monitor_args)).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
         command
     }).collect()
 }
@@ -203,5 +261,47 @@ mod tests {
         let (monitor, args) = monitor_command(42, false);
         assert_eq!((monitor, args.as_slice()), ("htop", &["-p".to_owned(), "42".to_owned()][..]));
         assert_eq!(terminal_args("xterm", 42, monitor, &args), ["-e", "htop", "-p", "42"]);
+        assert_eq!(terminal_args("xdg-terminal-exec", 42, monitor, &args), ["htop", "-p", "42"]);
+        assert_eq!(terminal_args("gnome-terminal", 42, monitor, &args), ["--", "htop", "-p", "42"]);
+        assert_eq!(terminal_args("konsole", 42, monitor, &args), ["-e", "htop", "-p", "42"]);
+        assert_eq!(terminal_args("x-terminal-emulator", 42, monitor, &args), ["-e", "htop", "-p", "42"]);
+        // A `$TERMINAL` with a path is told by its file name.
+        assert_eq!(terminal_args("/usr/bin/kitty", 42, monitor, &args), ["--title", "htop pid 42", "htop", "-p", "42"]);
+        assert_eq!(terminal_args("/opt/term/foot", 42, monitor, &args), ["-e", "htop", "-p", "42"]);
+    }
+
+    #[test]
+    fn terminals_are_tried_in_the_documented_order() {
+        assert_eq!(terminal_programs(None), ["xdg-terminal-exec", "x-terminal-emulator", "kitty", "gnome-terminal", "konsole", "xterm"]);
+        assert_eq!(terminal_programs(Some("foot")), ["xdg-terminal-exec", "foot", "x-terminal-emulator", "kitty", "gnome-terminal", "konsole", "xterm"]);
+        assert_eq!(terminal_programs(Some("  ")), terminal_programs(None));
+        assert_eq!(terminal_programs(Some("kitty")), ["xdg-terminal-exec", "kitty", "x-terminal-emulator", "gnome-terminal", "konsole", "xterm"]);
+    }
+
+    fn method(vars: &[(&str, &str)]) -> Method {
+        method_for(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned()))
+    }
+
+    #[test]
+    fn the_way_to_show_a_window_follows_the_compositor() {
+        assert_eq!(method(&[]), Method::X11, "no Wayland: xdotool as always");
+        assert_eq!(method(&[("DISPLAY", ":0"), ("XDG_CURRENT_DESKTOP", "GNOME")]), Method::X11);
+        assert_eq!(method(&[("WAYLAND_DISPLAY", "wayland-1"), ("XDG_CURRENT_DESKTOP", "KDE")]), Method::KWin);
+        assert_eq!(method(&[("WAYLAND_DISPLAY", "wayland-1"), ("XDG_CURRENT_DESKTOP", "ubuntu:KDE")]), Method::KWin);
+        assert_eq!(method(&[("WAYLAND_DISPLAY", "wayland-1")]), Method::KWin, "a desktop that is not named is tried with KWin");
+        assert_eq!(method(&[("WAYLAND_DISPLAY", "wayland-1"), ("HYPRLAND_INSTANCE_SIGNATURE", "abc"), ("XDG_CURRENT_DESKTOP", "Hyprland")]), Method::Hyprland);
+        assert_eq!(method(&[("WAYLAND_DISPLAY", "wayland-1"), ("SWAYSOCK", "/run/user/1/sway.sock"), ("XDG_CURRENT_DESKTOP", "sway")]), Method::Sway);
+        assert_eq!(method(&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "GNOME")]), Method::Unsupported);
+        assert_eq!(method(&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")]), Method::Unsupported);
+        assert_eq!(method(&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "X-Cinnamon-like")]), Method::Unsupported);
+        assert_eq!(UNSUPPORTED, "Showing another program's window is not supported on this desktop");
+    }
+
+    #[test]
+    fn hyprctl_answers() {
+        assert!(hyprctl_done(true, "ok\n"));
+        assert!(hyprctl_done(true, ""));
+        assert!(!hyprctl_done(true, "Window not found"));
+        assert!(!hyprctl_done(false, "ok"));
     }
 }

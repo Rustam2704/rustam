@@ -131,7 +131,12 @@ impl Toasts {
             shown.until = now + shown.entry.life();
             return true;
         }
-        if self.queue.len() >= WAITING { self.queue.pop_front(); }
+        if self.queue.len() >= WAITING {
+            // The oldest that only tells something goes; one with a button is an offer the user can still take ("Restart
+            // now"), so it keeps its place unless every waiting toast has one.
+            let plain = self.queue.iter().position(|e| e.button.is_none()).unwrap_or(0);
+            self.queue.remove(plain);
+        }
         self.queue.push_back(entry);
         if self.shown.is_some() { return false; }
         self.show_next(now); true
@@ -487,6 +492,19 @@ mod tests {
         let mut seen = Vec::new();
         while t.dismiss(t0) { if let Some((text, _)) = t.current() { seen.push(text.to_owned()); } }
         assert_eq!(seen, ["m15", "m16", "m17", "m18", "m19"], "the oldest waiting went");
+    }
+    #[test]
+    fn a_waiting_toast_with_a_button_is_not_pushed_out_by_plain_ones() {
+        let t0 = Instant::now();
+        let mut t = Toasts::default();
+        t.push("shown", false, t0);
+        let button = ToastButton { label: "Restart now".into(), action: Box::new(|_, _| {}) };
+        t.push_with("installed", false, Some(button), t0);
+        for k in 0..20 { t.push(format!("m{k}"), false, t0); }
+        assert_eq!(t.waiting(), WAITING);
+        let mut seen = Vec::new();
+        while t.dismiss(t0) { if let Some((text, _)) = t.current() { seen.push(text.to_owned()); } }
+        assert_eq!(seen, ["installed", "m16", "m17", "m18", "m19"], "the offer kept its place; the plain ones went");
     }
     /// Every letter 8 px wide, a line 16 high; a wrapped text is laid by the window's own rule (`text::layout`).
     struct Letters;
