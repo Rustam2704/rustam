@@ -11,6 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 use rustam_tree::{Caret, Color, Key, Kind, Laid, Leaf, Node, Point, RectPx, Span, TextSpec};
 use crate::app::Cx;
@@ -25,9 +26,13 @@ pub(in crate::ui) enum Join { Nothing, Tab, Line }
 impl Join {
     fn text(self) -> &'static str { match self { Join::Nothing => "", Join::Tab => "\t", Join::Line => "\n" } }
 }
-/// One text of the panel: its leaf's key, its text as made (no cuts) and what joins it to the next.
-#[derive(Clone, Debug)]
-struct Piece { key: Key, spec: TextSpec, join: Join }
+/// What a copy gives of the bytes `from..to` of a text that is not shown as written (a message's Markdown rendered copies
+/// the Markdown).
+pub(in crate::ui) type CopyOf = Rc<dyn Fn(usize, usize) -> String>;
+/// One text of the panel: its leaf's key, its text as made (no cuts), what joins it to the next, and what a copy of it gives
+/// when that is not its text shown.
+#[derive(Clone)]
+struct Piece { key: Key, spec: TextSpec, join: Join, copy: Option<CopyOf> }
 fn full_of(spec: &TextSpec) -> String { spec.spans.iter().map(|s| s.text.as_str()).collect() }
 
 /// One end of the selection: a text (its key) and a byte of its text.
@@ -50,6 +55,8 @@ pub(in crate::ui) struct ReadSelect {
     drag: Cell<Option<Held>>,
     /// The last press (time, logical point, key), to tell the second click.
     clicks: Option<(Instant, (f64, f64), Key)>,
+    /// The place in a text the last press of the left button was on (none: it was on no text).
+    pressed: Option<End>,
 }
 
 impl ReadSelect {
@@ -61,9 +68,12 @@ impl ReadSelect {
         (a != b).then(|| (a.min(b), a.max(b)))
     }
     /// The text leaf `node` of the panel, named in reading order, with the selection drawn on it when it covers it.
-    pub(in crate::ui) fn text(&self, mut node: Node, join: Join) -> Node {
+    pub(in crate::ui) fn text(&self, node: Node, join: Join) -> Node { self.named(node, join, None) }
+    /// As `text`, for a text whose copy is not its text shown: `copy` gives the copy of its bytes `from..to`.
+    pub(in crate::ui) fn text_mapped(&self, node: Node, join: Join, copy: CopyOf) -> Node { self.named(node, join, Some(copy)) }
+    fn named(&self, mut node: Node, join: Join, copy: Option<CopyOf>) -> Node {
         let Kind::Leaf(Leaf::Text(spec)) = &mut node.kind else { return node };
-        self.next.borrow_mut().push(Piece { key: node.key, spec: spec.clone(), join });
+        self.next.borrow_mut().push(Piece { key: node.key, spec: spec.clone(), join, copy });
         let Some((a, b)) = self.ordered() else { return node };
         let Some(rank) = self.rank.borrow().get(&node.key).copied() else { return node };
         if rank < a.0 || rank > b.0 { return node; }
@@ -112,7 +122,8 @@ impl ReadSelect {
     /// or selects the word on the second click; elsewhere the selection goes. True when what is shown changed.
     pub(in crate::ui) fn press(&mut self, laid: &Laid, p: Point, at: (f64, f64), now: Instant, scale: u32, cx: &Cx) -> bool {
         let had = self.ordered().is_some();
-        let Some(end) = self.end_at(laid, p, scale, cx, true) else {
+        self.pressed = self.end_at(laid, p, scale, cx, true);
+        let Some(end) = self.pressed else {
             self.chosen.set(None); self.drag.set(None); self.clicks = None;
             return had;
         };
@@ -143,6 +154,9 @@ impl ReadSelect {
         if !moved && !words { let had = self.ordered().is_some(); self.chosen.set(None); return (had, None); }
         (false, self.selected())
     }
+    /// The text and the byte of it the last press of the left button was on (`end_at` at the press); none when it was on no
+    /// text. A click without a drag reads it to know what is under it (a link of a message).
+    pub(in crate::ui) fn pressed(&self) -> Option<End> { self.pressed }
     /// Whether the left button is held since a press on a text.
     pub(in crate::ui) fn held(&self) -> bool { self.drag.get().is_some() }
     /// The selection goes (another part of the window took the pointer or the keyboard). True when one was shown.
@@ -170,7 +184,10 @@ impl ReadSelect {
             let full = full_of(&piece.spec);
             let from = if r == a.0 { a.1.min(full.len()) } else { 0 };
             let to = if r == b.0 { b.1.min(full.len()) } else { full.len() };
-            out.push_str(full.get(from..to.max(from)).unwrap_or_default());
+            match &piece.copy {
+                Some(copy) => if to > from { out.push_str(&copy(from, to)); },
+                None => out.push_str(full.get(from..to.max(from)).unwrap_or_default()),
+            }
             if r != b.0 { out.push_str(piece.join.text()); }
         }
         (!out.is_empty()).then_some(out)

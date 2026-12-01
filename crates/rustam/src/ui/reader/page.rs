@@ -1,6 +1,7 @@
 //! The conversation read (`Ready`) and what is in the tree of it (`Frame`): its paragraphs, the pager, the "Tool output"
 //! switch, the search, and the nodes of the reader's work area.
 use super::*;
+use crate::ui::markdown::{self, Doc};
 
 fn name_of(role: Role) -> Option<&'static str> {
     match role { Role::User => Some("You"), Role::Assistant => Some("Claude"), Role::ToolResult => Some("Tool output"), Role::System => Some("System"), Role::Summary => Some("Summary"), Role::Output => Some("Output"), Role::Thinking => Some("Thinking"), Role::Tool => None }
@@ -13,10 +14,14 @@ fn label_of(block: &Block) -> Option<String> {
     let name = name_of(block.role)?;
     Some(block.time.map_or_else(|| format!("{name}\n"), |t| format!("{name} · {}\n", t.with_timezone(&Local).format("%H:%M"))))
 }
-/// The whole text of a paragraph, its label line and its text: what the selection counts its places in.
+/// A paragraph as shown: its label line (empty for a tool call) and its text's Markdown rendered (`markdown.rs`, as the chat
+/// panel shows it).
+pub(super) fn shown_parts(block: &Block) -> (String, Doc) { (label_of(block).unwrap_or_default(), markdown::parse(&block.text)) }
+/// The whole text of a paragraph as shown, its label line and its rendered text: what the selection counts its places in and
+/// the search finds in. A copy gives the text as written (`Ready::selected_text`).
 pub(super) fn full_of(block: &Block) -> String {
-    let mut full = label_of(block).unwrap_or_default();
-    full.push_str(&block.text);
+    let (mut full, doc) = shown_parts(block);
+    full.push_str(doc.text());
     full
 }
 /// The tool output is smaller: the old hub's `tool_result` tag has the scale 0.9.
@@ -38,7 +43,8 @@ pub(super) fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (T
         spans.push(Span { text: line, color: label_color(block.role), size, weight: 700, italic: false, image: None, family: family.cloned() });
     }
     let color = match block.role { Role::User | Role::Assistant => TEXT, _ => MUTED };
-    spans.push(Span { text: block.text.clone(), color, size, weight: 400, italic: matches!(block.role, Role::System | Role::Summary), image: None, family: family.cloned() });
+    let base = markdown::Base { size, color, family: family.cloned(), italic: matches!(block.role, Role::System | Role::Summary) };
+    spans.extend(markdown::spans(&markdown::parse(&block.text), &base));
     (TextSpec { spans, wrap: true, ellipsis: false, selectable: false, caret: None }, body_at)
 }
 
@@ -250,7 +256,8 @@ impl Ready {
     /// The paragraphs for the switch as it is now; the anchor stays, the search runs again.
     pub(super) fn reshow(&mut self) {
         self.shown = (0..self.blocks.len()).filter(|&i| self.shown_block(i)).collect();
-        let items = self.shown.iter().map(|&i| Item { id: i as u64, kind: self.blocks[i].role as u8, text: self.blocks[i].text.clone() }).collect();
+        // The search finds in the text shown (its Markdown rendered): its hits are on the words seen.
+        let items = self.shown.iter().map(|&i| Item { id: i as u64, kind: self.blocks[i].role as u8, text: markdown::parse(&self.blocks[i].text).into_text() }).collect();
         self.pager.set_items(items);
         if !self.query.is_empty() { self.pager.search(&self.query, false); }
     }
@@ -1456,5 +1463,26 @@ mod tests {
         ui.tick(now + Interval::from_millis(300), &mut cx);
         ui.tick(now + Interval::from_millis(600), &mut cx);
         assert_eq!(ready_of(&ui).pager.offset(), lifted, "the reader did not move after the last move");
+    }
+    /// A paragraph's Markdown is shown rendered; the search finds the words shown (a word inside `**…**` included, its hit
+    /// where the rendered text has it), and a copy gives the text as written.
+    #[test]
+    fn a_paragraph_shows_its_markdown_rendered_finds_its_words_and_copies_its_source() {
+        let mut t = transcript();
+        t.blocks[1].text = "Some **bold word** and `code`".into();
+        let mut r = Ready::new(t, 1.0, (11.0, None));
+        let (spec, body_at) = spec_of(&r.blocks[1], 13.0, None);
+        let shown: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(&shown[body_at..], "Some bold word and code");
+        assert_eq!(shown, full_of(&r.blocks[1]), "the selection counts in the text shown");
+        assert!(spec.spans.iter().any(|s| s.text == "bold word" && s.weight == 700));
+        assert!(spec.spans.iter().any(|s| s.text == "code" && s.family.as_deref() == Some("monospace")));
+        r.pager.search("bold word", false);
+        let hits: Vec<_> = r.pager.hits().iter().map(|h| (h.item, h.start, h.end)).collect();
+        assert_eq!(hits, [(1, 5, 14)], "found in the text shown, where it is shown");
+        r.chosen = Some((Spot { block: 1, at: body_at + 5 }, Spot { block: 1, at: body_at + 14 }));
+        assert_eq!(r.selected_text().as_deref(), Some("**bold word**"));
+        r.chosen = Some((Spot { block: 1, at: 0 }, Spot { block: 1, at: shown.len() }));
+        assert_eq!(r.selected_text(), Some(format!("{}Some **bold word** and `code`", &shown[..body_at])));
     }
 }
