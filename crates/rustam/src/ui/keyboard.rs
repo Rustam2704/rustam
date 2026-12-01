@@ -426,7 +426,7 @@ pub(super) mod tests {
             ("rename dialog", |r| { r.ui.run_act(Act::Rename, Target::Session(14), &mut r.cx); assert!(r.ui.dialog.is_some()); }),
         ];
         // Closers: Esc; a click aside on the window's blank margin; the opener's own button again (where it has one).
-        let closers: [(&str, fn(&mut Rig)); 2] = [
+        let closers: [(&str, Open); 2] = [
             ("Esc", |r| plain(r, 0xff1b)),
             ("click aside", |r| click_at(r, 1.0, 1.0, 0x110)),
         ];
