@@ -36,6 +36,8 @@ struct Options {
     sample: bool,
     freeze_anim: bool,
     no_cursor_shape: bool,
+    /// `--client-decorations`: the window asks for and shows its own frame, whatever the compositor says.
+    client_decorations: bool,
     script: Vec<ui::ScriptAction>,
     attach: Option<String>,
     take: bool,
@@ -54,7 +56,7 @@ fn help_text() -> String {
                     "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--ui-font desktop|NAME] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--quit] [--close-tab ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works; the main window (no --instance) always has it (not in the --sample, --demo and --attach modes)
   --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --quit            Tell the running window to leave (as Ctrl+Q) and return when it is gone; opens no window\n  --close-tab ID    Close the tab of session or conversation ID in the running window, as its close control does; opens no window\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --ui-font desktop|NAME  Draw the interface in the desktop's font (desktop) or in NAME; without it: DejaVu Sans\n  --demo           Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help\n  --version, -V     Print the name and the version"
     );
-    text.push_str("\n  --no-cursor-shape  Do not use wp_cursor_shape_v1 (test of the cursor-theme path)\n  --take-over        (used by rustam itself)\n  --guard            (used by rustam itself)\n");
+    text.push_str("\n  --no-cursor-shape  Do not use wp_cursor_shape_v1 (test of the cursor-theme path)\n  --client-decorations  Draw the window's own frame even where the compositor draws one (test of the frame GNOME needs)\n  --take-over        (used by rustam itself)\n  --guard            (used by rustam itself)\n");
     text
 }
 /// The options of the old hub (`--select`, `--open-new`, `--open-resume`) and `--instance` are taken by `rustam-instance`;
@@ -69,6 +71,7 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
         sample: false,
         freeze_anim: false,
         no_cursor_shape: false,
+        client_decorations: false,
         script: Vec::new(),
         attach: None,
         take: false,
@@ -97,6 +100,7 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
             "--sample" => out.sample = true,
             "--freeze-anim" => out.freeze_anim = true,
             "--no-cursor-shape" => out.no_cursor_shape = true,
+            "--client-decorations" => out.client_decorations = true,
             "--ui-font" => out.ui_font = fonts::UiFont::parse(&args.next().ok_or("--ui-font needs a family name or desktop")?)?,
             "--script" => out.script = parse_script(&args.next().ok_or("--script needs ACTIONS")?)?,
             "--blink-on-start" => out.blink_on_start = true,
@@ -226,7 +230,7 @@ enum Import {
 /// `script`: the launch's `--script` goes to the import-error window when it opens (its steps `import-retry` and
 /// `import-quit` act there); the main window that follows a retry then starts without one.
 #[allow(clippy::too_many_arguments)]
-fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &Option<String>, render_stats: &Arc<RenderStats>, ui_font: &fonts::UiFont, script: &mut Vec<ui::ScriptAction>, exit_after: Option<Duration>, no_cursor_shape: bool) -> Result<Import, Box<dyn Error>> {
+fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &Option<String>, render_stats: &Arc<RenderStats>, ui_font: &fonts::UiFont, script: &mut Vec<ui::ScriptAction>, exit_after: Option<Duration>, no_cursor_shape: bool, client_decorations: bool) -> Result<Import, Box<dyn Error>> {
     let dirs = migrate::Dirs::from_places(places, state.to_path_buf());
     let (outcome, carried) = match migrate::run(&dirs) {
         Ok(outcome) => (outcome, Vec::new()),
@@ -246,7 +250,7 @@ fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &O
             ui.initial(&mut cx);
             let before = import_instance(Request { commands: Vec::new(), activation_token: token.clone() }, inbox, handover.clone(), end.clone());
             // `--exit-after` ends this window too (a test's window must not wait for an answer for ever).
-            wl::run(Box::new(ui), cx, exit_after, before, ui_font, no_cursor_shape, None)?;
+            wl::run(Box::new(ui), cx, exit_after, before, ui_font, no_cursor_shape, client_decorations, None)?;
             let Some(outcome) = end.borrow_mut().take() else { return Ok(Import::Quit) };
             (outcome, handover.requests().into_iter().flat_map(|request| request.commands).collect())
         }
@@ -379,7 +383,7 @@ fn start() -> Result<(), Box<dyn Error>> {
             // shows it (Retry / Quit) before this window is made; nothing is left half done, the next start repeats the move.
             // (The window it replaces has made the move already.)
             if options.instance.is_none() && !options.take_over {
-                match import_phase(&places, state,&token, &render_stats, &options.ui_font, &mut script, options.exit_after, options.no_cursor_shape)? {
+                match import_phase(&places, state,&token, &render_stats, &options.ui_font, &mut script, options.exit_after, options.no_cursor_shape, options.client_decorations)? {
                     Import::Done(carried) => options.commands.extend(carried),
                     Import::Quit => return Ok(()),
                 }
@@ -417,7 +421,7 @@ fn start() -> Result<(), Box<dyn Error>> {
         Box::new(ui)
     };
     let child = received.map(takeover::Child::new);
-    let stats = wl::run(content, cx, options.exit_after, before, &options.ui_font, options.no_cursor_shape, child)?;
+    let stats = wl::run(content, cx, options.exit_after, before, &options.ui_font, options.no_cursor_shape, options.client_decorations, child)?;
     if options.stats {
         println!("present_bytes={} stale_outside_bytes={} buffers={}", stats.present_bytes, stats.stale_outside_bytes, stats.buffers);
         if options.attach.is_some() {
@@ -445,6 +449,12 @@ mod tests {
         let cwd = std::env::temp_dir();
         assert!(!parse(Vec::new(), &cwd).unwrap().unwrap().no_cursor_shape);
         assert!(parse(args(&["--sample", "--no-cursor-shape"]), &cwd).unwrap().unwrap().no_cursor_shape);
+    }
+    #[test]
+    fn client_decorations_is_an_opt_in_window_key() {
+        let cwd = std::env::temp_dir();
+        assert!(!parse(Vec::new(), &cwd).unwrap().unwrap().client_decorations);
+        assert!(parse(args(&["--sample", "--client-decorations"]), &cwd).unwrap().unwrap().client_decorations);
     }
     #[test]
     fn hub_keys_and_window_keys_may_come_in_any_order() {

@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use calloop::EventLoop;
 use calloop::signals::{Signal, Signals};
@@ -23,10 +25,15 @@ use smithay_client_toolkit::seat::pointer::{CursorIcon, PointerEvent, PointerEve
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::reexports::csd_frame::{DecorationsFrame, FrameAction, FrameClick, ResizeEdge};
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as XdgResizeEdge;
+use smithay_client_toolkit::seat::pointer::PointerData;
+use smithay_client_toolkit::shell::xdg::{XdgShell, XdgSurface};
+use smithay_client_toolkit::shell::xdg::fallback_frame::FallbackFrame;
 use smithay_client_toolkit::shell::xdg::window::{
-    Window, WindowConfigure, WindowDecorations, WindowHandler,
+    DecorationMode, Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
+use smithay_client_toolkit::subcompositor::SubcompositorState;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
@@ -137,6 +144,19 @@ pub struct Win {
     seat_state: SeatState,
     compositor: CompositorState,
     shm: Shm,
+    /// The frame the window draws itself where the compositor draws none (`configure`, `draw_frame`): subsurfaces of the
+    /// window's surface, so it is declared before `window` and goes first. `None` until the compositor says the
+    /// decorations are the client's, and for ever when the compositor has no `wl_subcompositor`.
+    frame: Option<FallbackFrame<Win>>,
+    /// The subcompositor the frame needs; taken away when the frame could not be made, so that is tried once.
+    subcompositor: Option<Arc<SubcompositorState>>,
+    /// `--client-decorations`: every configure counts as "the decorations are the client's" (a test of the frame on a
+    /// compositor that decorates the window itself).
+    client_decorations: bool,
+    /// The last configure left the window with its own frame around the content (the owner of "the frame is shown").
+    framed: bool,
+    /// The pointer image the frame asked for last, since the pointer came onto it (`None`: nothing given yet).
+    frame_shape: Option<Shape>,
     window: Window,
     viewport: Option<WpViewport>,
     _fractional: Option<WpFractionalScaleV1>,
@@ -217,6 +237,9 @@ impl Win {
         if self.scale120 == scale { return; }
         self.scale120 = scale;
         self.rebuild = true;
+        if let Some(frame) = &mut self.frame {
+            frame.set_scaling_factor(frame_scale(scale));
+        }
         if matches!(self.pointer_image, PointerImage::Theme(_))
             && let Some(look @ Shown::Shape(_)) = self.pointer_look.shown
         {
@@ -391,8 +414,144 @@ impl Win {
             self.content.tick(now, &mut cx);
             self.flush_events(&mut cx);
         }
+        // The frame is drawn before the window's own commit so that one commit shows both; a frame that needs the parent's
+        // commit (its parts are synchronised with it) and finds none made in this pass gets a bare one.
+        let sync = self.draw_frame();
+        let commits = self.stats.commits;
         self.render()?;
+        if sync && self.stats.commits == commits {
+            self.window.commit();
+        }
         Ok(())
+    }
+    /// The compositor's word on the decorations came: the frame is made once when they are the client's (`want`), shown and
+    /// given the window's state and abilities; when the server draws them, a frame that exists is hidden. `true`: the
+    /// window has its frame now.
+    fn update_frame(&mut self, want: bool, c: &WindowConfigure) -> bool {
+        if !want {
+            if let Some(frame) = &mut self.frame {
+                frame.set_hidden(true);
+            }
+            return false;
+        }
+        if self.frame.is_none()
+            && let Some(subcompositor) = &self.subcompositor
+        {
+            match FallbackFrame::new(&self.window, &self.shm, subcompositor.clone(), self.qh.clone()) {
+                Ok(mut frame) => {
+                    frame.set_title("rustam");
+                    frame.set_scaling_factor(frame_scale(self.scale120));
+                    self.frame = Some(frame);
+                }
+                Err(e) => {
+                    eprintln!("rustam: the window's own frame could not be made: {e}");
+                    self.subcompositor = None;
+                }
+            }
+        }
+        let Some(frame) = &mut self.frame else { return false };
+        frame.set_hidden(false);
+        frame.update_state(c.state);
+        frame.update_wm_capabilities(c.capabilities);
+        true
+    }
+    /// The frame and the window's geometry for the content of `size`: the geometry is the content with the frame around it
+    /// (the frame's parts lie outside the content's surface), the window's smallest size counts the frame too. A change
+    /// of "framed" gives a new picture, so a commit carries the new geometry.
+    fn place_frame(&mut self, size: Size, framed: bool) {
+        let geometry = match &mut self.frame {
+            Some(frame) if framed => {
+                let (w, h) = (NonZeroU32::new(size.w).unwrap_or(NonZeroU32::MIN), NonZeroU32::new(size.h).unwrap_or(NonZeroU32::MIN));
+                frame.resize(w, h);
+                let (x, y) = frame.location();
+                let (ow, oh) = frame.add_borders(size.w, size.h);
+                Some((x, y, ow, oh))
+            }
+            // a frame that was shown and is hidden: the geometry is the content's again
+            Some(_) => Some((0, 0, size.w, size.h)),
+            None => None,
+        };
+        if let Some((x, y, w, h)) = geometry {
+            self.window.xdg_surface().set_window_geometry(x, y, w as i32, h as i32);
+        }
+        if framed != self.framed {
+            self.framed = framed;
+            let least = match &self.frame {
+                Some(frame) if framed => frame.add_borders(MIN_SIZE.0, MIN_SIZE.1),
+                _ => MIN_SIZE,
+            };
+            self.window.set_min_size(Some(least));
+            self.rebuild = true;
+        }
+    }
+    /// Draw the frame if the compositor's word, the size, the window's state or the pointer over a button made it stale.
+    /// `true`: the frame's parts wait for the parent surface's next commit.
+    fn draw_frame(&mut self) -> bool {
+        match &mut self.frame {
+            Some(frame) if !frame.is_hidden() && frame.is_dirty() => frame.draw(),
+            _ => false,
+        }
+    }
+    /// What the pointer did on a surface that is not the window's: the frame's parts. The frame names the pointer's image
+    /// and the action a click on it means.
+    fn frame_pointer(&mut self, pointer: &wl_pointer::WlPointer, event: &PointerEvent) {
+        let Some(frame) = self.frame.as_mut() else { return };
+        let (x, y) = event.position;
+        let moved = |frame: &mut FallbackFrame<Win>, at: Duration| frame.click_point_moved(at, &event.surface.id(), x, y);
+        let icon = match event.kind {
+            PointerEventKind::Enter { serial } => {
+                self.pointer_serial = Some(serial);
+                // the image is undefined since the enter: it is given again whatever it was
+                self.frame_shape = None;
+                moved(frame, Duration::ZERO)
+            }
+            PointerEventKind::Motion { time } => moved(frame, Duration::from_millis(u64::from(time))),
+            PointerEventKind::Leave { .. } => {
+                self.pointer_serial = None;
+                self.frame_shape = None;
+                frame.click_point_left();
+                None
+            }
+            PointerEventKind::Press { button, serial, time } | PointerEventKind::Release { button, serial, time } => {
+                let click = match button {
+                    BTN_LEFT => FrameClick::Normal,
+                    BTN_RIGHT => FrameClick::Alternate,
+                    _ => return,
+                };
+                let pressed = matches!(event.kind, PointerEventKind::Press { .. });
+                if let Some(action) = frame.on_click(Duration::from_millis(u64::from(time)), click, pressed) {
+                    self.frame_action(pointer, serial, action);
+                }
+                None
+            }
+            PointerEventKind::Axis { .. } => None,
+        };
+        if let Some(shape) = icon.map(frame_shape)
+            && self.frame_shape != Some(shape)
+        {
+            self.frame_shape = Some(shape);
+            self.show_pointer(Shown::Shape(shape));
+        }
+    }
+    /// What a click on the frame means: the window is moved, resized, closed, minimised or maximised.
+    fn frame_action(&mut self, pointer: &wl_pointer::WlPointer, serial: u32, action: FrameAction) {
+        let Some(data) = pointer.data::<PointerData<()>>() else { return };
+        let seat = data.seat();
+        match action {
+            // the one door out of the loop, as `request_close` and Ctrl+Q
+            FrameAction::Close => self.exit = true,
+            FrameAction::Minimize => self.window.set_minimized(),
+            FrameAction::Maximize => self.window.set_maximized(),
+            FrameAction::UnMaximize => self.window.unset_maximized(),
+            FrameAction::ShowMenu(x, y) => self.window.show_window_menu(seat, serial, (x, y)),
+            FrameAction::Resize(edge) => {
+                if let Some(edge) = xdg_edge(edge) {
+                    self.window.resize(seat, serial, edge);
+                }
+            }
+            FrameAction::Move => self.window.move_(seat, serial),
+            _ => {}
+        }
     }
     /// Hand the queued events to the content and apply what it asked for. A paste answered at once (own text)
     /// queues its event while the previous ones are handled, so go on until the queue is empty.
@@ -514,8 +673,53 @@ fn cursor_icon(shape: Shape) -> CursorIcon {
         Shape::Text => CursorIcon::Text,
         Shape::ColResize => CursorIcon::ColResize,
         Shape::RowResize => CursorIcon::RowResize,
-        _ => unreachable!("the tree only asks for five visible cursor shapes"),
+        Shape::NResize => CursorIcon::NResize,
+        Shape::NeResize => CursorIcon::NeResize,
+        Shape::EResize => CursorIcon::EResize,
+        Shape::SeResize => CursorIcon::SeResize,
+        Shape::SResize => CursorIcon::SResize,
+        Shape::SwResize => CursorIcon::SwResize,
+        Shape::WResize => CursorIcon::WResize,
+        Shape::NwResize => CursorIcon::NwResize,
+        _ => unreachable!("the tree and the frame only ask for the arrow, the hand, the text bar and the resize shapes"),
     }
+}
+
+/// The left and the right button of a pointer (linux input codes).
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+/// The frame's pointer image (the frame names a cursor icon: the arrow over the bar, a resize arrow over an edge) as the
+/// shape the window gives the compositor.
+fn frame_shape(icon: CursorIcon) -> Shape {
+    match icon {
+        CursorIcon::NResize => Shape::NResize,
+        CursorIcon::NeResize => Shape::NeResize,
+        CursorIcon::EResize => Shape::EResize,
+        CursorIcon::SeResize => Shape::SeResize,
+        CursorIcon::SResize => Shape::SResize,
+        CursorIcon::SwResize => Shape::SwResize,
+        CursorIcon::WResize => Shape::WResize,
+        CursorIcon::NwResize => Shape::NwResize,
+        _ => Shape::Default,
+    }
+}
+/// The frame's scale: its parts take a whole one (the fractional scale rounds up).
+fn frame_scale(scale120: u32) -> f64 {
+    f64::from(scale120.div_ceil(120).max(1))
+}
+/// The edge `xdg_toplevel.resize` takes for the one the frame named; none for "no edge".
+fn xdg_edge(edge: ResizeEdge) -> Option<XdgResizeEdge> {
+    Some(match edge {
+        ResizeEdge::Top => XdgResizeEdge::Top,
+        ResizeEdge::Bottom => XdgResizeEdge::Bottom,
+        ResizeEdge::Left => XdgResizeEdge::Left,
+        ResizeEdge::TopLeft => XdgResizeEdge::TopLeft,
+        ResizeEdge::BottomLeft => XdgResizeEdge::BottomLeft,
+        ResizeEdge::Right => XdgResizeEdge::Right,
+        ResizeEdge::TopRight => XdgResizeEdge::TopRight,
+        ResizeEdge::BottomRight => XdgResizeEdge::BottomRight,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -760,6 +964,24 @@ fn fit_bounds(start: Size, bounds: Option<(u32, u32)>) -> Size {
     Size { w: fit(start.w, bw, MIN_SIZE.0), h: fit(start.h, bh, MIN_SIZE.1) }
 }
 
+/// The size of the content for a configure. `new_size` is the window's size as the compositor names it (an axis it leaves
+/// to the window is `None`), `own` the content's own size. With a frame, the compositor's size is the outer one: `add` says
+/// what the frame makes of the content's own size, `subtract` what is left inside the frame of an outer size (no frame:
+/// the sizes pass unchanged). The content is never smaller than a point.
+fn content_size(
+    new_size: (Option<NonZeroU32>, Option<NonZeroU32>),
+    own: Size,
+    add: impl Fn(u32, u32) -> (u32, u32),
+    subtract: impl Fn(NonZeroU32, NonZeroU32) -> (Option<NonZeroU32>, Option<NonZeroU32>),
+) -> Size {
+    let (outer_w, outer_h) = add(own.w, own.h);
+    let one = NonZeroU32::MIN;
+    let w = new_size.0.unwrap_or_else(|| NonZeroU32::new(outer_w).unwrap_or(one));
+    let h = new_size.1.unwrap_or_else(|| NonZeroU32::new(outer_h).unwrap_or(one));
+    let (w, h) = subtract(w, h);
+    Size { w: w.unwrap_or(one).get(), h: h.unwrap_or(one).get() }
+}
+
 /// The window's icon: the one picture the tray draws too (`rustam-tray/assets/app-icon-96.png`).
 const ICON_PNG: &[u8] = rustam_tray::icon::ICON_PNG;
 /// The side of the icon and its pixels as `wl_shm` ARGB8888 wants them: little-endian words, B G R A bytes, colour multiplied
@@ -816,6 +1038,52 @@ mod start_tests {
         let at = png.data().as_chunks::<4>().0.iter().position(|p| p[3] == 255 && p[0] != p[2]).expect("an opaque coloured pixel");
         let (rgba, bgra) = (&png.data()[at * 4..at * 4 + 4], &bytes[at * 4..at * 4 + 4]);
         assert_eq!([bgra[2], bgra[1], bgra[0], bgra[3]], [rgba[0], rgba[1], rgba[2], rgba[3]]);
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    fn nz(n: u32) -> Option<NonZeroU32> { NonZeroU32::new(n) }
+    /// The fallback frame's borders: 4 on each side, a 24 header on top.
+    fn add(w: u32, h: u32) -> (u32, u32) { (w + 8, h + 32) }
+    fn subtract(w: NonZeroU32, h: NonZeroU32) -> (Option<NonZeroU32>, Option<NonZeroU32>) {
+        (nz(w.get().saturating_sub(8)), nz(h.get().saturating_sub(32)))
+    }
+    #[test]
+    fn the_content_is_the_configure_size_less_the_frame() {
+        let own = Size { w: 1100, h: 740 };
+        assert_eq!(content_size((nz(900), nz(700)), own, add, subtract), Size { w: 892, h: 668 });
+    }
+    #[test]
+    fn without_a_size_the_frame_wraps_the_content_that_was() {
+        let own = Size { w: 1100, h: 740 };
+        assert_eq!(content_size((None, None), own, add, subtract), own);
+        assert_eq!(content_size((nz(900), None), own, add, subtract), Size { w: 892, h: 740 });
+    }
+    #[test]
+    fn no_frame_leaves_the_sizes_as_they_are_and_a_tiny_one_is_a_point() {
+        let own = Size { w: 1100, h: 740 };
+        let (same_add, same_sub) = (|w, h| (w, h), |w, h| (Some(w), Some(h)));
+        assert_eq!(content_size((nz(900), nz(700)), own, same_add, same_sub), Size { w: 900, h: 700 });
+        assert_eq!(content_size((None, None), own, same_add, same_sub), own);
+        assert_eq!(content_size((nz(5), nz(30)), own, add, subtract), Size { w: 1, h: 1 }, "never nothing");
+    }
+    #[test]
+    fn the_frames_resize_cursors_are_the_compositors_shapes_and_back() {
+        for icon in [CursorIcon::NResize, CursorIcon::NeResize, CursorIcon::EResize, CursorIcon::SeResize,
+                     CursorIcon::SResize, CursorIcon::SwResize, CursorIcon::WResize, CursorIcon::NwResize] {
+            assert_eq!(cursor_icon(frame_shape(icon)), icon);
+        }
+        assert_eq!(frame_shape(CursorIcon::Default), Shape::Default, "over the bar: the arrow");
+    }
+    #[test]
+    fn the_frame_takes_whole_scales_and_the_edges_map_to_xdg() {
+        for (scale120, expected) in [(0, 1.0), (120, 1.0), (150, 2.0), (240, 2.0), (241, 3.0)] {
+            assert_eq!(frame_scale(scale120), expected);
+        }
+        assert_eq!(xdg_edge(ResizeEdge::TopLeft), Some(XdgResizeEdge::TopLeft));
+        assert_eq!(xdg_edge(ResizeEdge::None), None);
     }
 }
 
@@ -1042,6 +1310,7 @@ pub type Guard = Box<dyn Leaving>;
 /// another instance); `Some(guard)`: go on, the guard is dropped when the window is gone.
 pub type BeforeWindow = Box<dyn FnOnce(&LoopHandle<'static, Win>) -> Result<Option<Guard>, Box<dyn Error>>>;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     content: Box<dyn Content>,
     mut initial: Cx,
@@ -1049,6 +1318,7 @@ pub fn run(
     before_window: BeforeWindow,
     ui_font: &crate::fonts::UiFont,
     no_cursor_shape: bool,
+    client_decorations: bool,
     take_over: Option<crate::takeover::Child>,
 ) -> Result<Stats, Box<dyn Error>> {
     let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
@@ -1080,6 +1350,11 @@ pub fn run(
     let compositor = CompositorState::bind(&globals, &qh)?;
     let xdg = XdgShell::bind(&globals, &qh)?;
     let shm = Shm::bind(&globals, &qh)?;
+    // The frame of a window whose decorations are the client's needs it; without it no frame is drawn (as before).
+    let subcompositor = SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh).ok().map(Arc::new);
+    if subcompositor.is_none() {
+        eprintln!("rustam: the compositor has no wl_subcompositor; the window draws no frame of its own");
+    }
     let activation = ActivationState::bind(&globals, &qh).ok();
     let cursor_shape = if no_cursor_shape { None } else { CursorShapeManager::bind(&globals, &qh).ok() };
     let clipboard = Clipboard::bind(&globals, &qh);
@@ -1098,7 +1373,8 @@ pub fn run(
     } else {
         None
     };
-    let window = xdg.create_window(surface, WindowDecorations::RequestServer, &qh);
+    let decorations = if client_decorations { WindowDecorations::RequestClient } else { WindowDecorations::RequestServer };
+    let window = xdg.create_window(surface, decorations, &qh);
     window.set_title("rustam");
     window.set_app_id("rustam");
     window.set_min_size(Some(MIN_SIZE));
@@ -1121,6 +1397,11 @@ pub fn run(
         seat_state: SeatState::new(&globals, &qh),
         compositor,
         shm,
+        frame: None,
+        subcompositor,
+        client_decorations,
+        framed: false,
+        frame_shape: None,
         window,
         viewport,
         _fractional: fractional,
@@ -1325,10 +1606,15 @@ impl WindowHandler for Win {
         // The first size the window picks itself fits the room the compositor offers (GTK does the same with its
         // default size): a start size wider than the screen would leave the window's right part past its edge.
         let own = if self.configured { self.logical } else { fit_bounds(self.logical, c.suggested_bounds) };
-        let size = Size {
-            w: c.new_size.0.map_or(own.w, |v| v.get()),
-            h: c.new_size.1.map_or(own.h, |v| v.get()),
+        // Where the compositor draws no frame (GNOME) the window draws its own, around the content: the size the
+        // configure names is then the outer one, and the content gets what is left inside the frame.
+        let mode = if self.client_decorations { DecorationMode::Client } else { c.decoration_mode };
+        let framed = self.update_frame(mode == DecorationMode::Client && !states.fullscreen, &c);
+        let size = match &self.frame {
+            Some(frame) if framed => content_size(c.new_size, own, |w, h| frame.add_borders(w, h), |w, h| frame.subtract_borders(w, h)),
+            _ => content_size(c.new_size, own, |w, h| (w, h), |w, h| (Some(w), Some(h))),
         };
+        self.place_frame(size, framed);
         if size != self.logical {
             self.logical = size;
             self.rebuild = true;
@@ -1546,11 +1832,13 @@ impl PointerHandler for Win {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
         for e in events {
+            // Any other surface of the window is a part of its frame (the cursor icon's own surface takes no events).
             if &e.surface != self.window.wl_surface() {
+                self.frame_pointer(pointer, e);
                 continue;
             }
             let (x, y) = e.position;
