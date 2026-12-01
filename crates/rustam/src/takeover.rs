@@ -330,7 +330,11 @@ pub fn commit_layout() -> Result<(), String> {
     layout::switch(&dirs, &lock, &id).map_err(|e| format!("making {id} current: {e}"))?;
     layout::make_true(&dirs, &lock).map_err(|e| format!("the links: {e}"))?;
     // A build that is current and true is installed; failing to remove the unused ones is a warning, not a failure of it.
-    if let Err(error) = layout::collect(&dirs, &lock) { eprintln!("rustam: install: removing unused builds: {error}"); }
+    match layout::collect(&dirs, &lock) {
+        // the plugin folders of the removed builds go with them
+        Ok(removed) => if let Err(error) = rustam_client::plugin::forget(&removed) { eprintln!("rustam: install: {error}"); },
+        Err(error) => eprintln!("rustam: install: removing unused builds: {error}"),
+    }
     Ok(())
 }
 

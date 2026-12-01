@@ -715,6 +715,45 @@ fn remove_any(path: &Path) -> io::Result<()> {
     (if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }).map_err(|e| wrap(path, "removing", e))
 }
 
+/// What `beside(path, what)` makes, of any process: `.<leaf>.<what>-<pid>` in the folder of `path`.
+fn made_beside(path: &Path, what: &str) -> io::Result<Vec<PathBuf>> {
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else { return Ok(Vec::new()) };
+    let prefix = format!(".{}.{what}-", leaf.to_string_lossy());
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(wrap(parent, "listing", e)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| wrap(parent, "listing", e))?;
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|name| name.strip_prefix(prefix.as_str()));
+        if pid.is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())) && !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The files under `share/` that a build under `versions/` other than `current` lists and `package` (the current one) does
+/// not: the copies that were placed for that build. Only paths this program's package may hold.
+fn stale_shares(dirs: &Dirs, current: &str, package: &Package) -> io::Result<BTreeSet<String>> {
+    let listed: BTreeSet<&str> = package.files.iter().map(|f| f.path.as_str()).collect();
+    let versions = dirs.versions();
+    let mut stale = BTreeSet::new();
+    for entry in fs::read_dir(&versions).map_err(|e| wrap(&versions, "listing", e))? {
+        let entry = entry.map_err(|e| wrap(&versions, "listing", e))?;
+        let Some(id) = entry.file_name().to_str().filter(|id| valid_id(id) && *id != current).map(str::to_owned) else { continue };
+        let Ok(manifest) = Package::read_manifest(&dirs.version(&id).join(MANIFEST)) else { continue };
+        for file in manifest.files {
+            if file.path.starts_with("share/") && !listed.contains(file.path.as_str()) && dirs.app.path_ok(&file.path) { stale.insert(file.path); }
+        }
+    }
+    Ok(stale)
+}
+
 /// Makes everything outside `versions/` true again for the current build; idempotent.
 pub fn make_true(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<Step>> {
     let root = dirs.root();
@@ -736,6 +775,12 @@ pub fn make_true(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<Step>> {
         if entry.file_name().to_string_lossy().starts_with(TEMP) { leftovers.push(entry.path()) }
     }
     leftovers.sort();
+    // and the names a link or a copy is made under before it is renamed into place (`beside`), left by a process that
+    // ended in between (a power cut): under the lock nobody is making one, so each of them is a leftover
+    let root_files = [("current", "link"), ("previous", "link"), (FAILED, "tmp"), (PENDING, "tmp")].map(|(name, what)| (root.join(name), what));
+    let bin_links = dirs.app.binaries.iter().map(|name| (dirs.bin.join(name), "link"));
+    let share_copies = package.files.iter().filter(|f| f.path.starts_with("share/")).map(|f| (dirs.data.join(&f.path["share/".len()..]), "tmp"));
+    for (path, what) in root_files.into_iter().chain(bin_links).chain(share_copies) { leftovers.extend(made_beside(&path, what)?) }
     for path in leftovers {
         remove_any(&path)?;
         steps.push(Step { path, changed: true });
@@ -766,6 +811,17 @@ pub fn make_true(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<Step>> {
             write_over(&dest, &bytes, 0o644)?;
         }
         steps.push(Step { path: dest, changed: !same });
+    }
+    // (3b) the copies of share/ that another installed build has and the current one does not (an icon of a size it no
+    // longer ships): they were placed for that build, and nothing else removes them
+    for path in stale_shares(dirs, &current_id, &package)? {
+        let dest = dirs.data.join(&path["share/".len()..]);
+        let mut gone = made_beside(&dest, "tmp")?;
+        if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) { gone.push(dest) }
+        for path in gone {
+            fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?;
+            steps.push(Step { path, changed: true });
+        }
     }
     // (4) a previous that is no use
     let previous_link = root.join("previous");

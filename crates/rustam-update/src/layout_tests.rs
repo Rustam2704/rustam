@@ -636,3 +636,56 @@ fn collect_keeps_the_waiting_build_and_a_record_whose_folder_is_gone_goes() {
     collect(&dirs, &lock).unwrap();
     assert_eq!(pending(&dirs), None);
 }
+
+#[test]
+fn make_true_removes_what_a_replace_cut_short_left_and_nothing_of_anybody_else() {
+    let td = TestDir::new("update", "beside-leftovers");
+    let dirs = Dirs::under(&RUSTAM, &td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let id = add(&dirs, &lock, &package(&td, "p", "p", false)).unwrap().id;
+    switch(&dirs, &lock, &id).unwrap();
+    make_true(&dirs, &lock).unwrap();
+    // what a power cut between the making and the rename leaves (`beside`), with the pid of a process long gone
+    let apps = dirs.data.join("applications");
+    let left = [dirs.bin.join(".rustam.link-4242"), dirs.bin.join(".rustam-ctl.link-7"), apps.join(".rustam.desktop.tmp-4242"),
+        dirs.data.join("icons/hicolor/48x48/apps/.rustam.png.tmp-99"), dirs.root().join(".current.link-5"), dirs.root().join(".pending.tmp-5")];
+    for path in &left { symlink("nowhere", path).unwrap() }
+    // names that only look alike are somebody else's
+    let foreign = [dirs.bin.join(".rustam.link-12x"), dirs.bin.join(".other.link-12"), apps.join(".rustam.desktop.tmp-"), apps.join("rustam.desktop.tmp-1")];
+    for path in &foreign { fs::write(path, "mine").unwrap() }
+    let steps = make_true(&dirs, &lock).unwrap();
+    for path in &left {
+        assert!(fs::symlink_metadata(path).is_err(), "{} is left", path.display());
+        assert!(steps.contains(&Step { path: path.clone(), changed: true }), "{}", path.display());
+    }
+    for path in &foreign { assert!(path.exists(), "{} was removed", path.display()) }
+    assert!(make_true(&dirs, &lock).unwrap().iter().all(|step| !step.changed), "idempotent");
+}
+
+#[test]
+fn make_true_removes_a_copy_of_share_that_the_new_build_does_not_have() {
+    let td = TestDir::new("update", "stale-share");
+    let dirs = Dirs::under(&RUSTAM, &td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    // the old build ships an icon of a size the new one does not
+    let old_dir = files(&td, "old", "old");
+    fs::create_dir_all(old_dir.join("share/icons/hicolor/64x64/apps")).unwrap();
+    fs::write(old_dir.join("share/icons/hicolor/64x64/apps/rustam.png"), "png-64").unwrap();
+    let old = add(&dirs, &lock, &Package::seal(&RUSTAM, &old_dir, &build(false)).unwrap()).unwrap().id;
+    switch(&dirs, &lock, &old).unwrap();
+    make_true(&dirs, &lock).unwrap();
+    let big = dirs.data.join("icons/hicolor/64x64/apps/rustam.png");
+    assert!(big.is_file());
+    let new = add(&dirs, &lock, &package(&td, "new", "new", false)).unwrap().id;
+    switch(&dirs, &lock, &new).unwrap();
+    let steps = make_true(&dirs, &lock).unwrap();
+    assert!(!big.exists(), "the old build's icon is gone");
+    assert!(steps.contains(&Step { path: big.clone(), changed: true }));
+    assert!(dirs.data.join("icons/hicolor/48x48/apps/rustam.png").is_file(), "the new build's icon is there");
+    // the old build is still installed (previous): its copy is not placed again, and a second pass changes nothing
+    assert!(make_true(&dirs, &lock).unwrap().iter().all(|step| !step.changed));
+    // going back places it again
+    switch(&dirs, &lock, &old).unwrap();
+    make_true(&dirs, &lock).unwrap();
+    assert!(big.is_file());
+}
