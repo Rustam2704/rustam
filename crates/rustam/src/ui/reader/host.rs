@@ -431,12 +431,14 @@ impl Host {
         true
     }
     /// A press of the left button at `point` (logical) on the place `spot` of the text (`shift`: the window's Shift, held
-    /// with it, carries the selection there). True when the selection changed.
-    pub(super) fn text_press(&mut self, spot: Spot, point: (f64, f64), now: Instant, shift: bool) -> bool {
+    /// with it, carries the selection there; `ctrl`: one click with Ctrl opens what it is on, `Ready::ctrl_click`). True when
+    /// the selection changed.
+    pub(super) fn text_press(&mut self, spot: Spot, point: (f64, f64), now: Instant, (shift, ctrl): (bool, bool)) -> bool {
         let Some(ready) = self.ready_mut() else { return false };
         let n = ready.count_click(now, spot.block, point);
         let before = ready.chosen;
         ready.press(spot, n, shift);
+        if ctrl { ready.press_with_ctrl(); }
         ready.chosen != before || ready.chosen.is_some_and(|(a, b)| a != b)
     }
     /// The button is held on the text: a drag is going on.

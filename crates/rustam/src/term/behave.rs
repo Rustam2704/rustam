@@ -309,6 +309,30 @@ fn words_of(line: &[RowChar]) -> Vec<(usize, usize)> {
     words
 }
 
+/// The path word of a text that is not a screen — a paragraph of the conversation reader, a message of the Chat panel —
+/// at its byte `at`, with its runs with the words beside it on its line (`spaced_runs`), read as `Pane::word_at` reads a
+/// line of the terminal. Such a text has no rows a program wrapped, so nothing is glued. A place right after a word is
+/// that word's: a click on the right half of its last letter puts the place there.
+pub(crate) fn path_text_in(text: &str, at: usize) -> Option<PathText> {
+    /// The letters of a long line read around the place: the columns of a line are 16 bits wide.
+    const AROUND: usize = 2048;
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) { at -= 1; }
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let col = text[start..at].chars().count();
+    let skip = col.saturating_sub(AROUND);
+    let line: Vec<RowChar> = text[start..end].chars().skip(skip).take(2 * AROUND).enumerate()
+        .map(|(i, c)| RowChar { c, col: u16::try_from(i).unwrap_or(u16::MAX), width: 1, faint: false }).collect();
+    let col = col - skip;
+    let words = words_of(&line);
+    let k = word_under(&line, &words, col).or_else(|| col.checked_sub(1).and_then(|c| word_under(&line, &words, c)))?;
+    let (from, to) = words[k];
+    let word: String = line[from..to].iter().map(|c| c.c).collect();
+    let spaced = if WEB_WORDS.iter().any(|w| word.contains(w)) { Vec::new() } else { spaced_runs(&line, &words, k) };
+    Some(PathText { text: word, glued: Vec::new(), spaced })
+}
+
 /// Whether a line's text reaches the right edge of the screen: its last cell stands in the last column of its last row
 /// (`rows` rows of `cols` columns, the line's cells counted on from row to row). Claude Code breaks a word longer than
 /// its width — a long web address — at the edge and goes on after an indent on the next row: a row filled to the

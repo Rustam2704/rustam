@@ -117,7 +117,8 @@ pub(super) struct Spot { pub(super) block: usize, pub(super) at: usize }
 /// did not (two clicks, Shift). `edge`: the
 /// pointer is above or below the reader and the last step scrolled it: the device point and the moment of the next step
 /// (one moment of the window's shared slot, `Host::edge_due`; it goes with the drag).
-pub(super) struct Drag { words: bool, origin: (Spot, Spot), moved: bool, keep: bool, pub(super) edge: Option<(Point, Instant)> }
+/// `ctrl`: one click with Ctrl held, which opens the path or address under it when the pointer does not move (`ctrl_click`).
+pub(super) struct Drag { words: bool, origin: (Spot, Spot), moved: bool, keep: bool, ctrl: bool, pub(super) edge: Option<(Point, Instant)> }
 /// The time between two steps of the scroll while the pointer is held still above or below the reader: GTK's text view scrolls
 /// again at every frame there (the scroll moves its scrollbar, the window lays out anew and sends the pointer's place again,
 /// `gtk_window_native_layout` → `gdk_surface_request_motion`), so one frame of 60 Hz.
@@ -156,13 +157,27 @@ impl Ready {
     pub(super) fn press(&mut self, spot: Spot, clicks: u8, shift: bool) {
         if shift && let Some((anchor, _)) = self.chosen {
             self.chosen = Some((anchor, spot));
-            self.drag = Some(Drag { words: false, origin: (anchor, anchor), moved: false, keep: true, edge: None });
+            self.drag = Some(Drag { words: false, origin: (anchor, anchor), moved: false, keep: true, ctrl: false, edge: None });
             return;
         }
         let words = clicks >= 2;
         let (a, b) = self.part_at(spot, words);
         self.chosen = Some((a, b));
-        self.drag = Some(Drag { words, origin: (a, b), moved: false, keep: words, edge: None });
+        self.drag = Some(Drag { words, origin: (a, b), moved: false, keep: words, ctrl: false, edge: None });
+    }
+    /// The press just made was held with Ctrl: if the button goes up with no move, it is a click that opens what it is on.
+    /// A press with Shift (carrying the selection) or of two clicks (words) is not.
+    pub(super) fn press_with_ctrl(&mut self) {
+        if let Some(drag) = self.drag.as_mut() { drag.ctrl = !drag.words && !drag.keep; }
+    }
+    /// The button is held after a Ctrl+press that has not moved: the path word under it (`term::open::path_text_in`, on the
+    /// paragraph's text as shown), which its release opens. A drag with Ctrl selects as one without; a move that selected
+    /// nothing (a hand's tremble within the letter) is still the click.
+    pub(super) fn ctrl_click(&self) -> Option<crate::term::open::PathText> {
+        let nothing = self.chosen.is_none_or(|(a, b)| a == b);
+        let drag = self.drag.as_ref().filter(|d| d.ctrl && (!d.moved || nothing))?;
+        let spot = drag.origin.0;
+        crate::term::open::path_text_in(&full_of(&self.blocks[spot.block]), spot.at)
     }
     /// The pointer moved with the button held, to `spot`: the selection runs from the part first selected to the part there.
     pub(super) fn drag_to(&mut self, spot: Spot) -> bool {

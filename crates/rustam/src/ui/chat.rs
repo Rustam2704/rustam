@@ -491,6 +491,15 @@ impl Chat {
         let (_, doc) = parsed(&self.parsed, id, block, self.folded(id, block));
         doc.link_at(at).map(str::to_owned)
     }
+    /// The path word (or address written as text) the last press on message `id`'s text was on, read as the terminal
+    /// reads its line (`term::open::path_text_in`), for a Ctrl+click.
+    fn word_pressed(&self, id: u64) -> Option<crate::term::open::PathText> {
+        let end = self.select.pressed().filter(|e| e.key == message_key(id).child_text("text"))?;
+        let block = self.block(id)?;
+        let at = end.at.checked_sub(label_of(block).len())?;
+        let (_, doc) = parsed(&self.parsed, id, block, self.folded(id, block));
+        crate::term::open::path_text_in(doc.text(), at)
+    }
     /// The wheel or the bar moved the panel's scroll: the pager follows the tree.
     fn scrolled(&mut self, y: i32) {
         let delta = i64::from(y) - self.pager.offset();
@@ -886,6 +895,13 @@ impl Ui {
                     if let Err(e) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { self.toast_error(format!("Could not open the link: {e}"), cx); }
                     return Some(true);
                 }
+                // A click with Ctrl on a path or an address of the message opens it, as Ctrl+click in the terminal does,
+                // resolved in the tab's project folder; the terminal stays where it is.
+                if self.fields.ctrl() && let Some(word) = self.chat.word_pressed(id) {
+                    let dir = super::view::selected_row(&self.model, &self.state).map(|row| row.project_id).and_then(|p| self.project_dir(p));
+                    self.open_text_job(crate::term::open::Job::Open(word), dir);
+                    return Some(true);
+                }
                 self.chat_jump(id, cx);
                 return Some(true);
             }
@@ -1240,6 +1256,8 @@ mod tests {
         for pressed in [true, false] {
             r.ui.event(InputEvent::Key { raw: 46, keysym: 0x63, unshifted: 0x63, base: 0x63, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
         }
+        // Ctrl is let go (the compositor says so), so the next click is a plain one.
+        r.ui.event(InputEvent::Modifiers(Modifiers::default()), &mut r.cx);
         let pane = &r.ui.pane.as_ref().unwrap().pane;
         assert_eq!(pane.recorded_inputs(), vec![vec![0x03]], "Ctrl+C interrupts the program");
         assert_eq!(pane.marked_for_tests().0, None, "the owner's input took the mark away");
@@ -1334,6 +1352,8 @@ mod tests {
             r.ui.event(InputEvent::Key { raw: 46, keysym: 0x63, unshifted: 0x63, base: 0x63, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
         }
         assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, text.clone())], "Ctrl+C copies it");
+        // Ctrl is let go (the compositor says so), so the next click is a plain one.
+        r.ui.event(InputEvent::Modifiers(Modifiers::default()), &mut r.cx);
         click(&mut r, message_key(2).child_text("text"));
         assert_eq!(r.ui.chat.marked, Some(2), "a click is still a click on the message");
         assert_eq!(r.ui.chat.select.selected(), None, "and takes the selection away");
@@ -1390,5 +1410,24 @@ mod tests {
         click(&mut r, message_key(0).child_text("text"));
         assert_eq!(r.ui.chat.marked, Some(0), "no link under the press: a click on the message");
         assert_eq!(r.spawned.borrow().len(), 1);
+    }
+    /// A click with Ctrl on a path written in a message asks the worker of `term::open` to open it, as Ctrl+click in the
+    /// terminal does, and leaves the terminal where it is; without Ctrl it is a click on the message.
+    #[test]
+    fn a_ctrl_click_on_a_path_in_a_message_opens_it_and_a_plain_click_jumps() {
+        use crate::term::open::{Job, PathText};
+        use crate::wl::input::Modifiers;
+        let mut r = window("chat-path", &(user("a question") + &answer("see /tmp/x.txt")));
+        open(&mut r);
+        r.ui.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut r.cx);
+        // In the rig a place in a text is its end: the press is on the path's last letter.
+        click(&mut r, message_key(1).child_text("text"));
+        let word = PathText { text: "/tmp/x.txt".into(), glued: Vec::new(), spaced: vec!["see /tmp/x.txt".into()] };
+        assert_eq!(std::mem::take(&mut r.ui.reader.open_jobs), [Job::Open(word)]);
+        assert_eq!(r.ui.chat.marked, None, "the terminal was not scrolled");
+        r.ui.event(InputEvent::Modifiers(Modifiers::default()), &mut r.cx);
+        click(&mut r, message_key(1).child_text("text"));
+        assert!(r.ui.reader.open_jobs.is_empty(), "without Ctrl nothing is opened");
+        assert_eq!(r.ui.chat.marked, Some(1), "a click on the message");
     }
 }

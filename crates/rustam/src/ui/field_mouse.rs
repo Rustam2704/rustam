@@ -45,11 +45,14 @@ impl FieldId {
 
 /// The gesture of the left button in a one-line field.
 #[derive(Default)]
-pub struct FieldMouse { pointer: FieldPointer, field: Option<FieldId>, shift: bool }
+pub struct FieldMouse { pointer: FieldPointer, field: Option<FieldId>, shift: bool, ctrl: bool }
 impl FieldMouse {
     /// Shift as the last keyboard event said it: the window's one copy, followed here before anything takes an event. The
     /// reader's presses (its text, its search field, its composer) read it too.
     pub(super) fn shift(&self) -> bool { self.shift }
+    /// Ctrl as the last keyboard event said it, followed as Shift is: a click with it on the reader's text or a message of
+    /// the Chat panel opens the path or address under it.
+    pub(super) fn ctrl(&self) -> bool { self.ctrl }
 }
 
 impl Ui {
@@ -101,7 +104,7 @@ impl Ui {
     /// with the button held since are the field's; the release ends the gesture and goes on. True when the event was taken.
     pub(super) fn field_mouse_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         match ev {
-            InputEvent::Modifiers(mods) | InputEvent::Key { mods, .. } => { self.fields.shift = mods.shift; false }
+            InputEvent::Modifiers(mods) | InputEvent::Key { mods, .. } => { (self.fields.shift, self.fields.ctrl) = (mods.shift, mods.ctrl); false }
             InputEvent::PointerButton { x, y, button: 0x110, pressed: true } => {
                 let p = self.point(*x, *y);
                 let Some(f) = self.field_at(p) else { return false };

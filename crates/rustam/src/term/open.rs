@@ -11,6 +11,9 @@ use rustam_openpath::{self as openpath, Target, act, resolve::Place};
 
 use crate::wl::Win;
 
+/// The path word of a text that is not a screen (the reader's, the Chat panel's), for a Ctrl+click there.
+pub(crate) use super::behave::path_text_in;
+
 /// A text of the screen that may name a path: the word under the pointer (or a selected text), its readings glued to
 /// the pieces a program that wraps its own text left on the rows around it (`glued`, the longest first, checked with
 /// the word as `near`), and its runs with the words beside it on its line (`spaced`, the longest first, each a whole
@@ -270,6 +273,25 @@ mod tests {
         assert_eq!(run(Job::Hover { serial: 3, texts }, &seen, &place), Some(Answer::Hover { serial: 3, found: true }));
         assert_eq!(run(Job::Hover { serial: 4, texts: vec![PathText::plain("nothing".into())] }, &seen, &place), Some(Answer::Hover { serial: 4, found: false }));
         assert!(seen.calls.take().is_empty());
+    }
+
+    /// A Ctrl+click in a text that is not a screen (the reader, the Chat panel) reads the word at the place as the
+    /// terminal does, on the place's own line, with the runs a name with blanks may be; a web address alone.
+    #[test]
+    fn the_word_of_a_text_at_a_place_is_read_as_on_a_line_of_the_terminal() {
+        let text = "Saved to /tmp/a.txt, see\nthe file /w/мой отчёт.txt now and https://e.org/a b";
+        let at = text.find("a.txt").unwrap();
+        assert_eq!(path_text_in(text, at).map(|t| t.text), Some("/tmp/a.txt,".to_owned()));
+        // Right after the word (a click on the right half of its last letter) is the word's too.
+        assert_eq!(path_text_in(text, text.find(", see").unwrap() + 1).map(|t| t.text), Some("/tmp/a.txt,".to_owned()));
+        let name = path_text_in(text, text.find("отчёт").unwrap() + 2).unwrap();
+        assert_eq!(name.text, "отчёт.txt");
+        assert!(name.glued.is_empty() && name.spaced.contains(&"/w/мой отчёт.txt".to_owned()), "{name:?}");
+        assert!(!name.spaced.iter().any(|run| run.contains("see")), "the runs stay on the place's line: {name:?}");
+        let web = path_text_in(text, text.find("e.org").unwrap()).unwrap();
+        assert_eq!((web.text.as_str(), web.spaced.len()), ("https://e.org/a", 0));
+        assert_eq!(path_text_in(text, text.find(" now").unwrap() + 1).map(|t| t.text), Some("now".to_owned()));
+        assert_eq!(path_text_in("a  b", 2), None, "between two blanks: no word");
     }
 
     /// The time of one request (a new `Place`, as each job builds one, and one resolve) on real folders, read only:

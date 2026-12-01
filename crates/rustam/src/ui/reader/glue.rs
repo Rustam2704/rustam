@@ -89,8 +89,8 @@ impl Ui {
                 // A press on a paragraph gives the text the keyboard and begins a selection there.
                 let on_text = self.reader.ready().is_some_and(|r| r.frame.paras.iter().any(|p| hit.contains(&para_key(p.id))));
                 let moved = moved | (on_text && self.reader_keys(Focus::Text));
-                let shift = self.fields.shift();
-                let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), cx.now(), shift));
+                let mods = (self.fields.shift(), self.fields.ctrl());
+                let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), cx.now(), mods));
                 if moved || chose { self.rebuild(cx); }
                 return false;
             }
@@ -123,9 +123,12 @@ impl Ui {
             }
             InputEvent::PointerMove { x, y } if self.reader.dragging() => { self.reader_drag(self.point(*x, *y), cx.now(), cx); return true; }
             InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.dragging() => {
+                // A click with Ctrl opens the path or address it is on, as Ctrl+click in the terminal does.
+                let word = self.reader.ready().and_then(Ready::ctrl_click);
                 let (cleared, text) = self.reader.ready_mut().map_or((false, None), Ready::release);
                 // The selection made goes to the primary selection, as the terminal's does when its button goes up.
                 if let Some(text) = text { cx.copy(Board::Primary, text); }
+                if let Some(word) = word { self.reader_open_job(crate::term::open::Job::Open(word)); }
                 if cleared { self.rebuild(cx); }
                 return false;
             }
@@ -418,24 +421,34 @@ impl Ui {
     /// folder by the worker of `term::open`; "Nothing to open" comes back as a toast (`take_reader_opened`). True when
     /// a job was given.
     pub(in crate::ui) fn reader_open_path(&mut self, menu: bool) -> bool {
-        use crate::term::open::{Job, Opener, PathText, Search};
+        use crate::term::open::{Job, PathText};
         // The composer's selection while it has the keyboard and a selection; else the selection of the conversation.
         let own = if self.reader_focus() == Some(Focus::Compose) { self.reader.compose_selection() } else { None };
         let Some(selected) = own.or_else(|| self.reader.text_selection()) else { return false };
         let text = selected.trim().trim_start_matches('@').trim_matches('"').trim();
         if text.is_empty() { return false; }
+        let text = PathText::plain(text.to_owned());
+        self.reader_open_job(if menu { Job::Reveal(text) } else { Job::Open(text) });
+        true
+    }
+    /// Gives `job` (Ctrl+Shift+O, a Ctrl+click on the text) to the worker of `term::open`, which resolves its text in the
+    /// folder of the reader's project.
+    fn reader_open_job(&mut self, job: crate::term::open::Job) {
         let dir = self.reader.row().and_then(|row| self.model.sessions.iter().find(|s| s.id == row))
             .and_then(|s| self.model.projects.iter().find(|p| p.id == s.project_id)).map(|p| p.dir.clone());
-        let text = PathText::plain(text.to_owned());
-        let job = if menu { Job::Reveal(text) } else { Job::Open(text) };
+        self.open_text_job(job, dir);
+    }
+    /// Gives `job` to the window's worker of `term::open` for a text that is not a terminal's (the reader's, the Chat
+    /// panel's), resolved in `dir` when it is a folder; "Nothing to open" comes back as a toast (`take_reader_opened`).
+    pub(in crate::ui) fn open_text_job(&mut self, job: crate::term::open::Job, dir: Option<std::path::PathBuf>) {
+        use crate::term::open::{Opener, Search};
         #[cfg(test)]
-        if self.handle.is_none() { self.reader.open_jobs.push(job); return true; }
+        if self.handle.is_none() { self.reader.open_jobs.push(job); return; }
         if self.reader.opener.is_none() { self.reader.opener = self.handle.as_ref().and_then(Opener::new); }
         match &self.reader.opener {
             Some(opener) => opener.start(job, Search { cwd: dir.filter(|d| d.is_dir()), roots: self.settings.roots.clone(), open_at_line: self.settings.open_at_line.clone() }),
             None => eprintln!("rustam: opening a path: the window has no event loop yet"),
         }
-        true
     }
     /// The answers of the worker the reader's Ctrl+Shift+O gave its job to: a message goes to the toast.
     pub(in crate::ui) fn take_reader_opened(&mut self, cx: &mut Cx) {
@@ -823,5 +836,39 @@ mod tests {
         let three = chosen_text(&ui).expect("the Shift+press carries the selection");
         let tail = full_of(&ready_of(&ui).blocks[on_screen[2] as usize]);
         assert_eq!(three, format!("{two}\n\n{tail}"), "the selection runs on to the end of the third paragraph");
+    }
+    /// A click with Ctrl on a path in the text asks the worker of `term::open` to open the word under it, as Ctrl+click
+    /// in the terminal does; a click without Ctrl only clicks, and a drag with Ctrl selects and opens nothing.
+    #[test]
+    fn a_ctrl_click_on_a_path_in_the_text_opens_it_and_a_plain_click_or_a_ctrl_drag_does_not() {
+        use crate::term::open::{Job, PathText};
+        let (mut ui, mut cx) = rig();
+        let mut t = transcript();
+        // The reader opens at the conversation's end.
+        if let Some(last) = t.blocks.last_mut() { last.text = "/tmp/x.txt".into(); }
+        open(&mut ui, &mut cx, t);
+        let shown: Vec<(u64, String)> = ui.reader.paragraphs().into_iter().map(|id| (id, full_of(&ready_of(&ui).blocks[id as usize]))).collect();
+        let id = shown.iter().find(|(_, text)| text.contains("/tmp/x.txt")).unwrap_or_else(|| panic!("the path's paragraph: {shown:?}")).0;
+        let text = ui.laid.get(para_key(id).child_text("text")).unwrap().rect;
+        // The path is the paragraph's last line, after its label.
+        let on_path = (f64::from(text.x + 12), f64::from(text.bottom() - 4));
+        let ctrl = |ui: &mut Ui, cx: &mut Cx, ctrl: bool| ui.event(InputEvent::Modifiers(Modifiers { ctrl, ..Modifiers::default() }), cx);
+        click(&mut ui, &mut cx, on_path);
+        assert!(ui.reader.open_jobs.is_empty(), "a click without Ctrl opens nothing");
+        ctrl(&mut ui, &mut cx, true);
+        cx.set_now(cx.now() + std::time::Duration::from_secs(1));
+        click(&mut ui, &mut cx, on_path);
+        assert_eq!(std::mem::take(&mut ui.reader.open_jobs), [Job::Open(PathText::plain("/tmp/x.txt".into()))]);
+        assert!(chosen_text(&ui).is_none(), "the click selected nothing");
+        // A drag with Ctrl selects, as one without.
+        cx.set_now(cx.now() + std::time::Duration::from_secs(1));
+        // (The rig measures no letters: the drag goes to the paragraph before.)
+        let (from, to) = (on_path, centre(&ui, para_key(shown[shown.len() - 2].0).child_text("text")));
+        ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: true }, &mut cx);
+        ui.event(InputEvent::PointerMove { x: to.0, y: to.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: to.0, y: to.1, button: 0x110, pressed: false }, &mut cx);
+        assert!(chosen_text(&ui).is_some_and(|t| !t.is_empty()), "the drag selected");
+        assert!(ui.reader.open_jobs.is_empty(), "a drag with Ctrl opens nothing");
     }
 }
