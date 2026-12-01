@@ -12,8 +12,9 @@ use crate::rundir::RuntimeDir;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// How far a view may fall behind the live stream before it is told `TooSlow` and closed.
-const MAX_PENDING: usize = 4 * 1024 * 1024;
+/// How far a view may fall behind the live stream before it is told `TooSlow` and closed, unless the session was
+/// started with another limit (`--view-limit`, which the tests give to need less output).
+pub const MAX_PENDING: usize = 4 * 1024 * 1024;
 
 /// How long a closing client, whose queue is not empty, gets to take at least a byte of it. A client that takes
 /// nothing for this long is left (the session, the owner of the end, must not hang on a suspended or stuck client); one
@@ -80,6 +81,8 @@ pub struct Connection {
     queued: usize,
     /// The waiting bytes of the live stream: what the slow-view limit counts.
     queued_live: usize,
+    /// The slow-view limit of `queued_live` (`MAX_PENDING` unless the session was given another).
+    limit: usize,
     /// Decided to close: nothing more is queued, the connection goes once its queue has been written.
     pub closing: bool,
     /// The last time the socket took a byte of the queue; set again when the connection begins to close, so the time a
@@ -87,7 +90,7 @@ pub struct Connection {
     progressed: Instant,
 }
 impl Connection {
-    pub fn new(stream: UnixStream) -> io::Result<Self> {
+    pub fn new(stream: UnixStream, limit: usize) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         Ok(Self {
             stream,
@@ -98,6 +101,7 @@ impl Connection {
             offset: 0,
             queued: 0,
             queued_live: 0,
+            limit,
             closing: false,
             progressed: Instant::now(),
         })
@@ -133,10 +137,10 @@ impl Connection {
         let live = !matches!(message, Message::Welcome(_) | Message::Snapshot(_) | Message::SnapshotEnd);
         let frame =
             encode_frame(&message).map_err(|e| io::Error::other(format!("frame: {e:?}")))?;
-        if live && self.queued_live + frame.len() > MAX_PENDING {
+        if live && self.queued_live + frame.len() > self.limit {
             let too_slow = encode_frame(&Message::TooSlow)
                 .map_err(|e| io::Error::other(format!("frame: {e:?}")))?;
-            if self.queued_live + too_slow.len() <= MAX_PENDING {
+            if self.queued_live + too_slow.len() <= self.limit {
                 self.push(too_slow, true);
                 self.begin_closing();
             } else {
@@ -213,6 +217,8 @@ pub struct Connections {
     /// Given up and opened again by `accept` when the process is out of descriptors.
     spare: Option<OwnedFd>,
     next_id: u64,
+    /// The slow-view limit each connection gets (`Connection::limit`).
+    view_limit: usize,
     path: PathBuf,
     /// Last: fields drop after `Drop::drop` has removed the socket file.
     _dir: RuntimeDir,
@@ -225,7 +231,7 @@ impl Drop for Connections {
     }
 }
 impl Connections {
-    pub fn bind(runtime: RuntimeDir) -> io::Result<Self> {
+    pub fn bind(runtime: RuntimeDir, view_limit: usize) -> io::Result<Self> {
         let path = runtime.path().join("sock");
         let listener = rustam_proto::sock::bind_socket(&path)?;
         let this = Self {
@@ -233,6 +239,7 @@ impl Connections {
             peers: BTreeMap::new(),
             spare: open_spare(),
             next_id: 1,
+            view_limit,
             path,
             _dir: runtime,
         };
@@ -269,7 +276,7 @@ impl Connections {
                     let id = self.next_id;
                     self.next_id += 1;
                     // A connection that cannot be set up is that client's loss, not the session's.
-                    match Connection::new(stream) {
+                    match Connection::new(stream, self.view_limit) {
                         Ok(conn) => {
                             self.peers.insert(id, conn);
                             ids.push(id);
@@ -328,7 +335,7 @@ mod tests {
     #[test]
     fn progress_is_a_byte_taken_not_a_flush() {
         let (writer, mut reader) = UnixStream::pair().unwrap();
-        let mut conn = Connection::new(writer).unwrap();
+        let mut conn = Connection::new(writer, MAX_PENDING).unwrap();
         while conn.queued == 0 || conn.queue.len() < 3 {
             conn.enqueue(Message::Output(vec![b'x'; 64 * 1024])).unwrap();
         }
@@ -350,7 +357,7 @@ mod tests {
     #[test]
     fn overflow_disconnects() {
         let (writer, _reader) = UnixStream::pair().unwrap();
-        let mut conn = Connection::new(writer).unwrap();
+        let mut conn = Connection::new(writer, MAX_PENDING).unwrap();
         conn.queued = MAX_PENDING - 2;
         conn.queued_live = MAX_PENDING - 2;
         assert!(!conn.enqueue(Message::Output(vec![1; 100])).unwrap());
@@ -360,7 +367,7 @@ mod tests {
     #[test]
     fn the_snapshot_is_not_counted_against_the_slow_view_limit() {
         let (writer, _reader) = UnixStream::pair().unwrap();
-        let mut conn = Connection::new(writer).unwrap();
+        let mut conn = Connection::new(writer, MAX_PENDING).unwrap();
         for _ in 0..24 {
             assert!(conn.enqueue(Message::Snapshot(vec![b'x'; 256 * 1024])).unwrap());
         }
@@ -377,7 +384,7 @@ mod tests {
     #[test]
     fn nothing_is_queued_after_too_slow() {
         let (writer, _reader) = UnixStream::pair().unwrap();
-        let mut conn = Connection::new(writer).unwrap();
+        let mut conn = Connection::new(writer, MAX_PENDING).unwrap();
         while !conn.closing {
             conn.enqueue(Message::Output(vec![b'y'; 64 * 1024])).unwrap();
         }

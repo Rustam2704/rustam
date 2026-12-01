@@ -1503,8 +1503,14 @@ mod tests {
     /// one frame, the same rebuild marks the three dots.
     #[test]
     fn two_rebuilds_at_one_now_mark_the_same_and_only_the_pass_time_turns_the_dots() {
-        let (mut ui, _, mut cx) = fresh();
+        // The films' time starts at the window's start: the window and the pass are made at one "now", so the first
+        // rebuild is at tick 0 however long the window takes to make (a debug build under load took more than a frame,
+        // and the first rebuild came at tick 1, whose next tick is a key).
+        let mut cx = Cx::default();
+        let mut ui = Ui::new_at(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new(), cx.now());
         let full = Rect::new(0, 0, 1405, 942);
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        cx.take_marks(full);
         ui.rebuild(&mut cx);
         let first = cx.take_marks(full);
         std::thread::sleep(Duration::from_millis(80));

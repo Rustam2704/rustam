@@ -46,6 +46,9 @@ struct Args {
     /// `--env-file` (no value): more such variables are in the file `env` of the runtime directory, which the window
     /// wrote for this session alone (private, unlike a command line); `run` reads it and removes it.
     env_file: bool,
+    /// `--view-limit <bytes>`: how far a view may fall behind the live stream before it is told `TooSlow`
+    /// (`conn::MAX_PENDING` when not given; the window never gives it, the tests give a smaller one).
+    view_limit: usize,
     command: Vec<String>,
 }
 /// The variables of the file `--env-file` names: one `hex(name)=hex(value)` line each. The error text never holds a
@@ -89,6 +92,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut claude = false;
     let mut env = Vec::new();
     let mut env_file = false;
+    let mut view_limit = conn::MAX_PENDING;
     let mut i = 0;
     while i < split {
         let key = args[i].as_str();
@@ -127,6 +131,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 scrollback = value.parse::<usize>().map_err(|_| "invalid scrollback")?;
             }
             "--journal" => journal = Some(value.into()),
+            "--view-limit" => {
+                view_limit = value.parse::<usize>().ok().filter(|&n| n > 0).ok_or("invalid view-limit")?;
+            }
             "--env-hex" => env.push(rustam_proto::names::parse_env_hex(value)?),
             _ => return Err(format!("unknown option: {key}")),
         }
@@ -161,6 +168,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         claude,
         env,
         env_file,
+        view_limit,
         command,
     })
 }
@@ -956,7 +964,7 @@ fn run(mut args: Args) -> io::Result<()> {
     } else {
         rundir::RuntimeDir::given(Path::new(&runtime))
     };
-    let conns = Connections::bind(runtime)?;
+    let conns = Connections::bind(runtime, args.view_limit)?;
     let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
     let program_name = Path::new(&args.command[0])
         .file_name()
@@ -1065,6 +1073,18 @@ mod tests {
     use super::*;
 
     // The live tests of the session process are integration tests (`tests/`): cargo builds this binary before them.
+
+    /// A session the window starts has the 4 MiB slow-view limit; `--view-limit` gives another, never zero.
+    #[test]
+    fn the_view_limit_is_the_default_unless_given() {
+        let with = |extra: &[&str]| -> Vec<String> {
+            ["--id", "aaaaaaaaaaaa", "--name", "t", "--cols", "80", "--rows", "24", "--cell-w", "10", "--cell-h", "20"].iter()
+                .chain(extra).chain(&["--", "sh"]).map(|s| s.to_string()).collect()
+        };
+        assert_eq!(parse_args(&with(&[])).unwrap().view_limit, conn::MAX_PENDING);
+        assert_eq!(parse_args(&with(&["--view-limit", "524288"])).unwrap().view_limit, 524288);
+        for bad in ["0", "x", "-1"] { assert!(parse_args(&with(&["--view-limit", bad])).is_err(), "{bad}"); }
+    }
 
     #[test]
     fn env_file_key_and_lines() {

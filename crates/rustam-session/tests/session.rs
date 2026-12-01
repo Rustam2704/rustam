@@ -856,12 +856,14 @@ fn new_records(journal: &std::os::unix::net::UnixDatagram) -> Vec<String> {
 /// A client that falls behind the live stream by more than the limit is told `TooSlow`, and gets nothing after it: the
 /// end does not turn that into a bare close.
 ///
-/// The order is set by events, not by the speed of the machine: the program begins its 5 MB (more than the 4 MiB limit
-/// and the socket buffer) once the view has its snapshot, so all of it is live stream; the view reads nothing until the
+/// The order is set by events, not by the speed of the machine: the program begins its 1.5 MB (three times the limit of
+/// 512 KiB this session is given, `--view-limit`, and more than that and the socket buffer) once the view has its
+/// snapshot, so all of it is live stream; the view reads nothing until the
 /// session records that it told the view `TooSlow`, then takes its queue a little at a time — so it keeps progressing
 /// and its queue is not empty — until the end is recorded, and the rest after it. A view that took its whole queue
 /// before the program ended would be gone with no view left, and the session would rightly wait for the next view for
-/// ever.
+/// ever. (With the default 4 MiB limit the test needed 5 MB of output, which a debug build under load did not get
+/// through its terminal in the 60 s a record is waited for.)
 #[test]
 fn a_reader_over_the_limit_is_still_told_too_slow() {
     let dir = TempDir::new("qf7-slow30");
@@ -869,10 +871,17 @@ fn a_reader_over_the_limit_is_still_told_too_slow() {
     let go_path = dir.path().join("go");
     let mut go = fifo(&go_path);
     let script = format!(
-        "read _ < '{}'; yes abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ | head -c 5000000; echo; \
+        "read _ < '{}'; yes abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ | head -c 1500000; echo; \
          echo TAILMARK; exit 3",
         go_path.display());
-    let mut session = spawn_session(&dir, "f1f1f1f1f1f1", "80", "100", &["sh", "-c", &script]);
+    let mut session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", dir.path().join("run"))
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "f1f1f1f1f1f1", "--name", "w52", "--cols", "80", "--rows", "24", "--cell-w", "10",
+                "--cell-h", "20", "--scrollback", "100", "--view-limit", "524288", "--", "sh", "-c", &script]),
+    );
     let mut stream = connect(&dir);
     stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
