@@ -13,6 +13,10 @@ use rustam_data::store::transcript::Role;
 
 /// How many letters and digits of a message's start tell it.
 const KEY: usize = 40;
+/// How many lines under a message's first line its key is read from.
+const KEY_LINES: usize = 24;
+/// The fewest letters of a drawn key that ended sooner than the transcript's that still tell the message.
+const KEY_FLOOR: usize = 12;
 /// The most lines a found message is marked over (its first lines; the rest of a long answer is under them).
 const MARK_LINES: usize = 8;
 
@@ -92,7 +96,7 @@ fn marks(lines: &[String]) -> Vec<Mark> {
         let Some(sign) = line_sign(first) else { continue };
         let rest = &trimmed[first.len_utf8()..];
         let mut parts = vec![rest];
-        parts.extend(continued(lines, i).map(|k| lines[k].as_str()));
+        parts.extend(said_on(lines, i).map(|k| lines[k].as_str()));
         out.push(Mark { line: i, sign, key: key_of(parts) });
     }
     out
@@ -106,6 +110,23 @@ fn continued(lines: &[String], line: usize) -> impl Iterator<Item = usize> + '_ 
     })
 }
 
+/// The lines the text of the message drawn at `line` goes on over, for its key: as `continued`, and on across the blank
+/// lines between its paragraphs (an answer that begins with a heading, "Done." or one short sentence has its next
+/// paragraph after a blank line, indented, with no sign), up to the next line with a sign or a line that is not indented.
+fn said_on(lines: &[String], line: usize) -> impl Iterator<Item = usize> + '_ {
+    (line + 1..lines.len().min(line + 1 + KEY_LINES)).take_while(move |&k| {
+        let l = &lines[k];
+        let trimmed = l.trim_start();
+        trimmed.is_empty() || (l.len() != trimmed.len() && trimmed.chars().next().and_then(line_sign).is_none())
+    }).filter(move |&k| !lines[k].trim_start().is_empty())
+}
+/// The drawn key and the transcript's key name one message: the drawn text begins with the transcript's, or the drawn
+/// text ended sooner (a line the program drew in another way after the message's start) and all of it, at least
+/// `KEY_FLOOR` letters, is the transcript's start.
+fn agree(drawn: &str, said: &str) -> bool {
+    drawn.starts_with(said) || (drawn.chars().count() >= KEY_FLOOR && said.starts_with(drawn))
+}
+
 /// The place of message `target` of `messages` (the conversation's blocks in order, each its kind and text) in the
 /// terminal's `rows`.
 pub fn find(rows: &[(String, bool)], messages: &[(Role, &str)], target: usize) -> Result<Place, Missing> {
@@ -115,7 +136,7 @@ pub fn find(rows: &[(String, bool)], messages: &[(Role, &str)], target: usize) -
     let (lines, spans) = joined(rows);
     let lines = lines.as_slice();
     let marks = marks(lines);
-    let fits = |mark: &Mark, sign: Sign, key: &str| mark.sign == sign && mark.key.starts_with(key);
+    let fits = |mark: &Mark, sign: Sign, key: &str| mark.sign == sign && agree(&mark.key, key);
     // The newest turns and answers after the target, each above the one after it: the target is above them all.
     let mut bound = marks.len();
     for &(role, text) in messages[target + 1..].iter().rev() {
@@ -211,5 +232,17 @@ mod tests {
         let (lines, rows) = screen_lines(60, 30);
         let place = find(&rows, &messages(), 0).expect("found at 60 columns");
         assert!(lines[place.first].contains("Please answer"));
+    }
+    /// The owner's most common answer: a short first paragraph (a heading, "Done.", one sentence), then the rest after a
+    /// blank line. The transcript's key runs over both paragraphs; so must the drawn one.
+    #[test]
+    fn an_answer_that_begins_with_a_short_paragraph_is_found_by_the_paragraphs_after_it() {
+        let rows: Vec<(String, bool)> = ["❯ question", "", "● Done.", "", "  The second paragraph of the answer goes on here with more words.", "", "● Bash(ls)", "  ⎿ p1", "", "✻ Cogitated for 1s"]
+            .iter().map(|s| (s.to_string(), false)).collect();
+        let messages = [(Role::User, "question"), (Role::Assistant, "Done.\n\nThe second paragraph of the answer goes on here with more words."), (Role::Tool, "⚙ Bash — ls")];
+        assert_eq!(find(&rows, &messages, 1).map(|p| (p.first, p.last)), Ok((2, 2)), "found at its sign; the mark stays on its first paragraph");
+        assert_eq!(find(&rows, &messages, 0).map(|p| p.first), Ok(0));
+        // A drawn key that ended sooner still tells the message when it is long enough, and not when it is a word or two.
+        assert!(agree("donethesecondparagraph", "donethesecondparagraphoftheanswer") && !agree("done", "donethesecond"));
     }
 }
