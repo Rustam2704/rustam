@@ -20,6 +20,7 @@ mod chrome_tests;
 #[cfg(test)]
 mod stamp_tests;
 mod columns;
+mod fold;
 mod least;
 mod icons;
 mod import_gate;
@@ -149,7 +150,7 @@ type ClickOwner = fn(&mut Ui, Key, &mut Cx) -> Option<Clicked>;
 /// window's: the dialog over everything, then the toast's button, the toast and the open menu (their keys are parsed as
 /// in `--attach`, `node_host::Overlays::click`), the popups, the account and usage chrome above the overview, the
 /// search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
-const CLICK_OWNERS: [ClickOwner; 21] = [
+const CLICK_OWNERS: [ClickOwner; 22] = [
     |ui, key, cx| dialog::button_index(key).or_else(|| settings_dialog::question_button(key)).map(|k| Clicked::changed(ui.dialog_button(k, cx))),
     |ui, key, _| dialog::field_index(key).map(|k| Clicked::changed(ui.dialog_field_clicked(k))),
     |ui, key, cx| (key == toast::toast_button_key()).then(|| Clicked::changed(ui.toast_button(cx))),
@@ -169,6 +170,7 @@ const CLICK_OWNERS: [ClickOwner; 21] = [
     |ui, key, cx| ui.click_background(key, cx),
     |ui, key, cx| ui.reader_click(key, cx).map(Clicked::changed),
     |ui, key, cx| Fixed::from_key(key).map(|fixed| Clicked::changed(ui.click_fixed(fixed, cx))),
+    |ui, key, _| ui.fold_click(key).map(Clicked::changed),
     |ui, key, cx| ui.bar_tool_click(key, cx).or_else(|| ui.bar_click(key, cx)).or_else(|| ui.memory_click(key, cx)).map(Clicked::changed),
     |ui, key, _| ui.click_toggle(key).map(Clicked::changed),
 ];
@@ -205,6 +207,8 @@ impl Ui {
         let moved = self.select_session(id, cx);
         let mut changed = moved || opened;
         if moved { self.persist_tab(); }
+        // The hidden columns stood over the work area for this choice: the chosen tab takes their place (`fold.rs`).
+        if std::mem::take(&mut self.state.columns_over) { changed = true; }
         // The row of the open reader chosen again: back from the previous transcript, or the file read again.
         else if self.reader.row() == Some(id) { changed |= self.reader_refresh(true, cx); }
         // The shown row clicked again: its tab takes the keyboard (its terminal, or its reader at the part it remembers).
@@ -637,14 +641,19 @@ impl Ui {
         if self.import.is_some() { return self.compose_import_gate(); }
         let (search_field, search_rows) = self.search_parts();
         let (ask, mut ask_button) = self.right_parts();
-        // The reader of a conversation whose session has reports: «Reports» stands in the reader's own bar.
-        let head = self.reader_head().map(|mut head| { if self.reader_session().is_some() { head.buttons = std::mem::take(&mut ask_button); } head });
+        // The list «⋯» of the narrowest bar holds the same buttons (`fold.rs`).
+        let more = self.more_branch(ask_button.clone());
+        // The reader of a conversation whose session has reports: «Reports» stands in the reader's own bar, as an icon
+        // where the terminal's bar would show its icons (`fold.rs`).
+        let icons = self.state.room().bar != fold::BarFit::Labels;
+        let head = self.reader_head().map(|mut head| { if self.reader_session().is_some() { head.buttons = std::mem::take(&mut ask_button); if icons { head.buttons = head.buttons.into_iter().map(bar::iconified).collect(); } } head });
         // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
         let projects_folded = self.state.shown_columns().0.folded;
         let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded, self.update.dot())), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button, draft: Some(self.draft_strip()) };
         let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref(), self.reader_focus()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
+        tree.children.extend(more);
         // The open draft editor over the bottom of the window, under the popups, the toast and the dialogs.
         tree.children.extend(self.draft_branch());
         tree.children.extend(self.icon_branch());
@@ -810,10 +819,15 @@ impl Ui {
                 Action::DismissOverlay(id) if id == gallery::viewer_key() => changed |= self.gallery_dismiss(cx),
                 Action::DismissOverlay(id) if id == usage::popup_key() => changed |= self.usage.close(),
                 Action::DismissOverlay(id) if id == account::menu_key() => changed |= self.account.close(),
+                Action::DismissOverlay(id) if id == bar::more_branch_key() => changed |= std::mem::take(&mut self.state.bar_more),
                 // The first owner in `CLICK_OWNERS` that knows the key takes the click.
-                Action::Click(key) | Action::DoubleClick(key) => if let Some(done) = CLICK_OWNERS.iter().find_map(|owner| owner(self, key, cx)) {
-                    changed |= done.changed; by_owner |= done.by_owner; refocus |= done.refocus;
-                },
+                Action::Click(key) | Action::DoubleClick(key) => {
+                    // An item of the list «⋯» opens is its button's click, and the list closes with it (`fold.rs`).
+                    if key != bar::more_key() { changed |= std::mem::take(&mut self.state.bar_more); }
+                    if let Some(done) = CLICK_OWNERS.iter().find_map(|owner| owner(self, key, cx)) {
+                        changed |= done.changed; by_owner |= done.by_owner; refocus |= done.refocus;
+                    }
+                }
                 // A row taken in the hand is dimmed in its list at once (`reorder`, the old hub's `drag-source`).
                 Action::DragStart(key, point) => if self.reorder_start(key, point) { changed = true; } else if self.ask_drag_start(key, point.x) {} else {
                     let side = if key == Key::from_text("project-divider") { Some(Side::Projects) } else if key == Key::from_text("session-divider") { Some(Side::Sessions) } else { None };

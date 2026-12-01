@@ -86,6 +86,13 @@ pub struct ViewState {
     /// buttons (`bar::least_row`), measured when the bar's content or the scale changes (`Ui::right_least`); 0 when the
     /// work area shows no live session's bar.
     pub bar_least: f32,
+    /// What the same bar needs with its right panels' buttons as icons (`fold::BarFit::Icons`), measured with `bar_least`.
+    pub bar_icons: f32,
+    /// The hidden columns (`Room::hidden`) stand over the work area: the owner opened them by the handle. In memory; closed
+    /// by the handle, a click beside them, a session chosen, and whenever the columns are not hidden (`Ui::fold_prepare`).
+    pub columns_over: bool,
+    /// The list of the bar's buttons that «⋯» opens (`fold::BarFit::More`) is open. In memory, as `columns_over`.
+    pub bar_more: bool,
     /// The least width of each column (projects, sessions) at which every row still shows its name's first characters and
     /// "…" (`rustam_tree::least_width` of its rows), measured when a narrow window makes the columns give way
     /// (`Ui::column_least`); 0 until then, read as `FULL_MIN`.
@@ -107,13 +114,23 @@ pub struct Room {
     pub sessions: Column,
     /// The right panel's width; 0 when it does not stand.
     pub ask: f32,
+    /// The open right panel lies over the work area, as wide as it, not beside it (`fold.rs`).
+    pub over: bool,
+    /// The columns are hidden behind the handle (`columns::HANDLE`); `projects` and `sessions` are then what the handle
+    /// shows over the work area.
+    pub hidden: bool,
+    /// What the bar over the work area shows of its buttons.
+    pub bar: super::fold::BarFit,
+}
+impl Room {
+    fn new(projects: Column, sessions: Column, ask: f32) -> Self { Self { projects, sessions, ask, over: false, hidden: false, bar: Default::default() } }
 }
 /// A session whose unit is gone while the window's terminal node still shows its last screen. Set when the session of
 /// the node is `Removed`, cleared when the node goes (another row is chosen): from then on the tab is its card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, column_least: [0.0; 2], kept_open: None, measured: Measured::default() } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, bar_icons: 0.0, columns_over: false, bar_more: false, column_least: [0.0; 2], kept_open: None, measured: Measured::default() } }
 }
 impl ViewState {
     /// The height the columns have: the window's less the notice lane over them.
@@ -129,8 +146,10 @@ impl ViewState {
     pub fn work_width_px(&self) -> i32 {
         let px = |logical: f32| rustam_tree::logical_px(logical, self.scale120);
         let room = self.room();
+        // Hidden columns leave the handle and its divider (`fold.rs`).
+        if room.hidden { return (self.viewport.w - px(super::columns::HANDLE) - px(DIVIDER)).max(0); }
         let projects = if self.projects_hidden { 0 } else { px(room.projects.shown()) + px(DIVIDER) };
-        let ask = if room.ask > 0.0 { px(room.ask) + px(DIVIDER) } else { 0 };
+        let ask = if room.ask > 0.0 && !room.over { px(room.ask) + px(DIVIDER) } else { 0 };
         (self.viewport.w - projects - px(room.sessions.shown()) - px(DIVIDER) - ask).max(0)
     }
     /// The widest `own` may be: what the other visible column (as shown) and the dividers leave, less the work area's share.
@@ -141,11 +160,11 @@ impl ViewState {
         self.logical_width() - other - dividers - self.work_least() - self.ask_part()
     }
     /// The questions panel with its divider, as shown (0 without it).
-    fn ask_part(&self) -> f32 { if self.ask_stands() { self.shown_ask() + DIVIDER } else { 0.0 } }
+    fn ask_part(&self) -> f32 { let room = self.room(); if room.ask > 0.0 && !room.over { room.ask + DIVIDER } else { 0.0 } }
     /// The least the work area keeps: `MIN_WORK`, and what the bar over the terminal needs (`bar_least`), with the right
     /// panel open or not, so neither the panel nor the columns push the bar's buttons («Questions», «Reports» with its
     /// "new" dot, «Close») past the window's edge.
-    fn work_least(&self) -> f32 { self.bar_least.max(MIN_WORK) }
+    pub(super) fn work_least(&self) -> f32 { self.bar_least.max(MIN_WORK) }
     /// The right panel's width on the screen (0 when it does not stand): `room`.
     pub fn shown_ask(&self) -> f32 { self.room().ask }
     /// The right panel is open and the window has room for it (`room`). Open without room, it does not stand, its
@@ -169,13 +188,16 @@ impl ViewState {
     /// 3. a panel the owner asked for himself (`ask_insist`) still stands: the project column folds to its rail, then the
     ///    session column, then the work area goes down to `MIN_WORK`, each step taken only when the last was not enough.
     ///    The folds are the view's, not the owner's: closed, or with room again, the columns are back at his widths;
-    /// 4. else the panel does not stand (`ask_stands`) and the columns give as without it: to their readable least, then
+    /// 4. else the panel lies over the work area (`Room::over`) and the columns give as without it: to their readable least, then
     ///    the project column folds, then the session column, until the work area keeps what its bar needs, so the bar's
     ///    buttons and the "new" dot stay seen with the panel open or closed. A column the owner opened by its «›»
     ///    (`kept_open`) stays at its least while the other column folds first; it folds last when even that is not enough.
     ///
     /// A rail does not give.
-    pub fn room(&self) -> Room { self.room_with(self.column_least, self.kept_open) }
+    ///
+    /// Narrower still, the panel lies over the work area, the bar's buttons become icons, the columns hide behind one
+    /// handle and the bar puts its buttons into «⋯» (`fold.rs`, `ViewState::fit_room`).
+    pub fn room(&self) -> Room { self.fit_room(self.room_with(self.column_least, self.kept_open), self.column_least) }
     /// The «›» of a rail opens it: a rail of the owner's own, or one a panel he asked for folded (the panel gives way,
     /// `Ui::ask_yield`), or one the window's room folded when, kept open at its least, the other column's fold makes room
     /// for the work area's least (`kept_open`). False: the window is too narrow for it, and its tooltip says so.
@@ -199,17 +221,20 @@ impl ViewState {
             loop {
                 let (p, s) = folded;
                 let left = self.logical_width() - dividers - DIVIDER - self.work_least() - s.shown() - if self.projects_hidden { 0.0 } else { p.shown() };
-                if left >= super::ask::MIN_WIDTH { return Room { projects: p, sessions: s, ask: self.ask_width.min(left) }; }
+                if left >= super::ask::MIN_WIDTH { return Room::new(p, s, self.ask_width.min(left)); }
                 let (p, s, short) = self.give(p, s, super::ask::MIN_WIDTH - left, readable);
-                if short <= 0.0 { return Room { projects: p, sessions: s, ask: super::ask::MIN_WIDTH }; }
+                if short <= 0.0 { return Room::new(p, s, super::ask::MIN_WIDTH); }
                 if !self.ask_insist { break; }
                 // The next step for a panel the owner asked for; each starts again from the owner's widths.
                 match self.fold_next(folded, None) {
                     Some(next) => folded = next,
                     None => {
-                        // Both rails and still short: the panel at its least, the work area below its bar's, to `MIN_WORK`.
-                        let most = left + self.work_least() - MIN_WORK;
-                        return Room { projects: folded.0, sessions: folded.1, ask: super::ask::MIN_WIDTH.min(most.max(0.0)) };
+                        // Both rails and still short: the panel at its least, the work area below its bar's, down to what
+                        // the bar needs with its icons (`bar_icons`); narrower than that, the panel lies over the work area
+                        // (`fold.rs`).
+                        let most = left + self.work_least() - self.bar_icons.max(MIN_WORK);
+                        if most >= super::ask::MIN_WIDTH { return Room::new(folded.0, folded.1, super::ask::MIN_WIDTH); }
+                        break;
                     }
                 }
             }
@@ -224,21 +249,21 @@ impl ViewState {
             // A column the owner opened by its «›» folds last: the other first, then it too only when that was not enough.
             match self.fold_next(folded, kept_open).or_else(|| self.fold_next(folded, None)).filter(|_| short > 0.0) {
                 Some(next) => folded = next,
-                None => return Room { projects: p, sessions: s, ask: 0.0 },
+                None => return Room::new(p, s, 0.0),
             }
         }
     }
     /// The view's next fold when the columns at their least are not enough: the project column (when shown) to its rail,
     /// then the session column; `None` when both are rails. The owner's widths are kept: each fold is tried from them.
     /// `keep`: a column not folded here.
-    fn fold_next(&self, (projects, sessions): (Column, Column), keep: Option<super::Side>) -> Option<(Column, Column)> {
+    pub(super) fn fold_next(&self, (projects, sessions): (Column, Column), keep: Option<super::Side>) -> Option<(Column, Column)> {
         if !self.projects_hidden && !projects.folded && keep != Some(super::Side::Projects) { Some((Column { folded: true, ..projects }, sessions)) }
         else if !sessions.folded && keep != Some(super::Side::Sessions) { Some((projects, Column { folded: true, ..sessions })) }
         else { None }
     }
     /// The columns narrowed by `excess` in their order of giving way (sessions, then projects), each down to its `least`
     /// (projects, sessions) or its own narrower width, and what is still short.
-    fn give(&self, mut projects: Column, mut sessions: Column, mut excess: f32, least: [f32; 2]) -> (Column, Column, f32) {
+    pub(super) fn give(&self, mut projects: Column, mut sessions: Column, mut excess: f32, least: [f32; 2]) -> (Column, Column, f32) {
         for (column, visible, least) in [(&mut sessions, true, least[1]), (&mut projects, !self.projects_hidden, least[0])] {
             if excess <= 0.0 || column.folded || !visible { continue; }
             let give = (column.width - least).clamp(0.0, excess);
@@ -622,7 +647,7 @@ fn foreign_card(row: &SessionRow, pid: u32) -> Node {
     work
 }
 /// The row of the work area's terminal.
-fn selected_row<'a>(model: &'a Model, state: &ViewState) -> Option<&'a SessionRow> {
+pub(super) fn selected_row<'a>(model: &'a Model, state: &ViewState) -> Option<&'a SessionRow> {
     let id = state.selected_session?;
     model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)
 }
@@ -758,7 +783,10 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     root.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });
     let scale = state.scale120;
     // The columns as the window shows them: a column the right panel folded (`ViewState::room`) is a rail as the owner's.
-    let (shown_projects, shown_sessions) = state.shown_columns();
+    let room = state.room();
+    let (shown_projects, shown_sessions) = (room.projects, room.sessions);
+    // The columns, laid beside the work area or, hidden behind the handle, over it (`fold.rs`).
+    let mut side: Vec<Node> = Vec::new();
     let (projects_folded, sessions_folded) = (shown_projects.folded, shown_sessions.folded);
     let mut project_top = Node::new(Key::from_text("project-top"), Kind::Row);
     project_top.size.w = fill(); project_top.size.h = fixed(TOP_H); project_top.flex.align = Align::Center; project_top.flex.gap = HEAD_SPACING;
@@ -818,8 +846,8 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     project_children.extend(under_list);
     project_children.extend(chrome.strip);
     if !state.projects_hidden {
-        root.children.push(panel(Key::from_text("projects-panel"), Some(shown_projects.shown()), project_children));
-        root.children.push(divider(Key::from_text("project-divider")));
+        side.push(panel(Key::from_text("projects-panel"), Some(shown_projects.shown()), project_children));
+        side.push(divider(Key::from_text("project-divider")));
     }
 
     let mut session_top = Node::new(Key::from_text("session-top"), Kind::Row);
@@ -849,46 +877,54 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     if sessions_folded && let Kind::Scroll(spec) = &mut session_list.kind { spec.bar = false; }
     let mut sessions_panel = panel(Key::from_text("sessions-panel"), Some(shown_sessions.shown()), vec![session_head, session_list]);
     if let Some(fills) = &mut sessions_panel.style.fill { fills.normal = SESSION_GROUND; }
-    root.children.push(sessions_panel);
-    root.children.push(divider(Key::from_text("session-divider")));
+    side.push(sessions_panel);
+    side.push(divider(Key::from_text("session-divider")));
+    if room.hidden {
+        root.children.push(super::fold::handle(state.columns_over));
+        root.children.push(super::fold::still(divider(Key::from_text("handle-divider"))));
+    } else {
+        root.children.append(&mut side);
+    }
+    // The open right panel beside the work area, or over its content under the bar (`Room::over`).
+    let fit = room.bar;
+    let over = |content: Node, ask: &mut Option<Node>| if room.over { super::fold::over_work(content, ask.take()) } else { content };
+    let beside = |root: &mut Node, ask: &mut Option<Node>| if let Some(ask) = ask.take() {
+        root.children.push(divider(super::ask::divider_key()));
+        root.children.push(ask);
+    };
+    let columns_over = |work: Node| if room.hidden && state.columns_over { super::fold::with_columns_over(work, side) } else { work };
 
     if let Some(id) = selected_screen(model, state) {
         // The terminal takes the whole work area, with no panel padding.
         let mut term = Node::new(TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: stable_id(id) })));
         term.size.w = fill(); term.size.h = fill();
         // A live rustam session has its bar over the terminal; a held last screen has the strip "Session ended" over it.
-        root.children.push(match (selected_row(model, state), &state.held) {
-            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume, std::mem::take(&mut chrome.ask_button)),
-            (Some(row), _) => super::memory::with_strip(bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button)),
+        let work = match (selected_row(model, state), &state.held) {
+            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume, std::mem::take(&mut chrome.ask_button), fit),
+            (Some(row), _) => super::memory::with_strip(bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button), fit),
                 row.terminal.as_ref().and_then(|_| state.memory.panel(|id| model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).map(|s| s.name.clone())))),
             (None, _) => term,
-        });
+        };
+        root.children.push(columns_over(over(work, &mut chrome.ask)));
         // The questions of the session, in a third column right of the work area.
-        if let Some(ask) = chrome.ask.take() {
-            root.children.push(divider(super::ask::divider_key()));
-            root.children.push(ask);
-        }
+        beside(&mut root, &mut chrome.ask);
         return root;
     }
     if let Some(node) = reader {
-        root.children.push(node);
+        let node = over(node, &mut chrome.ask);
+        root.children.push(columns_over(node));
         // The reports of the session that ran the conversation, in the same third column as beside a terminal.
-        if let Some(ask) = chrome.ask.take() {
-            root.children.push(divider(super::ask::divider_key()));
-            root.children.push(ask);
-        }
+        beside(&mut root, &mut chrome.ask);
         return root;
     }
     if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) {
         // The card's bar is an ended tab's: «Reports» while its session has reports, with their panel right of it.
-        root.children.push(bar::card_column(row, dead_card(card, row, chrome.card_screen.as_ref(), state), std::mem::take(&mut chrome.ask_button)));
-        if let Some(ask) = chrome.ask.take() {
-            root.children.push(divider(super::ask::divider_key()));
-            root.children.push(ask);
-        }
+        let card = bar::card_column(row, dead_card(card, row, chrome.card_screen.as_ref(), state), std::mem::take(&mut chrome.ask_button), fit);
+        root.children.push(columns_over(over(card, &mut chrome.ask)));
+        beside(&mut root, &mut chrome.ask);
         return root;
     }
-    if let Some((row, pid)) = selected_foreign(model, state).and_then(|row| row.foreign_pid.map(|pid| (row, pid))) { root.children.push(foreign_card(row, pid)); return root; }
+    if let Some((row, pid)) = selected_foreign(model, state).and_then(|row| row.foreign_pid.map(|pid| (row, pid))) { root.children.push(columns_over(foreign_card(row, pid))); return root; }
     let selected = model.projects.iter().find(|p| p.id == state.selected_project);
     let mut work = panel(Key::from_text("work-panel"), None, Vec::new());
     work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
@@ -903,7 +939,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
         let (open, saved, _) = column_groups(model, state);
         work.children.push(text(Key::from_text("work-counts"), format!("{} open, {} saved sessions", open.len(), saved.len()), MUTED, 13.0, true));
     }
-    root.children.push(work); root
+    root.children.push(columns_over(work)); root
 }
 
 #[cfg(test)]

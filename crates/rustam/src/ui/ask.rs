@@ -702,6 +702,7 @@ impl Ui {
         self.state.ask_insist = self.state.ask_open && session.as_deref().is_some_and(|s| self.state.ask_insisted.contains(s));
         self.right_least(session.as_deref(), cx);
         self.column_least(cx);
+        self.fold_prepare();
         // An open panel stands only where the window has room for it (`ViewState::room`); without room it is not shown
         // and its reports are not read, the owner's open kept, so it stands again when the window is wide enough.
         let stands = self.state.ask_stands();
@@ -1587,8 +1588,7 @@ mod tests {
             live_least(&mut r);
             let owner = (r.ui.state.projects_column(), r.ui.state.sessions_column());
             assert!(r.ui.laid.get(panel_key()).is_none() && !rail(&r, "projects-panel"), "{w}: opened by itself, the panel gives way and nothing folds");
-            click(&mut r, button_key());
-            assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "{w}: clicked, the panel stands with the set");
+            click(&mut r, button_key());            assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "{w}: clicked, the panel stands with the set");
             assert!(rail(&r, "projects-panel"), "{w}: the project column folded for it");
             assert!(r.ui.state.shown_ask() >= MIN_WIDTH, "{w}: {}", r.ui.state.shown_ask());
             assert!(r.ui.state.work_width_px() >= crate::ui::columns::MIN_WORK as i32 - 1, "{w}: {}", r.ui.state.work_width_px());
@@ -1632,7 +1632,8 @@ mod tests {
         click(&mut r, toast_button_key());
         assert_eq!(r.ui.state.selected_session, Some(4), "its tab is shown");
         assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "the panel stands with the set");
-        assert!(rail(&r, "projects-panel"), "the project column folded for it");
+        // Two rails leave it no room beside the work area here: it lies over the work area (`fold.rs`).
+        assert!(r.ui.state.room().over, "the panel lies over the work area: {:?}", r.ui.state.room());
         // Without the owner's asking the same window gives the panel no room: a set that opens by itself gives way.
         r.ui.state.ask_insisted.clear();
         r.ui.rebuild(&mut r.cx);

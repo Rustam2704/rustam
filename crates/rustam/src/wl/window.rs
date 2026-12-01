@@ -336,6 +336,14 @@ impl Win {
         if let Some(area) = cx.take_hide_pointer() {
             self.pointer_look.hide_over(area, self.scale120);
         }
+        if let Some(size) = cx.take_resize() {
+            let size = Size { w: size.w.max(MIN_SIZE.0), h: size.h.max(MIN_SIZE.1) };
+            if size != self.logical && !self.states.maximized && !self.states.fullscreen {
+                self.logical = size;
+                self.place_frame(size, self.framed);
+                self.rebuild = true;
+            }
+        }
         if self.pointer_image.mode() != PointerMode::None
             && let Some(look) = self.pointer_look.settle()
         {
@@ -951,8 +959,10 @@ fn keep_damage(pending: Vec<Rect>, unsent: Vec<Rect>, bounds: Rect) -> Vec<Rect>
 
 /// The size of a window the owner has not sized yet: the old hub's `default_width(1100)` / `default_height(740)`.
 const DEFAULT_SIZE: Size = Size { w: 1100, h: 740 };
-/// The smallest window (logical points); `ui/launch.rs` `MIN_WINDOW` keeps a saved size at least this.
-const MIN_SIZE: (u32, u32) = (640, 400);
+/// The smallest window (logical points); `ui/launch.rs` keeps a saved size at least this. 200 wide (the owner's word 1.12:
+/// the window folds its parts for it, `ui/fold.rs`); 300 high keeps the bar, a few lines of the terminal and the draft
+/// strip, the dialogs scrolling.
+pub const MIN_SIZE: (u32, u32) = (200, 300);
 /// The size the window starts with: the one the owner left (the content keeps it), else the default; the compositor may still
 /// choose another.
 fn start_size(saved: Option<Size>) -> Size { saved.unwrap_or(DEFAULT_SIZE) }
@@ -1028,7 +1038,7 @@ mod start_tests {
         assert_eq!(fit_bounds(start, Some((1920, 1050))), start, "room enough: the start size stays");
         assert_eq!(fit_bounds(start, Some((0, 0))), start, "0 tells nothing");
         assert_eq!(fit_bounds(start, None), start, "no bounds from an older compositor");
-        assert_eq!(fit_bounds(start, Some((500, 300))), Size { w: 640, h: 400 }, "never below the window's minimum");
+        assert_eq!(fit_bounds(start, Some((150, 250))), Size { w: 200, h: 300 }, "never below the window's minimum");
     }
     #[test]
     fn the_icon_is_the_old_hubs_picture_in_shm_byte_order() {

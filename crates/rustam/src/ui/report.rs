@@ -764,6 +764,7 @@ impl Ui {
         // the bar measured for what was shown before; that one is measured afresh when it is shown again.
         let Some(node) = node else {
             self.state.bar_least = 0.0;
+            self.state.bar_icons = 0.0;
             self.state.measured.bar = None;
             return;
         };
@@ -776,6 +777,10 @@ impl Ui {
         // bar cuts it, every button whole.
         let least = rustam_tree::least_width(&node, scale, &measure);
         self.state.bar_least = (least as f32 * 120.0 / scale as f32).ceil();
+        // The same bar with its right panels' buttons as icons (`fold::BarFit::Icons`); never more than with their words
+        // (a font whose words are narrower than an icon: the words stay).
+        let icons = rustam_tree::least_width(&super::bar::iconified(node), scale, &measure).min(least);
+        self.state.bar_icons = (icons as f32 * 120.0 / scale as f32).ceil();
     }
     /// The least of the work area of an ended tab: its held last screen (bar and strip «Session ended») or its card (bar),
     /// as the view shows them (`view.rs`: a screen before the reader, the reader before the card).
@@ -1128,7 +1133,8 @@ mod tests {
         assert!(!button.behave.disabled && button.behave.click, "not muted: {:?}", button.behave);
         click(&mut r, button_key());
         assert!(laid(&r, panel_key()) && laid(&r, report_key("s1", &id)), "clicked: the panel stands with the report");
-        assert!(r.ui.state.shown_columns().0.folded && !r.ui.state.project_folded, "the project column folded for it, not the owner's");
+        // Two rails leave it no room beside the work area here: it lies over the work area (`fold.rs`).
+        assert!(r.ui.state.room().over && !r.ui.state.project_folded, "over the work area, the owner's column unchanged: {:?}", r.ui.state.room());
         assert!(!r.ui.reports.unread("s1"), "shown: read");
         click(&mut r, button_key());
         assert!(!laid(&r, panel_key()) && !r.ui.state.shown_columns().0.folded, "closed: the columns are back");

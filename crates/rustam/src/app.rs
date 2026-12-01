@@ -332,6 +332,8 @@ pub struct Cx {
     cursor: Option<rustam_tree::Cursor>,
     text: Option<Rc<RefCell<Fonts>>>,
     scale120: u32,
+    /// The window's own new size, logical points (the script's `resize W H`).
+    resize: Option<Size>,
 }
 /// A test's context: its "now" is the moment it is made and stays so until the test moves it (`Cx::set_now`).
 #[cfg(test)]
@@ -341,7 +343,7 @@ impl Default for Cx {
 impl Cx {
     /// A pass at `now`, without the text engine.
     pub fn new(now: Instant) -> Self {
-        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), shift: Shift::None, marked: (0, 0), deadline: None, timer: None, quit: false, hand_over: None, hide_pointer: None, cursor: None, text: None, scale120: 0 }
+        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), shift: Shift::None, marked: (0, 0), deadline: None, timer: None, quit: false, hand_over: None, hide_pointer: None, cursor: None, text: None, scale120: 0, resize: None }
     }
     pub fn with_text(text: Rc<RefCell<Fonts>>, scale120: u32, now: Instant) -> Self {
         Self { text: Some(text), scale120, ..Self::new(now) }
@@ -476,6 +478,14 @@ impl Cx {
     }
     pub fn take_cursor(&mut self) -> Option<rustam_tree::Cursor> {
         self.cursor.take()
+    }
+    /// The window sizes itself to `size` (logical points), as a drag of its edge would (the script's `resize W H`): a
+    /// window the compositor does not hold at a size of its own (maximized, tiled) takes it at its next commit.
+    pub fn resize(&mut self, size: Size) {
+        self.resize = Some(size);
+    }
+    pub fn take_resize(&mut self) -> Option<Size> {
+        self.resize.take()
     }
 }
 
