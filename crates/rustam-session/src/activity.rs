@@ -199,7 +199,9 @@ impl Activity {
             Holder::Forked(_) => {
                 self.fork_looked = true;
                 self.look_at = Some(self.look_at.map_or(now + LINE_SETTLE, |t| t.min(now + LINE_SETTLE)));
-                Some(None)
+                // While the work goes on, the fork is the next command of the same command line (a loop): the name held
+                // stays until the one more look names its program, so the name does not blink to none and back.
+                Some(if self.working { self.held.clone().flatten() } else { None })
             }
         };
     }
@@ -398,6 +400,23 @@ mod tests {
         a.output(b"$ ", t + Duration::from_secs(1), true);
         assert_eq!(a.news(t, || Holder::Shell), told(false, None));
         assert!(!a.holds());
+    }
+
+    /// A loop at work: the line's look lands on the shell's fork of the next command, before its `exec`. The name of the
+    /// command before stays until the one more look names the new one: no frame without a name in the spell.
+    #[test]
+    fn a_fork_inside_a_loop_at_work_keeps_the_name_until_its_program_is_named() {
+        let t = Instant::now();
+        let mut a = Activity::new(Kind::Shell);
+        a.input(b"for i in 1 2 3; do echo x; sleep 1; done\r", t);
+        // More than the echo of the line can be.
+        a.output(&b"x\r\n".repeat(40), t + MS * 2, false);
+        assert_eq!(a.news(t + MS * 2, || command("echo")), told(true, Some("echo")));
+        a.due(t + LINE_SETTLE);
+        assert_eq!(a.news(t + LINE_SETTLE, || Holder::Forked("bash".into())), None, "the fork keeps the name");
+        assert_eq!(a.deadline(), Some(t + LINE_SETTLE * 2));
+        a.due(t + LINE_SETTLE * 2);
+        assert_eq!(a.news(t + LINE_SETTLE * 2, || command("sleep")), told(true, Some("sleep")), "its program, named");
     }
 
     /// p-crit4 B3: bash's prompt after a command (with its bracketed-paste codes, longer than any echo room) is written
