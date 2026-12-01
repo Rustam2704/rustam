@@ -418,6 +418,7 @@ mod tests {
                 activity: None, cols: Some(138),
                 rows: Some(53),
                 build: Some(crate::build::Build { version: "0.1.0".into(), release: false, commit: Some("9fd2ba5c0ffee".into()), commit_time: Some(1_795_953_600), dirty: true }),
+                claude: Some(true),
             }),
             Message::Snapshot(vec![1, 2]),
             Message::SnapshotEnd,
@@ -479,12 +480,12 @@ mod tests {
             Message::Welcome(Welcome {
                 proto: 1, id: None, program_pid: Some(5), program_name: Some("bash".into()), cwd: None, title: None,
                 state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None,
-                activity: Some(Activity { working: true, command: Some("sleep".into()) }), cols: None, rows: None, build: None,
+                activity: Some(Activity { working: true, command: Some("sleep".into()) }), cols: None, rows: None, build: None, claude: Some(false),
             }),
             Message::Welcome(Welcome {
                 proto: 1, id: None, program_pid: Some(5), program_name: Some("bash".into()), cwd: None, title: None,
                 state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None,
-                activity: Some(Activity { working: false, command: None }), cols: None, rows: None, build: None,
+                activity: Some(Activity { working: false, command: None }), cols: None, rows: None, build: None, claude: None,
             }),
         ]
     }
@@ -512,7 +513,7 @@ mod tests {
         // What a newer session writes: the welcome's own keys, the bool an older window reads.
         let welcome = Welcome {
             proto: 1, id: None, program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None,
-            agents: Agents::default(), stream_status: None, activity: Some(Activity { working: true, command: Some("sleep".into()) }), cols: None, rows: None, build: None,
+            agents: Agents::default(), stream_status: None, activity: Some(Activity { working: true, command: Some("sleep".into()) }), cols: None, rows: None, build: None, claude: None,
         };
         let json: serde_json::Value = serde_json::from_slice(&Message::Welcome(welcome.clone()).body().unwrap()).unwrap();
         assert_eq!((json["activity"].clone(), json["activity_command"].clone()), (serde_json::json!(true), serde_json::json!("sleep")));
@@ -531,7 +532,7 @@ mod tests {
         let build = Build { version: "0.2.0".into(), release: true, commit: Some("9fd2ba5c0ffee".into()), commit_time: Some(1_795_953_600), dirty: false };
         let welcome = Message::Welcome(Welcome {
             proto: 1, id: None, program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None,
-            agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: Some(build.clone()),
+            agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: Some(build.clone()), claude: None,
         });
         let hello = Message::Hello(Hello {
             proto: 1, role: Role::View, cols: None, rows: None, cell_w: None, cell_h: None, colors: BTreeMap::new(), focused: false, take: false,
@@ -550,6 +551,22 @@ mod tests {
         let newer = FrameParser::default().push(&frame_of(8, br#"{"proto":1,"build":{"version":"0.2.0"},"from_the_future":[1]}"#)).unwrap();
         let [Message::Welcome(w)] = &newer[..] else { panic!("{newer:?}") };
         assert_eq!(w.build, Some(Build { version: "0.2.0".into(), release: false, commit: None, commit_time: None, dirty: false }));
+    }
+
+    /// Whether the program is Claude Code is an addition to `Welcome`: a session older than it says nothing (`None`), a
+    /// newer one says it as a key of its own that an older window skips, and a welcome without it writes no key.
+    #[test]
+    fn the_claude_mark_of_a_session_is_an_optional_addition_older_peers_read_past() {
+        let old = FrameParser::default().push(&frame_of(8, br#"{"proto":1,"program_name":"claude"}"#)).unwrap();
+        assert!(matches!(&old[..], [Message::Welcome(w)] if w.claude.is_none()), "{old:?}");
+        let new = FrameParser::default().push(&frame_of(8, br#"{"proto":1,"program_name":"cc-wrapper","claude":true}"#)).unwrap();
+        assert!(matches!(&new[..], [Message::Welcome(w)] if w.claude == Some(true)), "{new:?}");
+        let welcome = Welcome {
+            proto: 1, id: None, program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None,
+            agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None, claude: None,
+        };
+        let json: serde_json::Value = serde_json::from_slice(&Message::Welcome(welcome).body().unwrap()).unwrap();
+        assert!(json.get("claude").is_none(), "{json}");
     }
 
     #[test]

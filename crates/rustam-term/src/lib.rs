@@ -71,6 +71,9 @@ pub struct RowChar {
     pub col: u16,
     /// The cells it takes: 1, 2 for a wide character, 0 for a combining mark.
     pub width: u16,
+    /// Drawn faint (SGR 2, the `DIM` flag): a program's hint rather than text, such as Claude Code's grey
+    /// `Try "…"` suggestion in an empty input box.
+    pub faint: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -849,9 +852,10 @@ impl Screen {
                 continue;
             }
             let width = if source.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
-            out.push(RowChar { c: source.c, col, width });
+            let faint = source.flags.contains(Flags::DIM);
+            out.push(RowChar { c: source.c, col, width, faint });
             if let Some(extra) = source.zerowidth() {
-                out.extend(extra.iter().map(|&c| RowChar { c, col, width: 0 }));
+                out.extend(extra.iter().map(|&c| RowChar { c, col, width: 0, faint }));
             }
         }
         while out.last().is_some_and(|last| last.c.is_whitespace()) {

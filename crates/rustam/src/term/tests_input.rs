@@ -48,6 +48,7 @@ fn welcome() -> Message {
         activity: None, cols: None,
         rows: None,
         build: None,
+        claude: None,
     })
 }
 

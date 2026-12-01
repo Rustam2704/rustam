@@ -696,8 +696,8 @@ mod tests {
     }
 
     /// B2: Claude Code's input box already holds typed text: Send does not go (it would send both as one message), the toast
-    /// and the status line say why and the draft stays; Insert still goes. An empty box, or one whose caret stands at its
-    /// start (a grey suggestion looks the same), takes Send.
+    /// and the status line say why and the draft stays; Insert still goes. Critic 1.12: the caret at the start of the
+    /// typed text (Home) changes nothing. A box that shows only its faint suggestion (SGR 2) takes Send.
     #[test]
     fn send_does_not_go_while_claude_codes_input_box_has_text_and_insert_does() {
         let (mut r, sent) = window("draft-box-text");
@@ -719,8 +719,13 @@ mod tests {
         assert!(!r.ui.drafts.sending.as_ref().unwrap().submit);
         r.ui.drafts.sending = None;
         r.ui.draft_field("s1").paste("again");
-        // A suggestion in an empty box, the caret before it: the box counts as empty.
-        r.ui.run_script(screen("Try \"fix the tests\"", 3), &mut r.cx);
+        // The caret at the start of the typed text: still typed text, Send is refused.
+        r.ui.run_script(screen("alpha bravo", 3), &mut r.cx);
+        key(&mut r, 0xff0d, None, CTRL);
+        assert_eq!(sent.borrow().len(), 1, "Send does not glue the draft to the typed text before it");
+        assert_eq!(toast(&mut r), Some(box_has_text(&name)));
+        // A faint suggestion in an empty box, the caret before it: the box counts as empty.
+        r.ui.run_script(screen("\x1b[2mTry \"fix the tests\"\x1b[22m", 3), &mut r.cx);
         key(&mut r, 0xff0d, None, CTRL);
         assert_eq!(sent.borrow().len(), 2, "Send goes into a box that shows only a suggestion");
         assert!(r.ui.drafts.sending.as_ref().unwrap().submit);

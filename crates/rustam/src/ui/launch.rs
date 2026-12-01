@@ -303,10 +303,16 @@ impl Ui {
     pub(super) fn redo_for(&mut self, session: &str) -> bool {
         self.runs_claude(session) && self.plugin_there()
     }
-    /// Whether the tab of `session` runs Claude Code (`tab_runs_claude`): its node sends the keys of the input box.
+    /// Whether `session` runs Claude Code: its node sends the keys of the input box, and its row has the «Chat» button
+    /// from the start. The session's own word decides (`SessionInfo::claude`: its launcher told it, the window or
+    /// `rustam-ctl run` alike), so a tab is the same however it was opened. A session older than that word says nothing:
+    /// then the window's record of its own launch (`tab_runs_claude`), else the program's file name the session tells.
     pub(super) fn runs_claude(&self, session: &str) -> bool {
+        let info = self.data.as_ref().and_then(|d| d.session_info(session));
+        if let Some(told) = info.and_then(|i| i.claude) { return told; }
         self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == session).map(|t| t.program.clone()))
             .is_some_and(|program| tab_runs_claude(&program, &self.settings.claude_bin))
+            || info.and_then(|i| i.program.as_deref()).is_some_and(rustam_client::launch::is_claude)
     }
     /// Whether the input-redo plugin is in the hub's data folder: the last launch's answer (`take_trusts`), else the
     /// answer of its own check. The check compares and writes files, so it is asked of the trust's worker (the first node
@@ -1197,6 +1203,9 @@ impl Ui {
                 let (changed, failure) = self.bar_state(id, welcome.state.as_ref());
                 out.changed |= changed;
                 if failure.is_some() { out.toast = failure; }
+                // The shown node of this session takes the session's word on its program, which may come after the node.
+                let claude = self.runs_claude(id);
+                if let Some(open) = self.pane.as_mut().filter(|open| open.session == *id) { open.pane.set_claude(claude); }
                 let before = self.link.dead.len();
                 self.link.dead.retain(|d| d.tab.session != *id);
                 if self.state.held.as_ref().is_some_and(|h| h.session == *id) { self.state.held = None; }
@@ -1487,7 +1496,7 @@ mod tests {
     fn names(ui: &Ui) -> Vec<String> { ui.model.sessions.iter().map(|s| s.name.clone()).collect() }
     fn welcome() -> Welcome {
         Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: Some(P.into()), title: None, state: None,
-            claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None }
+            claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None, claude: None }
     }
     fn saved(path: &Path) -> WindowState { Store::open(path.to_path_buf()).0.state().clone() }
 
@@ -1949,7 +1958,7 @@ mod tests {
         ui.session_event(SessionEvent::Removed("x-other".into(), None), &mut cx);
         assert!(ui.state.held.is_none() && ui.link.dead_sessions().iter().all(|s| *s != "x-other"), "a session not shown here leaves nothing");
         let last = rustam_client::sessions::SessionInfo { program_state: None, stream_status: None, agents: Agents::default(), title: None,
-            program: Some("sh".into()), cwd: Some(P.into()), pid: Some(7), claude_session_id: None, activity: None, build: None };
+            program: Some("sh".into()), cwd: Some(P.into()), pid: Some(7), claude_session_id: None, activity: None, build: None, claude: None };
         model.sessions.retain(|s| s.terminal.as_deref() != Some("x-run"));
         ui.session_news(Some(model), vec![SessionEvent::Removed("x-run".into(), Some(last))], &mut cx);
         assert!(ui.state.held.as_ref().is_some_and(|h| h.session == "x-run" && !h.can_resume), "{:?}", ui.state.held.as_ref().map(|h| &h.session));

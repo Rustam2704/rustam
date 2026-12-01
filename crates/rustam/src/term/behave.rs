@@ -364,9 +364,9 @@ fn link_target(url: String) -> Target {
     Target { path: file_uri_path(&url).unwrap_or(url), line: None }
 }
 
-/// A row of the core as the input box's rules read it: the core's columns and widths.
+/// A row of the core as the input box's rules read it: the core's columns and widths, and which characters are faint.
 fn laid_row(cells: Vec<RowChar>) -> LaidRow {
-    cells.into_iter().map(|c| (c.c, usize::from(c.col), usize::from(c.width))).collect()
+    cells.into_iter().map(|c| (c.c, usize::from(c.col), usize::from(c.width), c.faint)).collect()
 }
 
 /// The press of the left button that is waiting for its release.
@@ -769,13 +769,11 @@ impl Pane {
         true
     }
 
-    /// What the owner typed in Claude Code's input box, when the screen says so for certain (`inputbox::typed_text`);
-    /// `None` for an empty box or a box the screen does not show for certain. The caller knows the program is Claude
-    /// Code (the session's row says so): the node's own mark (`claude`) is set only for a tab whose program the window
-    /// recorded, and a tab started from outside the window runs Claude Code just the same.
+    /// What the owner typed in Claude Code's input box (`inputbox::typed_text`: text in the normal colour, wherever the
+    /// caret stands); `None` for an empty box, one that shows only its faint suggestion, or no box. The caller knows the
+    /// program is Claude Code (the session's row says so); the screen is the witness of the box.
     pub fn typed_in_box(&self) -> Option<String> {
-        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
-        inputbox::typed_text(&self.screen_rows(), caret)
+        inputbox::typed_text(&self.screen_rows())
     }
 
     /// What comes in takes the place of what is selected in the input box, as in a text field: the highlighted draft
@@ -1511,7 +1509,7 @@ mod unit {
     }
 
     fn narrow(text: &str) -> Vec<RowChar> {
-        text.chars().zip(0..).map(|(c, col)| RowChar { c, col, width: 1 }).collect()
+        text.chars().zip(0..).map(|(c, col)| RowChar { c, col, width: 1, faint: false }).collect()
     }
 
     fn word_texts(text: &str) -> Vec<String> {

@@ -42,6 +42,7 @@ fn live(cols: u32, rows: u32, gap: i32) -> (Pane, Cx) {
         activity: None, cols: None,
         rows: None,
         build: None,
+        claude: None,
     };
     for m in [Message::Welcome(welcome), Message::SnapshotEnd] {
         p.inbox.borrow_mut().push_back((p.generation, ConnEvent::Message(m)));

@@ -1429,7 +1429,7 @@ mod tests {
     #[test]
     fn continue_from_each_place_opens_the_dialog_on_the_folder_and_pastes_the_text_when_the_session_is_up() {
         use rustam_proto::{Agents, Welcome};
-        let welcome = || Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None };
+        let welcome = || Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None, claude: None };
         for (name, place) in [("cont-open", 0), ("cont-saved", 1), ("cont-reader", 2)] {
             let (mut r, _) = conversations(name, false, false);
             let folder = TestDir::new("m4", name);

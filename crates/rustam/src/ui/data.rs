@@ -418,6 +418,8 @@ impl World {
     pub fn running_folders(&self) -> Vec<rustam_data::store::projects::LiveFolder> {
         self.rustam.iter().filter_map(|(id, info)| Some((PathBuf::from(info.cwd.as_deref()?), self.changed.get(id).copied()?))).collect()
     }
+    /// What the rustam session `id` last said of itself (`None`: not seen, or gone).
+    pub fn session_info(&self, id: &str) -> Option<&SessionInfo> { self.rustam.get(id) }
     /// The rustam session `id` runs in a folder no project of the last load holds: a load makes its project.
     pub fn homeless(&self, id: &str) -> bool {
         self.loaded && self.rustam.get(id).and_then(|info| info.cwd.as_deref()).is_some_and(|cwd| self.project_of_cwd(Path::new(cwd)).is_none())
@@ -650,6 +652,8 @@ impl Data {
     pub fn saved_names(&self) -> &[(PathBuf, String)] { self.world.saved_names() }
     /// The live sessions of the last load.
     pub fn live(&self) -> &[LiveSession] { self.world.live() }
+    /// See `World::session_info`.
+    pub fn session_info(&self, id: &str) -> Option<&SessionInfo> { self.world.session_info(id) }
     /// The number of loads taken so far.
     pub fn generation(&self) -> u64 { self.world.generation }
     /// Send a message to a session through the window's observer connection.
@@ -1241,7 +1245,7 @@ mod registry_tests {
         let (mut data, _receiver, _root) = data();
         data.world.replace(super::tests::loaded(Vec::new(), None));
         let welcome = |cwd: &str| rustam_proto::Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("sh".into()), cwd: Some(cwd.into()), title: None, state: None,
-            claude_session_id: None, agents: rustam_proto::Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None };
+            claude_session_id: None, agents: rustam_proto::Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None, claude: None };
         data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::Added("inside".into(), welcome("/w/plain/sub")))));
         data.pump();
         assert_eq!(loads(&data), 0, "a session in a known project asks for no load");
@@ -1420,7 +1424,7 @@ mod ui_tests {
 
     fn welcome(cwd: &str, claude: Option<&str>, title: Option<&str>, state: Option<ProgramState>) -> Welcome {
         Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("sh".into()), cwd: Some(cwd.into()), title: title.map(String::from), state,
-            claude_session_id: claude.map(String::from), agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None }
+            claude_session_id: claude.map(String::from), agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None, claude: None }
     }
     fn working() -> StreamStatus {
         StreamStatus { state: StreamState::Working, kind: None, app: None, id: None, progress: None, title: None, msg: None, extra: Default::default() }
@@ -2608,6 +2612,24 @@ mod ui_tests {
         // the keys of the input box go by the program alone, plugin or not (RU-130(1))
         assert!(ui.runs_claude("c1") && ui.runs_claude("c2"));
         assert!(!ui.runs_claude("s1") && !ui.runs_claude("unknown"), "a shell and a session without a tab have no input box");
+    }
+    /// Critic 1.12 (C2): a tab started by `rustam-ctl run … claude` has no tab record of the window, and its «Chat» button
+    /// waited for the first message. The session's own word (its launcher's `--claude`, in its welcome) makes it a Claude
+    /// Code tab from its start under any file name, and wins over the name; a session older than that word goes by the
+    /// file name it tells.
+    #[test]
+    fn a_session_says_itself_whether_it_runs_claude_however_its_tab_was_opened() {
+        let w = world(vec![]);
+        let (mut ui, _, _) = ui_for(&w);
+        let mut data = Data::for_paths(Paths { config: "/nonexistent/c".into(), cache: "/nonexistent/k".into(), claude: "/nonexistent/l".into() }, false, Arc::new(UiStats::default()));
+        let said = |program: &str, claude: Option<bool>| Welcome { program_name: Some(program.into()), claude, ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
+        for (id, welcome) in [("ctl", said("cc-wrapper", Some(true))), ("named", said("claude", Some(false))), ("old", said("claude", None)), ("old-sh", said("sh", None))] {
+            data.world.session_event(SessionEvent::Added(id.into(), welcome));
+        }
+        ui.data = Some(data);
+        assert!(ui.runs_claude("ctl"), "the session's word, whatever the file is called");
+        assert!(!ui.runs_claude("named"), "the session's word wins over the file name");
+        assert!(ui.runs_claude("old") && !ui.runs_claude("old-sh"), "an older session: the file name it tells");
     }
     #[test]
     fn the_config_of_a_load_reaches_the_settings_once_and_its_error_a_toast_once() {

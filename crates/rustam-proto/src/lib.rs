@@ -100,6 +100,11 @@ pub struct Welcome {
     /// What the session's program is (version and commit); absent from a session older than this field.
     #[serde(default)]
     pub build: Option<build::Build>,
+    /// Whether the session's program is Claude Code, as its launcher told the session (`--claude`, whatever the file is
+    /// called): the window, `rustam-ctl run` and any other launcher say it the same way. Absent from a session older
+    /// than this field (`None`); an older window skips the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

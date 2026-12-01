@@ -15,6 +15,9 @@ pub struct SessionInfo {
     pub activity: Option<rustam_proto::Activity>,
     /// What the session's program is (version and commit), as its welcome told; `None` from a session older than it.
     pub build: Option<rustam_proto::build::Build>,
+    /// Whether the program is Claude Code, as the session's launcher told the session (`Welcome::claude`); `None` from
+    /// a session older than it.
+    pub claude: Option<bool>,
 }
 /// The session's own status, the one of its main turn. Claude Code writes a status line per agent: the main turn's
 /// without an `id`, each subagent's with `id=<agent id>`. A session started before 26.11 still hands every line on
@@ -25,7 +28,7 @@ fn told(status: &StreamStatus) -> bool { main_turn(status) && status.state != ru
 impl From<&Welcome> for SessionInfo {
     fn from(w: &Welcome) -> Self { Self { program_state: w.state.clone(), stream_status: w.stream_status.clone().filter(told), agents: w.agents.clone(),
         title: w.title.clone(), program: w.program_name.clone(), cwd: w.cwd.clone(), pid: w.program_pid,
-        claude_session_id: w.claude_session_id.clone(), activity: w.activity.clone(), build: w.build.clone() } }
+        claude_session_id: w.claude_session_id.clone(), activity: w.activity.clone(), build: w.build.clone(), claude: w.claude } }
 }
 impl SessionInfo {
     pub fn apply(&mut self, message: &Message) -> bool {
@@ -147,7 +150,7 @@ mod attaching_tests {
     use super::*;
 
     fn added(id: &str) -> SessionEvent {
-        let welcome = Welcome { proto: 1, id: Some(id.to_owned()), program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None };
+        let welcome = Welcome { proto: 1, id: Some(id.to_owned()), program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None, claude: None };
         SessionEvent::Added(id.to_owned(), welcome)
     }
     fn failed(id: &str) -> SessionEvent { SessionEvent::ConnectFailed(id.to_owned(), "no".into()) }
@@ -904,7 +907,7 @@ mod tests {
     #[test]
     fn info_follows_observer_messages() {
         let welcome = Welcome { proto: 1, id: None, program_pid: Some(12), program_name: Some("sh".into()), cwd: Some("/tmp".into()),
-            title: None, state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None };
+            title: None, state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None, claude: None };
         let mut info = SessionInfo::from(&welcome);
         assert_eq!(info.pid, Some(12));
         assert!(info.apply(&Message::Title(Title { title: "Ready".into() })));
@@ -920,7 +923,7 @@ mod tests {
         use rustam_proto::Activity;
         let sleep = Activity { working: true, command: Some("sleep".into()) };
         let welcome = Welcome { proto: 1, id: None, program_pid: Some(12), program_name: Some("bash".into()), cwd: None, title: None,
-            state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None, activity: Some(sleep.clone()), cols: None, rows: None, build: None };
+            state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None, activity: Some(sleep.clone()), cols: None, rows: None, build: None, claude: None };
         let mut info = SessionInfo::from(&welcome);
         assert_eq!(info.activity, Some(sleep));
         let make = Activity { working: true, command: Some("make".into()) };
@@ -937,7 +940,7 @@ mod tests {
         // A session of before 26.11 hands on every line, the last in its welcome too (rustam-11: Clear of a subagent).
         let welcome = Welcome { proto: 1, id: None, program_pid: Some(12), program_name: Some("claude".into()), cwd: None, title: None,
             state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(),
-            stream_status: Some(line(StreamState::Clear, Some("a7468a4da2444390c"))), activity: None, cols: None, rows: None, build: None };
+            stream_status: Some(line(StreamState::Clear, Some("a7468a4da2444390c"))), activity: None, cols: None, rows: None, build: None, claude: None };
         let mut info = SessionInfo::from(&welcome);
         assert_eq!(info.stream_status, None);
         assert!(info.apply(&Message::StreamStatus(line(StreamState::Working, None))));

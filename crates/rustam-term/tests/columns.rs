@@ -8,7 +8,29 @@ fn core(cols: u16, rows: u16) -> TermCore {
 }
 
 fn places(term: &TermCore, row: u16) -> Vec<(char, u16, u16)> {
-    term.row_cells(row).into_iter().map(|RowChar { c, col, width }| (c, col, width)).collect()
+    term.row_cells(row).into_iter().map(|RowChar { c, col, width, .. }| (c, col, width)).collect()
+}
+
+#[test]
+fn a_faint_character_is_told_from_one_in_the_normal_colour() {
+    let mut term = core(30, 2);
+    // Claude Code's empty input box: the mark, then its suggestion in SGR 2
+    term.feed("\u{276F}\u{a0}\x1b[2mTry\x1b[22m ok\u{301}".as_bytes());
+    let faint: Vec<(char, bool)> = term.row_cells(0).into_iter().map(|c| (c.c, c.faint)).collect();
+    assert_eq!(
+        faint,
+        vec![
+            ('\u{276F}', false),
+            ('\u{a0}', false),
+            ('T', true),
+            ('r', true),
+            ('y', true),
+            (' ', false),
+            ('o', false),
+            ('k', false),
+            ('\u{301}', false),
+        ]
+    );
 }
 
 #[test]

@@ -40,6 +40,7 @@ fn welcome() -> Message {
         activity: None, cols: None,
         rows: None,
         build: None,
+        claude: None,
     })
 }
 
@@ -756,6 +757,24 @@ fn the_typed_text_of_claude_codes_box_is_read_from_its_own_screen() {
     p.set_claude(false);
     let typed = p.typed_in_box().expect("the draft of the recording");
     assert!(typed.starts_with("hello world foo bar baz\nsecond line with words\n") && typed.ends_with("and wraps to the next one here"), "{typed:?}");
+}
+
+/// Critic 1.12 (B2): Claude Code 2.1.322 recorded in a pty. Its empty box shows the faint `Try "…"` suggestion with the
+/// caret before it: no typed text, so Send goes. Typed `alpha bravo`, then Home: the caret stands at the start of the
+/// typed text, which is still typed text, so Send is refused rather than glued to it.
+#[test]
+fn claude_codes_suggestion_is_no_typed_text_and_a_draft_with_the_caret_at_its_start_is() {
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_empty_2_1_322.bin"));
+    assert!(p.core.row_text(6).starts_with("\u{276F}\u{a0}Try \"create a util"), "{:?}", p.core.row_text(6));
+    assert_eq!(p.core.cursor_cell(), Some((6, 2)), "the caret before the suggestion");
+    assert_eq!(p.typed_in_box(), None);
+
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_home_2_1_322.bin"));
+    assert_eq!(p.core.row_text(6), "\u{276F}\u{a0}alpha bravo");
+    assert_eq!(p.core.cursor_cell(), Some((6, 2)), "Home took the caret to the start of the typed text");
+    assert_eq!(p.typed_in_box().as_deref(), Some("alpha bravo"));
 }
 
 /// Owner 27.11: a selection in the input box that the old lookup by text did not find (begun on the ❯ mark, on a

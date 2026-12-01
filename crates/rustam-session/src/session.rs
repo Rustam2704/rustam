@@ -98,6 +98,7 @@ impl Session {
             cols: Some(core.size().cols),
             rows: Some(core.size().rows),
             build: Some(rustam_proto::build::Build::own()),
+            claude: Some(self.claude),
         })
     }
     /// A view gets `Welcome`, the snapshot pieces and `SnapshotEnd`, in this order. The core follows the

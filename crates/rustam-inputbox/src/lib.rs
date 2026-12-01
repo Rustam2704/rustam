@@ -90,6 +90,10 @@ pub trait ScreenRow {
     fn text(&self) -> &str;
     /// `(character, first column, cells)`; combining marks take 0 cells.
     fn cells(&self) -> Vec<(char, usize, usize)>;
+    /// For each of `cells`, whether it is drawn faint (a program's hint, not text). A bare text carries no colour: none.
+    fn faint(&self) -> Vec<bool> {
+        vec![false; self.cells().len()]
+    }
 }
 
 /// The original's layout of a bare text: the characters one after another, `cell_width` cells each.
@@ -129,12 +133,21 @@ impl ScreenRow for String {
 pub struct LaidRow {
     text: String,
     cells: Vec<(char, usize, usize)>,
+    /// Which of `cells` the core drew faint (SGR 2).
+    faint: Vec<bool>,
 }
 
 impl FromIterator<(char, usize, usize)> for LaidRow {
     fn from_iter<I: IntoIterator<Item = (char, usize, usize)>>(iter: I) -> Self {
-        let cells: Vec<(char, usize, usize)> = iter.into_iter().collect();
-        Self { text: cells.iter().map(|&(c, ..)| c).collect(), cells }
+        iter.into_iter().map(|(c, col, width)| (c, col, width, false)).collect()
+    }
+}
+
+/// `(character, first column, cells, faint)`.
+impl FromIterator<(char, usize, usize, bool)> for LaidRow {
+    fn from_iter<I: IntoIterator<Item = (char, usize, usize, bool)>>(iter: I) -> Self {
+        let (cells, faint): (Vec<(char, usize, usize)>, Vec<bool>) = iter.into_iter().map(|(c, col, width, faint)| ((c, col, width), faint)).unzip();
+        Self { text: cells.iter().map(|&(c, ..)| c).collect(), cells, faint }
     }
 }
 
@@ -144,6 +157,9 @@ impl ScreenRow for LaidRow {
     }
     fn cells(&self) -> Vec<(char, usize, usize)> {
         self.cells.clone()
+    }
+    fn faint(&self) -> Vec<bool> {
+        self.faint.clone()
     }
 }
 
@@ -491,24 +507,28 @@ pub fn select_box<R: ScreenRow>(rows: &[R]) -> SelectBox {
     }
 }
 
-/// The text typed in Claude Code's input box, only when the screen says so for certain: the box is on screen and is not a
-/// menu, it holds text, and the caret stands in it past the start of that text. An empty box may show a grey suggestion
-/// with the caret before it, and the screen's characters carry no colour here: a caret at the very start of the box
-/// cannot tell a suggestion from typed text, and neither can a caret outside the box. `None` in every such case — the
-/// caller takes the box as empty.
-pub fn typed_text<R: ScreenRow>(rows: &[R], caret: Option<(usize, usize)>) -> Option<String> {
+/// The text in Claude Code's input box when the owner typed some: the box is on screen and is not a menu, and a row of it
+/// holds a character in the normal colour besides the ❯ mark. An empty box shows a suggestion (`Try "…"`) drawn faint
+/// (SGR 2), and a completion after typed text is faint too; typed text never is. So the colour tells them apart wherever
+/// the caret stands (owner's Home key to the start of a typed draft included). `None`: no box, a menu, or only faint text.
+pub fn typed_text<R: ScreenRow>(rows: &[R]) -> Option<String> {
     let (prompt, bottom) = input_box_rows(rows)?;
     if looks_like_menu(rows, prompt) {
         return None;
     }
     let (_, _, text) = draft_from_rows(rows)?;
-    let (row, col) = caret?;
-    if text.is_empty() || row < prompt || row >= bottom {
-        return None;
-    }
-    // the first column of the typed text: after the prompt mark and its blank
-    let start = rows[prompt].cells().iter().find(|c| c.0 == PROMPT).map(|&(_, at, cells)| at + cells + 1)?;
-    (row > prompt || col > start).then_some(text)
+    let typed = (prompt..bottom).any(|r| {
+        let row = &rows[r];
+        let mut mark = r == prompt;
+        row.cells().into_iter().zip(row.faint()).any(|((c, _, cells), faint)| {
+            if mark && c == PROMPT {
+                mark = false;
+                return false;
+            }
+            cells > 0 && !faint && !is_blank(c) && !c.is_whitespace()
+        })
+    });
+    (typed && !text.is_empty()).then_some(text)
 }
 
 /// `true` while Claude Code shows its own input box (not a menu or a permission dialog) — the condition for pasting
@@ -531,21 +551,29 @@ mod tests {
         let screen = format!("output\n  more\n{BORDER}\n\u{276F} hello world\n  second line of the draft\n{BORDER}\n  bypass permissions on\n");
         assert_eq!(draft_from_rows(&rows(&screen)), Some((3, 4, "hello world\nsecond line of the draft".to_owned())));
     }
-    /// B2: what is typed in the box counts only when the caret stands in the box past the text's start; a suggestion in an
-    /// empty box (the caret before it), a caret elsewhere, a menu and no box count as an empty box.
+    /// Bare rows laid by the table, with the characters of `faint_from..` on row `faint_row` drawn faint.
+    fn laid(s: &str, faint_row: usize, faint_from: usize) -> Vec<LaidRow> {
+        s.lines()
+            .enumerate()
+            .map(|(r, line)| laid_by_table(line).into_iter().enumerate().map(|(k, (c, col, w))| (c, col, w, r == faint_row && k >= faint_from)).collect())
+            .collect()
+    }
+
+    /// B2 (critic 1.12): what is typed in the box counts by its colour, wherever the caret stands: a faint suggestion in
+    /// an empty box is not typed text; typed text is, with the caret at its very start too; a faint completion after it
+    /// changes nothing; a menu and no box count as an empty box.
     #[test]
-    fn typed_text_is_told_only_when_the_caret_says_it_is_typed() {
-        let typed = format!("out\n{BORDER}\n\u{276F} alpha bravo\n  charlie\n{BORDER}\n  bypass permissions on\n");
-        let typed = rows(&typed);
-        assert_eq!(typed_text(&typed, Some((3, 9))), Some("alpha bravo\ncharlie".to_owned()), "caret at the end");
-        assert_eq!(typed_text(&typed, Some((2, 5))), Some("alpha bravo\ncharlie".to_owned()), "caret inside the first row");
-        assert_eq!(typed_text(&typed, Some((2, 2))), None, "caret at the start: a suggestion looks the same");
-        assert_eq!(typed_text(&typed, Some((6, 0))), None, "caret outside the box");
-        assert_eq!(typed_text(&typed, None), None, "no caret");
-        let suggestion = rows(&format!("{BORDER}\n\u{276F} Try \"fix the tests\"\n{BORDER}\n"));
-        assert_eq!(typed_text(&suggestion, Some((1, 2))), None);
-        assert_eq!(typed_text(&rows(&format!("{BORDER}\n\u{276F} \n{BORDER}")), Some((1, 2))), None, "an empty box");
-        assert_eq!(typed_text(&rows("no box here\n"), Some((0, 3))), None);
+    fn typed_text_is_told_by_its_colour_not_by_the_caret() {
+        let typed = laid(&format!("out\n{BORDER}\n\u{276F}\u{a0}alpha bravo\n  charlie\n{BORDER}\n  bypass permissions on\n"), 99, 0);
+        assert_eq!(typed_text(&typed), Some("alpha bravo\ncharlie".to_owned()));
+        let suggestion = laid(&format!("{BORDER}\n\u{276F}\u{a0}Try \"fix the tests\"\n{BORDER}\n"), 1, 2);
+        assert_eq!(typed_text(&suggestion), None, "the faint suggestion of an empty box");
+        let completed = laid(&format!("{BORDER}\n\u{276F}\u{a0}/he\u{a0}lp\n{BORDER}\n"), 1, 5);
+        assert_eq!(typed_text(&completed).as_deref(), Some("/he\u{a0}lp"), "typed, then a faint completion");
+        assert_eq!(typed_text(&laid(&format!("{BORDER}\n\u{276F}\u{a0}\n{BORDER}"), 99, 0)), None, "an empty box");
+        assert_eq!(typed_text(&laid("no box here\n", 99, 0)), None);
+        // a bare text carries no colour: its characters count as typed
+        assert_eq!(typed_text(&rows(&format!("{BORDER}\n\u{276F} Try it\n{BORDER}\n"))).as_deref(), Some("Try it"));
     }
     #[test]
     fn empty_box() {

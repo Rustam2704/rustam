@@ -165,7 +165,7 @@ mod tests {
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(matches!(events.borrow().first(), Some(ConnEvent::Message(Message::Bell))));
         let welcome = Welcome { proto: PROTO + 1, id: None, program_pid: None, program_name: None, cwd: None,
-            title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None };
+            title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None, claude: None };
         peer.write_all(&encode_frame(&Message::Welcome(welcome)).unwrap()).unwrap();
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(events.borrow().iter().any(|e| matches!(e, ConnEvent::PeerNewer(n) if *n == PROTO + 1)));

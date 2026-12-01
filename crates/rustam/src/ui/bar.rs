@@ -1150,7 +1150,7 @@ mod tests {
         let mut row = own_row(ProgramState::Leftover);
         row.own.as_mut().unwrap().agents = 0;
         ui.model.sessions = vec![row];
-        let info = SessionInfo { program_state: Some(ProgramState::Leftover), stream_status: None, agents: Agents::default(), title: None, program: None, cwd: None, pid: None, claude_session_id: None, activity: None, build: None };
+        let info = SessionInfo { program_state: Some(ProgramState::Leftover), stream_status: None, agents: Agents::default(), title: None, program: None, cwd: None, pid: None, claude_session_id: None, activity: None, build: None, claude: None };
         ui.session_event(SessionEvent::Changed("s1".into(), info.clone()), &mut cx);
         assert_eq!(what(&log), ["who"], "the list was asked for without a click");
         ui.session_event(SessionEvent::Changed("s1".into(), info), &mut cx);
