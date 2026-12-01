@@ -627,10 +627,11 @@ pub fn mark_failed(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<()> {
     sync_dir(&dirs.root())
 }
 
-/// Removes the record when it names `id` (the build is confirmed now); returns whether it did.
-pub fn clear_failed(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<bool> {
-    if failed(dirs).is_none_or(|record| record.id != id) { return Ok(false) }
+/// Removes the record: a build was confirmed after the failure, the same build or another one (an install that proved
+/// itself ends what the record said); returns whether there was one.
+pub fn clear_failed(dirs: &Dirs, _lock: &Lock) -> io::Result<bool> {
     let path = dirs.root().join(FAILED);
+    if fs::symlink_metadata(&path).is_err() { return Ok(false) }
     fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?;
     Ok(true)
 }
@@ -797,6 +798,13 @@ pub fn collect(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<String>> {
         removed.push(id);
     }
     if !removed.is_empty() { sync_dir(&versions)? }
+    // The record of a developer build whose folder is gone names nothing that can come again. A release's record stays:
+    // the way back itself removes the failed build's folder (its commit collects), and the same release can be
+    // downloaded again under the same id.
+    if failed(dirs).is_some_and(|record| !record.release && removed.contains(&record.id)) {
+        let path = dirs.root().join(FAILED);
+        fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?;
+    }
     Ok(removed)
 }
 

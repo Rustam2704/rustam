@@ -354,7 +354,8 @@ fn download(transport: &dyn Transport, release: &Release, file: &mut File, part:
             &artifact.url,
             have,
             artifact.size - have,
-            download_budget(artifact.size - have),
+            // the whole size, not the tail: a server that ignores the range answers 200 and sends the whole file again
+            download_budget(artifact.size),
             &mut |at| {
                 let mut file = file;
                 // the whole file came again: what was kept is not part of it
@@ -1474,6 +1475,27 @@ mod tests {
             assert!(go(&stand, &release, &Refuses(trouble.clone())).0.is_err());
             assert_eq!(paused(&stand.cache, &release).is_some(), kept, "{trouble:?}");
         }
+    }
+
+    #[test]
+    fn a_continued_download_gets_the_budget_of_the_whole_file() {
+        // A server that ignores the range sends the whole file again (200): the tail's budget would cut it every time.
+        struct Asks(std::cell::Cell<Option<(u64, Duration)>>);
+        impl Transport for Asks {
+            fn get(&self, _: &str, _: u64, _: Duration, _: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> { Err(Trouble::Offline("stop".into())) }
+            fn get_from(&self, _: &str, from: u64, _: u64, within: Duration, _: &mut dyn FnMut(u64) -> io::Result<()>, _: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
+                self.0.set(Some((from, within)));
+                Err(Trouble::Offline("stop".into()))
+            }
+        }
+        // 40 KiB: the whole file's budget is 130 s, the second half's 125 s.
+        let (stand, archive) = (stand("resume-budget"), vec![7u8; 40 * 1024]);
+        let release = release_of("0.3.0", &archive, &[]);
+        let cut = archive.len() / 2;
+        assert!(go(&stand, &release, &Ranged::new(&archive).cut(cut)).0.is_err());
+        let asks = Asks(std::cell::Cell::new(None));
+        assert!(go(&stand, &release, &asks).0.is_err());
+        assert_eq!(asks.0.get(), Some((cut as u64, download_budget(archive.len() as u64))));
     }
 
     #[test]

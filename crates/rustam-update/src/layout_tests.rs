@@ -460,3 +460,27 @@ fn a_sealed_build_says_it_takes_the_window_over_and_an_older_one_does_not() {
     assert!(!takes_over(&dirs, &pkg.id));
     assert!(!takes_over(&dirs, "no-such-build") && !takes_over(&dirs, "../x"));
 }
+
+#[test]
+fn the_failure_record_of_a_developer_build_goes_with_its_folder_and_a_releases_stays() {
+    let td = TestDir::new("update", "failed-collect");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let base = add(&dirs, &lock, &package(&td, "base", "base", false)).unwrap().id;
+    switch(&dirs, &lock, &base).unwrap();
+    // A release that failed: its folder is collected (the way back's commit does it), its record stays.
+    let release = add(&dirs, &lock, &package(&td, "rel", "rel", true)).unwrap().id;
+    mark_failed(&dirs, &lock, &release).unwrap();
+    assert_eq!(collect(&dirs, &lock).unwrap(), std::slice::from_ref(&release));
+    assert_eq!(failed(&dirs).map(|record| (record.id, record.release)), Some((release.clone(), true)));
+    // A developer build of the same version that failed: the record names it by its own id, and goes with its folder.
+    let dev = add(&dirs, &lock, &package(&td, "dev", "dev", false)).unwrap().id;
+    mark_failed(&dirs, &lock, &dev).unwrap();
+    assert_eq!(failed(&dirs).map(|record| (record.id, record.version, record.release)), Some((dev.clone(), "0.3.0".to_owned(), false)));
+    assert!(collect(&dirs, &lock).unwrap().contains(&dev));
+    assert!(failed(&dirs).is_none(), "nothing can come again under that id");
+    // A record that names a build collect keeps stays.
+    mark_failed(&dirs, &lock, &base).unwrap();
+    assert!(collect(&dirs, &lock).unwrap().is_empty());
+    assert!(failed(&dirs).is_some());
+}

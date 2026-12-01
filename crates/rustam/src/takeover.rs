@@ -17,7 +17,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use rustam_client::window_unit::{self, Bus};
@@ -346,10 +345,12 @@ fn tell_guard(stream: &UnixStream, byte: u8) { write_mark(stream, byte) }
 pub struct Child {
     /// The window's end of the marks; the commit's thread holds it too. It closes with the process.
     stream: Option<Arc<UnixStream>>,
+    /// The commit, until it starts. Only the window's thread takes it: either `advance` starts it, or `left` drops it and
+    /// says `Q`; never both.
     commit: Option<Commit>,
     arm: Option<Arm>,
-    /// The commit's mark (`C` or `F`) is decided: from then on a closing says nothing to the old window.
-    finished: Arc<AtomicBool>,
+    /// The install thread, once the commit has started: its mark (`C` or `F`) is the outcome the old window waits for.
+    install: Option<std::thread::JoinHandle<()>>,
     guard: Arc<Mutex<Guarding>>,
     frame: bool,
     content: bool,
@@ -374,7 +375,7 @@ impl Child {
 
     fn with_commit(stream: UnixStream, back: bool, commit: impl FnOnce() -> Result<(), String> + Send + 'static, arm: Arm) -> Child {
         Child {
-            stream: Some(Arc::new(stream)), commit: Some(Box::new(commit)), arm: Some(arm), finished: Arc::default(),
+            stream: Some(Arc::new(stream)), commit: Some(Box::new(commit)), arm: Some(arm), install: None,
             guard: Arc::new(Mutex::new(Guarding::Unknown)), frame: false, content: false, name: false, ready_sent: false, back,
             acted: false, settled: false, confirmed: false,
         }
@@ -394,11 +395,15 @@ impl Child {
         if let Guarding::Watching(stream) = std::mem::replace(&mut *slot, Guarding::Done) { tell_guard(&stream, crate::guard::CONFIRMED); }
     }
 
-    /// The window leaves through `leave` (Quit, the close button, a signal, a hand-over): a window that said `R` and whose
-    /// commit is not decided tells the old window it was closed on purpose (`Q`: nothing is to be returned to), and the
-    /// build counts as confirmed (it ended by its own door).
+    /// The window leaves through `leave` (Quit, the close button, a signal, a hand-over), and the build counts as confirmed
+    /// (it ended by its own door). A window that said `R` and whose commit has not started tells the old window it was
+    /// closed on purpose (`Q`: nothing is to be returned to), and the commit never starts. A commit that has started is
+    /// let finish (the install thread is joined): its `C` or `F` is what the old window hears, never a `Q` after a
+    /// completed install, and a guard it starts is told `K` at once.
     pub fn left(&mut self) {
-        if self.ready_sent && !self.finished.load(Ordering::SeqCst) && let Some(stream) = &self.stream { write_mark(stream, LEFT_MARK); }
+        let unstarted = self.commit.take();
+        if self.ready_sent && unstarted.is_some() && let Some(stream) = &self.stream { write_mark(stream, LEFT_MARK); }
+        if let Some(install) = self.install.take() && install.join().is_err() { eprintln!("rustam: install: the thread panicked"); }
         self.confirm();
     }
 
@@ -424,7 +429,7 @@ impl Child {
         let Some(stream) = self.stream.clone() else { return };
         let theirs = stream.clone();
         let arm = self.arm.take();
-        let (finished, slot) = (self.finished.clone(), self.guard.clone());
+        let slot = self.guard.clone();
         let job = move || {
             let installed = match commit() {
                 Ok(()) => true,
@@ -433,7 +438,6 @@ impl Child {
             // The guard runs before `C` and is armed by a byte after it: a window that dies before `C` is the old
             // window's to bring back, one that dies after it the guard's; never both.
             let guard = if installed { arm.and_then(|arm| arm()) } else { None };
-            finished.store(true, Ordering::SeqCst);
             write_mark(&theirs, if installed { COMMITTED } else { NOT_INSTALLED_MARK });
             let Some(guard) = guard else { return };
             tell_guard(&guard, crate::guard::ARM);
@@ -448,14 +452,25 @@ impl Child {
                 _ => *slot = Guarding::Watching(guard),
             }
         };
-        // The thread is not waited for: it ends with this process at the latest.
-        if let Err(error) = std::thread::Builder::new().name("install".into()).spawn(job) {
-            // The commit did not run: the build is not the installed one.
-            eprintln!("rustam: install: {error}");
-            self.finished.store(true, Ordering::SeqCst);
-            write_mark(&stream, NOT_INSTALLED_MARK);
+        // The window's loop does not wait for the thread; only a window that leaves does (`left`).
+        match std::thread::Builder::new().name("install".into()).spawn(job) {
+            Ok(install) => self.install = Some(install),
+            Err(error) => {
+                // The commit did not run: the build is not the installed one.
+                eprintln!("rustam: install: {error}");
+                write_mark(&stream, NOT_INSTALLED_MARK);
+            }
         }
     }
+}
+
+/// How a window that took over leaves (`wl::window::leave`): before anything else, its child is told (`Child::left`),
+/// so the guard hears `K` and the old window `Q` (or the commit's own mark) while the process is surely alive; then
+/// `rest` (the content's close, the wait for the helpers, a hand-over) runs. A clean-up that takes longer than the stop
+/// timeout of the window's unit, and is killed, is then never taken for a crash of the build on trial.
+pub fn leaving<T>(child: Option<&mut Child>, rest: impl FnOnce() -> T) -> T {
+    if let Some(child) = child { child.left(); }
+    rest()
 }
 
 /// One mark on the socket. A peer that has gone (`EPIPE`, a reset) is the normal end of a hand-over whose old window died.
@@ -619,7 +634,6 @@ mod tests {
         let (mut child, mut peer, ran) = pair(Ok(()));
         up(&mut child);
         ran.recv().unwrap();
-        while !child.finished.load(Ordering::SeqCst) { std::thread::yield_now(); }
         child.left();
         drop(child);
         let mut got = Vec::new();
@@ -629,6 +643,37 @@ mod tests {
         let (mut child, mut peer, _ran) = pair(Ok(()));
         child.left();
         assert!(available(&mut peer).is_empty());
+    }
+
+    #[test]
+    fn a_quit_right_after_the_commit_started_never_says_q_and_confirms_the_guard() {
+        // The window leaves at once after the name came: the install thread may not have run its commit, started the
+        // guard or written C yet. Whatever it had done, the old window hears C and nothing else (a Q there would undo
+        // a completed install), and the guard hears A then K.
+        for _ in 0..20 {
+            let (mut child, mut peer, mut guard, ran) = guarded();
+            up(&mut child);
+            child.left();
+            assert!(ran.try_recv().is_ok(), "the commit has run when `left` returns");
+            drop(child);
+            let (mut marks, mut heard) = (Vec::new(), Vec::new());
+            peer.read_to_end(&mut marks).unwrap();
+            guard.read_to_end(&mut heard).unwrap();
+            assert_eq!(marks, b"RC");
+            assert_eq!(heard, [crate::guard::ARM, crate::guard::CONFIRMED]);
+        }
+    }
+
+    #[test]
+    fn a_window_that_leaves_confirms_its_build_before_any_clean_up() {
+        let (mut child, _peer, mut guard, ran) = guarded();
+        up(&mut child);
+        ran.recv().unwrap();
+        // What the clean-up hears at its start: the guard already has its K (a clean-up killed by the unit's stop
+        // timeout is no crash of the build).
+        let heard = leaving(Some(&mut child), || available(&mut guard));
+        assert_eq!(heard, [crate::guard::ARM, crate::guard::CONFIRMED]);
+        assert_eq!(leaving(None, || 7), 7, "a window that did not take over just cleans up");
     }
 
     #[test]
@@ -705,7 +750,11 @@ mod tests {
         child.frame_drawn();
         assert!(available(&mut peer).is_empty(), "not before it has the name: a launch may have taken the free name");
         child.name_acquired();
-        assert_eq!(available(&mut peer), b"R", "R at the first frame and the name, with no content ready");
+        // `R` is written on this thread before the commit starts; `C` follows from the install thread at any moment, so
+        // exactly one byte is read here (a read of whatever is there could hold both).
+        let mut first = [0u8];
+        peer.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"R", "R at the first frame and the name, with no content ready");
         ran.recv().unwrap();
         drop(child);
         let mut rest = Vec::new();
