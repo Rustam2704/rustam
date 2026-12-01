@@ -24,6 +24,50 @@ pub(super) fn strip_reminders(input: &str) -> String {
     out.push_str(rest);
     out
 }
+/// A user turn without the `<pasted_content id="…">` and `</pasted_content>` tags Claude Code wraps a paste in: the paste
+/// reads as the text the user put in.
+fn unwrap_pastes(text: String) -> String {
+    const OPEN: &str = "<pasted_content";
+    if !text.contains(OPEN) { return text; }
+    let text = text.replace("</pasted_content>", "");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start + OPEN.len()..];
+        // Only the tag itself (`<pasted_content>` or `<pasted_content id=…>`), not a longer word that begins the same.
+        let Some(end) = after.starts_with([' ', '>']).then(|| after.find('>')).flatten() else {
+            out.push_str(&rest[..start + OPEN.len()]);
+            rest = after;
+            continue;
+        };
+        out.push_str(&rest[..start]);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+/// Text without the terminal's control sequences a program's output keeps (the colours of `/compact`'s note, `\x1b[2m`):
+/// a CSI sequence (`ESC [`, its parameters, its final byte), an OSC one (`ESC ]` up to BEL or `ESC \`), any other `ESC x`.
+/// Nothing on the page draws them, and shown as they are they are noise in the text.
+fn strip_escapes(text: String) -> String {
+    if !text.contains('\x1b') { return text; }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' { out.push(c); continue; }
+        match chars.next() {
+            Some('[') => { for c in chars.by_ref() { if ('\x40'..='\x7e').contains(&c) { break; } } }
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07' { break; }
+                    if c == '\x1b' { chars.next_if_eq(&'\\'); break; }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
 /// How the turns begin that Claude Code writes into a conversation in the user's place: the end of a background task,
 /// a reminder, a slash command with its output, a shell line with its output.
 pub(super) const SERVICE: [&str; 6] = ["<task-notification", "<system-reminder", "<command-name", "<command-message", "<local-command-", "<bash-"];
@@ -131,6 +175,7 @@ impl Parse {
             if text.trim().is_empty() { return; }
             // interior NUL bytes (tool output sometimes carries them) are shown as the visible symbol U+2400, since text widgets cannot take them
             let text = if text.contains('\0') { text.replace('\0', "\u{2400}") } else { text };
+            let text = strip_escapes(text);
             // A program's output — a tool's result, a shell line's or a local command's (`Output`) — is cut by one rule.
             let text = if matches!(role, Role::ToolResult | Role::Output) && text.chars().count() > 2000 {
                 let more = text.chars().count() - 2000;
@@ -144,7 +189,7 @@ impl Parse {
         let meta = v.get("isMeta").and_then(Value::as_bool) == Some(true);
         let compact = v.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
         let user_turn = |previous: &mut Option<PathBuf>, text: &str, push: &mut dyn FnMut(Role, String)| {
-            let text = strip_reminders(text);
+            let text = unwrap_pastes(strip_reminders(text));
             if previous.is_none() { *previous = previous_path(&text); }
             match user_text(&text) {
                 Some((Role::User, text)) if compact => push(Role::Summary, text),
@@ -275,6 +320,20 @@ mod tests {
     #[test] fn the_output_of_a_local_command_is_its_text_without_tags() {
         assert_eq!(blocks_of("<local-command-stdout>See ya!</local-command-stdout>"), [(Role::Output, "See ya!".to_owned())]);
         assert_eq!(blocks_of("<local-command-stderr>no such file</local-command-stderr>"), [(Role::Output, "no such file".to_owned())]);
+    }
+    #[test] fn a_paste_reads_as_its_text_without_its_tags() {
+        assert_eq!(user_blocks("Look at this:\n<pasted_content id=\"a1b2\">line one\nline two</pasted_content>\nand this <pasted_content>x</pasted_content>"),
+            ["Look at this:\nline one\nline two\nand this x"]);
+        // A word that only begins like the tag stays.
+        assert_eq!(user_blocks("<pasted_contents> stays"), ["<pasted_contents> stays"]);
+    }
+    #[test] fn terminal_colours_in_an_output_are_taken_away() {
+        assert_eq!(blocks_of("<local-command-stdout>\u{1b}[2mCompacted (ctrl+o to see full summary)\u{1b}[22m</local-command-stdout>"),
+            [(Role::Output, "Compacted (ctrl+o to see full summary)".to_owned())]);
+        let record = serde_json::json!({"type": "system", "subtype": "local_command",
+            "content": "<local-command-stdout>\u{1b}[1;31mred\u{1b}[0m \u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\ done</local-command-stdout>"}).to_string();
+        let t = sample(&[record.as_str()], 10);
+        assert_eq!(t.blocks.iter().map(|b| (b.role, b.text.as_str())).collect::<Vec<_>>(), [(Role::Output, "red link done")]);
     }
     #[test] fn a_shell_line_is_the_users_as_typed() {
         assert_eq!(blocks_of("<bash-input>ls -la</bash-input>"), [(Role::User, "! ls -la".to_owned())]);
