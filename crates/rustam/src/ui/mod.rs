@@ -26,6 +26,7 @@ mod theme_icons;
 mod trust;
 mod conversation;
 mod delete;
+mod draft;
 mod dialog;
 mod foreign;
 mod new_session;
@@ -113,7 +114,7 @@ pub enum Side { Projects, Sessions }
 struct Drag { side: Side, start: Column, down_x: i32, to: Option<(i32, Instant)> }
 /// A key combination the window keeps for itself, even when the terminal has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Chord { TogglePanel, Step(i32), Number(usize), FocusSearch, NewSession, NewProject, CloseSession, Quit, QuickReference }
+enum Chord { TogglePanel, Step(i32), Number(usize), FocusSearch, NewSession, NewProject, CloseSession, Quit, QuickReference, Draft }
 fn chord(keysym: u32, unshifted: u32, mods: Modifiers) -> Option<Chord> {
     if mods.alt || mods.logo { return None; }
     match keysym {
@@ -126,6 +127,8 @@ fn chord(keysym: u32, unshifted: u32, mods: Modifiers) -> Option<Chord> {
         _ if mods.ctrl && mods.shift && unshifted == 0x66 => Some(Chord::FocusSearch),
         // As in the old hub: Ctrl+Shift+R the "Quick reference" popup.
         _ if mods.ctrl && mods.shift && unshifted == 0x72 => Some(Chord::QuickReference),
+        // Ctrl+Shift+D: the draft editor at the bottom of the window (`draft.rs`).
+        _ if mods.ctrl && mods.shift && unshifted == 0x64 => Some(Chord::Draft),
         // The old hub's accelerators are exact: "F9" is not Shift+F9 and "<Control>1" is not Ctrl+Shift+1 — those go to
         // the program in the terminal.
         0xffc6 if !mods.ctrl && !mods.shift => Some(Chord::TogglePanel),
@@ -145,7 +148,7 @@ type ClickOwner = fn(&mut Ui, Key, &mut Cx) -> Option<Clicked>;
 /// window's: the dialog over everything, then the toast's button, the toast and the open menu (their keys are parsed as
 /// in `--attach`, `node_host::Overlays::click`), the popups, the account and usage chrome above the overview, the
 /// search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
-const CLICK_OWNERS: [ClickOwner; 20] = [
+const CLICK_OWNERS: [ClickOwner; 21] = [
     |ui, key, cx| dialog::button_index(key).or_else(|| settings_dialog::question_button(key)).map(|k| Clicked::changed(ui.dialog_button(k, cx))),
     |ui, key, _| dialog::field_index(key).map(|k| Clicked::changed(ui.dialog_field_clicked(k))),
     |ui, key, cx| (key == toast::toast_button_key()).then(|| Clicked::changed(ui.toast_button(cx))),
@@ -157,6 +160,7 @@ const CLICK_OWNERS: [ClickOwner; 20] = [
     |ui, key, cx| ui.chrome_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.overview_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.ask_click(key, cx).map(Clicked::changed),
+    |ui, key, cx| ui.draft_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.permission_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.search_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.click_project(key, cx),
@@ -335,6 +339,8 @@ pub struct Ui {
     quick: quick_ref::QuickRef,
     /// The sessions' questions to the owner and the panel that answers them (see `ask.rs`).
     questions: ask::Questions,
+    /// The draft editor at the bottom of the window (see `draft.rs`).
+    drafts: draft::Drafts,
     reports: report::Reports,
     /// The batch of "Generate missing summaries" while it runs (see `header_menu.rs`).
     batch: Option<header_menu::Batch>,
@@ -420,7 +426,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), drafts: draft::Drafts::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -598,7 +604,7 @@ impl Ui {
         let inside = |r: RectPx| p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom();
         // What is painted over the terminal takes the pointer for its buttons: the strip "Session ended" over its bottom,
         // and the toast, which stands over the bottom of the work area — the terminal's own place when a tab is shown.
-        let over = [bar::ended_key(), toast::toast_key()];
+        let over = [bar::ended_key(), toast::toast_key(), draft::panel_key()];
         inside(r) && !over.into_iter().any(|key| self.laid.get(key).is_some_and(|item| inside(item.rect)))
     }
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
@@ -611,10 +617,12 @@ impl Ui {
         let head = self.reader_head().map(|mut head| { if self.reader_session().is_some() { head.buttons = std::mem::take(&mut ask_button); } head });
         // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
         let projects_folded = self.state.shown_columns().0.folded;
-        let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded, self.update.dot())), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
+        let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded, self.update.dot())), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button, draft: Some(self.draft_strip()) };
         let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref(), self.reader_focus()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
+        // The open draft editor over the bottom of the window, under the popups, the toast and the dialogs.
+        tree.children.extend(self.draft_branch());
         tree.children.extend(self.icon_branch());
         tree.children.extend(self.move_branch());
         tree.children.extend(self.quick_branch());
@@ -673,6 +681,7 @@ impl Ui {
         laps.lap("reader");
         self.card_screen.prepare(view::selected_card(&self.model, &self.state), &self.settings.look, self.state.scale120);
         self.ask_prepare(cx);
+        self.draft_prepare(cx);
         self.search_prepare();
         self.gallery_prepare();
         {
@@ -714,6 +723,7 @@ impl Ui {
         self.dialog_ime(cx);
         self.overview_ime(cx);
         self.ask_ime(cx);
+        self.draft_ime(cx);
         self.search_ime(cx);
         self.icon_ime(cx);
         self.move_ime(cx);
@@ -897,6 +907,7 @@ impl Ui {
             Chord::Step(delta) => self.step_session(delta, cx),
             Chord::FocusSearch => self.search_chord(cx),
             Chord::QuickReference => self.quick_chord(cx),
+            Chord::Draft => { self.draft_chord(); self.rebuild(cx) }
             Chord::NewSession => { self.open_new_dialog(cx); (0, 0) }
             Chord::NewProject => { self.open_new_project(None, cx); (0, 0) }
             // The old hub's `close-tab`: the selected open session is closed as by the bar's close button (with its
@@ -988,6 +999,7 @@ impl Ui {
         if self.dialog.is_none() {
             if self.gallery_event(&ev, cx) { return; }
             if self.overview_event(&ev, cx) { return; }
+            if self.draft_event(&ev, cx) { return; }
             if self.ask_event(&ev, cx) { return; }
             if self.search_event(&ev, cx) { return; }
             if self.report_event(&ev, cx) { return; }
@@ -1264,7 +1276,8 @@ mod tests {
     fn three_panels_visible_rows_and_painter() {
         let model = Model::sample();
         for scale in [120, 168] {
-            let state = ViewState { viewport: SizePx { w: (1405 * scale / 120) as i32, h: (942 * scale / 120) as i32 }, scale120: scale, ..ViewState::default() };
+            // 28 points over the old 942: the draft strip takes them, the columns are as high as before and show the same rows.
+            let state = ViewState { viewport: SizePx { w: (1405 * scale / 120) as i32, h: (970 * scale / 120) as i32 }, scale120: scale, ..ViewState::default() };
             let (root, laid) = lay(&model, &state);
             let p = laid.get(Key::from_text("projects-panel")).unwrap().rect;
             let s = laid.get(Key::from_text("sessions-panel")).unwrap().rect;
@@ -1272,8 +1285,11 @@ mod tests {
             // The columns stand under the notice lane and have the rest of the window.
             let lane = laid.get(permission::lane_key()).unwrap().rect;
             assert_eq!((lane.y, lane.h), (0, rustam_tree::logical_px(permission::STRIP_H, scale)));
-            assert_eq!(p.x, 0); assert_eq!(p.y, lane.h); assert_eq!(p.bottom(), state.viewport.h);
-            assert_eq!(w.right(), state.viewport.w); assert_eq!((s.y, s.bottom()), (lane.h, state.viewport.h));
+            // and end on the draft strip, the window's last row
+            let strip = laid.get(draft::strip_key()).unwrap().rect;
+            assert_eq!((strip.bottom(), strip.h), (state.viewport.h, lane.h));
+            assert_eq!(p.x, 0); assert_eq!(p.y, lane.h); assert_eq!(p.bottom(), strip.y);
+            assert_eq!(w.right(), state.viewport.w); assert_eq!((s.y, s.bottom()), (lane.h, strip.y));
             assert_eq!(p.right() + laid.get(Key::from_text("project-divider")).unwrap().rect.w, s.x);
             assert_eq!(s.right() + laid.get(Key::from_text("session-divider")).unwrap().rect.w, w.x);
             assert!(laid.get(project_key(0)).is_some());

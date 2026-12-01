@@ -117,7 +117,8 @@ impl Default for ViewState {
 }
 impl ViewState {
     /// The height the columns have: the window's less the notice lane over them.
-    pub fn body_h(&self) -> i32 { (self.viewport.h - rustam_tree::logical_px(super::permission::STRIP_H, self.scale120)).max(0) }
+    /// The height the columns have: the window's less the notice lane over them and the draft strip under them.
+    pub fn body_h(&self) -> i32 { (self.viewport.h - rustam_tree::logical_px(super::permission::STRIP_H, self.scale120) - rustam_tree::logical_px(super::draft::STRIP_H, self.scale120)).max(0) }
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
     pub fn sessions_column(&self) -> Column { Column { width: self.session_width, folded: self.session_folded } }
     pub fn set_projects_column(&mut self, c: Column) { self.project_width = c.width; self.project_folded = c.folded; }
@@ -698,6 +699,8 @@ pub struct Chrome {
     /// The questions panel right of the shown terminal and its button over it (made by `ask.rs`), when there are questions.
     /// The buttons are items of the bar's icon flow each (Questions, Reports), so each gives way whole.
     pub ask: Option<Node>, pub ask_button: Vec<Node>,
+    /// The draft strip at the bottom of the window (made by `draft.rs`); a bare strip when none is given.
+    pub draft: Option<Node>,
 }
 /// The tooltip of the session column's "+": the old hub's header button "New session" (`window.rs:117`), which this
 /// "+" stands in for (its own column "+" said only "New session", `workspace.rs:89`).
@@ -740,8 +743,14 @@ fn head_gap(key: &str) -> Node {
 /// The window; `reader` is the work area of the open reader (made by `reader.rs` for the selected saved conversation).
 /// The window's view: the notice lane (`permission.rs`: the window's own first row, so what it tells covers nothing) and
 /// under it the columns, which have the rest of the height (`ViewState::body_h`).
-pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, chrome: Chrome) -> Node {
-    super::permission::under_lane(model, columns(model, state, reader, chrome))
+pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
+    // The draft strip is the window's last row, always there (its panel opens over the window, `draft.rs`).
+    let strip = chrome.draft.take().unwrap_or_else(|| super::draft::strip(&super::draft::StripLook::default()));
+    let mut body = Node::new(Key::from_text("over-draft"), Kind::Col);
+    body.size.w = fill(); body.size.h = fill();
+    body.children.push(columns(model, state, reader, chrome));
+    body.children.push(strip);
+    super::permission::under_lane(model, body)
 }
 fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
     let mut root = Node::new(Key::from_text("root"), Kind::Row);

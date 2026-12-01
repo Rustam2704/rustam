@@ -330,6 +330,7 @@ impl Ui {
         self.state.set_projects_column(Column::restored(saved.project_width, saved.project_folded, defaults.project_width));
         self.state.set_sessions_column(Column::restored(saved.session_width, saved.session_folded, defaults.session_width));
         self.state.ask_width = saved.ask_width.filter(|w| w.is_finite() && *w >= super::ask::MIN_WIDTH).unwrap_or(super::ask::WIDTH);
+        self.drafts.restore(saved.draft_height);
         self.state.projects_hidden = saved.projects_hidden;
         self.link.store = Some(store);
         self.link.notes.open = error;
@@ -551,7 +552,9 @@ impl Ui {
     }
     /// A change of the state: into the memory at once, into the file at the save time (`SAVE_DELAY` after the last
     /// change). True when the state changed.
-    fn write(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
+    /// The draft of `session` as the state file keeps it (`draft.rs`).
+    pub(super) fn saved_draft(&self, session: &str) -> Option<String> { self.link.store.as_ref()?.state().drafts.get(session).cloned() }
+    pub(super) fn write(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
         let Some(store) = self.link.store.as_mut() else { return false };
         let changed = store.change(change);
         // The save time goes from this change: the earlier one is dropped, the new one is set at the end of the pass.
@@ -1158,6 +1161,7 @@ impl Ui {
             if let SessionEvent::Pasted(id, answer) = event {
                 let (ask, refused) = (answer.id, answer.refused.is_some());
                 self.ask_pasted(&id, &answer, cx);
+                self.draft_pasted(&id, &answer, cx);
                 self.paste_answered(&id, answer, cx);
                 self.reader_sent_answered(&id, ask, refused, cx);
             }
@@ -1197,7 +1201,8 @@ impl Ui {
                     if waiting.kind == TabKind::New { out.started = Some((waiting.dir.clone(), waiting.launch_name.clone())); }
                     let tab = Tab { session: id.clone(), project: waiting.dir, launch_name: waiting.launch_name, program: waiting.program.join(" "), claude_session_id: welcome.claude_session_id.clone().or(waiting.resume), kind: waiting.kind, position: 0 };
                     for old in &waiting.replaces {
-                        self.write(|w| w.remove_tab(old));
+                        // The draft of the tab it resumes goes over to it (`draft.rs`).
+                        self.write(|w| { w.carry_draft(old, id); w.remove_tab(old); });
                         self.link.dead.retain(|d| d.tab.session != *old);
                     }
                     // A new tab takes the place after the last one (`put_tab`), as the old hub appends its page.
@@ -1280,6 +1285,7 @@ impl Ui {
                 self.state.bars.forget(id);
                 self.state.memory.forget_session(id);
                 self.ask_session_gone(id);
+                self.drafts.session_gone(id);
                 // The owner closed it from this window: its tab goes with it, as a closed reader tab goes. No last screen
                 // and no card stay; its conversation is in the column's saved ones, read only when the owner picks it.
                 if by_owner {

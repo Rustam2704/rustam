@@ -284,10 +284,10 @@ mod tests {
     fn without_a_move_over_a_node_with_a_tooltip_no_time_is_asked() {
         let (mut ui, mut cx) = ui();
         assert!(ui.tip.due().is_none() && ui.due().is_none());
-        // A point with no tooltip (the far bottom right of the work area).
-        let p = Point { x: 1400, y: 937 };
+        // A point with no tooltip (the far bottom right of the work area, above the draft strip).
+        let p = Point { x: 1400, y: 905 };
         assert!(rustam_tree::tooltip_at(&ui.laid, p).is_none());
-        ui.event(InputEvent::PointerMove { x: 1400.0, y: 937.0 }, &mut cx);
+        ui.event(InputEvent::PointerMove { x: 1400.0, y: 905.0 }, &mut cx);
         assert!(ui.tip.due().is_none() && ui.due().is_none());
     }
     #[test]

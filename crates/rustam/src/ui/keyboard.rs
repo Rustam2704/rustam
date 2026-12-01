@@ -44,6 +44,8 @@ pub(crate) enum Holder {
     Questions(Spot),
     /// The field of the overview page being edited (its title or its summary).
     Overview,
+    /// The editor of the draft panel at the bottom of the window (`draft.rs`). Only while the panel is open.
+    Draft,
 }
 
 /// Who takes the next key: a layer open over the window, or the holder under it.
@@ -63,6 +65,7 @@ impl Ui {
     pub(super) fn give_keys(&mut self, to: Holder) {
         if to == Holder::Terminal && self.pane.is_none() { return; }
         if matches!(to, Holder::Reader(_)) && !self.reader.is_open() { return; }
+        if to == Holder::Draft && !self.drafts.is_open() { return; }
         let from = self.keys;
         if from == to { return; }
         // The questions panel's own exit and entry (`ask.rs`).
@@ -81,7 +84,7 @@ impl Ui {
         let from = match self.keys {
             Holder::Search | Holder::Results => Some(self.search_walk_from()),
             Holder::Overview => self.overview_field(),
-            Holder::Window | Holder::Terminal | Holder::Reader(_) | Holder::Questions(_) => None,
+            Holder::Window | Holder::Terminal | Holder::Reader(_) | Holder::Questions(_) | Holder::Draft => None,
         };
         let Some(from) = from else { return };
         self.state.tree.focus = Some(from);
@@ -162,7 +165,7 @@ pub(super) mod tests {
     /// search field, its results, the questions panel, the overview's field. The terminal node was told it has the
     /// keyboard exactly when it takes the next key; the search field is drawn with the keyboard exactly when it has it.
     pub(in crate::ui) fn one_holder(ui: &Ui) -> Keyboard {
-        let places = [("terminal", ui.term_keys()), ("reader", ui.reader_focus().is_some()), ("search", ui.keys == Holder::Search), ("results", ui.keys == Holder::Results), ("questions", ui.ask_keys()), ("overview", ui.overview.editing())];
+        let places = [("terminal", ui.term_keys()), ("reader", ui.reader_focus().is_some()), ("search", ui.keys == Holder::Search), ("results", ui.keys == Holder::Results), ("questions", ui.ask_keys()), ("overview", ui.overview.editing()), ("draft", ui.keys == Holder::Draft)];
         let holding: Vec<_> = places.iter().filter(|(_, has)| *has).map(|(name, _)| *name).collect();
         assert!(holding.len() <= 1, "more than one place has the keyboard: {holding:?}");
         assert_eq!(ui.overview.editing(), ui.keys == Holder::Overview, "the overview's field is edited exactly while it holds the keyboard");
