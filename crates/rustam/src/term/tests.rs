@@ -1139,6 +1139,34 @@ fn ctrl_shift_a_without_a_box_sends_ctrl_a() {
     assert_eq!(inputs(&mut p), vec![vec![1u8]]);
 }
 
+/// RU-130 (2), the limit as it stands: a draft taller than the screen. Claude Code 2.1.322 redraws a frame taller than
+/// the screen as `rustam-term/tests/tall_reply.rs` pins on its recorded bytes: home, each screen row erased, the whole
+/// frame printed from the top row, so its first rows scroll out into the history, on top of the copy an earlier drawing
+/// left there (no ESC[3J). The screen then holds the box's lower rows and its bottom rule, without the ❯ row and
+/// without the top rule: no box is found and Ctrl+Shift+A goes to the program as Ctrl+A. The rows above are in the
+/// core, but as one copy per drawing, and nothing in the terminal tells the current drawing's rows from an older one's:
+/// which copy is the draft rests on how the program draws a tall box, which no recording shows yet.
+#[test]
+fn a_draft_taller_than_the_screen_has_its_top_only_in_the_history_once_per_drawing() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    let lines = ["second", "third", "fourth", "fifth", "sixth"].map(|w| format!("  {w} line of the draft"));
+    let frame = [vec![BORDER.to_string(), "\u{276F}\u{a0}first line of the draft".into()], lines.to_vec(), vec![BORDER.into(), "  ? for shortcuts".into()]].concat();
+    let redraw = format!("\x1b[H{}\x1b[H{}", "\x1b[2K\x1b[1B".repeat(6), frame.join("\r\n"));
+    out(&mut p, &mut cx, redraw.as_bytes());
+    let screen: Vec<String> = (0..6).map(|r| p.core.row_text(r)).collect();
+    assert_eq!(screen[0], "  third line of the draft", "{screen:?}");
+    assert_eq!(screen[4], BORDER, "the bottom rule is on the screen, the ❯ row and the top rule are not: {screen:?}");
+    p.event(letter('a', true, true, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![1u8]], "no box on the screen: Ctrl+A goes to the program");
+    assert!(p.local.box_sel.is_none(), "nothing highlighted");
+    let tops = |p: &Pane| p.core.all_lines().iter().filter(|(l, _)| l.contains("first line of the draft")).count();
+    assert_eq!(tops(&p), 1, "the history holds the box's top");
+    // The next redraw of the same frame (a resize: a side panel opened) leaves a second copy above the first one's.
+    out(&mut p, &mut cx, redraw.as_bytes());
+    assert_eq!(tops(&p), 2, "one copy of the top per drawing");
+    assert_eq!((0..6).map(|r| p.core.row_text(r)).collect::<Vec<_>>(), screen, "the screen is the same");
+}
+
 #[test]
 fn special_chords_send_their_bytes() {
     let (mut p, mut cx) = pane_sized(20, 5);
