@@ -112,6 +112,18 @@ pub fn item_key(k: usize) -> Key { items_key().child_number(k as u64) }
 pub fn child_index(base: Key, key: Key, count: usize) -> Option<usize> { (0..count).find(|k| base.child_number(*k as u64) == key) }
 /// The position of the item that `key` is in a menu of `count` items, when it is one.
 pub fn item_index(key: Key, count: usize) -> Option<usize> { child_index(items_key(), key, count) }
+/// The key of the line `k` of a menu, `it` being that line: a line that stands for a thing of its own (a waiting ask of
+/// the lane's list) is keyed by that thing, so that a click made while the lines shift cannot reach the neighbour; the
+/// other lines are keyed by their place.
+pub fn item_key_of(k: usize, it: &Item) -> Key {
+    match it.act { Some(Act::Notice(order)) => items_key().child_text("ask").child_number(order), _ => item_key(k) }
+}
+/// The line of `menu` that `key` is the key of: by the thing a line stands for, else by its place (never a line that is
+/// keyed by its thing, so a stale place does not reach it).
+pub fn item_at(menu: &Menu, key: Key) -> Option<&Item> {
+    menu.items.iter().find(|it| matches!(it.act, Some(Act::Notice(_))) && item_key_of(0, it) == key)
+        .or_else(|| item_index(key, menu.items.len()).and_then(|k| menu.items.get(k)).filter(|it| !matches!(it.act, Some(Act::Notice(_)))))
+}
 /// The scroll area of the menu's items: a menu taller than the window scrolls, as the lists do (`vscroll`).
 pub fn scroll_key() -> Key { menu_key().child_text("scroll") }
 /// The gap kept between a menu that fills the window's height and its edges.
@@ -317,7 +329,7 @@ fn light(node: &mut Node, owner: Key) -> bool {
 
 /// `width`: the menu's (logical).
 fn item_node(k: usize, it: &Item, width: f32) -> Node {
-    let key = item_key(k);
+    let key = item_key_of(k, it);
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fixed(width - 2.0 * PAD); n.size.h = fixed(ROW);
     n.flex.align = Align::Center;
@@ -701,7 +713,8 @@ impl Ui {
         true
     }
     pub(super) fn script_menu_item(&mut self, k: usize, cx: &mut Cx) -> (usize, u64) {
-        self.apply(Outcome { actions: vec![Action::Click(item_key(k))], ..Outcome::default() }, cx)
+        let key = self.menu.as_ref().and_then(|menu| menu.items.get(k)).map_or_else(|| item_key(k), |it| item_key_of(k, it));
+        self.apply(Outcome { actions: vec![Action::Click(key)], ..Outcome::default() }, cx)
     }
     pub(super) fn script_menu_close(&mut self, cx: &mut Cx) -> (usize, u64) {
         self.apply(Outcome { actions: vec![Action::DismissOverlay(menu_key())], ..Outcome::default() }, cx)
