@@ -17,6 +17,8 @@ pub struct Settings {
     pub first_root: Option<std::path::PathBuf>,
     /// All the project roots of `config.toml`: where the terminal also looks for a relative name it opens.
     pub roots: Vec<std::path::PathBuf>,
+    /// The template that opens a file at a line (`open_at_line`; blank is not set).
+    pub open_at_line: Option<String>,
     /// The texts the window itself gives a session (`prompt_summary`, `prompt_continue`): every place of use takes them
     /// from here.
     pub prompts: Prompts,
@@ -64,7 +66,7 @@ impl Settings {
         // zero or less: no history at all
         let scrollback = usize::try_from(config.scrollback_lines).unwrap_or(0);
         let claude_bin = if config.claude_bin.trim().is_empty() { "claude".to_string() } else { config.claude_bin.trim().to_string() };
-        Self { look: Look { family, pt, scrollback }, claude_bin, fullscreen: config.claude_fullscreen, first_root: config.roots.first().cloned(), roots: config.roots.clone(), prompts: Prompts::from_config(config),
+        Self { look: Look { family, pt, scrollback }, claude_bin, fullscreen: config.claude_fullscreen, first_root: config.roots.first().cloned(), roots: config.roots.clone(), open_at_line: Some(config.open_at_line.trim().to_string()).filter(|t| !t.is_empty()), prompts: Prompts::from_config(config),
             machine, memory: limits_over(machine, config.sessions_memory_gb), memory_gb: config.sessions_memory_gb.max(0.0) }
     }
 }
@@ -144,6 +146,13 @@ mod tests {
         let s = Settings::from_config(&config);
         assert_eq!((s.look.family.as_str(), s.look.pt, s.look.scrollback), ("Iosevka Term", 14.0, 250));
         assert_eq!((s.claude_bin.as_str(), s.fullscreen), ("/opt/claude/bin/claude", true));
+    }
+
+    #[test]
+    fn the_open_at_line_template_is_trimmed_and_a_blank_one_is_not_set() {
+        let with = |text: &str| Settings::from_config(&Config { open_at_line: text.into(), ..Config::default() }).open_at_line;
+        assert_eq!(with(" kate -l {line} {path} "), Some("kate -l {line} {path}".to_string()));
+        assert_eq!((with(""), with("  \t")), (None, None));
     }
 
     #[test]

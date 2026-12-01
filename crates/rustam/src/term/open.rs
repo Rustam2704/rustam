@@ -63,9 +63,10 @@ pub(crate) enum Answer {
     Menu { at: (i32, i32), serial: u64, target: Option<Target> },
 }
 
-/// Run one job (on the worker): `out` is the world outside, `place` where the request looks for a relative name.
-pub(crate) fn run(job: Job, out: &dyn act::Outside, place: &Place) -> Option<Answer> {
-    let open = |target: &Target| act::open_it(out, target).err().map(|e| Answer::Say(format!("Could not open {}: {e}", target.path)));
+/// Run one job (on the worker): `out` is the world outside, `place` where the request looks for a relative name,
+/// `open_at_line` the template of the settings that opens a file at a line (`Search::open_at_line`).
+pub(crate) fn run(job: Job, out: &dyn act::Outside, place: &Place, open_at_line: Option<&str>) -> Option<Answer> {
+    let open = |target: &Target| act::open_it(out, target, open_at_line).err().map(|e| Answer::Say(format!("Could not open {}: {e}", target.path)));
     match job {
         Job::Open(text) => match text.resolve(place) {
             Some(target) => open(&target),
@@ -93,6 +94,8 @@ pub(crate) fn run(job: Job, out: &dyn act::Outside, place: &Place) -> Option<Ans
 pub(crate) struct Search {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) roots: Vec<PathBuf>,
+    /// The program that opens a file at a line, as the settings give it (`open_at_line`; `None`: not set).
+    pub(crate) open_at_line: Option<String>,
 }
 
 impl Search {
@@ -131,7 +134,7 @@ impl Opener {
     pub(crate) fn start(&self, job: Job, search: Search) {
         let (give, ping) = (self.give.clone(), self.ping.clone());
         let worker = std::thread::Builder::new().name("rustam-open".into()).spawn(move || {
-            let answer = run(job, &act::System, &search.place(&openpath::home()));
+            let answer = run(job, &act::System, &search.place(&openpath::home()), search.open_at_line.as_deref());
             if let Some(answer) = answer
                 && give.send(answer).is_ok()
             {
@@ -175,6 +178,9 @@ mod tests {
 
     fn own(list: &[&str]) -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() }
 
+    /// `run` with no `open_at_line` template set.
+    fn run(job: Job, out: &dyn act::Outside, place: &Place) -> Option<Answer> { super::run(job, out, place, None) }
+
     #[test]
     fn a_word_opens_what_it_names_or_says_nothing_to_open() {
         let dir = rustam_testdir::TestDir::new("term", "open-word");
@@ -183,7 +189,10 @@ mod tests {
         let file = dir.path().join("src/a.rs").display().to_string();
         let seen = Seen::default();
         assert_eq!(run(Job::Open(PathText::plain("src/a.rs:12".into())), &seen, &Place::new(dir.path(), dir.path())), None);
-        assert_eq!(seen.calls.take(), [format!("xdg-open {file}")], "a line needs an editor setting rustam has not: xdg-open without it");
+        assert_eq!(seen.calls.take(), [format!("xdg-open {file}")], "no template and no editor on the PATH of this world: xdg-open, without the line");
+        let at_line = super::run(Job::Open(PathText::plain("src/a.rs:12".into())), &seen, &Place::new(dir.path(), dir.path()), Some("subl {path}:{line}"));
+        assert_eq!(at_line, None);
+        assert_eq!(seen.calls.take(), [format!("subl {file}:12")], "the template of the settings opens the file at the line");
         let said = run(Job::Open(PathText::plain("no-such-thing".into())), &seen, &Place::new(dir.path(), dir.path()));
         assert_eq!(said, Some(Answer::Say("Nothing to open: no-such-thing".into())));
         assert!(seen.calls.take().is_empty());
@@ -237,9 +246,9 @@ mod tests {
         std::fs::write(root.join("tool/docs/guide.md"), "x").unwrap();
         let seen = Seen::default();
         let text = || PathText::plain("docs/guide.md".into());
-        let bare = Search { cwd: Some(cwd.clone()), roots: Vec::new() };
+        let bare = Search { cwd: Some(cwd.clone()), roots: Vec::new(), open_at_line: None };
         assert_eq!(run(Job::Menu { at: (1, 1), serial: 4, texts: vec![text()] }, &seen, &bare.place(&home)), Some(Answer::Menu { at: (1, 1), serial: 4, target: None }));
-        let rooted = Search { cwd: Some(cwd), roots: vec![root.clone()] };
+        let rooted = Search { cwd: Some(cwd), roots: vec![root.clone()], open_at_line: None };
         let at = Some(Target { path: root.join("tool/docs/guide.md").display().to_string(), line: None });
         assert_eq!(run(Job::Menu { at: (1, 1), serial: 5, texts: vec![text()] }, &seen, &rooted.place(&home)), Some(Answer::Menu { at: (1, 1), serial: 5, target: at }));
     }

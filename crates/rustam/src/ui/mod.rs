@@ -595,6 +595,7 @@ impl Ui {
                 pane.set_redo(redo);
                 pane.set_claude(self.runs_claude(&session));
                 pane.set_roots(self.search_roots(&session));
+                pane.set_open_at_line(self.settings.open_at_line.clone());
                 // The tab of a start on its way: the node waits for its session (`Pane::hold`, released on `Added`).
                 if self.link.starting() == Some(session.as_str()) { pane.hold(); }
                 // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
@@ -1219,7 +1220,7 @@ impl Content for Ui {
             // the open terminal looks in the roots of the settings it was made with no more
             if let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) {
                 let roots = self.search_roots(&session);
-                if let Some(open) = self.pane.as_mut() { open.pane.set_roots(roots); }
+                if let Some(open) = self.pane.as_mut() { open.pane.set_roots(roots); open.pane.set_open_at_line(self.settings.open_at_line.clone()); }
             }
         }
         if let Some(problem) = self.data.as_mut().and_then(Data::take_config_problem) { self.config_problem(problem, cx); }

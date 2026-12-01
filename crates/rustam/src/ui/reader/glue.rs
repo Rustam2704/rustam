@@ -432,7 +432,7 @@ impl Ui {
         if self.handle.is_none() { self.reader.open_jobs.push(job); return true; }
         if self.reader.opener.is_none() { self.reader.opener = self.handle.as_ref().and_then(Opener::new); }
         match &self.reader.opener {
-            Some(opener) => opener.start(job, Search { cwd: dir.filter(|d| d.is_dir()), roots: self.settings.roots.clone() }),
+            Some(opener) => opener.start(job, Search { cwd: dir.filter(|d| d.is_dir()), roots: self.settings.roots.clone(), open_at_line: self.settings.open_at_line.clone() }),
             None => eprintln!("rustam: opening a path: the window has no event loop yet"),
         }
         true

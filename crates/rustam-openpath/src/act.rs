@@ -49,18 +49,128 @@ fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
-/// `open_it(path, line)` (181-192): a folder to the file manager; anything else to `xdg-open`; then the window of a known
-/// handler is raised. The original gave a file with a line to `subl path:line`; rustam has no editor setting and most
-/// users have no `subl`, so a file with a line goes to `xdg-open` too, without the line (it cannot carry one).
-pub fn open_it(out: &dyn Outside, t: &Target) -> io::Result<()> {
+/// An editor rustam knows how to start at a line.
+pub struct Editor {
+    /// The desktop entries of the editor (what `xdg-mime query default` answers).
+    pub desktop: &'static [&'static str],
+    /// The programs that start it; the first one found on the PATH is used.
+    pub programs: &'static [&'static str],
+    /// The program's arguments; `{path}` and `{line}` inside a word are replaced.
+    pub args: &'static [&'static str],
+    /// The window class raised after the hand-off, if the editor has a window worth raising.
+    pub class: Option<&'static str>,
+}
+
+/// The known editors, in the order the first one found on the PATH is chosen. Editors that run in a terminal (Helix, Vim,
+/// Neovim, nano) are left out on purpose: starting one needs a terminal.
+pub const EDITORS: &[Editor] = &[
+    Editor { desktop: &["sublime_text.desktop"], programs: &["subl"], args: &["{path}:{line}"], class: Some("Sublime_text") },
+    Editor {
+        desktop: &["code.desktop", "code-oss.desktop", "visual-studio-code.desktop", "codium.desktop", "vscodium.desktop", "cursor.desktop"],
+        programs: &["code", "code-oss", "codium", "cursor"],
+        args: &["-g", "{path}:{line}"],
+        class: None,
+    },
+    Editor { desktop: &["org.kde.kate.desktop"], programs: &["kate"], args: &["-l", "{line}", "{path}"], class: None },
+    Editor { desktop: &["dev.zed.Zed.desktop", "zed.desktop"], programs: &["zed", "zeditor"], args: &["{path}:{line}"], class: None },
+    Editor { desktop: &["org.gnome.gedit.desktop"], programs: &["gedit"], args: &["+{line}", "{path}"], class: None },
+    Editor { desktop: &["org.gnome.TextEditor.desktop"], programs: &["gnome-text-editor"], args: &["+{line}", "{path}"], class: None },
+    Editor {
+        desktop: &[
+            "jetbrains-idea.desktop",
+            "jetbrains-idea-ce.desktop",
+            "jetbrains-pycharm.desktop",
+            "jetbrains-pycharm-ce.desktop",
+            "jetbrains-clion.desktop",
+            "jetbrains-rustrover.desktop",
+            "jetbrains-goland.desktop",
+            "jetbrains-webstorm.desktop",
+        ],
+        programs: &["idea", "pycharm", "clion", "rustrover", "goland", "webstorm"],
+        args: &["--line", "{line}", "{path}"],
+        class: None,
+    },
+];
+
+/// `word` with `{path}` and `{line}` replaced.
+fn fill(word: &str, path: &str, line: u32) -> String {
+    word.replace("{path}", path).replace("{line}", &line.to_string())
+}
+
+/// The command of a template such as `kate -l {line} {path}`: its words are split on blanks, then filled one by one, so a
+/// path with blanks stays one argument. `None` for a template of nothing but blanks.
+fn template_argv(template: &str, path: &str, line: u32) -> Option<Vec<String>> {
+    let argv: Vec<String> = template.split_whitespace().map(|word| fill(word, path, line)).collect();
+    if argv.is_empty() { None } else { Some(argv) }
+}
+
+/// Whether `program` is an executable file in one of the directories of the PATH.
+fn on_path(out: &dyn Outside, program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = out.env("PATH") else { return false };
+    path.split(':').filter(|dir| !dir.is_empty()).any(|dir| {
+        std::fs::metadata(Path::new(dir).join(program)).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+}
+
+impl Editor {
+    /// The command that opens `path` at `line` with the first of the editor's programs that is on the PATH.
+    fn command(&self, out: &dyn Outside, path: &str, line: u32) -> Option<Vec<String>> {
+        let program = self.programs.iter().find(|program| on_path(out, program))?;
+        Some(std::iter::once((*program).to_string()).chain(self.args.iter().map(|word| fill(word, path, line))).collect())
+    }
+}
+
+/// `open_it(path, line)` (181-192): a folder to the file manager. A file with a line goes to an editor that can open it at
+/// that line: the program of the `open_at_line` template of the settings; else the desktop's default program for the
+/// file's type, when it is one of [`EDITORS`] and one of its programs is on the PATH; else the first of [`EDITORS`] found
+/// on the PATH. Anything else (no editor, no line) goes to `xdg-open`, which cannot carry a line. Then the window of the
+/// program started is raised, if it is one we know.
+pub fn open_it(out: &dyn Outside, t: &Target, open_at_line: Option<&str>) -> io::Result<()> {
     if Path::new(&t.path).is_dir() {
         file_manager(out, "ShowFolders", &t.path);
         return Ok(());
     }
-    out.spawn(&argv(&["xdg-open", &t.path]))?;
-    if let Some(class) = handler_class(out, &t.path)
-        && let Err(message) = bring_up(out, class)?
-    {
+    let Some(line) = t.line.filter(|&n| n != 0) else {
+        return xdg_open(out, &t.path, || default_entry(out, &t.path));
+    };
+    if let Some(argv) = open_at_line.and_then(|template| template_argv(template, &t.path, line)) {
+        out.spawn(&argv)?;
+        let class = EDITORS.iter().find(|editor| editor.programs.contains(&program_name(&argv[0]))).and_then(|editor| editor.class);
+        return class.map_or(Ok(()), |class| raise(out, class));
+    }
+    let entry = default_entry(out, &t.path);
+    let chosen = entry
+        .as_deref()
+        .and_then(|entry| EDITORS.iter().filter(|editor| editor.desktop.contains(&entry)).find_map(|editor| editor.command(out, &t.path, line).map(|argv| (editor, argv))))
+        .or_else(|| EDITORS.iter().find_map(|editor| editor.command(out, &t.path, line).map(|argv| (editor, argv))));
+    match chosen {
+        Some((editor, argv)) => {
+            out.spawn(&argv)?;
+            editor.class.map_or(Ok(()), |class| raise(out, class))
+        }
+        None => xdg_open(out, &t.path, move || entry),
+    }
+}
+
+/// The file name of a program given as a path.
+fn program_name(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
+}
+
+/// The hand-off to the desktop's choice: `xdg-open`, then the window of its handler is raised if it is one we know. `entry`
+/// is asked after the start, for the handler's desktop entry.
+fn xdg_open(out: &dyn Outside, path: &str, entry: impl FnOnce() -> Option<String>) -> io::Result<()> {
+    out.spawn(&argv(&["xdg-open", path]))?;
+    match entry().as_deref().and_then(window_class) {
+        Some(class) => raise(out, class),
+        None => Ok(()),
+    }
+}
+
+/// Raise the window of `class`; a script that fails is told on stderr, a script file that cannot be written is the error.
+fn raise(out: &dyn Outside, class: &str) -> io::Result<()> {
+    if let Err(message) = bring_up(out, class)? {
         eprintln!("rustam: the window of {class} was not raised: {message}");
     }
     Ok(())
@@ -103,11 +213,15 @@ fn file_manager(out: &dyn Outside, method: &str, path: &str) {
     out.file_manager(method, &[file_uri(path)], "");
 }
 
-/// `handler_class(path)` (123-132): the window class of the default app for this file, if it is one we know.
-fn handler_class(out: &dyn Outside, path: &str) -> Option<&'static str> {
+/// The desktop entry of the default app for this file (the two `xdg-mime` queries of `handler_class`, 123-132).
+fn default_entry(out: &dyn Outside, path: &str) -> Option<String> {
     let mime = out.output(&argv(&["xdg-mime", "query", "filetype", path]), XDG_MIME_TIMEOUT)?;
     let entry = out.output(&argv(&["xdg-mime", "query", "default", mime.trim_matches(py_isspace)]), XDG_MIME_TIMEOUT)?;
-    let entry = entry.trim_matches(py_isspace);
+    Some(entry.trim_matches(py_isspace).to_string())
+}
+
+/// `handler_class(path)` (123-132): the window class of the app of this desktop entry, if it is one we know.
+fn window_class(entry: &str) -> Option<&'static str> {
     WINDOW_CLASS.iter().find(|(e, _)| *e == entry).map(|(_, class)| *class)
 }
 
@@ -344,25 +458,124 @@ mod tests {
         Recorder { env: HashMap::from([("XDG_RUNTIME_DIR".to_string(), dir.s())]), ..Recorder::default() }
     }
 
-    #[test]
-    fn a_folder_opens_in_the_file_manager() {
-        let d = Temp::new("act-folder");
-        let sub = d.dir("a b");
-        let out = Recorder::default();
-        open_it(&out, &target(&sub, Some(3))).ok();
-        assert_eq!(out.calls(), [Call::FileManager("ShowFolders".into(), vec![format!("file://{}/a%20b", d.s())], String::new())]);
+    /// A folder `bin` in `dir` with an executable stub for each of `names`; the recorder's PATH is that folder only.
+    fn with_path(dir: &Temp, names: &[&str]) -> Recorder {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.dir("bin");
+        for name in names {
+            let stub = Path::new(&bin).join(name);
+            std::fs::write(&stub, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut out = with_runtime(dir);
+        out.env.insert("PATH".to_string(), bin);
+        out
+    }
+
+    fn spawns(out: &Recorder) -> Vec<Vec<String>> {
+        out.calls().into_iter().filter_map(|c| if let Call::Spawn(argv) = c { Some(argv) } else { None }).collect()
     }
 
     #[test]
-    fn a_file_with_a_line_goes_to_xdg_open_without_the_line_and_its_handler_is_raised() {
+    fn the_template_of_the_settings_wins_over_a_known_default_and_the_editors_on_the_path() {
+        let d = Temp::new("act-template");
+        let f = d.file("my dir/m.rs");
+        let out = with_path(&d, &["subl", "kate"]);
+        *out.outputs.borrow_mut() = vec![Some("text/plain\n".into()), Some("org.kde.kate.desktop\n".into())];
+        open_it(&out, &target(&f, Some(42)), Some("  myedit --at {line}  {path}:{line} ")).unwrap();
+        assert_eq!(spawns(&out), [s(&["myedit", "--at", "42", &format!("{f}:42")])], "the path with a blank is one argument");
+        assert_eq!(out.calls().len(), 1, "nothing else was asked or run");
+        // a template of blanks is not set
+        let out = with_path(&d, &["subl"]);
+        open_it(&out, &target(&f, Some(7)), Some("   ")).unwrap();
+        assert_eq!(spawns(&out), [s(&["subl", &format!("{f}:7")])]);
+        // a template of a known program raises its window
+        let out = with_path(&d, &[]);
+        open_it(&out, &target(&f, Some(7)), Some("/opt/bin/subl {path}:{line}")).unwrap();
+        assert_eq!(spawns(&out), [s(&["/opt/bin/subl", &format!("{f}:7")])]);
+        assert!(out.calls().contains(&Call::Kwin));
+    }
+
+    #[test]
+    fn the_default_program_of_the_file_type_is_used_when_it_is_a_known_editor() {
+        let d = Temp::new("act-default");
+        let f = d.file("m.rs");
+        let out = with_path(&d, &["subl", "kate"]);
+        *out.outputs.borrow_mut() = vec![Some("text/rust\n".into()), Some("org.kde.kate.desktop\n".into())];
+        open_it(&out, &target(&f, Some(42)), None).unwrap();
+        assert_eq!(
+            out.calls(),
+            [
+                Call::Output(s(&["xdg-mime", "query", "filetype", &f]), XDG_MIME_TIMEOUT),
+                Call::Output(s(&["xdg-mime", "query", "default", "text/rust"]), XDG_MIME_TIMEOUT),
+                Call::Spawn(s(&["kate", "-l", "42", &f])),
+            ],
+            "the default wins over subl, which comes first in the table; the type is asked once"
+        );
+    }
+
+    #[test]
+    fn a_known_default_whose_program_is_missing_goes_on_to_the_first_editor_found() {
+        let d = Temp::new("act-default-missing");
+        let f = d.file("m.rs");
+        let out = with_path(&d, &["codium"]);
+        *out.outputs.borrow_mut() = vec![Some("text/rust\n".into()), Some("org.kde.kate.desktop\n".into())];
+        open_it(&out, &target(&f, Some(5)), None).unwrap();
+        assert_eq!(spawns(&out), [s(&["codium", "-g", &format!("{f}:5")])]);
+    }
+
+    #[test]
+    fn a_terminal_editor_as_the_default_goes_on_to_the_first_editor_found() {
+        let d = Temp::new("act-default-nvim");
+        let f = d.file("m.rs");
+        let out = with_path(&d, &["gedit", "kate"]);
+        *out.outputs.borrow_mut() = vec![Some("text/rust\n".into()), Some("nvim.desktop\n".into())];
+        open_it(&out, &target(&f, Some(9)), None).unwrap();
+        assert_eq!(spawns(&out), [s(&["kate", "-l", "9", &f])], "kate is before gedit in the table");
+    }
+
+    #[test]
+    fn the_first_editor_on_the_path_is_sublime_whose_window_is_raised() {
+        let d = Temp::new("act-first");
+        let f = d.file("m.rs");
+        let out = with_path(&d, &["code", "subl"]);
+        open_it(&out, &target(&f, Some(42)), None).unwrap();
+        let calls = out.calls();
+        assert_eq!(calls[0], Call::Output(s(&["xdg-mime", "query", "filetype", &f]), XDG_MIME_TIMEOUT));
+        assert_eq!(calls[1], Call::Spawn(s(&["subl", &format!("{f}:42")])));
+        assert_eq!(calls[2], Call::Kwin);
+        assert_eq!(calls[3], Call::Unload(SCRIPT_NAME.into()));
+        let Call::Load(_, _, text) = &calls[4] else { panic!("{calls:?}") };
+        assert_eq!(text, &raise_script("Sublime_text"));
+        assert_eq!(calls[5], Call::Run(7));
+        assert_eq!(calls.len(), 6);
+        // an editor without a window class is not raised
+        let d = Temp::new("act-first-code");
+        let out = with_path(&d, &["code"]);
+        open_it(&out, &target(&f, Some(3)), None).unwrap();
+        assert_eq!(spawns(&out), [s(&["code", "-g", &format!("{f}:3")])]);
+        assert!(!out.calls().contains(&Call::Kwin));
+    }
+
+    #[test]
+    fn a_stub_that_is_not_executable_is_not_on_the_path() {
+        let d = Temp::new("act-not-exec");
+        let f = d.file("m.rs");
+        let out = with_path(&d, &[]);
+        std::fs::write(Path::new(&d.s()).join("bin/subl"), b"x").unwrap();
+        open_it(&out, &target(&f, Some(3)), None).unwrap();
+        assert_eq!(spawns(&out), [s(&["xdg-open", &f])]);
+    }
+
+    #[test]
+    fn no_setting_and_no_editor_on_the_path_goes_to_xdg_open_without_the_line() {
         let d = Temp::new("act-line");
         let f = d.file("m.rs");
         let out = with_runtime(&d);
         *out.outputs.borrow_mut() = vec![Some("text/plain\n".into()), Some("sublime_text.desktop\n".into())];
-        open_it(&out, &target(&f, Some(42))).ok();
+        open_it(&out, &target(&f, Some(42)), None).unwrap();
         let calls = out.calls();
-        assert_eq!(calls[0], Call::Spawn(s(&["xdg-open", &f])), "no subl: xdg-open, which takes no line");
-        assert!(!calls.iter().any(|c| matches!(c, Call::Spawn(argv) if argv[0] == "subl")));
+        assert_eq!(calls[2], Call::Spawn(s(&["xdg-open", &f])), "no editor: xdg-open, which takes no line");
         assert_eq!(calls[3], Call::Kwin);
         assert_eq!(calls[4], Call::Unload(SCRIPT_NAME.into()));
         let Call::Load(file, name, text) = &calls[5] else { panic!("{calls:?}") };
@@ -373,6 +586,31 @@ mod tests {
         assert_eq!(calls[6], Call::Run(7));
         assert_eq!(calls.len(), 7);
         assert!(!file.exists(), "the script file is removed after the run");
+        // an empty PATH finds nothing either
+        let mut out = Recorder::default();
+        out.env.insert("PATH".to_string(), String::new());
+        open_it(&out, &target(&f, Some(42)), None).unwrap();
+        assert_eq!(spawns(&out), [s(&["xdg-open", &f])]);
+    }
+
+    #[test]
+    fn a_file_without_a_line_goes_to_xdg_open_even_with_an_editor_on_the_path() {
+        let d = Temp::new("act-no-line");
+        let f = d.file("m.rs");
+        for line in [None, Some(0)] {
+            let out = with_path(&d, &["subl"]);
+            open_it(&out, &target(&f, line), Some("subl {path}:{line}")).unwrap();
+            assert_eq!(spawns(&out), [s(&["xdg-open", &f])], "line {line:?} is no line");
+        }
+    }
+
+    #[test]
+    fn a_folder_opens_in_the_file_manager() {
+        let d = Temp::new("act-folder");
+        let sub = d.dir("a b");
+        let out = with_path(&d, &["subl"]);
+        open_it(&out, &target(&sub, Some(3)), Some("subl {path}:{line}")).ok();
+        assert_eq!(out.calls(), [Call::FileManager("ShowFolders".into(), vec![format!("file://{}/a%20b", d.s())], String::new())]);
     }
 
     #[test]
@@ -381,7 +619,7 @@ mod tests {
         let f = d.file("n.txt");
         let out = with_runtime(&d);
         *out.outputs.borrow_mut() = vec![Some("text/plain\n".into()), Some("org.kde.kate.desktop\n".into())];
-        open_it(&out, &target(&f, None)).ok();
+        open_it(&out, &target(&f, None), None).ok();
         assert_eq!(
             out.calls(),
             [
@@ -393,14 +631,14 @@ mod tests {
         // line 0 is no line (`if line:`), and a Sublime Text handler is raised
         let out = with_runtime(&d);
         *out.outputs.borrow_mut() = vec![Some("text/plain\n".into()), Some(" sublime_text.desktop\n".into())];
-        open_it(&out, &target(&f, Some(0))).ok();
+        open_it(&out, &target(&f, Some(0)), None).ok();
         let calls = out.calls();
         assert_eq!(calls[0], Call::Spawn(s(&["xdg-open", &f])));
         assert_eq!(calls[3], Call::Kwin);
         assert_eq!(calls.len(), 7);
         // the first query failing ends the lookup
         let out = with_runtime(&d);
-        open_it(&out, &target("https://example.org", None)).ok();
+        open_it(&out, &target("https://example.org", None), None).ok();
         assert_eq!(
             out.calls(),
             [
@@ -416,7 +654,7 @@ mod tests {
         let f = d.file("m.rs");
         let out = Recorder { fail: vec!["loadScript"], ..with_runtime(&d) };
         *out.outputs.borrow_mut() = vec![Some("text/plain\n".into()), Some("sublime_text.desktop\n".into())];
-        assert!(open_it(&out, &target(&f, Some(1))).is_ok());
+        assert!(open_it(&out, &target(&f, Some(1)), None).is_ok());
         let calls = out.calls();
         assert!(matches!(calls.last(), Some(Call::Load(..))), "{calls:?}");
         let out = Recorder { fail: vec!["bus"], ..with_runtime(&d) };
