@@ -11,7 +11,7 @@
 //!   that scroll as laid out, and the input method stands at the caret of the same layout (`Ui::dialog_ime`);
 //! - the answer: the dialog only says what the owner chose (`Reaction`); `Ui` closes it and runs the act (`run_dialog`).
 use rustam_edit::Editor;
-use rustam_tree::{Align, Anchor, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, SizePx, SizeRule, Span, Stroke, TextSpec, logical_px};
+use rustam_tree::{Align, Anchor, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, SizePx, SizeRule, Span, Stroke, TextSpec, Wrap, logical_px};
 use super::Ui;
 use super::overview::edit_spans_with;
 use super::menu::Target;
@@ -385,7 +385,11 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
     n.style.fill = Some(Fills { normal, hover: Some(hover), pressed: Some(pressed), disabled: None, selected: None });
     n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-    n.children.push(text(key.child_text("label"), label, if danger { super::widgets::DANGER } else { TEXT }, 13.0, false));
+    // The label keeps its own width while the button has room and is shortened with "…" when the button is narrowed to
+    // its box (a long conversation's name in the chooser, "Go back to rustam …" in a narrow window).
+    let mut label = text(key.child_text("label"), label, if danger { super::widgets::DANGER } else { TEXT }, 13.0, false);
+    if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = true; }
+    n.children.push(label);
     n
 }
 /// The old hub's `suggested-action` button (Create, Start, the reader's Send; `style.css:10-11`): the accent with black
@@ -405,8 +409,11 @@ fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node {
     n
 }
 /// A line of text across the dialog, wrapped.
-fn wrapped(key: Key, value: &str, color: Color) -> Node {
-    let mut n = text(key, value, color, 12.0, false);
+fn wrapped(key: Key, value: &str, color: Color) -> Node { wrapped_sized(key, value, color, 12.0) }
+/// A line of text of `size` across the dialog, wrapped: a title or a row's name that does not fit the box goes on to the
+/// next line, not past its edge.
+pub(super) fn wrapped_sized(key: Key, value: &str, color: Color, size: f32) -> Node {
+    let mut n = text(key, value, color, size, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut n.kind { spec.wrap = true; }
     n.size.w = fill();
     n
@@ -455,7 +462,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
         }
         Dialog::Prompt { title, label, ok_label, editor, focus, .. } => {
             col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, true));
-            col.children.push(text(dialog_key().child_text("label"), label.as_str(), MUTED, 12.0, false));
+            col.children.push(wrapped(dialog_key().child_text("label"), label.as_str(), MUTED));
             col.children.push(field(field_key(), *focus == 0, editor, ""));
             buttons.push(button(0, "Cancel", false, *focus == 1));
             buttons.push(button(1, ok_label, false, *focus == 2));
@@ -487,13 +494,11 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             }
             col.children.push(wrapped(dialog_key().child_text("hint"), super::new_session::HINT, MUTED));
             col.children.push(text(dialog_key().child_text("label-program"), "Program", MUTED, 12.0, false));
-            let mut choices = Node::new(dialog_key().child_text("program"), Kind::Row);
-            choices.size.w = fill(); choices.size.h = fixed(34.0);
-            choices.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
-            choices.children = vec![
+            let mut choices = flow(dialog_key().child_text("program"), vec![
                 choice(2, "Claude Code", form.program == Program::Claude, form.focus == 2 && form.program == Program::Claude),
                 choice(3, "Codex", form.program == Program::Codex, form.focus == 2 && form.program == Program::Codex),
-            ];
+            ]);
+            choices.size.w = fill(); choices.size.h = AxisRule { rule: SizeRule::Content, min: Some(BUTTONS_H), max: None };
             col.children.push(choices);
             if let Some(error) = &form.error {
                 let mut e = text(dialog_key().child_text("error"), error.as_str(), super::widgets::DANGER, 12.0, false);
@@ -537,6 +542,14 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
 pub const MARGIN: f32 = 24.0;
 /// The buttons' row of `finish`, logical px.
 const BUTTONS_H: f32 = 34.0;
+/// Buttons side by side as a flow, each at its own width: a line that does not hold them all carries the rest on the next
+/// line, and a button wider than the line is narrowed to it.
+pub(super) fn flow(key: Key, children: Vec<Node>) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }) };
+    n.children = children;
+    n
+}
 pub fn scroll_key() -> Key { dialog_key().child_text("scroll") }
 /// The lines of a tall dialog (the settings) in a column that scrolls: it is as tall as they are, at most as tall as the
 /// window leaves for it once the dialog's edges, its buttons and `MARGIN` above and below are taken.
@@ -571,10 +584,13 @@ pub(super) fn card(key: Key, width: f32) -> Node {
 /// The row of `buttons` at the bottom of the frame `col`, and the frame made a modal branch at `anchor` (`upper_third`,
 /// or `Anchor::Centre`).
 pub(super) fn finish(mut col: Node, key: Key, buttons: Vec<Node>, anchor: Anchor) -> Node {
-    let mut row = Node::new(key.child_text("buttons"), Kind::Row);
-    row.size.w = fill(); row.size.h = fixed(BUTTONS_H);
-    row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::End, wrap: None };
-    row.children = buttons;
+    // The buttons are a flow in a column that keeps it at the right edge: they stand in one line at the right while they
+    // fit, and a box too narrow for them puts the last ones on the next line instead of going past its edge.
+    let mut row = Node::new(key.child_text("buttons"), Kind::Col);
+    row.size.w = fill();
+    row.size.h = AxisRule { rule: SizeRule::Content, min: Some(BUTTONS_H), max: None };
+    row.flex = Flex { gap: 0.0, align: Align::End, justify: Justify::Center, wrap: None };
+    row.children.push(flow(key.child_text("buttons-flow"), buttons));
     col.children.push(row);
     col.overlay = Some(Overlay { anchor, min_width_of_anchor: false, prefer: Side::Below, modal: true });
     col
@@ -1009,5 +1025,37 @@ mod tests {
         assert_eq!(field_text(&r), "x");
         r.0.run_script(ScriptAction::DialogKey(0xff0d), &mut r.1);
         assert!(r.0.dialog.is_none() && r.0.toasts.is_shown());
+    }
+    #[test]
+    fn the_settings_and_the_forms_keep_every_part_inside_the_box_in_a_window_of_200_to_500_px() {
+        for width in [200, 350, 500] {
+            for open in ["settings-open", "new-dialog", "new-project"] {
+                let mut r = rig();
+                r.0.resize(Size { w: width, h: 800 }, 120, &mut r.1);
+                for step in parse_script(open).unwrap() { r.0.run_script(step, &mut r.1); }
+                r.0.rebuild(&mut r.1);
+                let outside = super::narrow::off_the_edge(&r.0.laid, dialog_key(), width as i32);
+                assert!(outside.is_empty(), "{open} at {width} px: parts outside the box: {outside:?}");
+                // the buttons are reachable: their row stands in the box, below the content
+                let buttons = r.0.laid.get(dialog_key().child_text("buttons")).unwrap_or_else(|| panic!("{open}: no buttons"));
+                assert!(buttons.rect.bottom() <= 800, "{open} at {width} px: the buttons {:?} are in the window", buttons.rect);
+            }
+        }
+    }
+}
+
+/// What the tests of the narrow window ask of a box (a dialog, a popup) that is laid out: nothing of it goes past its edges.
+#[cfg(test)]
+pub(super) mod narrow {
+    use rustam_tree::{Key, Laid};
+    /// The keys of the parts of the box `root` that stand outside it across, or past the window's `width`.
+    pub(in crate::ui) fn off_the_edge(laid: &Laid, root: Key, width: i32) -> Vec<(Key, i32, i32)> {
+        let Some(at) = laid.items.iter().position(|i| i.key == root) else { panic!("{root:?} is not laid out") };
+        let outer = laid.items[at].rect;
+        assert!(outer.x >= 0 && outer.right() <= width, "the box {outer:?} is inside the window of {width} px");
+        let inside = |mut i: usize| loop { if i == at { return true; } match laid.items[i].parent { Some(p) => i = p, None => return false } };
+        (0..laid.items.len()).filter(|i| *i != at && inside(*i)).map(|i| &laid.items[i])
+            .filter(|i| i.rect.w > 0 && (i.rect.x < outer.x || i.rect.right() > outer.right()))
+            .map(|i| (i.key, i.rect.x, i.rect.right())).collect()
     }
 }

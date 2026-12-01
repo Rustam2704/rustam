@@ -316,7 +316,7 @@ pub fn content(page: &Page) -> Vec<Node> {
     let mut out = vec![
         text(key.child_text("title"), "Settings", TEXT, 16.0, false),
         text(key.child_text("group"), "Trash", MUTED, 12.0, false),
-        text(key.child_text("row"), "Deleted and moved sessions", TEXT, 13.0, false),
+        super::dialog::wrapped_sized(key.child_text("row"), "Deleted and moved sessions", TEXT, 13.0),
         wrapped(key.child_text("caption"), &page.caption(), 12.0),
     ];
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
@@ -324,7 +324,7 @@ pub fn content(page: &Page) -> Vec<Node> {
     // text is not taken, when it is not).
     out.push(text(key.child_text("group-memory"), "Memory", MUTED, 12.0, false));
     let k = MEMORY_AT;
-    out.push(text(key.child_text("memory-title").child_number(0), MEMORY_TITLE, TEXT, 13.0, false));
+    out.push(super::dialog::wrapped_sized(key.child_text("memory-title").child_number(0), MEMORY_TITLE, TEXT, 13.0));
     out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
     out.push(wrapped(key.child_text("memory-note").child_number(0), &memory_note(&page.machine), 12.0));
     if let Some(problem) = page.memory_problem() { out.push(wrapped(key.child_text("memory-problem").child_number(0), problem, 12.0)); }
@@ -332,7 +332,7 @@ pub fn content(page: &Page) -> Vec<Node> {
     // The section "Prompts": each prompt's title, its field of lines, what its labels stand for, "Reset to default".
     out.push(text(key.child_text("group-prompts"), "Prompts", MUTED, 12.0, false));
     for (k, prompt) in Prompt::ALL.iter().enumerate() {
-        out.push(text(key.child_text("prompt-title").child_number(k as u64), prompt.title(), TEXT, 13.0, false));
+        out.push(super::dialog::wrapped_sized(key.child_text("prompt-title").child_number(k as u64), prompt.title(), TEXT, 13.0));
         out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
         out.push(wrapped(key.child_text("prompt-note").child_number(k as u64), prompt.note(), 12.0));
         let reset = super::dialog::button_with(super::dialog::button_key(FOCUS_RESET + k), "Reset to default", false, page.asking.is_none() && page.focus == FOCUS_RESET + k);
@@ -345,7 +345,7 @@ pub fn content(page: &Page) -> Vec<Node> {
     }
     // The group "About": which build runs, how it came here and, when the install keeps one, the way back to the previous.
     out.push(text(key.child_text("group-about"), "About", MUTED, 12.0, false));
-    out.push(text(key.child_text("about-own"), page.about.own.as_str(), TEXT, 13.0, false));
+    out.push(super::dialog::wrapped_sized(key.child_text("about-own"), page.about.own.as_str(), TEXT, 13.0));
     out.push(wrapped(key.child_text("about-line"), &page.about.line, 12.0));
     if let Some((_, label)) = &page.about.back {
         let back = super::dialog::button_with(super::dialog::button_key(FOCUS_BACK), &format!("Go back to rustam {label}"), false, page.asking.is_none() && page.focus == FOCUS_BACK);
@@ -362,7 +362,7 @@ pub fn content(page: &Page) -> Vec<Node> {
 /// The existing dialog's button rows form the restore chooser, four copies at a time.
 pub fn restore_content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
-    let mut out = vec![text(key.child_text("restore-title"), "Restore a conversation", TEXT, 16.0, false)];
+    let mut out = vec![super::dialog::wrapped_sized(key.child_text("restore-title"), "Restore a conversation", TEXT, 16.0)];
     if page.list_busy { out.push(text(key.child_text("restore-wait"), "Reading the trash…", MUTED, 12.0, false)); return out; }
     let Some(list) = &page.listing else { return out };
     if list.entries.is_empty() { out.push(text(key.child_text("restore-empty"), "No readable copies", MUTED, 12.0, false)); }
