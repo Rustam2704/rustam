@@ -18,8 +18,9 @@
 use std::collections::{HashMap, HashSet};
 use rustam_proto::frame::Message;
 use rustam_proto::{Alive, End, EndMode, ProgramState};
-use rustam_tree::{Align, AxisRule, Edges, SizeRule, Fills, Flex, Key, Kind, Node, Wrap};
+use rustam_tree::{Align, AxisRule, Edges, SizeRule, Fills, Flex, Key, Kind, Leaf, Node, Wrap};
 use super::Ui;
+use super::fold::BarFit;
 use super::data::{own_words, program_words};
 use super::menu::{self, Target};
 use super::model::{OwnState, SessionRow};
@@ -338,13 +339,18 @@ fn bar_words(own: &OwnState, lost: Option<&str>) -> String {
 }
 /// The bar of a tab (28 high): the row's name with what its program does, then the questions button when there is one and
 /// the four icon buttons.
-fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>) -> Node {
+/// The bar's height.
+pub const BAR_H: f32 = 28.0;
+fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>, fit: BarFit) -> Node {
     let mut bar = Node::new(Key::from_text("bar"), Kind::Row);
-    bar.size.w = fill(); bar.size.h = fixed(28.0);
+    bar.size.w = fill(); bar.size.h = fixed(BAR_H);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     bar.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
     bar.children.push(text(Key::from_text("bar-name"), format!("{} · {words}", row.name), MUTED, 12.0, true));
+    // The narrowest work area: the name and «⋯», which lists every button (`more_branch`).
+    if fit == BarFit::More { bar.children.push(more_button()); return bar; }
+    let ask = if fit == BarFit::Icons { ask.into_iter().map(iconified).collect() } else { ask };
     // The icons are a flow one line high in a clip: in a narrow bar, once the name is down to its first letters and "…",
     // the row narrows the flow, its last icons go to a next line the clip does not show, and the buttons after it (Close)
     // stay in the bar. They give way from the last: Rename first, then Show location, Read, Copy reference, and the
@@ -371,19 +377,19 @@ fn clipped(bar: Node) -> Node {
 /// The work area of a tab whose session ended while its last screen was shown (the screen is held, `ViewState::held`): the
 /// bar with the name of the row that stands for the tab now and the four icon buttons (the old hub keeps the bar), the last
 /// screen with the strip "Session ended" under it. The buttons follow the rules of that row.
-pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node>) -> Node {
+pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node>, fit: BarFit) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask)), with_ended_strip(term, can_resume)];
+    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit)), with_ended_strip(term, can_resume)];
     column
 }
 /// The work area of a dead tab's card: the bar of a tab whose program ended over it (the name and the four icon buttons,
 /// as over a held last screen), so that its acts — "Rename…" among them — are reached as on any tab. `ask`: the buttons of
 /// the right panels an ended tab has (`Ui::right_parts`).
-pub fn card_column(row: &SessionRow, card: Node, ask: Vec<Node>) -> Node {
+pub fn card_column(row: &SessionRow, card: Node, ask: Vec<Node>, fit: BarFit) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask)), card];
+    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit)), card];
     column
 }
 /// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
@@ -393,14 +399,14 @@ pub fn card_column(row: &SessionRow, card: Node, ask: Vec<Node>) -> Node {
 /// (`ViewState::bar_least`): the columns give way for it (`ViewState::room`), not the bar's buttons (p-crit3 B2).
 pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>) -> Option<Node> {
     let own = row.own.as_ref()?;
-    let bar = least_bar(live_bar(row, own, entry, ask));
+    let bar = least_bar(live_bar(row, own, entry, ask, BarFit::Labels));
     Some(if super::view::ended(row) { with_least_strip(bar, row.claude.is_some()) } else { bar })
 }
 /// What the work area of an ended tab needs (`held_column`, `card_column`): its bar (the name, the right panels'
 /// buttons, the four icons) and, over a held last screen (`strip`: whether it can resume), the strip "Session ended"
 /// whole (p-crit3 B3).
 pub fn ended_least_row(row: &SessionRow, ask: Vec<Node>, strip: Option<bool>) -> Node {
-    let bar = least_bar(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask));
+    let bar = least_bar(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, BarFit::Labels));
     match strip { Some(can_resume) => with_least_strip(bar, can_resume), None => bar }
 }
 /// The widest of the bar's least and the ended strip's.
@@ -426,16 +432,17 @@ fn least_bar(mut bar: Node) -> Node {
     bar
 }
 /// The bar of a live session as its work area shows it: the name bar and the bar's own text buttons after it.
-fn live_bar(row: &SessionRow, own: &OwnState, entry: Option<&Entry>, ask: Vec<Node>) -> Node {
-    let mut bar = name_bar(row, &bar_words(own, entry.and_then(|e| e.lost.as_deref())), ask);
-    bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
+fn live_bar(row: &SessionRow, own: &OwnState, entry: Option<&Entry>, ask: Vec<Node>, fit: BarFit) -> Node {
+    let mut bar = name_bar(row, &bar_words(own, entry.and_then(|e| e.lost.as_deref())), ask, fit);
+    if fit != BarFit::More { bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim))); }
     bar
 }
 /// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest. `ask`: the
-/// button of the session's questions (`ask.rs`), right after the name, which gives way to it.
-pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Vec<Node>) -> Node {
+/// button of the session's questions (`ask.rs`), right after the name, which gives way to it. `fit`: what the bar shows
+/// of its buttons in the work area's width (`fold.rs`).
+pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Vec<Node>, fit: BarFit) -> Node {
     let Some(own) = &row.own else { return term };
-    let bar = live_bar(row, own, entry, ask);
+    let bar = live_bar(row, own, entry, ask, fit);
     // The program ended and the session keeps its screen: the strip "Session ended" over the last screen.
     let term = if super::view::ended(row) { with_ended_strip(term, row.claude.is_some()) } else { term };
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
@@ -448,6 +455,76 @@ pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Vec
     column
 }
 
+/// «⋯» of the narrowest bar (`BarFit::More`) and the list it opens.
+pub fn more_key() -> Key { Key::from_text("bar-more") }
+pub fn more_branch_key() -> Key { Key::from_text("bar-more-list") }
+fn more_button() -> Node {
+    let mut n = super::theme_icons::with_symbol(icon_button(more_key(), "⋯"), "view-more-symbolic");
+    n.size.w = fixed(26.0); n.size.h = fixed(22.0); n.style.radius = 4.0;
+    n.behave.tooltip = Some("The session's buttons".into());
+    n
+}
+/// The icon and the glyph standing in for it of a right panel's button (`BarFit::Icons`), by the button's key.
+fn panel_icon(key: Key) -> Option<(&'static str, &'static str)> {
+    if key == super::ask::button_key() { Some(("dialog-question-symbolic", "?")) }
+    else if key == super::report::button_key() { Some(("x-office-document-symbolic", "▤")) }
+    else if key == super::chat::button_key() { Some(("dialog-messages-symbolic", "✉")) }
+    else { None }
+}
+/// `node` with every right panel's button in it as its icon (`BarFit::Icons`): the same key, fill, tooltip and marks (the
+/// reports' "new" dot); the questions' count stays after the icon. Used for the bar and for its measured least alike.
+pub fn iconified(mut node: Node) -> Node {
+    let Some((icon, glyph)) = panel_icon(node.key) else {
+        node.children = std::mem::take(&mut node.children).into_iter().map(iconified).collect();
+        return node;
+    };
+    let Some(i) = node.children.iter().position(|c| matches!(c.kind, Kind::Leaf(Leaf::Text(_)))) else { return node };
+    let Kind::Leaf(Leaf::Text(spec)) = &node.children[i].kind else { return node };
+    let words: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
+    let color = spec.spans.first().map_or(TEXT, |s| s.color);
+    let count = words.rsplit_once(' ').map(|(_, n)| n.to_owned()).filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    node.children[i] = super::theme_icons::symbol(node.children[i].key, icon, glyph, color);
+    if let Some(count) = count { node.children.insert(i + 1, text(node.key.child_text("count"), count, color, 12.0, true)); }
+    node.flex.gap = 4.0; node.flex.align = Align::Center;
+    node.style.padding.left = 5.0; node.style.padding.right = 5.0;
+    node
+}
+/// The list «⋯» opens under itself: every button the bar would show in a wider work area — the right panels' (with their
+/// words), the four tools (with their words), and the bar's own (`acts`: a live session's) — each the same key as in the
+/// bar, so a click on it is the button's click.
+pub fn more_branch(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>, acts: bool) -> Node {
+    const ROW: f32 = 26.0;
+    const GAP: f32 = 4.0;
+    const PAD: f32 = 6.0;
+    let mut items: Vec<Node> = ask;
+    items.extend(Tool::ICONS.into_iter().map(|tool| {
+        let b = text_button(tool.key(), tool.text());
+        if tool.works(row) { b } else { let mut b = dimmed(b); b.behave.tooltip = off_reason(tool).map(Into::into); b }
+    }));
+    if acts && let Some(own) = &row.own { items.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim))); }
+    for item in &mut items {
+        item.size.w = fill(); item.size.h = fixed(ROW); item.flex.justify = rustam_tree::Justify::Start;
+        item.style.padding.left = 10.0; item.style.padding.right = 10.0;
+    }
+    let mut list = Node::new(more_branch_key().child_text("list"), Kind::Col);
+    list.size.w = fill();
+    list.flex.gap = GAP;
+    list.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
+    list.style.radius = 8.0;
+    list.style.fill = Some(Fills { normal: rgba(22, 26, 30), hover: None, pressed: None, disabled: None, selected: None });
+    list.style.stroke = Some(rustam_tree::Stroke { color: super::widgets::EDGE, width: 1.0 });
+    let height = 2.0 * PAD + items.len() as f32 * (ROW + GAP) - GAP;
+    list.size.h = fixed(height);
+    list.children = items;
+    let mut branch = Node::new(more_branch_key(), Kind::Col);
+    branch.size.w = fixed(MORE_W); branch.size.h = fixed(height);
+    branch.overlay = Some(rustam_tree::Overlay { anchor: rustam_tree::Anchor::NodeRect(more_key()), min_width_of_anchor: false, prefer: rustam_tree::Side::Below, modal: true });
+    branch.children.push(list);
+    branch
+}
+/// The width of the list «⋯» opens: within the narrowest window (`wl/window.rs` `MIN_SIZE`).
+const MORE_W: f32 = 180.0;
+
 impl Ui {
     /// The selected row's session and its state, when the work area shows a live rustam session.
     pub(super) fn bar_target(&self) -> Option<(String, OwnState)> {
@@ -457,6 +534,7 @@ impl Ui {
     }
     /// A click on a key: `None` when it is not a button of the bar.
     pub(super) fn bar_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        if key == more_key() { self.state.bar_more = !self.state.bar_more; return Some(true); }
         if let Some(act) = Act::from_key(key) { return Some(self.bar_do(act, cx)); }
         let (id, _) = self.bar_target()?;
         let pid = self.state.bars.get(&id)?.last.as_ref()?.processes.iter().map(|p| p.pid).find(|pid| stop_key(*pid) == key)?;
@@ -841,7 +919,7 @@ mod tests {
             let mut term = Node::new(crate::ui::view::TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: 1 })));
             term.size.w = fill(); term.size.h = fill();
             let ask = text_button(Key::from_text("ask-button"), "Questions");
-            let column = work_column(&own_row(ProgramState::Running), None, term, vec![ask, crate::ui::report::button(false, false)]);
+            let column = work_column(&own_row(ProgramState::Running), None, term, vec![ask, crate::ui::report::button(false, false)], BarFit::Labels);
             rustam_tree::layout(&column, SizePx { w: width, h: 300 }, 120, &Letters, &ScrollOffsets::new())
         };
         let shown = |laid: &rustam_tree::Laid, key: Key| laid.get(key).is_some_and(|item| !item.culled);
@@ -912,8 +990,8 @@ mod tests {
         for name in ["sh", "work", "a"] {
             let row = SessionRow { name: name.into(), ..own_row(ProgramState::Running) };
             for ask in [panels(), Vec::new()] {
-                check(work_column(&row, None, term(), ask.clone()), least_row(&row, None, ask.clone()).unwrap(), &format!("live «{name}»"));
-                check(card_column(&row, term(), ask.clone()), ended_least_row(&row, ask, None), &format!("ended «{name}»"));
+                check(work_column(&row, None, term(), ask.clone(), BarFit::Labels), least_row(&row, None, ask.clone()).unwrap(), &format!("live «{name}»"));
+                check(card_column(&row, term(), ask.clone(), BarFit::Labels), ended_least_row(&row, ask, None), &format!("ended «{name}»"));
             }
         }
     }
@@ -1215,7 +1293,7 @@ mod tests {
             let own = OwnState { state: Some(state), agents: 0, tasks: 0, shell };
             let mut term = Node::new(crate::ui::view::TERM_VIEW, Kind::Leaf(rustam_tree::Leaf::Term(rustam_tree::TermSpec { id: 1 })));
             term.size.w = fill();
-            let column = work_column(&SessionRow { own: Some(own.clone()), ..own_row(ProgramState::Running) }, None, term, vec![]);
+            let column = work_column(&SessionRow { own: Some(own.clone()), ..own_row(ProgramState::Running) }, None, term, vec![], BarFit::Labels);
             let bar = find(&column, Key::from_text("bar-name")).expect("the bar's name");
             let Kind::Leaf(rustam_tree::Leaf::Text(t)) = &bar.kind else { panic!("text") };
             (t.spans[0].text.clone(), format!("work · {}", own_words(&own)))

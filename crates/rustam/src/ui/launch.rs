@@ -42,7 +42,7 @@ pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// What the row of a dead tab's reader says under its name (the old hub's reader tab).
 pub const READ_ONLY: &str = "Read-only";
 /// The smallest window the window itself allows (`set_min_size` of `wl/window.rs`).
-const MIN_WINDOW: [u32; 2] = [640, 400];
+const MIN_WINDOW: [u32; 2] = [crate::wl::MIN_SIZE.0, crate::wl::MIN_SIZE.1];
 
 /// The calls to the outside world, replaceable in tests.
 pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn,
@@ -334,6 +334,7 @@ impl Ui {
         self.state.set_sessions_column(Column::restored(saved.session_width, saved.session_folded, defaults.session_width));
         self.state.ask_width = saved.ask_width.filter(|w| w.is_finite() && *w >= super::ask::MIN_WIDTH).unwrap_or(super::ask::WIDTH);
         self.drafts.restore(saved.draft_height);
+        self.questions.restore_closed(&saved.ask_closed);
         self.state.projects_hidden = saved.projects_hidden;
         self.chat.set_kinds(saved.chat_kinds.as_deref());
         self.link.store = Some(store);
@@ -2000,7 +2001,7 @@ mod tests {
         drop(store);
         let mut next = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
         next.open_state(path.to_path_buf());
-        assert_eq!(next.saved_window_size(), Some((640, 400)), "not below the window's minimum");
+        assert_eq!(next.saved_window_size(), Some((200, 300)), "not below the window's minimum");
     }
 
     // ---- W6-1a: the window's answer to the client's events of connections (A4-01, A4-08, A5a-02, A4-20) ----

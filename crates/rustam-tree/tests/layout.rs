@@ -556,13 +556,14 @@ fn oversized_overlay_is_clipped_to_window() {
     root.children.push(popup);
     let laid = layout_at(&root, 100, 50);
     let item = laid.get(key(1)).unwrap();
+    // A box larger than the window gets the window's size (its fill parts narrow, its scrolls scroll), not its own.
     assert_eq!(
         item.rect,
         RectPx {
             x: 0,
             y: 0,
-            w: 120,
-            h: 80
+            w: 100,
+            h: 50
         }
     );
     assert_eq!(

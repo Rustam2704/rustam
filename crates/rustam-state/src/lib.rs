@@ -83,6 +83,10 @@ pub struct WindowState {
     /// entry. A draft goes with its tab (`remove_tab`). Written only when there is one.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub drafts: BTreeMap<String, String>,
+    /// Session → the ids of its question sets the owner closed the right panel for. Written only when there is one (a
+    /// window that does not know the field reads the file as before and a file without it reads as no panel closed).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub ask_closed: BTreeMap<String, Vec<String>>,
 }
 
 impl WindowState {
@@ -143,6 +147,7 @@ impl Default for WindowState {
             chat_kinds: None,
             draft_height: None,
             drafts: BTreeMap::new(),
+            ask_closed: BTreeMap::new(),
         }
     }
 }
@@ -912,6 +917,24 @@ mod tests {
         // A file of an older window: no keys, the defaults.
         let old: WindowState = serde_json::from_str(r#"{"version":1,"project_width":200.0}"#).unwrap();
         assert!(old.drafts.is_empty() && old.draft_height.is_none());
+    }
+
+    /// The sets the owner closed the right panel for are kept in the file, written only when there is one; a file without
+    /// the field reads as no panel closed.
+    #[test]
+    fn the_sets_the_panel_was_closed_for_are_kept_and_written_only_when_there_are_some() {
+        let d = dir("ask-closed");
+        let path = d.join("window.json");
+        let (mut store, _) = Store::open(path.clone());
+        store.put_tab(tab("s1", "claude")).unwrap();
+        store.flush().unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("ask_closed"));
+        store.update(|w| { w.ask_closed.insert("s1".into(), vec!["set-1".into(), "set-2".into()]); }).unwrap();
+        drop(store);
+        let (store, _) = Store::open(path.clone());
+        assert_eq!(store.state().ask_closed.get("s1").map(Vec::as_slice), Some(["set-1".to_owned(), "set-2".to_owned()].as_slice()));
+        let old: WindowState = serde_json::from_str(r#"{"version":1,"project_width":200.0}"#).unwrap();
+        assert!(old.ask_closed.is_empty());
     }
 
     #[test]

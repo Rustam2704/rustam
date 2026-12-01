@@ -208,7 +208,20 @@ impl Questions {
         let Some(root) = self.root.clone() else { return Vec::new() };
         let mut names: BTreeSet<String> = store::sessions(&root).into_iter().collect();
         names.extend(self.sets.keys().cloned());
+        // A session with no folder has no set the owner could have closed the panel for (the memory of the run before).
+        self.closed.retain(|(s, _)| names.contains(s));
         names.into_iter().map(|s| { let news = self.reread(&s); (s, news) }).collect()
+    }
+    /// The sets the owner closed the panel for, by session, as the window's state file keeps them.
+    fn closed_by_session(&self) -> BTreeMap<String, Vec<String>> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (session, id) in &self.closed { out.entry(session.clone()).or_default().push(id.clone()); }
+        out
+    }
+    /// The window started: the sets the owner closed the panel for in the run before (the first read of the sets drops the
+    /// ones that are gone).
+    pub(super) fn restore_closed(&mut self, saved: &BTreeMap<String, Vec<String>>) {
+        self.closed.extend(saved.iter().flat_map(|(session, ids)| ids.iter().map(|id| (session.clone(), id.clone()))));
     }
     fn list(&self, session: &str) -> &[Shown] { self.sets.get(session).map_or(&[], Vec::as_slice) }
     /// The number of questions the session's sets hold.
@@ -390,6 +403,9 @@ fn click_row(key: Key) -> Node {
 }
 /// The button over the terminal: the number of the shown session's questions, when it has any; it opens and closes the
 /// panel.
+/// The width of the panel's text buttons (Send, Dismiss): 110 where the panel has room, less in a panel narrower than its
+/// least (over the work area of a narrow window, `fold.rs`), so no button goes past its edge.
+fn button_w() -> rustam_tree::AxisRule { rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(110.0) } }
 pub fn button(count: usize, open: bool) -> Node {
     let label = if count == 0 { "Questions".to_owned() } else { format!("Questions {count}") };
     let mut n = icon_button(button_key(), &label);
@@ -480,12 +496,12 @@ impl Questions {
             let mut buttons = Node::new(set_key(id).child_text("buttons"), Kind::Row);
             buttons.size.w = fill(); buttons.flex.gap = 8.0;
             let mut send = text_button(send_key(id), if shown.sending.is_some() { "Sending…" } else { "Send" });
-            send.size.w = fixed(110.0); send.size.h = fixed(32.0);
+            send.size.w = button_w(); send.size.h = fixed(32.0);
             send.behave.tooltip = Some("Send the answers to the session (Ctrl+Enter)".into());
             send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
             ring(&mut send, focus == Some(Spot::Send(k)));
             let mut dismiss = text_button(dismiss_key(id), "Dismiss");
-            dismiss.size.w = fixed(110.0); dismiss.size.h = fixed(32.0);
+            dismiss.size.w = button_w(); dismiss.size.h = fixed(32.0);
             dismiss.behave.tooltip = Some("Drop these questions without an answer".into());
             ring(&mut dismiss, focus == Some(Spot::Dismiss(k)));
             buttons.children.push(if shown.sending.is_some() { super::view::dimmed(send) } else { send });
@@ -540,7 +556,7 @@ impl Questions {
         if !cards.is_empty() {
             let sending = own.is_some_and(|o| o.sending.is_some());
             let mut send = text_button(own_send_key(), if sending { "Sending…" } else { "Send" });
-            send.size.w = fixed(110.0); send.size.h = fixed(32.0);
+            send.size.w = button_w(); send.size.h = fixed(32.0);
             send.behave.tooltip = Some("Send your cards to the session as one message (Ctrl+Enter)".into());
             send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
             ring(&mut send, focus == Some(Spot::OwnSend));
@@ -680,6 +696,10 @@ impl Ui {
     /// Before each layout: the view's copy of what the panel shows (the counts of the rows, whether the panel stands), the
     /// drafts of the session that is no longer shown written, and the fields measured for the panel's width.
     pub(super) fn ask_prepare(&mut self, cx: &mut Cx) {
+        // The owner's closing of the panel survives a restart: the file follows `Questions.closed` (a write that changes
+        // nothing is no write).
+        let closed = self.questions.closed_by_session();
+        self.write(|w| w.ask_closed = closed);
         self.state.asks = self.questions.sets.keys().map(|s| (s.clone(), self.questions.count(s))).collect();
         self.report_links();
         let session = self.ask_session();
@@ -704,6 +724,7 @@ impl Ui {
         self.state.ask_insist = self.state.ask_open && session.as_deref().is_some_and(|s| self.state.ask_insisted.contains(s));
         self.right_least(session.as_deref(), cx);
         self.column_least(cx);
+        self.fold_prepare();
         // An open panel stands only where the window has room for it (`ViewState::room`); without room it is not shown
         // and its reports are not read, the owner's open kept, so it stands again when the window is wide enough.
         let stands = self.state.ask_stands();
@@ -1314,6 +1335,37 @@ mod tests {
         assert!(r.ui.laid.get(panel_key()).is_some());
     }
 
+    /// RU-106 (3): the sets the owner closed the panel for are in the window's state file; a window that starts again reads
+    /// them, so the panel stays closed for those sets, opens for a new one, and a reopened panel is forgotten in the file.
+    #[test]
+    fn a_panel_closed_by_the_owner_stays_closed_after_a_restart() {
+        let (mut r, root, _) = window("ask-closed-restart");
+        let file = r.scratch.join("window.json");
+        let id = ask(&mut r, &root, "s1", &input());
+        let restart = |root: &PathBuf, file: &PathBuf| {
+            let mut next = Ui::new(super::super::model::Model::sample(), std::sync::Arc::default(), std::sync::Arc::default(), Vec::new());
+            next.set_ask_root(Some(root.clone()));
+            next.open_state(file.clone());
+            next.questions.reread_all();
+            next
+        };
+        r.ui.flush_state();
+        assert!(restart(&root, &file).questions.open_for("s1"), "not closed: the panel opens for its set");
+        click(&mut r, button_key());
+        r.ui.flush_state();
+        let saved = rustam_state::Store::open(file.clone()).0.state().ask_closed.clone();
+        assert_eq!(saved.get("s1"), Some(&vec![id.clone()]), "the file says which set");
+        let mut next = restart(&root, &file);
+        assert!(!next.questions.open_for("s1"), "closed for that set before the restart: closed after it");
+        let new = Input { title: None, questions: vec![q("More?", &[], false)] };
+        store::write_set(&root, "s1", &new, SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        next.questions.reread("s1");
+        assert!(next.questions.open_for("s1"), "a set that came after is one the owner has not closed it for");
+        click(&mut r, button_key());
+        r.ui.flush_state();
+        assert!(rustam_state::Store::open(file).0.state().ask_closed.is_empty(), "opened again: nothing is kept");
+    }
+
     #[test]
     fn marks_and_texts_are_kept_in_the_draft_and_come_back_after_a_restart() {
         let (mut r, root, _) = window("ask-draft");
@@ -1588,8 +1640,7 @@ mod tests {
             live_least(&mut r);
             let owner = (r.ui.state.projects_column(), r.ui.state.sessions_column());
             assert!(r.ui.laid.get(panel_key()).is_none() && !rail(&r, "projects-panel"), "{w}: opened by itself, the panel gives way and nothing folds");
-            click(&mut r, button_key());
-            assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "{w}: clicked, the panel stands with the set");
+            click(&mut r, button_key());            assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "{w}: clicked, the panel stands with the set");
             assert!(rail(&r, "projects-panel"), "{w}: the project column folded for it");
             assert!(r.ui.state.shown_ask() >= MIN_WIDTH, "{w}: {}", r.ui.state.shown_ask());
             assert!(r.ui.state.work_width_px() >= crate::ui::columns::MIN_WORK as i32 - 1, "{w}: {}", r.ui.state.work_width_px());
@@ -1633,7 +1684,8 @@ mod tests {
         click(&mut r, toast_button_key());
         assert_eq!(r.ui.state.selected_session, Some(4), "its tab is shown");
         assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "the panel stands with the set");
-        assert!(rail(&r, "projects-panel"), "the project column folded for it");
+        // Two rails leave it no room beside the work area here: it lies over the work area (`fold.rs`).
+        assert!(r.ui.state.room().over, "the panel lies over the work area: {:?}", r.ui.state.room());
         // Without the owner's asking the same window gives the panel no room: a set that opens by itself gives way.
         r.ui.state.ask_insisted.clear();
         r.ui.rebuild(&mut r.cx);

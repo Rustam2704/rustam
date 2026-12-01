@@ -560,7 +560,7 @@ impl Ui {
     /// The panel's layout of the messages, once it is known to stand (`ask_prepare`).
     pub(super) fn chat_frame(&mut self, cx: &Cx) {
         if !self.chat.showing { return; }
-        let (width, height, scale) = (self.state.shown_ask(), self.state.body_h(), self.state.scale120);
+        let (width, height, scale) = (self.state.shown_ask(), self.right_panel_h(), self.state.scale120);
         self.chat.prepare(width, height, scale, cx, &self.measures, &mut self.state.tree.scroll);
     }
     pub(super) fn chat_panel(&self) -> Option<Node> { self.chat.showing.then(|| self.chat.panel(self.state.shown_ask())) }

@@ -13,6 +13,9 @@ pub const UNFOLD_AT: f32 = RAIL + 10.0;
 pub const MIN_WORK: f32 = 200.0;
 /// A divider: one line and the strip beside it the pointer can take.
 pub const DIVIDER: f32 = 5.0;
+/// The strip at the window's left edge that stands for the hidden columns: one icon button of the column heads' size
+/// (`fold.rs`).
+pub const HANDLE: f32 = 32.0;
 
 /// A column: `width` is its full width (kept while it is a rail), `folded` shows the rail.
 #[derive(Clone, Copy, Debug, PartialEq)]

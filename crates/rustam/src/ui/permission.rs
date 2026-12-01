@@ -84,7 +84,8 @@ pub fn strip(model: &Model) -> Option<Node> {
     said.behave.tooltip = Some(line);
     n.children.push(said);
     if let Some(more) = more {
-        let mut count = text(strip_key().child_text("more"), more, WHITE, 12.0, false);
+        // "▾": the count opens a list (the strip is its button).
+        let mut count = text(strip_key().child_text("more"), format!("{more} ▾"), WHITE, 12.0, false);
         count.size.w = AxisRule::new(SizeRule::Content);
         // While the list is open under it the count is lit (`menu::light` takes the hover fill): a darker red, not the
         // window's hover colour.
@@ -414,7 +415,8 @@ mod tests {
         click(&mut r, strip_key());
         let shown = |r: &Rig| r.ui.menu.as_ref().map(|m| m.items.iter().map(|it| it.shown.clone().unwrap()).collect::<Vec<_>>());
         assert_eq!(shown(&r), Some(vec!["«second» in p: ls".to_owned(), "«s1» in p: Write: /etc/hosts".to_owned()]), "the longest wait first");
-        click(&mut r, menu::item_key(0));
+        let first = menu::item_key_of(0, &r.ui.menu.as_ref().unwrap().items[0]);
+        click(&mut r, first);
         assert!(r.ui.menu.is_none());
         assert_eq!(r.ui.state.selected_session, Some(4), "a line goes to its session");
         // Five lines at a time, however many wait; the list goes when one is left.
@@ -431,6 +433,47 @@ mod tests {
         model.permission.retain(|id, _| id == "s1");
         r.ui.apply_model(model, &mut r.cx);
         assert!(r.ui.menu.is_none(), "one ask left: the list goes");
+    }
+
+    /// RU-130 (3): a line of the lane's list is the ask it shows, not its place: when an ask goes while the list is open the
+    /// lines shift, and a click aimed at a line reaches that line's ask — the place it stood at reaches nothing.
+    #[test]
+    fn a_line_of_the_list_is_picked_by_its_ask_when_the_lines_shift() {
+        use super::super::menu;
+        let mut r = window("perm-shift");
+        click(&mut r, session_key(4));
+        step(&mut r, "perm-ask s4 approve Bash: a");
+        step(&mut r, "perm-ask s1 approve Bash: b");
+        step(&mut r, "perm-ask x1 approve Bash: c");
+        click(&mut r, strip_key());
+        let items = r.ui.menu.as_ref().expect("the list").items.clone();
+        assert_eq!(items.len(), 3);
+        let keys: Vec<Key> = items.iter().enumerate().map(|(k, it)| menu::item_key_of(k, it)).collect();
+        // The first ask goes: the lines shift up by one.
+        step(&mut r, "perm-clear s4");
+        let menu_now = r.ui.menu.clone().expect("the list stays with two asks");
+        assert_eq!(menu_now.items.len(), 2);
+        assert!(menu::item_at(&menu_now, keys[0]).is_none(), "the line of the gone ask reaches nothing");
+        assert!(menu::item_at(&menu_now, menu::item_key(1)).is_none(), "a place reaches no line of this list");
+        assert_eq!(menu::item_at(&menu_now, keys[1]).map(|it| it.act), Some(menu_now.items[0].act), "the line of s1 is still the line of s1");
+        assert!(laid(&r, keys[1]) && laid(&r, keys[2]) && !laid(&r, keys[0]), "the lines are laid out by their asks");
+        click(&mut r, keys[1]);
+        assert_eq!(r.ui.state.selected_session, Some(1), "the click on s1's line goes to s1, not to its neighbour");
+    }
+
+    /// RU-130 (5): with more than one ask waiting the strip shows a sign that it opens a list; with one it shows none.
+    #[test]
+    fn the_strip_shows_a_sign_that_it_opens_a_list_only_when_more_than_one_waits() {
+        let mut r = window("perm-sign");
+        let more_text = |r: &Rig| -> Option<String> {
+            let strip = strip(&r.ui.model)?;
+            let node = strip.children.iter().find(|c| c.key == strip_key().child_text("more"))?;
+            match &node.kind { Kind::Leaf(rustam_tree::Leaf::Text(spec)) => Some(spec.spans.iter().map(|s| s.text.as_str()).collect()), _ => None }
+        };
+        step(&mut r, "perm-ask s4 approve Bash: a");
+        assert_eq!(more_text(&r), None, "one ask: no list, no sign");
+        step(&mut r, "perm-ask s1 approve Bash: b");
+        assert_eq!(more_text(&r).as_deref(), Some("+1 more waiting ▾"), "two asks: the count with the sign of a list");
     }
 
     /// Critic C1: the same prompt asks for another command: the notification says the new one.
