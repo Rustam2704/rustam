@@ -217,25 +217,11 @@ fn run(name: Option<String>, project: Option<String>, detach: bool, nested: bool
     let size = session::terminal_size();
     // Outside the window there are no settings naming Claude Code: the file name decides.
     let claude = program.first().is_some_and(|p| is_claude(p));
-    // The work slice gets its class and limits from whoever starts a session, not only from the main window at its start:
-    // a session started before any window (after a reboot) ran its heavy work in a slice with neither. Not given: said,
-    // and the session still starts.
-    let places = rustam_data::load::Places::from_env();
-    let limits = work_slice_limits(&places.paths.config, places.home.as_deref(), rustam_proto::unit::MemoryLimits::from_meminfo());
-    if let Err(why) = rustam_client::memory::apply_work_slice(&limits) { eprintln!("rustam-ctl: the work slice has no CPU class and memory limits: {why}"); }
     let id = rustam_client::launch::start_session(SessionRequest { program, project_dir: project, launch_name,
         cols: size.cols, rows: size.rows, cell_w: size.cell_w, cell_h: size.cell_h,
         colors: Default::default(), plugin_dirs: extra_plugin_dirs, resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude }).map_err(|e| e.to_string())?;
     print_id(&id, &mut std::io::stdout())?;
     if detach { Ok(0) } else { session::attach(&id, &session::AttachOptions { resize: true, no_take: false, nested }) }
-}
-
-/// The limits of the work slice: the owner's budget for all sessions (`sessions_memory_gb` of `config.toml` in
-/// `config_dir`; no file: the default) over this machine's `machine` — the rule the window's settings use.
-fn work_slice_limits(config_dir: &std::path::Path, home: Option<&std::path::Path>, machine: rustam_proto::unit::MemoryLimits) -> rustam_proto::unit::MemoryLimits {
-    let path = config_dir.join("config.toml");
-    let config = if path.exists() { rustam_data::store::projects::load_config(&path, home) } else { rustam_data::store::projects::Config::default() };
-    machine.over(config.sessions_memory_gb)
 }
 
 /// `ask`: the set read from `source` (`-` is `input`) is written under the root `env` gives, for the session given or
@@ -344,19 +330,6 @@ fn outcome(args: &[String], execute: impl FnOnce(Command) -> Result<i32, String>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_session_started_here_gives_the_work_slice_the_owners_budget_over_the_machines_limits() {
-        const GIB: u64 = 1 << 30;
-        let machine = rustam_proto::unit::MemoryLimits::for_machine(32 * GIB, 8 * GIB);
-        let dir = rustam_testdir::TestDir::new("ctl-slice", "budget");
-        assert_eq!(work_slice_limits(&dir, None, machine), machine, "no settings file: the machine's own");
-        std::fs::write(dir.join("config.toml"), "sessions_memory_gb = 12.0\n").unwrap();
-        let limits = work_slice_limits(&dir, None, machine);
-        assert_eq!((limits.all_high, limits.all_max, limits.all_swap), (12 * GIB, machine.all_max, machine.all_swap), "the owner's budget; the fence and swap stay");
-        std::fs::write(dir.join("config.toml"), "sessions_memory_gb = 500.0\n").unwrap();
-        assert_eq!(work_slice_limits(&dir, None, machine).all_high, machine.all_max, "never over the fence");
-    }
     fn args(items: &[&str]) -> Vec<String> { items.iter().map(|s| (*s).into()).collect() }
     #[test]
     fn parse_commands() {

@@ -45,19 +45,7 @@ impl MemoryLimits {
             .map_or(Self { session_high: u64::MAX, session_swap: u64::MAX, all_high: u64::MAX, all_max: u64::MAX, all_swap: u64::MAX },
                 |(ram, swap)| Self::for_machine(ram, swap))
     }
-    /// The limits of the work slice with the owner's budget `all_gb` for all sessions (the setting
-    /// `sessions_memory_gb`; zero or less: the machine's own; at least `MIN_BUDGET_GB`, at most the fence). The fence
-    /// (`all_max`, 90% of the RAM) is never lifted: a budget above it is taken as the fence. The swap cap stays the
-    /// machine's. One rule for every one that starts sessions: the window and `rustam-ctl run`.
-    pub fn over(self, all_gb: f64) -> Self {
-        const GIB: u64 = 1 << 30;
-        let bytes = |gb: f64| ((gb.max(MIN_BUDGET_GB) * GIB as f64) as u64) / MIB * MIB;
-        let all_high = if all_gb.is_finite() && all_gb > 0.0 { bytes(all_gb).min(self.all_max) } else { self.all_high };
-        Self { all_high, ..self }
-    }
 }
-/// The smallest budget for all sessions, in GB (`MemoryLimits::over`).
-pub const MIN_BUDGET_GB: f64 = 1.0;
 
 /// The cgroup directory of the unit `unit` that the process whose `/proc/<pid>/cgroup` text is `proc_cgroup_text` is in:
 /// `/sys/fs/cgroup/<path up to and including the unit>`. The unit must be a component of the `0::` line, with at most
