@@ -53,8 +53,40 @@ pub fn asker_for<'a>(prefix: Option<&Path>, asker: Asker<'a>) -> Option<Asker<'a
 /// (the text of `NOT_INSTALLED` in `rustam`'s `takeover`; that crate is not a dependency of this one).
 const NOT_INSTALLED: &str = "not installed: ";
 
-/// What `install` says when the window was asked, the answer was `Delivered` and `current` is not the new build.
-const WENT_AWAY: &str = "the window went away before it answered; the new build was started and takes the window if it comes up — rustam --version tells which build is installed";
+/// What `install` says when the window was asked, the answer was `Delivered` and `current` did not come to name the new
+/// build within `FOLLOW`.
+const WENT_AWAY: &str = "the window went away before it answered, and the new build did not make itself the installed build — rustam --version tells which build is installed";
+
+/// How long an install whose answer was lost waits for the new build to make itself current: the window's wait for the
+/// new window's "ready" (`READY_DEADLINE` of `rustam`'s `takeover`, 10 s) and room for its commit, which takes the lock.
+const FOLLOW: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(1500) } else { std::time::Duration::from_secs(15) };
+
+/// Whether `current` names `id`, now or before `limit` has passed. A window killed in the middle of a hand-over gives no
+/// answer, but the build it started goes on by itself: it takes the free name and makes itself current (`switch`
+/// renames the link into the root). The root is watched (inotify) before `current` is read, so that rename cannot be
+/// missed; each event of the root reads `current` again. No watch can be made: what `current` names now.
+fn became_current(dirs: &Dirs, id: &str, limit: std::time::Duration) -> bool {
+    let is_current = || layout::current(dirs).as_deref() == Some(id);
+    // SAFETY: plain calls on a descriptor this function owns and closes (`OwnedFd`).
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 { return is_current() }
+    let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let Ok(root) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dirs.root().as_os_str())) else { return is_current() };
+    let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+    if unsafe { libc::inotify_add_watch(raw, root.as_ptr(), libc::IN_MOVED_TO | libc::IN_CREATE) } < 0 { return is_current() }
+    let end = std::time::Instant::now() + limit;
+    let mut buffer = [0u8; 4096];
+    loop {
+        if is_current() { return true }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { return false }
+        let mut poll = libc::pollfd { fd: raw, events: libc::POLLIN, revents: 0 };
+        let waited = unsafe { libc::poll(&mut poll, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        if waited < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted { return is_current() }
+        // The events are only a reason to look again: they are read off and dropped.
+        while unsafe { libc::read(raw, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+    }
+}
 
 /// What `install` does after it asked the window.
 #[derive(Debug, PartialEq, Eq)]
@@ -155,6 +187,9 @@ pub fn activate(
             Ok(()) => {
                 drop(lock);
                 let sent = ask(id);
+                // "Delivered" with `current` not yet the build: the window may have gone away in the middle of the
+                // hand-over, and the build it started comes up by itself; its commit is waited for, bounded.
+                if sent == Ok(Sent::Delivered) { became_current(dirs, id, FOLLOW); }
                 let decided = next(sent, layout::current(dirs).as_deref(), id, label);
                 // the lock is taken again only to switch: the answers that end here leave it let go
                 match decided {
@@ -280,7 +315,7 @@ mod tests {
         assert_eq!(next(Ok(Sent::NoWindow), None, id, label), Next::Switch { note: None, no_window: true });
         assert_eq!(next(Ok(Sent::Delivered), Some("b-2"), id, label), Next::Restarted);
         let Next::Failed(why) = next(Ok(Sent::Delivered), Some("b-1"), id, label) else { panic!("delivered alone is no proof") };
-        assert_eq!(why, "the window went away before it answered; the new build was started and takes the window if it comes up — rustam --version tells which build is installed");
+        assert_eq!(why, "the window went away before it answered, and the new build did not make itself the installed build — rustam --version tells which build is installed");
         assert_eq!(next(Ok(Sent::Delivered), None, id, label), Next::Failed(why));
         // a busy window stays as it is: switched here, with the reason said first
         let busy = format!("{BUSY}a session is being made");
@@ -337,6 +372,23 @@ mod tests {
         assert!(result.unwrap_err().contains("the window went away before it answered"));
         assert!(lines.is_empty());
         assert_eq!(layout::current(&dirs).as_deref(), Some(first.as_str()));
+
+        // delivered by a window killed in the middle of the hand-over: the build it started makes itself current a
+        // moment after the answer (as the window of `--take-over` does once it has the free name) — that is a restart
+        let late = || {
+            let (dirs, id) = (dirs.clone(), second.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                layout::switch(&dirs, &Lock::take(&dirs).unwrap(), &id).unwrap();
+            });
+        };
+        let (result, lines, _) = asked(&dirs, &two, Ok(Sent::Delivered), &late);
+        result.unwrap();
+        assert_eq!(lines.last().unwrap(), &format!("the window restarted on rustam {label}"));
+        assert_eq!(layout::current(&dirs).as_deref(), Some(second.as_str()));
+        let lock = Lock::take(&dirs).unwrap();
+        layout::switch(&dirs, &lock, &first).unwrap();
+        drop(lock);
 
         // a busy window: current is switched here, the line says the window was not restarted
         let (result, lines, _) = asked(&dirs, &two, Err(format!("{BUSY}a hand-over is under way")), &|| {});

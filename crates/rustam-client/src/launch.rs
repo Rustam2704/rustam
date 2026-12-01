@@ -87,8 +87,23 @@ fn runnable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
-/// `delegate_subgroup`: the manager takes `DelegateSubgroup=` (`units::delegate_subgroup_supported`).
-fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_subgroup: bool) -> Result<Vec<(String, PropValue)>, String> {
+/// Variables as bytes (names and values that are not UTF-8).
+type RawEnv = Vec<(OsString, OsString)>;
+/// The not-UTF-8 inherited variables that go to the session's file (`write_env_file`), less those whose name the unit's
+/// own `Environment=` of `properties` sets: the session applies its file over `Environment=`, so an inherited copy of a
+/// variable the launch sets (`RUSTAM_SESSION`, `RUSTAM_WORK_SLICE`) would reach the program over the launch's value.
+/// The UTF-8 copies are replaced in `Environment=` itself (`session_properties`); these are dropped here.
+fn launch_wins(properties: &[(String, PropValue)], raw: &[(OsString, OsString)]) -> RawEnv {
+    use std::os::unix::ffi::OsStrExt;
+    let set: Vec<&[u8]> = match properties.iter().find(|(name, _)| name == "Environment") {
+        Some((_, PropValue::Strings(env))) => env.iter().map(|entry| entry.split_once('=').map_or(entry.as_str(), |(name, _)| name).as_bytes()).collect(),
+        _ => Vec::new(),
+    };
+    raw.iter().filter(|(name, _)| !set.contains(&name.as_bytes())).cloned().collect()
+}
+/// `delegate_subgroup`: the manager takes `DelegateSubgroup=` (`units::delegate_subgroup_supported`). Gives the unit's
+/// properties and the variables for the session's file (`launch_wins`; empty: no file).
+fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_subgroup: bool) -> Result<(Vec<(String, PropValue)>, RawEnv), String> {
     let inherited_env = &inherited.utf8[..];
     if request.program.is_empty() { return Err("empty program".into()); }
     let project = request.project_dir.to_str().ok_or("project path is not UTF-8")?;
@@ -112,20 +127,26 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_
     } else { (request.program.clone(), Vec::new()) };
     let session_bin = crate::sibling_binary("rustam-session")?;
     let session_bin = session_bin.to_str().ok_or("session binary path is not UTF-8")?;
-    let mut command = vec![session_bin.into(), "--id".into(), id.into(), "--name".into(), request.launch_name.clone(),
-        "--cols".into(), request.cols.to_string(), "--rows".into(), request.rows.to_string(),
-        "--cell-w".into(), request.cell_w.to_string(), "--cell-h".into(), request.cell_h.to_string()];
-    if request.claude { command.push("--claude".into()); }
-    // The values go in a private file of the session's directory (`write_env_file`), never in the command line, which
-    // every user of the machine can read in /proc.
-    if !inherited.raw.is_empty() { command.push("--env-file".into()); }
-    command.push("--".into());
-    command.extend(program);
-    // A program that is not Claude Code (Codex, a shell) is heavy work whole: its unit is in the work slice.
-    let mut properties = session_properties(SessionUnit { id, project_dir: project, launch_name: &request.launch_name,
-        inherited_env, command: &command, heavy: !request.claude, delegate_subgroup }).ok_or("invalid session properties")?;
-    add_environment(&mut properties, &extra_env)?;
-    Ok(properties)
+    let build = |env_file: bool| -> Result<Vec<(String, PropValue)>, String> {
+        let mut command = vec![session_bin.into(), "--id".into(), id.into(), "--name".into(), request.launch_name.clone(),
+            "--cols".into(), request.cols.to_string(), "--rows".into(), request.rows.to_string(),
+            "--cell-w".into(), request.cell_w.to_string(), "--cell-h".into(), request.cell_h.to_string()];
+        if request.claude { command.push("--claude".into()); }
+        // The values go in a private file of the session's directory (`write_env_file`), never in the command line, which
+        // every user of the machine can read in /proc.
+        if env_file { command.push("--env-file".into()); }
+        command.push("--".into());
+        command.extend(program.iter().cloned());
+        // A program that is not Claude Code (Codex, a shell) is heavy work whole: its unit is in the work slice.
+        let mut properties = session_properties(SessionUnit { id, project_dir: project, launch_name: &request.launch_name,
+            inherited_env, command: &command, heavy: !request.claude, delegate_subgroup }).ok_or("invalid session properties")?;
+        add_environment(&mut properties, &extra_env)?;
+        Ok(properties)
+    };
+    // The names `Environment=` sets do not depend on the command: the file's variables are known from the first build.
+    let properties = build(false)?;
+    let raw = launch_wins(&properties, &inherited.raw);
+    Ok((if raw.is_empty() { properties } else { build(true)? }, raw))
 }
 /// The session's runtime directory: the `RuntimeDirectory=` of its unit, `<runtime root>/rustam/s/<id>`.
 fn session_dir(runtime_root: &Path, id: &str) -> Result<PathBuf, String> {
@@ -198,10 +219,10 @@ fn remove_env_file(dir: &Path) {
 /// and what is there stays.
 fn attempt<T, E>(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_subgroup: bool, runtime_root: Option<&Path>,
     taken: impl FnOnce() -> E, send: impl FnOnce(Vec<(String, PropValue)>) -> Result<T, E>) -> Result<Result<T, E>, String> {
-    let properties = prepared(request, id, inherited, delegate_subgroup)?;
-    let dir = if inherited.raw.is_empty() { None } else {
+    let (properties, raw) = prepared(request, id, inherited, delegate_subgroup)?;
+    let dir = if raw.is_empty() { None } else {
         let dir = session_dir(runtime_root.ok_or("XDG_RUNTIME_DIR is not set")?, id)?;
-        match write_env_file(&dir, &inherited.raw) {
+        match write_env_file(&dir, &raw) {
             Ok(lock) => Some((dir, lock)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Err(taken())),
             Err(e) => return Err(format!("{}: {e}", dir.display())),
@@ -344,7 +365,7 @@ mod tests {
         let inherited = unit_env(vars);
         assert_eq!(inherited.utf8, vec![("PATH".to_owned(), "/bin".to_owned()), ("RUSTAM_PROJECT".to_owned(), "/w".to_owned())]);
         assert!(inherited.raw.is_empty());
-        let env = environment(&prepared(&request(false), "abc123def456", &inherited, true).unwrap());
+        let env = environment(&prepared(&request(false), "abc123def456", &inherited, true).unwrap().0);
         assert!(!env.iter().any(|entry| names::UNIT_ONLY_ENV.iter().any(|own| entry.starts_with(&format!("{own}=")))), "{env:?}");
     }
     /// A window or a `rustam-ctl run` started from inside Claude Code holds that program's own variables; a claude in
@@ -356,7 +377,7 @@ mod tests {
             ("CLAUDE_CODE_SESSION_ID".into(), "0b6f".into()), ("CLAUDE_CODE_ENTRYPOINT".into(), "cli".into()), ("CLAUDE_RAW".into(), bad())];
         let inherited = unit_env(vars);
         assert_eq!(inherited, LaunchEnv { utf8: vec![("PATH".to_owned(), "/bin".to_owned())], raw: Vec::new() });
-        let mut properties = prepared(&request(false), "abc123def456", &inherited, true).unwrap();
+        let mut properties = prepared(&request(false), "abc123def456", &inherited, true).unwrap().0;
         assert!(!environment(&properties).iter().any(|entry| entry.starts_with("CLAUDE")), "{:?}", environment(&properties));
         // What `prepared` adds for a claude of its own (`claude_command`) comes after the cleaning and stays.
         add_environment(&mut properties, &[("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN".into(), "1".into())]).unwrap();
@@ -381,7 +402,7 @@ mod tests {
         let (key, value) = shell_prefix_env(Path::new("/opt/rustam/bin/rustam-work")).unwrap();
         assert_eq!((key.as_str(), value.as_str()), ("CLAUDE_CODE_SHELL_PREFIX", "/opt/rustam/bin/rustam-work"));
         // It survives the cleaning of the launcher's own CLAUDE* variables: it is added after it, as the launch's own.
-        let mut properties = prepared(&request(false), "abc123def456", &unit_env(vec![("CLAUDE_CODE_SHELL_PREFIX".into(), "/x".into())]), true).unwrap();
+        let mut properties = prepared(&request(false), "abc123def456", &unit_env(vec![("CLAUDE_CODE_SHELL_PREFIX".into(), "/x".into())]), true).unwrap().0;
         assert!(!environment(&properties).iter().any(|e| e.starts_with("CLAUDE")), "inherited ones are dropped");
         add_environment(&mut properties, &[(key, value)]).unwrap();
         assert!(environment(&properties).contains(&"CLAUDE_CODE_SHELL_PREFIX=/opt/rustam/bin/rustam-work".to_owned()));
@@ -394,7 +415,8 @@ mod tests {
         let inherited = unit_env(vars);
         assert_eq!(inherited.utf8, vec![("PATH".to_owned(), "/bin".to_owned()), ("HOME".to_owned(), "/home/u".to_owned())]);
         assert_eq!(inherited.raw, vec![("BAD_VALUE".into(), bad()), (bad(), "x".into())]);
-        let properties = prepared(&request(false), "abc123def456", &inherited, true).unwrap();
+        let (properties, raw) = prepared(&request(false), "abc123def456", &inherited, true).unwrap();
+        assert_eq!(raw, inherited.raw, "no name of the launch's own: the file has them all");
         let env = environment(&properties);
         assert!(env.contains(&"PATH=/bin".to_owned()) && env.contains(&"HOME=/home/u".to_owned()), "{env:?}");
         assert!(!env.iter().any(|entry| entry.starts_with("BAD_VALUE")), "{env:?}");
@@ -404,9 +426,31 @@ mod tests {
         assert!(!exec.iter().any(|a| a == "--env-hex" || a.contains("4241445f56414c5545") || a.contains("61ff62")), "{exec:?}");
         assert!(exec[..split].iter().all(|a| a.is_ascii()), "{exec:?}");
         // Nothing for the file: no key either.
-        let plain = prepared(&request(false), "abc123def456", &unit_env(vec![("PATH".into(), "/bin".into())]), true).unwrap();
+        let plain = prepared(&request(false), "abc123def456", &unit_env(vec![("PATH".into(), "/bin".into())]), true).unwrap().0;
         let Some((_, PropValue::Strings(exec))) = plain.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
         assert!(!exec.iter().any(|a| a == "--env-file" || a == "--env-hex"), "{exec:?}");
+    }
+    #[test]
+    fn the_launchs_own_value_wins_over_an_inherited_one_that_is_not_utf8() {
+        // An older session's variables, not UTF-8, inherited by a launch from inside it: the session would apply its file
+        // over `Environment=`, so the program would get the old session's id and slice.
+        let inherited = unit_env(vec![(names::WORK_SLICE_ENV.into(), bad()), (names::SESSION_ENV.into(), bad()), ("TERM".into(), bad()),
+            ("BAD_VALUE".into(), bad())]);
+        assert_eq!(inherited.raw.len(), 4);
+        let (properties, raw) = prepared(&request(false), "abc123def456", &inherited, true).unwrap();
+        assert_eq!(raw, vec![("BAD_VALUE".into(), bad())], "only the variable the launch does not set goes to the file");
+        let env = environment(&properties);
+        assert!(env.contains(&format!("{}={}", names::WORK_SLICE_ENV, names::WORK_SLICE)) && env.contains(&format!("{}=abc123def456", names::SESSION_ENV)), "{env:?}");
+        // Only copies of the launch's own: no file and no `--env-file` at all.
+        let (properties, raw) = prepared(&request(false), "abc123def456", &unit_env(vec![(names::SESSION_ENV.into(), bad())]), true).unwrap();
+        assert!(raw.is_empty());
+        let Some((_, PropValue::Strings(exec))) = properties.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
+        assert!(!exec.iter().any(|a| a == "--env-file"), "{exec:?}");
+        // The launch writes the file of what is left only.
+        let root_dir = rustam_testdir::TestDir::new("launch", "own-wins");
+        let root: &Path = &root_dir;
+        attempt(&request(false), "abc123def456", &inherited, true, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("rustam/s/abc123def456/env")).unwrap(), "4241445f56414c5545=61ff62\n");
     }
     #[test]
     fn the_variables_go_to_a_private_file_and_a_failed_try_takes_it_back() {

@@ -116,6 +116,13 @@ pub(crate) fn unit_cgroup_on(connection: &Connection, unit: &str, interface: &st
 pub(crate) fn work_slice_on(connection: &Connection, limits: Option<&MemoryLimits>) -> Result<std::path::PathBuf, String> {
     slice_on(connection, names::WORK_SLICE, limits)
 }
+/// The work slice gets its class and `limits` and is started, on a connection of its own: what a start of a session
+/// outside the window (`rustam-ctl run`) does first, so its heavy work never runs in a slice nobody set up (after a
+/// reboot the slice has none until the main window starts). The same idempotent properties the window sets.
+pub fn apply_work_slice(limits: &MemoryLimits) -> Result<(), String> {
+    let connection = crate::units::connection()?;
+    work_slice_on(&connection, Some(limits)).map(|_| ())
+}
 /// `work_slice_on` for the slice `slice` (a test uses a slice of its own).
 fn slice_on(connection: &Connection, slice: &str, limits: Option<&MemoryLimits>) -> Result<std::path::PathBuf, String> {
     if let Some(limits) = limits {

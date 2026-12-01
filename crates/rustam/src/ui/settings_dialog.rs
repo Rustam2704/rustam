@@ -245,10 +245,11 @@ impl Page {
     /// to default" (the order they are drawn in); on the question and the chooser it walks their `n` buttons as before.
     pub fn tab(&mut self, back: bool, n: usize) {
         if self.asking.is_some() || self.listing.is_some() || self.list_busy { self.focus = if back { (self.focus + n - 1) % n } else { (self.focus + 1) % n }; return; }
+        // "Go back to rustam …" is the page's first field (the group "About" heads it), so it comes right after "Close".
         let mut order = vec![0, 2, 1];
+        if self.about.back.is_some() { order.push(FOCUS_BACK); }
         order.push(FOCUS_FIELD + MEMORY_AT);
         for k in 0..MEMORY_AT { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
-        if self.about.back.is_some() { order.push(FOCUS_BACK); }
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
     }
@@ -313,12 +314,14 @@ fn wrapped(key: Key, value: &str, size: f32) -> Node {
 /// The lines above the buttons: the title, the group, the row and what is under it.
 pub fn content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
-    let mut out = vec![
-        text(key.child_text("title"), "Settings", TEXT, 16.0, false),
+    let mut out = vec![text(key.child_text("title"), "Settings", TEXT, 16.0, false)];
+    // The group "About" comes first: which build runs and the way back are read without scrolling past the prompts.
+    out.extend(about_content(page));
+    out.extend([
         text(key.child_text("group"), "Trash", MUTED, 12.0, false),
         super::dialog::wrapped_sized(key.child_text("row"), "Deleted and moved sessions", TEXT, 13.0),
         wrapped(key.child_text("caption"), &page.caption(), 12.0),
-    ];
+    ]);
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
     // The section "Memory": a one-line field of GB for the heavy work of all sessions, what it means under it (and why a
     // text is not taken, when it is not).
@@ -343,8 +346,12 @@ pub fn content(page: &Page) -> Vec<Node> {
         row.children.push(reset);
         out.push(row);
     }
-    // The group "About": which build runs, how it came here and, when the install keeps one, the way back to the previous.
-    out.push(text(key.child_text("group-about"), "About", MUTED, 12.0, false));
+    out
+}
+/// The group "About": which build runs, how it came here and, when the install keeps one, the way back to the previous.
+fn about_content(page: &Page) -> Vec<Node> {
+    let key = dialog_key();
+    let mut out = vec![text(key.child_text("group-about"), "About", MUTED, 12.0, false)];
     out.push(super::dialog::wrapped_sized(key.child_text("about-own"), page.about.own.as_str(), TEXT, 13.0));
     out.push(wrapped(key.child_text("about-line"), &page.about.line, 12.0));
     if let Some((_, label)) = &page.about.back {
@@ -741,6 +748,11 @@ mod tests {
         assert!(has(&ui, "About") && has(&ui, "rustam 0.2.0 (9fd2ba5, 2026-11-29)"));
         assert!(has(&ui, "Installed from a release; it updates itself from the account menu."));
         assert!(has(&ui, BACK_LABEL));
+        // The group heads the page: the build and its way back are read before the trash, the memory and the prompts.
+        let mut all = Vec::new();
+        texts(&ui.root, &mut all);
+        let at = |wanted: &str| all.iter().position(|t| t == wanted).unwrap_or_else(|| panic!("{wanted} is drawn"));
+        assert!(at("Settings") < at("About") && at(BACK_LABEL) < at("Trash") && at(BACK_LABEL) < at("Memory") && at(BACK_LABEL) < at("Prompts"), "{all:?}");
         open_about(&mut ui, &mut cx, about(false));
         assert!(has(&ui, "rustam 0.2.0 (9fd2ba5, 2026-11-29)") && !has(&ui, BACK_LABEL), "no previous build: no button");
         // A previous build older than the hand-over: no button, the muted line that says why.
@@ -778,7 +790,7 @@ mod tests {
         assert_eq!(ui.toasts.current(), Some(("Can't restart now: a dialog with unsent text is open", false)));
     }
     #[test]
-    fn tab_reaches_go_back_after_the_last_reset_and_only_when_it_is_there() {
+    fn tab_reaches_go_back_right_after_close_and_only_when_it_is_there() {
         let walk = |back: bool| {
             let mut page = Page::open(&Trash::default(), &Settings::default(), about(back));
             let mut seen = Vec::new();
@@ -786,8 +798,8 @@ mod tests {
             seen
         };
         let with = walk(true);
-        let at = with.iter().position(|f| *f == FOCUS_BACK).expect("Tab reaches the button");
-        assert_eq!(with[at - 1], FOCUS_RESET + Prompt::ALL.len() - 1, "after the last Reset to default");
+        assert_eq!(with[0], FOCUS_BACK, "the page opens on Close; the next Tab is the first field of the page, Go back");
+        assert_eq!(with[1], FOCUS_FIELD + MEMORY_AT, "then the fields below it");
         assert!(!walk(false).contains(&FOCUS_BACK));
         let mut page = Page::open(&Trash::default(), &Settings::default(), about(false));
         page.focus = FOCUS_BACK;

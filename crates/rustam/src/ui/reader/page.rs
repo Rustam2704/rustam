@@ -881,10 +881,12 @@ mod tests {
         ui.run_script(ScriptAction::SelectSession(12), &mut cx);
         assert!(ui.reader.is_ready(), "the sample conversation is made in memory");
         let blocks = &ui.reader.ready().unwrap().blocks;
-        assert_eq!(blocks.len(), 306);
-        // Its end is Claude Code's records of `/rename`, a shell line and `/exit`, read by the reader's rule: no tags, no caveat.
+        assert_eq!(blocks.len(), 309);
+        // Its end is Claude Code's records of a paste, `/compact` with its coloured note, `/rename`, a shell line and `/exit`,
+        // read by the reader's rule: no tags, no colour codes, no caveat.
         let tail = blocks[300..].iter().map(|b| (b.role, b.text.as_str())).collect::<Vec<_>>();
-        assert_eq!(tail, [(Role::User, "/rename sample-renamed"), (Role::Output, "Session renamed to: sample-renamed"), (Role::User, "! echo sample"),
+        assert_eq!(tail, [(Role::User, "Read this log:\nsample log line one\nsample log line two"), (Role::User, "/compact"),
+            (Role::Output, "Compacted (ctrl+o to see full summary)"), (Role::User, "/rename sample-renamed"), (Role::Output, "Session renamed to: sample-renamed"), (Role::User, "! echo sample"),
             (Role::Output, "sample"), (Role::User, "/exit"), (Role::Output, "See ya!")]);
     }
     #[test]
