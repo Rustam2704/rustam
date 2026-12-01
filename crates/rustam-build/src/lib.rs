@@ -64,6 +64,22 @@ fn date_of(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The build of the program that calls it: the version of the CALLING crate and what its build was told through the
+/// `RUSTAM_BUILD_*` variables. [`Build::own`] is the same for the crates of this workspace, whose version is this
+/// crate's; a program with a version of its own uses this.
+#[macro_export]
+macro_rules! own {
+    () => {
+        $crate::Build::told(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("RUSTAM_BUILD_RELEASE"),
+            option_env!("RUSTAM_BUILD_COMMIT"),
+            option_env!("RUSTAM_BUILD_COMMIT_TIME"),
+            option_env!("RUSTAM_BUILD_DIRTY"),
+        )
+    };
+}
+
 impl Build {
     /// This binary: the version of this crate (the workspace's) and what the build was told.
     pub fn own() -> Build {
@@ -76,8 +92,9 @@ impl Build {
         )
     }
 
-    /// A build from the four told values (`"1"` is yes for the two flags).
-    fn told(version: &str, release: Option<&str>, commit: Option<&str>, time: Option<&str>, dirty: Option<&str>) -> Build {
+    /// A build from the four told values (`"1"` is yes for the two flags). A program outside this workspace takes its
+    /// own through [`own!`](crate::own).
+    pub fn told(version: &str, release: Option<&str>, commit: Option<&str>, time: Option<&str>, dirty: Option<&str>) -> Build {
         Build {
             version: version.to_string(),
             release: release == Some("1"),

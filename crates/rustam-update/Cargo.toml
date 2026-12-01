@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-rustam-proto = { path = "../rustam-proto" }
+rustam-build = { path = "../rustam-build" }
 serde.workspace = true
 serde_json.workspace = true
 ring = "0.17"

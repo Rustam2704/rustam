@@ -6,7 +6,7 @@
 //! it opens no connection itself.
 
 use minisign_verify::{PublicKey, Signature};
-use rustam_proto::build::Build;
+use rustam_build::Build;
 use serde::Deserialize;
 use serde_json::Value;
 use std::ffi::OsString;

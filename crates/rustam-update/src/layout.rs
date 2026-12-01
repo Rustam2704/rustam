@@ -19,7 +19,7 @@
 //! `<data>/rustam/` holds other things of the program too (`mods/`, `trash/`): only `versions/`, `current`,
 //! `previous`, `failed` and `lock` are ever listed, touched or removed here.
 
-use rustam_proto::build::Build;
+use rustam_build::Build;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

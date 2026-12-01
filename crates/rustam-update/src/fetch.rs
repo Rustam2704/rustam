@@ -692,7 +692,7 @@ mod tests {
     use super::*;
     use crate::feed::Artifact;
     use flate2::{Compression, write::GzEncoder};
-    use rustam_proto::build::Build;
+    use rustam_build::Build;
     use rustam_testdir::TestDir;
 
     const GOOD_CTL: &str = "#!/bin/sh\necho \"rustam-ctl 9.9.9\"\n";

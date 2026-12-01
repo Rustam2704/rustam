@@ -1,6 +1,7 @@
 //! Shared wire contract and pure launch metadata for rustam processes.
 
-pub mod build;
+/// What a binary is (`build::Build`): the crate `rustam-build`, under the name it always had here.
+pub use rustam_build as build;
 pub mod claude_launch;
 pub mod frame;
 pub mod names;
