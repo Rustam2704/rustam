@@ -33,7 +33,9 @@ const RUSTAM: Product<'static> = Product {
     packages: &["rustam", "rustam-ctl", "rustam-session"],
     ctl: "rustam-ctl",
     window: "rustam",
+    desktop: true,
     icon_sizes: &[16, 24, 32, 48, 64, 128, 256, 512],
+    files: &[],
     sources: &["crates", "vendor", "Cargo.toml", "Cargo.lock", ".cargo", "dist"],
     keys_file: "crates/rustam-update/src/keys.txt",
 };

@@ -36,8 +36,12 @@ pub struct Product<'a> {
     pub ctl: &'a str,
     /// Program whose --version is printed after install.
     pub window: &'a str,
-    /// Icon sizes in dist/icons.
+    /// The program has a launcher entry: `dist/<name>.desktop` -> `share/applications/<name>.desktop`.
+    pub desktop: bool,
+    /// Icon sizes in dist/icons: `dist/icons/<name>-<size>.png` -> `share/icons/hicolor/<s>x<s>/apps/<name>.png`. May be empty.
     pub icon_sizes: &'a [u32],
+    /// Other files of the package, mode 0644: (path under `dist/`, path in the package). A service's unit file is one.
+    pub files: &'a [(&'a str, &'a str)],
     /// Paths whose changes make a build dirty.
     pub sources: &'a [&'a str],
     /// Trusted public keys, relative to the tree root.
@@ -127,10 +131,13 @@ fn stage(product: &Product<'_>, built: &Path, dist: &Path, package: &Path) -> io
     if fs::symlink_metadata(package).is_ok() { fs::remove_dir_all(package)? }
     fs::create_dir_all(package)?;
     for name in product.binaries { put(built.join(name), package.join(name), 0o755)? }
-    put(dist.join(format!("{}.desktop", product.name)), package.join(format!("share/applications/{}.desktop", product.name)), 0o644)?;
+    if product.desktop {
+        put(dist.join(format!("{}.desktop", product.name)), package.join(format!("share/applications/{}.desktop", product.name)), 0o644)?;
+    }
     for size in product.icon_sizes {
         put(dist.join(format!("icons/{}-{size}.png", product.name)), package.join(format!("share/icons/hicolor/{size}x{size}/apps/{}.png", product.name)), 0o644)?;
     }
+    for (from, to) in product.files { put(dist.join(from), package.join(to), 0o644)? }
     Ok(())
 }
 
@@ -827,7 +834,9 @@ mod tests {
         packages: &["rustam", "rustam-ctl", "rustam-session"],
         ctl: "rustam-ctl",
         window: "rustam",
+        desktop: true,
         icon_sizes: &[16, 24, 32, 48, 64, 128, 256, 512],
+        files: &[],
         sources: &["crates", "vendor", "Cargo.toml", "Cargo.lock", ".cargo", "dist"],
         keys_file: "crates/rustam-update/src/keys.txt",
     };
@@ -925,6 +934,28 @@ mod tests {
         walk(dir, dir, &mut found);
         found.sort();
         found
+    }
+
+    /// A service: one program, no launcher entry, no icons, a unit file as its own file.
+    #[test]
+    fn a_product_without_a_launcher_stages_its_programs_and_its_own_files() {
+        let tmp = Tmp::new("stage-service");
+        let (built, dist) = (tmp.0.join("built"), tmp.0.join("dist"));
+        fs::create_dir_all(&built).unwrap();
+        fs::create_dir_all(dist.join("units")).unwrap();
+        fs::write(built.join("daemon"), "binary daemon").unwrap();
+        fs::write(dist.join("units/daemon.service"), "[Service]\n").unwrap();
+        let service = Product { name: "daemon", binaries: &["daemon"], packages: &["daemon"], ctl: "daemon", window: "daemon",
+            desktop: false, icon_sizes: &[], files: &[("units/daemon.service", "share/systemd/user/daemon.service")], ..RUSTAM };
+        let package = tmp.0.join("package");
+        stage(&service, &built, &dist, &package).unwrap();
+        assert_eq!(tree(&package), [
+            ("daemon".to_string(), b"binary daemon".to_vec(), 0o755),
+            ("share/systemd/user/daemon.service".to_string(), b"[Service]\n".to_vec(), 0o644),
+        ]);
+        // a file of the list that is missing is an error that names it
+        fs::remove_file(dist.join("units/daemon.service")).unwrap();
+        assert!(stage(&service, &built, &dist, &package).unwrap_err().to_string().contains("daemon.service"));
     }
 
     #[test]
