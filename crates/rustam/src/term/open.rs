@@ -165,7 +165,7 @@ mod tests {
         let file = dir.path().join("src/a.rs").display().to_string();
         let seen = Seen::default();
         assert_eq!(run(Job::Open(PathText::plain("src/a.rs:12".into())), &seen, dir.path(), dir.path()), None);
-        assert_eq!(seen.calls.take(), [format!("subl {file}:12")]);
+        assert_eq!(seen.calls.take(), [format!("xdg-open {file}")], "a line needs an editor setting rustam has not: xdg-open without it");
         let said = run(Job::Open(PathText::plain("no-such-thing".into())), &seen, dir.path(), dir.path());
         assert_eq!(said, Some(Answer::Say("Nothing to open: no-such-thing".into())));
         assert!(seen.calls.take().is_empty());

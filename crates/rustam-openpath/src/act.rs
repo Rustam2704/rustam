@@ -18,8 +18,6 @@ use crate::resolve::{Target, abspath, py_isspace};
 
 /// `WINDOW_CLASS = {"sublime_text.desktop": "Sublime_text"}` (25): the desktop entry whose window is raised after the hand-off.
 pub const WINDOW_CLASS: &[(&str, &str)] = &[("sublime_text.desktop", "Sublime_text")];
-/// The class `open_it` raises after `subl` (187).
-pub const SUBLIME_CLASS: &str = "Sublime_text";
 /// `name = "sky-open-path"` (151): one script name for every run.
 pub const SCRIPT_NAME: &str = "sky-open-path";
 /// `bus.call_sync(..., 2000, None)` (156).
@@ -51,24 +49,16 @@ fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
-/// `open_it(path, line)` (181-192): a folder to the file manager; a file with a line to `subl path:line`; anything else to
-/// `xdg-open`; then the window of a known handler is raised. Line 0 counts as no line (`if line:`).
+/// `open_it(path, line)` (181-192): a folder to the file manager; anything else to `xdg-open`; then the window of a known
+/// handler is raised. The original gave a file with a line to `subl path:line`; rustam has no editor setting and most
+/// users have no `subl`, so a file with a line goes to `xdg-open` too, without the line (it cannot carry one).
 pub fn open_it(out: &dyn Outside, t: &Target) -> io::Result<()> {
     if Path::new(&t.path).is_dir() {
         file_manager(out, "ShowFolders", &t.path);
         return Ok(());
     }
-    let class = match t.line {
-        Some(line) if line != 0 => {
-            out.spawn(&argv(&["subl", &format!("{}:{line}", t.path)]))?;
-            Some(SUBLIME_CLASS)
-        }
-        _ => {
-            out.spawn(&argv(&["xdg-open", &t.path]))?;
-            handler_class(out, &t.path)
-        }
-    };
-    if let Some(class) = class
+    out.spawn(&argv(&["xdg-open", &t.path]))?;
+    if let Some(class) = handler_class(out, &t.path)
         && let Err(message) = bring_up(out, class)?
     {
         eprintln!("rustam: the window of {class} was not raised: {message}");
@@ -364,22 +354,24 @@ mod tests {
     }
 
     #[test]
-    fn a_file_with_a_line_goes_to_subl_and_its_window_is_raised() {
-        let d = Temp::new("act-subl");
+    fn a_file_with_a_line_goes_to_xdg_open_without_the_line_and_its_handler_is_raised() {
+        let d = Temp::new("act-line");
         let f = d.file("m.rs");
         let out = with_runtime(&d);
+        *out.outputs.borrow_mut() = vec![Some("text/plain\n".into()), Some("sublime_text.desktop\n".into())];
         open_it(&out, &target(&f, Some(42))).ok();
         let calls = out.calls();
-        assert_eq!(calls[0], Call::Spawn(s(&["subl", &format!("{f}:42")])));
-        assert_eq!(calls[1], Call::Kwin);
-        assert_eq!(calls[2], Call::Unload(SCRIPT_NAME.into()));
-        let Call::Load(file, name, text) = &calls[3] else { panic!("{calls:?}") };
+        assert_eq!(calls[0], Call::Spawn(s(&["xdg-open", &f])), "no subl: xdg-open, which takes no line");
+        assert!(!calls.iter().any(|c| matches!(c, Call::Spawn(argv) if argv[0] == "subl")));
+        assert_eq!(calls[3], Call::Kwin);
+        assert_eq!(calls[4], Call::Unload(SCRIPT_NAME.into()));
+        let Call::Load(file, name, text) = &calls[5] else { panic!("{calls:?}") };
         assert_eq!(file.parent(), Some(d.0.as_path()));
         assert_eq!(name, SCRIPT_NAME);
         assert_eq!(text, &raise_script("Sublime_text"));
         assert!(text.contains("const wanted = \"sublime_text\";"));
-        assert_eq!(calls[4], Call::Run(7));
-        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[6], Call::Run(7));
+        assert_eq!(calls.len(), 7);
         assert!(!file.exists(), "the script file is removed after the run");
     }
 
@@ -423,6 +415,7 @@ mod tests {
         let d = Temp::new("act-kwin");
         let f = d.file("m.rs");
         let out = Recorder { fail: vec!["loadScript"], ..with_runtime(&d) };
+        *out.outputs.borrow_mut() = vec![Some("text/plain\n".into()), Some("sublime_text.desktop\n".into())];
         assert!(open_it(&out, &target(&f, Some(1))).is_ok());
         let calls = out.calls();
         assert!(matches!(calls.last(), Some(Call::Load(..))), "{calls:?}");
