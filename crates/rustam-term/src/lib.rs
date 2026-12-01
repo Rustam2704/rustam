@@ -672,6 +672,51 @@ impl Screen {
         self.term.selection = Some(selection);
     }
 
+    /// The text of every line the terminal holds: the oldest line of the history first, the screen's last row last, each
+    /// without its trailing blanks (as `row_text`). Its index is what `show_lines` takes.
+    pub fn all_lines(&self) -> Vec<String> {
+        let grid = self.term.grid();
+        let (top, bottom) = (grid.topmost_line().0, grid.bottommost_line().0);
+        (top..=bottom).map(|line| {
+            let row = &grid[Line(line)];
+            let mut text = String::new();
+            for col in 0..usize::from(self.cols).min(grid.columns()) {
+                let cell = &row[Column(col)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                text.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    text.extend(extra);
+                }
+            }
+            text.truncate(text.trim_end().len());
+            text
+        }).collect()
+    }
+
+    /// Lines `first..=last` of `all_lines` are brought into the view, the first of them a quarter of the view down from
+    /// its top (as near as the history allows), and selected whole (a selection by rows), so they stand out until the
+    /// next selection or click takes it away. The selection is the core's: it stays on these lines as output scrolls
+    /// them. False when there is no such line.
+    pub fn show_lines(&mut self, first: usize, last: usize) -> bool {
+        let grid = self.term.grid();
+        let history = grid.history_size();
+        let total = history + grid.screen_lines();
+        if self.rows == 0 || self.cols == 0 || first > last || last >= total {
+            return false;
+        }
+        let row = usize::from(self.rows) / 4;
+        let wanted = (history + row).saturating_sub(first).min(history);
+        let now = self.display_offset();
+        self.term.scroll_display(Scroll::Delta(wanted as i32 - now as i32));
+        let at = |k: usize| Line(k as i32 - history as i32);
+        let mut selection = Selection::new(SelectionType::Lines, Point::new(at(first), Column(0)), Side::Left);
+        selection.update(Point::new(at(last), self.term.grid().last_column()), Side::Right);
+        self.term.selection = Some(selection);
+        true
+    }
+
     pub fn has_selection(&self) -> bool {
         self.term
             .selection
@@ -1158,6 +1203,14 @@ impl TermCore {
     pub fn row_text(&self, row: u16) -> String {
         self.read(|s| s.row_text(row))
     }
+    /// See `Screen::all_lines`.
+    pub fn all_lines(&self) -> Vec<String> {
+        self.read(Screen::all_lines)
+    }
+    /// See `Screen::show_lines`.
+    pub fn show_lines(&mut self, first: usize, last: usize) -> bool {
+        self.run(|s| s.show_lines(first, last))
+    }
     /// See `Screen::row_cells`.
     pub fn row_cells(&self, row: u16) -> Vec<RowChar> {
         self.read(|s| s.row_cells(row))
@@ -1287,6 +1340,28 @@ mod tests {
 
     fn core(cols: u16, rows: u16) -> TermCore {
         TermCore::new(cols, rows, 100, palette())
+    }
+
+    /// Every line the core holds, history first; `show_lines` scrolls a line of the history to a quarter of the view
+    /// and selects its lines whole, and the selection stays on that text while more output scrolls it.
+    #[test]
+    fn all_lines_and_show_lines_reach_into_the_history() {
+        let mut term = core(20, 8);
+        for i in 0..40 {
+            term.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let lines = term.all_lines();
+        assert_eq!(lines.len(), term.history_len() + 8);
+        assert_eq!(lines[0], "line 0");
+        assert_eq!(lines[10], "line 10");
+        assert!(term.show_lines(10, 11));
+        assert_eq!(term.row_text(2), "line 10", "a quarter of 8 rows down");
+        assert_eq!(term.selection_text().as_deref(), Some("line 10\nline 11\n"));
+        term.feed(b"more\r\n");
+        assert_eq!(term.selection_text().as_deref(), Some("line 10\nline 11\n"), "the mark keeps its text");
+        assert!(term.show_lines(0, 0), "the oldest line: the view stands at the top of the history");
+        assert_eq!(term.row_text(0), "line 0");
+        assert!(!term.show_lines(5, lines.len() + 3), "no such line");
     }
 
     #[test]

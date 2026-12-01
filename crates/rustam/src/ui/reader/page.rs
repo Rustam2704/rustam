@@ -3,7 +3,7 @@
 use super::*;
 
 fn name_of(role: Role) -> Option<&'static str> {
-    match role { Role::User => Some("You"), Role::Assistant => Some("Claude"), Role::ToolResult => Some("Tool output"), Role::System => Some("System"), Role::Summary => Some("Summary"), Role::Output => Some("Output"), Role::Tool => None }
+    match role { Role::User => Some("You"), Role::Assistant => Some("Claude"), Role::ToolResult => Some("Tool output"), Role::System => Some("System"), Role::Summary => Some("Summary"), Role::Output => Some("Output"), Role::Thinking => Some("Thinking"), Role::Tool => None }
 }
 fn label_color(role: Role) -> Color {
     match role { Role::User => ACCENT, Role::Assistant => TEXT, _ => MUTED }
@@ -222,7 +222,8 @@ impl Ready {
     }
     /// The logical px of the text now.
     fn size(&self) -> f32 { text_px(self.pt, self.zoom) }
-    pub(super) fn shown_block(&self, block: usize) -> bool { self.blocks.get(block).is_some_and(|b| self.tools || b.role != Role::ToolResult) }
+    /// The reader shows no thinking (the chat panel's filter does): a block of it is never a paragraph here.
+    pub(super) fn shown_block(&self, block: usize) -> bool { self.blocks.get(block).is_some_and(|b| b.role != Role::Thinking && (self.tools || b.role != Role::ToolResult)) }
     /// A key that moves the view (the keyboard being in the text): Up and Down by a line, Page Up and Page Down by what is seen less
     /// a line, Home and End (with or without Ctrl) to the ends, as the scrolled text view of the old hub moves on them. True when
     /// the key is one of these (it is the reader's even when the view stands at its end).
@@ -248,7 +249,7 @@ impl Ready {
     }
     /// The paragraphs for the switch as it is now; the anchor stays, the search runs again.
     pub(super) fn reshow(&mut self) {
-        self.shown = (0..self.blocks.len()).filter(|&i| self.tools || self.blocks[i].role != Role::ToolResult).collect();
+        self.shown = (0..self.blocks.len()).filter(|&i| self.shown_block(i)).collect();
         let items = self.shown.iter().map(|&i| Item { id: i as u64, kind: self.blocks[i].role as u8, text: self.blocks[i].text.clone() }).collect();
         self.pager.set_items(items);
         if !self.query.is_empty() { self.pager.search(&self.query, false); }
