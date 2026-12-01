@@ -314,6 +314,10 @@ struct State<'l, D> {
     /// The sessions this window started (systemd answered) that are not attached yet: a list of units without one of
     /// them says it is gone (`reconcile`), as for the attached ones. Cleared by its `Added`, `Removed`, `ConnectFailed`.
     launched: HashSet<String>,
+    /// The sessions told gone (`SessionEvent::Removed`) and not seen again since: the list of units and the unit's own
+    /// news may both say a session is gone, and it is told once. A start, an attach or a listed unit of the id (`connect`,
+    /// `answer`) makes it new again. One short id per session that ended in this window's life.
+    told_gone: HashSet<String>,
     next_ticket: Ticket,
     /// The window's bus connection, for the blocking calls.
     bus: Bus<'l>,
@@ -359,7 +363,8 @@ fn attach<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: Str
 /// Open the observer connection of `id` unless there is one; the error is the caller's to report.
 fn connect<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: &str) -> Result<(), String> {
     let (handle, open) = {
-        let state = state.borrow();
+        let mut state = state.borrow_mut();
+        state.told_gone.remove(id);
         if state.conns.contains_key(id) { return Ok(()); }
         (state.handle.clone(), state.connect.clone())
     };
@@ -406,7 +411,7 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None, fence_paused: HashSet::new(), spared: HashSet::new(), stopping: HashSet::new(), sizes: HashMap::new(), fence_dir: None, told_paused: None, reload: Reload::Idle, lists: 0 };
+            starting: Vec::new(), launched: HashSet::new(), told_gone: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None, fence_paused: HashSet::new(), spared: HashSet::new(), stopping: HashSet::new(), sizes: HashMap::new(), fence_dir: None, told_paused: None, reload: Reload::Idle, lists: 0 };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
@@ -637,7 +642,7 @@ impl<'l, D: 'l> Hub<'l, D> {
             SessionEvent::Started(ticket, result) => {
                 let mut state = self.state.borrow_mut();
                 let held = state.starting.iter().position(|s| s.ticket == *ticket).map(|at| state.starting.remove(at).held).unwrap_or_default();
-                if let Ok(pending) = result { state.launched.insert(pending.id.clone()); }
+                if let Ok(pending) = result { state.told_gone.remove(&pending.id); state.launched.insert(pending.id.clone()); }
                 held
             }
             _ => Vec::new(),
@@ -712,7 +717,14 @@ impl<'l, D: 'l> Hub<'l, D> {
         for event in held { self.unit_event(event); }
     }
     fn remove(&self, id: String) {
-        let last = { let mut state = self.state.borrow_mut(); state.conns.remove(&id); state.closing.remove(&id); state.launched.remove(&id); state.info.remove(&id) };
+        let last = {
+            let mut state = self.state.borrow_mut();
+            if !state.told_gone.insert(id.clone()) { return; }
+            state.conns.remove(&id);
+            state.closing.remove(&id);
+            state.launched.remove(&id);
+            state.info.remove(&id)
+        };
         self.emit(SessionEvent::Removed(id, last));
     }
     /// The list of units is the truth: a session known here (attached, or started by this window and not attached yet)
@@ -1089,6 +1101,29 @@ mod tests {
         hub.state.borrow_mut().launched.insert("z".to_owned());
         hub.unit_event(UnitEvent::Gone("z".into()));
         assert_eq!(removed(&events).last().map(String::as_str), Some("z"));
+    }
+    /// RU-122 (5): one session ends once. The list after a reload said it gone, and the unit's own news that waited for
+    /// the list said it too: the window was told twice. A session that comes back is told gone again when it goes again.
+    #[test]
+    fn a_session_the_list_and_the_units_news_both_say_gone_is_told_gone_once() {
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        let _calls = keep_calls(&hub);
+        hub.state.borrow_mut().launched.insert("x".to_owned());
+        hub.unit_event(UnitEvent::Reloading);
+        hub.unit_event(UnitEvent::Reloaded);
+        hub.unit_event(UnitEvent::Gone("x".into()));
+        hub.reply(Reply::Units(1, Ok(Vec::new())));
+        assert_eq!(removed(&events), vec!["x".to_owned()], "{:?}", events.borrow());
+        // the same news again, from anywhere, changes nothing
+        hub.unit_event(UnitEvent::Gone("x".into()));
+        assert_eq!(removed(&events), vec!["x".to_owned()], "{:?}", events.borrow());
+        // it comes back (a unit of the same id is listed active) and goes again: that is news
+        hub.unit_event(UnitEvent::Reloading);
+        hub.unit_event(UnitEvent::Reloaded);
+        hub.reply(Reply::Units(2, Ok(vec![unit("x", "activating")])));
+        hub.unit_event(UnitEvent::Gone("x".into()));
+        assert_eq!(removed(&events), vec!["x".to_owned(), "x".to_owned()], "{:?}", events.borrow());
     }
     /// Owner 27.11: two `daemon-reload` in a row. The second begins before the first one's list is answered: the first
     /// answer is not taken (it may have been read before the second reload ended), the second is, and what waited
