@@ -898,8 +898,9 @@ mod tests {
         r.ui.run_script(crate::ui::ScriptAction::Chat(Step::Scroll(-100_000)), &mut r.cx);
         // Block 1 is "first question" (block 0 is the older turn the terminal does not hold).
         click(&mut r, message_key(1));
-        let (selected, offset) = r.ui.pane.as_ref().unwrap().pane.marked_for_tests();
-        assert_eq!(selected.as_deref().map(str::trim_end), Some("❯ first question"));
+        let (marked, selected, offset) = r.ui.pane.as_ref().unwrap().pane.marked_for_tests();
+        assert_eq!(marked.as_deref().map(str::trim_end), Some("❯ first question"));
+        assert_eq!(selected, None, "the mark is not a selection");
         assert!(offset > 0, "the terminal scrolled up into its history");
         assert!(r.ui.chat.note.is_none());
         assert!(r.ui.term_keys(), "the keyboard stays in the terminal");
@@ -910,9 +911,49 @@ mod tests {
         click(&mut r, message_key(0));
         assert!(r.ui.chat.note.as_deref().is_some_and(|n| n.contains("not in the terminal's history")), "{:?}", r.ui.chat.note);
         click(&mut r, message_key(3));
-        let (selected, _) = r.ui.pane.as_ref().unwrap().pane.marked_for_tests();
-        assert_eq!(selected.as_deref().map(str::trim_end), Some("● first answer"));
+        let (marked, _, _) = r.ui.pane.as_ref().unwrap().pane.marked_for_tests();
+        assert_eq!(marked.as_deref().map(str::trim_end), Some("● first answer"), "a new click moves the mark");
         assert!(r.ui.chat.note.is_none(), "a place found takes the note away");
+    }
+
+    /// The mark of a click is not a selection: the next Ctrl+C in the terminal interrupts the program, the owner's own
+    /// selection in the terminal stays as it was, and his next input or scroll takes the mark away.
+    #[test]
+    fn after_a_click_ctrl_c_goes_to_the_program_and_the_owners_selection_stays() {
+        use crate::wl::input::Modifiers;
+        let text = conversation();
+        let mut r = window("chat-ctrl-c", &text);
+        let welcome: rustam_proto::Welcome = serde_json::from_str(&format!("{{\"proto\":{}}}", rustam_proto::PROTO)).unwrap();
+        let mut screen = String::from("❯ first question\r\n\r\n● first answer\r\n\r\n");
+        for i in 0..200 { screen.push_str(&format!("output line {i}\r\n")); }
+        screen.push_str("❯ second question\r\n\r\n● last answer\r\n\r\n❯ ");
+        {
+            let pane = &mut r.ui.pane.as_mut().expect("the session's terminal").pane;
+            for message in [Message::Welcome(welcome), Message::SnapshotEnd, Message::Output(screen.into_bytes())] { pane.test_receive(message, &mut r.cx); }
+            pane.record_live();
+        }
+        open(&mut r);
+        // Block 0 is "first question", block 2 "first answer" (1 is the thinking, hidden).
+        click(&mut r, message_key(0));
+        let (marked, selected, _) = r.ui.pane.as_ref().unwrap().pane.marked_for_tests();
+        assert!(marked.is_some() && selected.is_none(), "{marked:?} {selected:?} {:?}", r.ui.chat.note);
+        assert!(r.ui.term_keys());
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        for pressed in [true, false] {
+            r.ui.event(InputEvent::Key { raw: 46, keysym: 0x63, unshifted: 0x63, base: 0x63, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
+        }
+        let pane = &r.ui.pane.as_ref().unwrap().pane;
+        assert_eq!(pane.recorded_inputs(), vec![vec![0x03]], "Ctrl+C interrupts the program");
+        assert_eq!(pane.marked_for_tests().0, None, "the owner's input took the mark away");
+        // The owner's own selection before a click stays after it.
+        let pane = &mut r.ui.pane.as_mut().unwrap().pane;
+        pane.select_all_for_tests();
+        let before = pane.marked_for_tests().1;
+        assert!(before.is_some());
+        click(&mut r, message_key(2));
+        let (marked, selected, _) = r.ui.pane.as_ref().unwrap().pane.marked_for_tests();
+        assert!(marked.is_some(), "the click marked its lines");
+        assert_eq!(selected, before, "and left the owner's selection as it was");
     }
 
     /// One panel at a time: the chat closes when the reports open and the other way round.

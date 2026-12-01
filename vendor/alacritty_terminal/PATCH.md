@@ -81,6 +81,17 @@ In `src/term/mod.rs` `Handler::erase_chars`: the range grows by one cell at eith
 and a leading spacer at the end of the row above is removed when the wide character at column 0 goes (as in
 `write_at_cursor`). Test: `crates/rustam-term/tests/vendor_limits.rs` (`ech_*`).
 
+## 1c. A mark beside the selection (rustam's own addition)
+
+Why: a click on a message in the window's Chat panel marks the lines where Claude Code drew it. Made a selection, the
+mark was copied by Ctrl+C in place of the interrupt and took the owner's own selection. The lines move with output,
+so only the core, which moves the selection, can keep a mark on them; a second owner would have to guess the scroll.
+
+In `src/term/mod.rs`: `Term` has `pub mark: Option<Selection>` next to `selection`, and every place that rotates,
+filters or drops `selection` (resize, the alternate screen swap, `scroll_up_relative`/`scroll_down_relative`,
+`clear_line`, `clear_screen` Above/Below/All/Saved, `reset_state`) does the same to `mark`. Nothing copies it.
+Test: `crates/rustam-term` `a_mark_is_not_a_selection_and_moves_with_its_lines`.
+
 ## 2. Fixes taken from upstream alacritty (released after 0.26.0), text as upstream
 
 | Fix | Upstream | Files here |
