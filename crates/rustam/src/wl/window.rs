@@ -204,10 +204,14 @@ impl Win {
     /// What a window that takes over tells the window it replaces, after the pass has drawn and flushed: the first frame
     /// is committed to the compositor, and the content says it is ready. Both facts arrive as events that already wake the
     /// loop and end in a pass, so this is asked after every pass and nothing is polled.
-    fn take_over_progress(&mut self) {
+    /// `acted`: the pass just drawn handled a key, a click or the wheel (the user used the window: one half of "the build
+    /// on trial is confirmed", `takeover::Child`; the other is the content's `settled`).
+    fn take_over_progress(&mut self, acted: bool) {
         let Some(child) = &mut self.take_over else { return };
         if self.stats.commits > 0 { child.frame_drawn(); }
         if child.waits_for_content() && self.content.ready() { child.content_ready(); }
+        if acted { child.acted(); }
+        if self.content.settled() { child.settled(); }
     }
     fn set_scale120(&mut self, scale: u32) {
         if self.scale120 == scale { return; }
@@ -1180,12 +1184,13 @@ pub fn run(
             if let Some(e) = win.error.take() {
                 return Err(e.into());
             }
+            let acted = win.take_over.is_some() && win.events.iter().any(|event| matches!(event, InputEvent::Key { pressed: true, .. } | InputEvent::PointerButton { pressed: true, .. } | InputEvent::Wheel { .. }));
             win.process()?;
             if let Some(token) = win.content.take_activation() {
                 win.raise(token);
             }
             conn.flush()?;
-            win.take_over_progress();
+            win.take_over_progress(acted);
         }
         Ok(())
     })();
@@ -1217,22 +1222,26 @@ pub fn run(
 /// and writes no state from a broken pass.
 fn leave(win: Win, helpers: rustam_data::sys::proc::StopHelpersOnDrop, mut guard: Guard, conn: &Connection) -> Stats {
     guard.closing();
-    let (stats, hand_over) = {
+    let (stats, hand_over, take_over) = {
         let mut win = win;
         // A hand-over that was asked for goes on whichever door the loop was left by: Quit and a signal do not cancel it.
         let hand_over = win.hand_over.take();
+        let take_over = win.take_over.take();
         win.content.close();
         // the protocol wants the alpha object gone before its surface, which goes with the window below
         if let Some(alpha) = win.alpha.take() {
             alpha.destroy();
         }
-        (win.stats, hand_over)
+        (win.stats, hand_over, take_over)
         // `win` goes here: the window and its surface
     };
     // The requests that destroy the window are only queued so far: they are sent now, so the window is off the screen
     // before the wait for the helpers (a flush that fails means the compositor is gone, and the window with it).
     let _ = conn.flush();
     drop(helpers);
+    // A window that took over leaves by its own door: the old window, still waiting for the commit, hears that it was
+    // closed on purpose, and the guard of a build on trial that it ended cleanly (`takeover::Child::left`).
+    if let Some(mut child) = take_over { child.left(); }
     // The new build is started and given the bus name while this process still holds it (`release` lets it go to the build
     // that queued for it); the outcome goes to the launch that asked, and only then the claim goes.
     if let Some((ask, token)) = hand_over {

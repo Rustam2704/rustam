@@ -3,6 +3,7 @@ mod anim;
 mod clock;
 mod demo;
 mod fonts;
+mod guard;
 mod kinetic;
 mod migrate;
 mod takeover;
@@ -53,7 +54,7 @@ fn help_text() -> String {
                     "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--ui-font desktop|NAME] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--quit] [--close-tab ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works; the main window (no --instance) always has it (not in the --sample, --demo and --attach modes)
   --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --quit            Tell the running window to leave (as Ctrl+Q) and return when it is gone; opens no window\n  --close-tab ID    Close the tab of session or conversation ID in the running window, as its close control does; opens no window\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --ui-font desktop|NAME  Draw the interface in the desktop's font (desktop) or in NAME; without it: DejaVu Sans\n  --demo           Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help\n  --version, -V     Print the name and the version"
     );
-    text.push_str("\n  --no-cursor-shape  Do not use wp_cursor_shape_v1 (test of the cursor-theme path)\n  --take-over        (used by rustam itself)\n");
+    text.push_str("\n  --no-cursor-shape  Do not use wp_cursor_shape_v1 (test of the cursor-theme path)\n  --take-over        (used by rustam itself)\n  --guard            (used by rustam itself)\n");
     text
 }
 /// The options of the old hub (`--select`, `--open-new`, `--open-resume`) and `--instance` are taken by `rustam-instance`;
@@ -331,6 +332,8 @@ fn start() -> Result<(), Box<dyn Error>> {
         println!("{}", version());
         return Ok(());
     }
+    // The watch over a build on trial (`guard.rs`): no window, nothing of the window's start.
+    if args.first().map(String::as_str) == Some("--guard") { return guard::run(&args[1..]); }
     // Before anything else is done, before any thread exists and before anything is started: the marks socket leaves
     // standard input, so no program this process starts inherits it (`takeover::receive`).
     let received = if wants_take_over(&args) { Some(takeover::receive()?) } else { None };

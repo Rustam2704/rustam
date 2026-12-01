@@ -234,6 +234,9 @@ pub trait Content {
     /// is attached to is attached. Asked after every pass of the loop until it says yes; it must be a plain read of a fact
     /// the content learned from an event.
     fn ready(&self) -> bool { true }
+    /// Whether everything the content found at its start is settled (each session of the list attached or failed): one
+    /// half of "a build on trial is confirmed" (`takeover::Child`). A plain read, as `ready`.
+    fn settled(&self) -> bool { true }
     /// The window is closing (its loop has ended): the last chance to write what the content keeps.
     fn close(&mut self) {}
 }

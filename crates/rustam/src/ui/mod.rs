@@ -1180,6 +1180,7 @@ impl Content for Ui {
     }
     fn take_activation(&mut self) -> Option<String> { self.activation.take() }
     fn ready(&self) -> bool { self.attaching.ready() }
+    fn settled(&self) -> bool { self.attaching.settled() }
     fn exported(&mut self, handle: &str) { self.picker.exported(handle); }
     fn tick(&mut self, now: Instant, cx: &mut Cx) {
         self.players.tick(now, cx);
