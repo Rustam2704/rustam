@@ -768,9 +768,10 @@ impl Pane {
     }
 
     /// What the owner typed in Claude Code's input box, when the screen says so for certain (`inputbox::typed_text`);
-    /// `None` for any other program, an empty box, or a box the screen does not show for certain.
+    /// `None` for an empty box or a box the screen does not show for certain. The caller knows the program is Claude
+    /// Code (the session's row says so): the node's own mark (`claude`) is set only for a tab whose program the window
+    /// recorded, and a tab started from outside the window runs Claude Code just the same.
     pub fn typed_in_box(&self) -> Option<String> {
-        if !self.claude { return None; }
         let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
         inputbox::typed_text(&self.screen_rows(), caret)
     }

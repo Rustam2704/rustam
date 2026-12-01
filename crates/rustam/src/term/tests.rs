@@ -748,6 +748,16 @@ fn claude_draft() -> (Pane, Cx) {
     (p, cx)
 }
 
+/// B2: the typed text of Claude Code's own screen is read whole, with the caret at its end; a node not marked as the
+/// window's Claude Code tab reads it too (the caller knows the program).
+#[test]
+fn the_typed_text_of_claude_codes_box_is_read_from_its_own_screen() {
+    let (mut p, _) = claude_draft();
+    p.set_claude(false);
+    let typed = p.typed_in_box().expect("the draft of the recording");
+    assert!(typed.starts_with("hello world foo bar baz\nsecond line with words\n") && typed.ends_with("and wraps to the next one here"), "{typed:?}");
+}
+
 /// Owner 27.11: a selection in the input box that the old lookup by text did not find (begun on the ❯ mark, on a
 /// row's indent, past the end of a row, the whole draft) left Backspace, Delete and a typed character to the caret.
 #[test]

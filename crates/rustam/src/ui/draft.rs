@@ -448,9 +448,11 @@ impl Ui {
         true
     }
     /// Claude Code's input box in the target's shown terminal has text the owner typed, for certain (`Pane::typed_in_box`).
-    /// A terminal not shown, another program or a box the screen does not show for certain count as empty.
+    /// A terminal not shown or a box the screen does not show for certain count as empty. The screen is the witness, not
+    /// the row's program: Claude Code started by hand in a shell, or a tab started from outside the window, has the same
+    /// box, and no other program draws a ❯ row over a rule.
     fn draft_box_has_text(&self, target: &Target) -> bool {
-        target.claude && self.pane.as_ref().is_some_and(|o| o.session == target.session && o.pane.typed_in_box().is_some())
+        self.pane.as_ref().is_some_and(|o| o.session == target.session && o.pane.typed_in_box().is_some())
     }
     /// The text went into `session`: the draft empties (an edit the editor can undo); after Insert the terminal takes the
     /// keyboard to go on writing there, after Send the editor keeps it.
@@ -696,7 +698,9 @@ mod tests {
     #[test]
     fn send_does_not_go_while_claude_codes_input_box_has_text_and_insert_does() {
         let (mut r, sent) = window("draft-box-text");
-        r.ui.with_pane(&mut r.cx, |pane, _| pane.set_claude(true));
+        // The row says Claude Code; the node is not marked as the window's own Claude Code tab (a tab started from
+        // outside the window): the box is read all the same.
+        r.ui.with_pane(&mut r.cx, |pane, _| pane.set_claude(false));
         let border = "─".repeat(40);
         let screen = |typed: &str, col: usize| ScriptAction::TermText(format!("\x1b[2J\x1b[Houtput\r\n{border}\r\n\u{276F} {typed}\r\n{border}\r\n\x1b[3;{col}H"));
         r.ui.run_script(screen("alpha bravo", 14), &mut r.cx);
