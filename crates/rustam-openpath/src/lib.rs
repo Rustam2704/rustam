@@ -25,7 +25,12 @@ pub fn home() -> PathBuf {
 /// The first of `texts` that resolves (open-path's `--resolve [--cwd D] [--near W] -- TEXT...`): the readings of a word
 /// glued to its neighbours, the longest first. An empty `cwd` stands for the process's own.
 pub fn resolve_first(texts: &[String], cwd: &Path, home: &Path, near: Option<&str>) -> Option<Target> {
-    texts.iter().find_map(|text| resolve::resolve(text, cwd, home, near))
+    resolve_first_in(texts, &resolve::Place::new(cwd, home), near)
+}
+
+/// [`resolve_first`] with the search of the request `place`: all the texts are looked for in its one list of folders.
+pub fn resolve_first_in(texts: &[String], place: &resolve::Place, near: Option<&str>) -> Option<Target> {
+    texts.iter().find_map(|text| resolve::resolve_in(text, place, near))
 }
 
 #[cfg(test)]

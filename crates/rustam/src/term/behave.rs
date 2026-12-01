@@ -12,7 +12,7 @@ use rustam_term::{RowChar, SelectKind};
 use rustam_tree::Cursor;
 
 use super::input::cell_at;
-use super::open::{Answer, Job, Opener, PathText};
+use super::open::{Answer, Job, Opener, PathText, Search};
 use super::{Pane, PaneState, Pending, glyphs_at};
 use crate::app::{Board, Cx, Pasted};
 use crate::wl::input::InputEvent;
@@ -82,6 +82,9 @@ pub enum Ask {
     Say(String),
     /// The context menu at a point (device pixels of the window): each item's label, act and whether it works.
     Menu { at: (i32, i32), items: Vec<(&'static str, MenuAct, bool)> },
+    /// More items for the node's context menu opened at `at`, when it is still open: the path's items, which come
+    /// after the menu, with the worker's answer. A menu that closed, or another one, takes nothing.
+    MenuMore { at: (i32, i32), items: Vec<(&'static str, MenuAct, bool)> },
     /// A picture pasted from the board (no text there): the window saves it as a file and gives its path back
     /// (`Pane::paste_picture_file`).
     Picture { mime: String, bytes: Vec<u8> },
@@ -314,6 +317,17 @@ fn fills_the_row(line: &[RowChar], rows: u16, cols: u16) -> bool {
     line.last().is_some_and(|c| u32::from(c.col) + u32::from(c.width.max(1)) >= u32::from(rows) * u32::from(cols))
 }
 
+/// Whether `piece`, the text a row begins with at the column `start` (after its indent), may go on a web address that
+/// the row above broke at the right edge, the address having begun at the column `began` of its row. Kept on the safe
+/// side, as an address that only happens to end at the edge must not take the next row's first word: only the
+/// characters an address is written with, not indented deeper than the address began (a new paragraph, an item of a
+/// list; Claude Code goes on at its indent, under the address), not a capitalised word (the next sentence).
+fn continues_address(piece: &str, start: u16, began: u16) -> bool {
+    let address_char = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c);
+    let capitalised = piece.chars().next().is_some_and(char::is_uppercase) && piece.chars().all(char::is_alphabetic);
+    !piece.is_empty() && start <= began && piece.chars().all(address_char) && !capitalised
+}
+
 /// The readings of `word` glued to the pieces before it (`before`, the nearest first) and after it (`after`, the
 /// nearest first): every run of neighbouring pieces with the word in it, the longest first, the word alone left out.
 /// A web address is opened as written, whatever exists, and open-path finds one anywhere in a text: a word that is
@@ -405,6 +419,9 @@ pub(super) struct Local {
     /// Key symbols whose press a chord took: their release is not the program's either.
     swallowed: Vec<u32>,
     pub(super) cwd: Option<PathBuf>,
+    /// Where a relative name is looked for after the session's folder and the home: the session's project and the
+    /// project roots of the settings, as the window gave them (`Pane::set_roots`).
+    roots: Vec<PathBuf>,
     /// The number of the last text this node asked its session to paste (`Message::Paste`).
     pub(super) pastes: u64,
     /// What the context menu shown last acts on ("Open", "Show in file manager", "Copy path"): the path or address its
@@ -464,8 +481,14 @@ impl Pane {
             eprintln!("rustam: opening a path: the node has no event loop yet");
             return false;
         };
-        opener.start(job, self.local.cwd.clone());
+        opener.start(job, Search { cwd: self.local.cwd.clone(), roots: self.local.roots.clone() });
         true
+    }
+
+    /// The search roots of the node's paths (`Local::roots`), from the window: the session's project, then the project
+    /// roots of the settings.
+    pub fn set_roots(&mut self, roots: Vec<PathBuf>) {
+        self.local.roots = roots;
     }
 
     #[cfg(test)]
@@ -491,11 +514,21 @@ impl Pane {
         }
     }
 
-    /// One answer of the worker (`take_opened`; a test gives it directly).
+    /// One answer of the worker (`take_opened`; a test gives it directly). The answer of the menu asked last that found
+    /// a path or an address adds the path's items to that menu; an older menu's answer is late and dropped.
     pub(super) fn opened(&mut self, answer: Answer) {
         match answer {
             Answer::Say(text) => self.local.asks.push(Ask::Say(text)),
-            Answer::Menu { at, serial, target } if serial == self.local.menu_serial => self.show_menu(at, target),
+            Answer::Menu { at, serial, target: Some(target) } if serial == self.local.menu_serial => {
+                let web = WEB_WORDS.iter().any(|w| target.path.starts_with(w));
+                let mut items = vec![("Open", MenuAct::Open, true)];
+                if !web {
+                    items.push(("Show in file manager", MenuAct::ShowLocation, true));
+                }
+                items.push((if web { "Copy link" } else { "Copy path" }, MenuAct::CopyPath, true));
+                self.local.menu_target = Some(target);
+                self.local.asks.push(Ask::MenuMore { at, items });
+            }
             Answer::Menu { .. } => {}
         }
     }
@@ -895,36 +928,25 @@ impl Pane {
         self.context_menu_for(texts);
     }
 
-    /// The menu at the pointer for the first of `texts` that names a path or an address: the worker resolves them
-    /// (the disk is its) and the menu opens on its answer (`opened`); with nothing to resolve it opens at once.
+    /// The menu at the pointer at once — Copy, Paste and Select all do not wait for the disk — and, for the first of
+    /// `texts` that names a path or an address, the path's items later: the worker resolves the texts (the disk is its)
+    /// and its answer adds them to this menu (`opened`). Each menu has its number: only the last one's answer counts.
     fn context_menu_for(&mut self, texts: Vec<PathText>) {
         let at = (self.pointer.0.round() as i32, self.pointer.1.round() as i32);
         self.local.menu_serial += 1;
         let serial = self.local.menu_serial;
-        if texts.is_empty() || !self.start_job(Job::Menu { at, serial, texts }) {
-            self.show_menu(at, None);
+        self.local.menu_target = None;
+        self.local.asks.push(Ask::Menu {
+            at,
+            items: vec![
+                ("Copy", MenuAct::Copy, self.core.has_selection()),
+                ("Paste", MenuAct::Paste, true),
+                ("Select all", MenuAct::SelectAll, true),
+            ],
+        });
+        if !texts.is_empty() {
+            self.start_job(Job::Menu { at, serial, texts });
         }
-    }
-
-    /// The menu at `at`: what `target` names ("Open", "Show in file manager" for a path, "Copy path" or "Copy link"),
-    /// then Copy, Paste and Select all.
-    fn show_menu(&mut self, at: (i32, i32), target: Option<Target>) {
-        let mut items = Vec::new();
-        if let Some(target) = &target {
-            let web = WEB_WORDS.iter().any(|w| target.path.starts_with(w));
-            items.push(("Open", MenuAct::Open, true));
-            if !web {
-                items.push(("Show in file manager", MenuAct::ShowLocation, true));
-            }
-            items.push((if web { "Copy link" } else { "Copy path" }, MenuAct::CopyPath, true));
-        }
-        items.extend([
-            ("Copy", MenuAct::Copy, self.core.has_selection()),
-            ("Paste", MenuAct::Paste, true),
-            ("Select all", MenuAct::SelectAll, true),
-        ]);
-        self.local.menu_target = target;
-        self.local.asks.push(Ask::Menu { at, items });
     }
 
     /// An item of the menu: each runs the action the node already has for it. The path's items act on the target the
@@ -1188,21 +1210,30 @@ impl Pane {
         let (from, to) = words[k];
         let text: String = line[from..to].iter().map(|c| c.c).collect();
         // (piece, whether the row before it in reading order reaches the right edge)
+        // A piece glues to a web address across a row the program filled to the edge only when it may go on the
+        // address (`continues_address`): the text that goes on, at the start of its row, and the column where the
+        // address began on the row above.
+        let column = |cells: &[RowChar], i: usize| cells.get(i).map_or(0, |c| c.col % cols.max(1));
         let mut before = Vec::new();
         let mut above = first;
         let mut reaches = from == text_start(&line);
+        let (mut going_on, mut going_on_at) = (text.clone(), column(&line, from));
         while reaches && above > 0 && before.len() < GLUE_ROWS {
             let (start, end, cells) = self.line_of(above - 1);
             let (piece, whole) = tail_piece(&cells);
             if piece.is_empty() {
                 break;
             }
-            before.push((piece, fills_the_row(&cells, end - start + 1, cols)));
+            let began = column(&cells, cells.len() - piece.chars().count());
+            let full = fills_the_row(&cells, end - start + 1, cols) && continues_address(&going_on, going_on_at, began);
+            (going_on, going_on_at) = (piece.clone(), began);
+            before.push((piece, full));
             (above, reaches) = (start, whole);
         }
         let mut after = Vec::new();
         let mut below = last;
         let mut full = fills_the_row(&line, last - first + 1, cols);
+        let mut began = column(&line, from);
         let mut reaches = to == line.len();
         while reaches && below + 1 < rows && after.len() < GLUE_ROWS {
             let (start, end, cells) = self.line_of(below + 1);
@@ -1210,8 +1241,10 @@ impl Pane {
             if piece.is_empty() {
                 break;
             }
-            after.push((piece, full));
+            let at = column(&cells, text_start(&cells));
+            after.push((piece.clone(), full && continues_address(&piece, at, began)));
             full = fills_the_row(&cells, end - start + 1, cols);
+            began = at;
             (below, reaches) = (end, whole);
         }
         let pieces = |list: &[(String, bool)]| list.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();

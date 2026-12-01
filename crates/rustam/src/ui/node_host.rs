@@ -101,6 +101,10 @@ pub(super) struct Overlays<'a> {
     pub toasts: &'a mut Toasts,
     pub tree: &'a mut TreeState,
     pub route: &'a mut PointerRoute,
+    /// The window's size and scale: where the node's menu stands, so its later items go on the side away from the
+    /// pointer (`menu::add_term_items`).
+    pub viewport: rustam_tree::SizePx,
+    pub scale120: u32,
 }
 
 /// What a click on a key of the overlays did (`Overlays::click`).
@@ -126,6 +130,8 @@ impl Overlays<'_> {
                 self.route.grab = false;
                 true
             }
+            // The path's items of the node's menu, when that menu is still the open one: it grows in place.
+            Ask::MenuMore { at, items } => self.menu.as_mut().is_some_and(|menu| menu::add_term_items(menu, at, items, self.viewport, self.scale120)),
             // A pasted picture is the window's to save (`Ui::pane_asked`, `Attached::pane_asked`): no overlay shows it.
             Ask::Picture { .. } => false,
         }
@@ -429,7 +435,7 @@ mod tests {
     fn a_click_on_the_overlays_closes_the_toast_chooses_an_item_or_says_why_it_is_dimmed() {
         let (mut menu, mut toasts, mut tree, mut route) = (None, Toasts::default(), TreeState::default(), PointerRoute { grab: true, ..PointerRoute::default() });
         let t0 = Instant::now();
-        let mut o = Overlays { menu: &mut menu, toasts: &mut toasts, tree: &mut tree, route: &mut route };
+        let mut o = Overlays { menu: &mut menu, toasts: &mut toasts, tree: &mut tree, route: &mut route, viewport: rustam_tree::SizePx { w: 800, h: 600 }, scale120: 120 };
         assert_eq!(o.click(menu::item_key(0), t0), None, "no menu, no item");
         assert!(o.asked(Ask::Menu { at: (5, 5), items: vec![("Copy", MenuAct::Copy, false), ("Paste", MenuAct::Paste, true)] }, t0));
         assert!(!o.route.grab, "the press that asked for the menu is no longer the node's");

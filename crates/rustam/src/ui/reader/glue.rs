@@ -418,7 +418,7 @@ impl Ui {
     /// folder by the worker of `term::open`; "Nothing to open" comes back as a toast (`take_reader_opened`). True when
     /// a job was given.
     pub(in crate::ui) fn reader_open_path(&mut self, menu: bool) -> bool {
-        use crate::term::open::{Job, Opener, PathText};
+        use crate::term::open::{Job, Opener, PathText, Search};
         // The composer's selection while it has the keyboard and a selection; else the selection of the conversation.
         let own = if self.reader_focus() == Some(Focus::Compose) { self.reader.compose_selection() } else { None };
         let Some(selected) = own.or_else(|| self.reader.text_selection()) else { return false };
@@ -432,7 +432,7 @@ impl Ui {
         if self.handle.is_none() { self.reader.open_jobs.push(job); return true; }
         if self.reader.opener.is_none() { self.reader.opener = self.handle.as_ref().and_then(Opener::new); }
         match &self.reader.opener {
-            Some(opener) => opener.start(job, dir.filter(|d| d.is_dir())),
+            Some(opener) => opener.start(job, Search { cwd: dir.filter(|d| d.is_dir()), roots: self.settings.roots.clone() }),
             None => eprintln!("rustam: opening a path: the window has no event loop yet"),
         }
         true

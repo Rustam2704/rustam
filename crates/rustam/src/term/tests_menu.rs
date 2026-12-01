@@ -67,13 +67,21 @@ fn right(p: &mut Pane, cx: &mut Cx, cell: (u32, u32)) {
 /// The one menu the node asked for: its point and its items as (label, works).
 type Items = Vec<(&'static str, MenuAct, bool)>;
 
+/// The menu as the window shows it after the worker's answer: the menu the press opened at once (Copy, Paste, Select
+/// all) and the path's items its answer added (`Ask::MenuMore`, for the same point), the path's first.
 fn menu(p: &mut Pane) -> ((i32, i32), Items) {
     let asks = p.take_asks();
-    assert_eq!(asks.len(), 1, "{asks:?}");
-    match asks.into_iter().next() {
-        Some(Ask::Menu { at, items }) => (at, items),
+    let (at, base) = match asks.first() {
+        Some(Ask::Menu { at, items }) => (*at, items.clone()),
         other => panic!("not a menu: {other:?}"),
-    }
+    };
+    assert_eq!(labels(&base)[1..], [("Paste", true), ("Select all", true)], "the menu at once has no path's items");
+    let more = match &asks[1..] {
+        [] => Vec::new(),
+        [Ask::MenuMore { at: more_at, items }] if *more_at == at => items.clone(),
+        other => panic!("{other:?}"),
+    };
+    (at, more.into_iter().chain(base).collect())
 }
 
 fn labels(items: &[(&'static str, MenuAct, bool)]) -> Vec<(&'static str, bool)> {
@@ -89,9 +97,8 @@ fn target(path: &str) -> Target {
 }
 
 /// The menu the node asked its worker to resolve for: the texts it gave, after the worker's answer `found` came back
-/// (the menu opens on it).
+/// (its path's items join the menu opened at once).
 fn answer_menu(p: &mut Pane, found: Option<Target>) -> Vec<PathText> {
-    assert!(p.take_asks().is_empty(), "no menu before the worker's answer");
     let Some(Job::Menu { at, serial, texts }) = jobs(p).pop() else { panic!("no menu job") };
     p.opened(Answer::Menu { at, serial, target: found });
     texts
@@ -130,15 +137,18 @@ fn the_items_get_the_resolved_path_as_it_is_and_a_late_answer_opens_no_menu() {
     menu(&mut p);
     p.menu_act(MenuAct::ShowLocation, &mut cx);
     assert_eq!(jobs(&mut p), [Job::RevealTarget(target("/w/my notes.txt"))]);
-    // two presses: only the answer to the second opens a menu
+    // two presses, two menus at once: only the answer to the second adds the path's items
     right(&mut p, &mut cx, (6, 0));
     let first = jobs(&mut p).pop();
     right(&mut p, &mut cx, (6, 0));
+    assert_eq!(p.take_asks().len(), 2, "each press opens its menu at once");
     let Some(Job::Menu { at, serial, .. }) = first else { panic!("no menu job") };
-    p.opened(Answer::Menu { at, serial, target: None });
-    assert!(p.take_asks().is_empty(), "the first menu's answer is late");
-    answer_menu(&mut p, None);
-    menu(&mut p);
+    p.opened(Answer::Menu { at, serial, target: Some(target("/w/old.txt")) });
+    assert!(p.take_asks().is_empty(), "the first menu's answer is late: it adds nothing");
+    answer_menu(&mut p, Some(target("/w/my notes.txt")));
+    assert!(matches!(p.take_asks().as_slice(), [Ask::MenuMore { .. }]));
+    p.menu_act(MenuAct::CopyPath, &mut cx);
+    assert_eq!(cx.take_copies().last().map(|(_, text)| text.as_str()), Some("/w/my notes.txt"), "the last menu's path, not the late one's");
 }
 
 #[test]

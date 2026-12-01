@@ -2,10 +2,65 @@
 //!
 //! A translation of open-path's `resolve.rs`, itself a translation of `resolve` and its helpers in the Python
 //! `open-path` (28-120). The regular expressions of the original are hand-written scanners here; each scanner names its
-//! pattern. The only effects are `stat` (existence) and reading the directories `~/ai` and `~/ai/*`, as in the original.
+//! pattern. The only effects are `stat` (existence) and reading the folders of the search roots ([`Place`]); the
+//! original read `~/ai` and `~/ai/*`, one user's own layout, which rustam replaces with the session's project and the
+//! project roots of its settings.
 
+use std::cell::OnceCell;
 use std::ffi::{CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The most folders a relative name is looked for in beyond the session's folder and the home ([`Place::dirs`]).
+pub const MAX_DIRS: usize = 400;
+
+/// Where a relative name is looked for, for one request (one click, one menu, one hover): the session's folder, the
+/// home, then each search root (the session's project, the project roots of the settings) and its sub-folders. The
+/// roots' folders are listed once, at the first name that needs them, and every reading of the request is checked
+/// against that one list: the readings of a word (glued, with blanks) do not walk the disk again each.
+#[derive(Debug)]
+pub struct Place {
+    cwd: PathBuf,
+    home: PathBuf,
+    roots: Vec<PathBuf>,
+    dirs: OnceCell<Vec<String>>,
+}
+
+impl Place {
+    /// `cwd` empty: the process's own folder.
+    pub fn new(cwd: &Path, home: &Path) -> Self {
+        Self { cwd: cwd.to_path_buf(), home: home.to_path_buf(), roots: Vec::new(), dirs: OnceCell::new() }
+    }
+
+    /// The same with the search roots, the first first.
+    pub fn with_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.roots = roots;
+        self
+    }
+
+    /// The folders beyond the session's and the home, in the order they are tried: each root, then its sorted
+    /// sub-folders; a root named twice counts once; at most [`MAX_DIRS`]. Listed at the first call only.
+    pub fn dirs(&self) -> &[String] {
+        self.dirs.get_or_init(|| {
+            let mut out: Vec<String> = Vec::new();
+            let add = |out: &mut Vec<String>, dir: String| {
+                if out.len() < MAX_DIRS && !out.contains(&dir) {
+                    out.push(dir);
+                }
+            };
+            for root in &self.roots {
+                let root = root.to_string_lossy().into_owned();
+                if root.is_empty() || !Path::new(&root).is_dir() {
+                    continue;
+                }
+                add(&mut out, root.clone());
+                for dir in sorted_dirs(&root).unwrap_or_default() {
+                    add(&mut out, dir);
+                }
+            }
+            out
+        })
+    }
+}
 
 /// What a text resolves to. `path` is a `String` because a URL (`http(s):`, `mailto:`) is a target too.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +169,11 @@ pub fn candidate_texts(text: &str) -> Vec<String> {
 /// `resolve` (105-120): the first candidate that resolves. With `near` (the word under the click) only a candidate containing it
 /// counts; an empty `near` filters nothing (`if near and ...`).
 pub fn resolve(text: &str, cwd: &Path, home: &Path, near: Option<&str>) -> Option<Target> {
+    resolve_in(text, &Place::new(cwd, home), near)
+}
+
+/// [`resolve`] with the search of the request `place`.
+pub fn resolve_in(text: &str, place: &Place, near: Option<&str>) -> Option<Target> {
     let mut seen: Vec<String> = Vec::new();
     for candidate in candidate_texts(text) {
         let candidate = candidate.trim_matches(QUOTES);
@@ -126,7 +186,7 @@ pub fn resolve(text: &str, cwd: &Path, home: &Path, near: Option<&str>) -> Optio
         {
             continue;
         }
-        if let Some(target) = resolve_one(candidate, cwd, home) {
+        if let Some(target) = resolve_one_in(candidate, place) {
             return Some(target);
         }
     }
@@ -135,9 +195,14 @@ pub fn resolve(text: &str, cwd: &Path, home: &Path, near: Option<&str>) -> Optio
 
 /// `resolve_one` (51-61): the text as written, then without trailing `.:,;!?` and then `'"“”`)`.
 pub fn resolve_one(text: &str, cwd: &Path, home: &Path) -> Option<Target> {
+    resolve_one_in(text, &Place::new(cwd, home))
+}
+
+/// [`resolve_one`] with the search of the request `place`.
+pub fn resolve_one_in(text: &str, place: &Place) -> Option<Target> {
     let text = text.trim_matches(py_isspace).trim_matches(QUOTES);
     let bare = text.trim_end_matches(TRAILING).trim_end_matches(CLOSING);
-    [text, bare].into_iter().filter(|f| !f.is_empty()).find_map(|form| resolve_form(form, cwd, home))
+    [text, bare].into_iter().filter(|f| !f.is_empty()).find_map(|form| resolve_form(form, place))
 }
 
 /// `re.match(r"^(.*?):(\d+)(?::\d+)?$", text)`: the head and the line. `.` does not cross a newline; the lazy head ends at the
@@ -171,7 +236,7 @@ fn split_line(text: &str) -> Option<(&str, u32)> {
 }
 
 /// `_resolve_form` (64-79).
-fn resolve_form(text: &str, cwd: &Path, home: &Path) -> Option<Target> {
+fn resolve_form(text: &str, place: &Place) -> Option<Target> {
     if ["https:", "http:", "mailto:"].iter().any(|p| text.starts_with(p)) {
         return Some(Target { path: text.to_string(), line: None });
     }
@@ -189,11 +254,11 @@ fn resolve_form(text: &str, cwd: &Path, home: &Path) -> Option<Target> {
         text = head;
         line = Some(n);
     }
-    let path = expand_user(text, home);
+    let path = expand_user(text, &place.home);
     if path.starts_with('/') {
         return Path::new(&path).exists().then_some(Target { path, line });
     }
-    let found = first_existing(&path, cwd, home)?;
+    let found = first_existing(&path, place)?;
     Some(Target { path: found, line })
 }
 
@@ -337,36 +402,23 @@ fn sorted_dirs(dir: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// `candidates(text, cwd)` (28-45) up to the first guess that exists: `cwd` (the process's cwd when empty), the home, then each
-/// `~/ai/*` sorted, each followed by its own sorted sub-directories. The directories are read only when the guesses before them
-/// failed, as the original's generator does.
-fn first_existing(text: &str, cwd: &Path, home: &Path) -> Option<String> {
+/// `candidates(text, cwd)` (28-45) up to the first guess that exists: `cwd` (the process's cwd when empty), the home, then
+/// the folders of the search roots ([`Place::dirs`], listed only when the guesses before them failed, as the
+/// original's generator read its `~/ai/*` and `~/ai/*/*`).
+fn first_existing(text: &str, place: &Place) -> Option<String> {
     let exists = |p: &str| Path::new(p).exists();
-    let cwd = cwd.to_string_lossy();
+    let cwd = place.cwd.to_string_lossy();
     let cwd = if cwd.is_empty() { process_cwd() } else { cwd.into_owned() };
     let first = abspath(&join(&cwd, text));
     if exists(&first) {
         return Some(first);
     }
-    let home = expand_user("~", home);
+    let home = expand_user("~", &place.home);
     let in_home = join(&home, text);
     if exists(&in_home) {
         return Some(in_home);
     }
-    for tool_dir in sorted_dirs(&join(&home, "ai")).unwrap_or_default() {
-        let guess = join(&tool_dir, text);
-        if exists(&guess) {
-            return Some(guess);
-        }
-        let Some(project_dirs) = sorted_dirs(&tool_dir) else { continue };
-        for project_dir in project_dirs {
-            let guess = join(&project_dir, text);
-            if exists(&guess) {
-                return Some(guess);
-            }
-        }
-    }
-    None
+    place.dirs().iter().map(|dir| join(dir, text)).find(|guess| exists(guess))
 }
 
 #[cfg(test)]
@@ -568,25 +620,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_search_order_cwd_home_then_ai_star_star() {
+    fn the_search_order_cwd_home_then_the_roots_and_their_folders() {
         let home = Temp::new("order-home");
         let cwd = Temp::new("order-cwd");
         let rel = "f.txt";
+        let (project, root) = (home.dir("work/proj"), home.dir("code"));
         let all = [
             cwd.file(rel),
             home.file(rel),
-            home.file("ai/a/f.txt"),
-            home.file("ai/a/p/f.txt"),
-            home.file("ai/a/q/f.txt"),
-            home.file("ai/b/f.txt"),
-            home.file("ai/b/p/f.txt"),
+            home.file("work/proj/f.txt"),
+            home.file("work/proj/sub/f.txt"),
+            home.file("code/f.txt"),
+            home.file("code/a/f.txt"),
+            home.file("code/b/f.txt"),
         ];
-        home.file("ai/plainfile");
+        home.file("code/plainfile");
+        // no longer a place of its own: a user's `~/ai` is searched only when the settings name it a root
+        home.file("ai/x/g.txt");
+        let place = Place::new(&cwd.0, &home.0).with_roots(vec![project.into(), root.clone().into(), root.into(), "/nonexistent".into()]);
         for (i, want) in all.iter().enumerate() {
-            assert_eq!(resolve_one(rel, &cwd.0, &home.0), t(want, None), "step {i}");
+            assert_eq!(resolve_one_in(rel, &place), t(want, None), "step {i}");
             fs::remove_file(want).ok();
         }
-        assert_eq!(resolve_one(rel, &cwd.0, &home.0), None);
+        assert_eq!(resolve_one_in(rel, &place), None);
+        assert_eq!(resolve_one_in("g.txt", &place), None);
+        assert_eq!(resolve_one("g.txt", &cwd.0, &home.0), None);
+        // listed once, the root named twice counted once, the missing one left out
+        assert_eq!(place.dirs().iter().map(|d| d.strip_prefix(&home.s()).unwrap_or(d)).collect::<Vec<_>>(), ["/work/proj", "/work/proj/sub", "/code", "/code/a", "/code/b"]);
         // a relative path from cwd is normalised, one in the home is not
         let up = cwd.dir("sub");
         let norm = format!("{}/f2", cwd.s());

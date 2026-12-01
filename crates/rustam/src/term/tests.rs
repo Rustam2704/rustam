@@ -1292,6 +1292,37 @@ fn a_web_address_claude_code_broke_at_the_edge_is_read_whole_from_either_row() {
     assert!(matches!(&jobs[..], [Job::Open(t)] if t.text == "https://e.org/a" && t.glued.is_empty()), "a row short of the edge: {jobs:?}");
 }
 
+/// An address that only happens to end at the right edge keeps to itself when what the next row begins with cannot go
+/// on an address: a capitalised word (the next sentence), a deeper indent (an item of a list), a character no address
+/// is written with. A piece of address characters under the address's start is glued, from either row.
+#[test]
+fn an_address_that_ends_at_the_edge_takes_the_next_row_only_when_it_may_go_on() {
+    use super::open::Job;
+    let (mut p, mut cx) = pane_sized(40, 14);
+    let address = "https://example.org/path/to/the/pages1"; // 38 columns after "● ": to the edge
+    let next = ["  Then the next sentence", "      deeper/item", "  ещё/дальше", "  rest/of?x=1 and more"];
+    let bytes: String = next.iter().map(|n| format!("\u{25cf} {address}\r\n{n}\r\n\r\n")).collect();
+    out(&mut p, &mut cx, bytes.as_bytes());
+    p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
+    let mut read = |col: u32, row: u32| {
+        p.local.clicks = None;
+        let at = pt(&p, col, row, false);
+        press(&mut p, &mut cx, at, 0x110, true);
+        press(&mut p, &mut cx, at, 0x110, false);
+        match std::mem::take(&mut p.local.jobs).as_slice() {
+            [Job::Open(t)] => t.glued.clone(),
+            jobs => panic!("{jobs:?}"),
+        }
+    };
+    for row in [0, 3, 6] {
+        assert!(read(10, row).is_empty(), "row {row}: the address alone");
+    }
+    let whole = format!("{address}rest/of?x=1");
+    assert_eq!(read(10, 9).first(), Some(&whole));
+    assert_eq!(read(4, 10).first(), Some(&whole), "from the row that goes on too");
+    assert!(!read(4, 1).contains(&format!("{address}Then")), "nor from the next sentence");
+}
+
 // ---- input method and dropped files ----
 
 fn whole() -> Rect {
