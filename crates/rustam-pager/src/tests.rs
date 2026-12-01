@@ -513,6 +513,25 @@ fn the_end_placed_by_estimates_is_the_measured_end_after_the_window() {
     assert_eq!(w.offset, w.total - 600, "the appended paragraphs' measured end");
 }
 
+/// The paragraph at the top of the view gets a longer text (a folded message unfolded): the view stays as far into it as
+/// it was, and does not jump to the start because the paragraph had only its estimate until the window measured it.
+#[test]
+fn a_paragraph_at_the_top_that_grows_keeps_the_view_inside_it() {
+    let height = |it: &Item, _: i32| if it.text.len() > 10 { 2000 } else { 400 };
+    let mut p = Pager::new(20, 4);
+    p.set_width(50);
+    let items = |last: &str| (0..4).map(|i| text_item(i, if i == 3 { last } else { "tall" })).collect::<Vec<_>>();
+    p.set_items(items("folded"));
+    p.scroll_to_end(600);
+    p.window(600, 100, &mut |it: &Item, w: i32| height(it, w));
+    let (top, inner) = p.first_visible().expect("a paragraph at the top");
+    assert_eq!(top, 2, "the view at the end shows the end of paragraph 2 and paragraph 3");
+    let into = -inner;
+    p.set_items(items("unfolded, a much longer text"));
+    let w = p.window(600, 100, &mut |it: &Item, w: i32| height(it, w));
+    assert_eq!(w.offset, p.y_of(2) + into, "as far into paragraph 2 as before");
+}
+
 #[test]
 fn a_short_conversation_at_its_end_stays_at_the_end_after_another_width() {
     let mut p = few_tall_at_end(600);
