@@ -647,7 +647,11 @@ fn fetch_bounded(
 
     if let Err(error) = download(transport, release, &mut file, &part, progress) {
         // a cut download is a pause: what came is kept for the next fetch; with nothing in it there is nothing to keep
-        if matches!(error, FetchError::Transport(_)) && file.metadata().is_ok_and(|m| m.len() > 0) { cleanup.keep.set(true) }
+        // Only a line that broke or crawled is a pause: an answer the server gave on purpose (a refused or wrongly
+        // answered range, a body too big) would be given again to the same request, so that part goes.
+        let cut = matches!(&error, FetchError::Transport(Trouble::Offline(_) | Trouble::Slow | Trouble::Untrusted(_)))
+            || matches!(&error, FetchError::Transport(Trouble::Refused(status)) if *status >= 500);
+        if cut && file.metadata().is_ok_and(|m| m.len() > 0) { cleanup.keep.set(true) }
         return Err(error);
     }
     progress(Stage::Unpacking);
@@ -1454,6 +1458,22 @@ mod tests {
         assert_eq!(second.asked(), [cut as u64]);
         assert_eq!(stages.first(), Some(&Stage::Downloading { done: cut as u64, total: archive.len() as u64 }));
         assert!(cache_is_empty(&stand));
+    }
+
+    #[test]
+    fn a_range_the_server_refuses_on_purpose_drops_the_part_so_the_next_fetch_begins_again() {
+        struct Refuses(Trouble);
+        impl Transport for Refuses {
+            fn get(&self, _: &str, _: u64, _: Duration, _: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> { Err(self.0.clone()) }
+            fn get_from(&self, _: &str, _: u64, _: u64, _: Duration, _: &mut dyn FnMut(u64) -> io::Result<()>, _: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> { Err(self.0.clone()) }
+        }
+        for (trouble, kept) in [(Trouble::Other("the range was answered wrongly".into()), false), (Trouble::Refused(416), false), (Trouble::Refused(503), true), (Trouble::Slow, true)] {
+            let (stand, archive, release) = archive_stand("resume-refused");
+            let cut = archive.len() / 2;
+            assert!(go(&stand, &release, &Ranged::new(&archive).cut(cut)).0.is_err());
+            assert!(go(&stand, &release, &Refuses(trouble.clone())).0.is_err());
+            assert_eq!(paused(&stand.cache, &release).is_some(), kept, "{trouble:?}");
+        }
     }
 
     #[test]
