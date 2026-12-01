@@ -591,6 +591,7 @@ impl Ui {
             Ok(mut pane) => {
                 pane.set_redo(redo);
                 pane.set_claude(self.runs_claude(&session));
+                pane.set_roots(self.search_roots(&session));
                 // The tab of a start on its way: the node waits for its session (`Pane::hold`, released on `Added`).
                 if self.link.starting() == Some(session.as_str()) { pane.hold(); }
                 // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
@@ -602,6 +603,12 @@ impl Ui {
             }
             Err(error) => eprintln!("rustam: terminal {session}: {error}"),
         }
+    }
+    /// Where the terminal of `session` looks for a relative name after the session's folder and the home: the folder of
+    /// the session's project, then the project roots of the settings.
+    fn search_roots(&self, session: &str) -> Vec<std::path::PathBuf> {
+        let project = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session)).and_then(|s| self.project_dir(s.project_id));
+        project.into_iter().chain(self.settings.roots.iter().cloned()).collect()
     }
     /// The leaf's rectangle from the layout goes to the node.
     fn place_pane(&mut self, cx: &mut Cx) {
@@ -1198,7 +1205,14 @@ impl Content for Ui {
         if self.import.is_some() { self.import_wake(cx); return; }
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
-        if let Some(config) = self.data.as_mut().and_then(Data::take_config) { self.settings = settings::Settings::from_config(&config); }
+        if let Some(config) = self.data.as_mut().and_then(Data::take_config) {
+            self.settings = settings::Settings::from_config(&config);
+            // the open terminal looks in the roots of the settings it was made with no more
+            if let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) {
+                let roots = self.search_roots(&session);
+                if let Some(open) = self.pane.as_mut() { open.pane.set_roots(roots); }
+            }
+        }
         if let Some(problem) = self.data.as_mut().and_then(Data::take_config_problem) { self.config_problem(problem, cx); }
         self.take_inbox();
         self.take_alert_shows(cx);
@@ -1216,6 +1230,7 @@ impl Content for Ui {
         self.take_questions(cx);
         self.take_reports(cx);
         self.take_voice(cx);
+        self.take_reader_opened(cx);
         self.take_ask_pictures(cx);
         self.run_commands(cx);
         self.sync_keys(cx);

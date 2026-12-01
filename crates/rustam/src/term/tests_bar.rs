@@ -310,7 +310,7 @@ fn the_bell_does_nothing() {
     assert_eq!(cx.take_hide_pointer(), None);
     assert!(!cx.take_quit());
     assert!(sent(&mut p).is_empty());
-    assert!(p.local.launched.is_empty(), "no sound player, no helper");
+    assert!(p.local.jobs.is_empty(), "no sound player, no helper");
     assert_eq!(p.state, PaneState::Live);
     assert!(p.image.in_order() == before);
 }

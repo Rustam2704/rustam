@@ -121,7 +121,7 @@ impl Attached {
         out
     }
     /// This window's overlays lent for one call to the rules both windows share (`node_host::Overlays`).
-    fn overlays(&mut self) -> Overlays<'_> { Overlays { menu: &mut self.menu, toasts: &mut self.toasts, tree: &mut self.tree, route: &mut self.route } }
+    fn overlays(&mut self) -> Overlays<'_> { Overlays { menu: &mut self.menu, toasts: &mut self.toasts, tree: &mut self.tree, route: &mut self.route, viewport: self.viewport, scale120: self.scale120 } }
     /// What the node asked: a toast, or its menu at the point (`node_host::Overlays::asked`, as in `Ui`).
     fn pane_asked(&mut self, ask: Ask, cx: &mut Cx) {
         // A pasted picture: saved off the loop by the same owner as in `Ui` (`reader::TermPictures`); its path goes into the
@@ -327,12 +327,12 @@ mod tests {
         assert_eq!(w.laid.get(TERM_VIEW).map(|i| i.rect), Some(RectPx { x: 0, y: 0, w: 800, h: 500 }));
         w.run_script(ScriptAction::TermText("hello world".into()), &mut cx);
         press(&mut w, &mut cx, RIGHT, 30.0, 8.0);
-        // over the word: its own items first (`term::behave::context_menu`)
-        assert_eq!(labels(&w), ["Show location", "Open", "Copy", "Paste", "Open selection…", "Select all"]);
+        // over the word: the menu opens at once; the path's items would come with the worker's answer (none here)
+        assert_eq!(labels(&w), ["Copy", "Paste", "Select all"]);
         let item = w.laid.get(menu::menu_key()).expect("the menu is a branch of this window's tree");
         // Centred under the point (the old hub's popover), pushed in at the window's left edge.
         assert!(item.overlay.is_some_and(|o| o.modal) && item.rect.x == 0 && item.rect.y == 8, "{:?}", item.rect);
-        assert!(w.laid.get(menu::item_key(3)).is_some(), "its items are laid out");
+        assert!(w.laid.get(menu::item_key(2)).is_some(), "its items are laid out");
         // Esc closes it; keys do not reach the terminal while it is open
         w.event(InputEvent::Key { raw: 1, keysym: ESC, unshifted: ESC, base: ESC, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut cx);
         assert!(w.menu.is_none() && w.laid.get(menu::menu_key()).is_none());
@@ -343,17 +343,17 @@ mod tests {
         w.run_script(ScriptAction::TermText("hello world".into()), &mut cx);
         // over empty cells: no target, no selection
         press(&mut w, &mut cx, RIGHT, 400.0, 200.0);
-        assert_eq!(labels(&w), ["Copy", "Paste", "Open selection…", "Select all"]);
+        assert_eq!(labels(&w), ["Copy", "Paste", "Select all"]);
         assert!(w.menu.as_ref().is_some_and(|m| m.items[0].act.is_none()), "Copy is dimmed without a selection");
         // a click on "Select all" through the pointer's route
-        let r = w.laid.get(menu::item_key(3)).unwrap().rect;
+        let r = w.laid.get(menu::item_key(2)).unwrap().rect;
         press(&mut w, &mut cx, 0x110, f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
         assert!(w.menu.is_none(), "a chosen item closes the menu");
-        // the selection is there now: the menu has "Show location" for it, and Copy works and puts the text on the clipboard
+        // the selection is there now: Copy works and puts the text on the clipboard
         w.run_script(ScriptAction::TermMenu(400.0, 200.0), &mut cx);
-        assert_eq!(labels(&w), ["Show location", "Copy", "Paste", "Open selection…", "Select all"]);
+        assert_eq!(labels(&w), ["Copy", "Paste", "Select all"]);
         cx.take_copies();
-        w.run_script(ScriptAction::MenuItem(1), &mut cx);
+        w.run_script(ScriptAction::MenuItem(0), &mut cx);
         let copies = cx.take_copies();
         assert!(copies.iter().any(|(board, text)| *board == crate::app::Board::Clipboard && text.contains("hello world")), "{copies:?}");
     }

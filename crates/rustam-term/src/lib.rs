@@ -770,7 +770,11 @@ impl Screen {
             .or_else(|| self.text_link(row, col))
     }
 
-    fn explicit_link(&self, row: u16, col: u16) -> Option<Link> {
+    /// The OSC 8 link the program put on a visible cell, whatever text it shows (an address found in the text is not one).
+    pub fn explicit_link(&self, row: u16, col: u16) -> Option<Link> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
         let cols = usize::from(self.cols);
         let link = self.visible_cell(row, col).hyperlink()?;
         let same = |index: usize| {
@@ -1165,6 +1169,10 @@ impl TermCore {
     /// See `Screen::link_at`.
     pub fn link_at(&self, row: u16, col: u16) -> Option<Link> {
         self.read(|s| s.link_at(row, col))
+    }
+    /// See `Screen::explicit_link`.
+    pub fn explicit_link(&self, row: u16, col: u16) -> Option<Link> {
+        self.read(|s| s.explicit_link(row, col))
     }
     pub fn take_frame(&mut self) -> Frame {
         self.run(Screen::take_frame)
