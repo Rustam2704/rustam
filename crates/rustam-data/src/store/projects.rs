@@ -25,6 +25,10 @@ pub struct Config {
     /// settings, "Memory"). Absent or zero or less: the machine's default (half and 80 % of the RAM).
     pub session_memory_gb: f64,
     pub sessions_memory_gb: f64,
+    /// The program that opens a file at a line when it is Ctrl+clicked as `path:line`, as a template such as
+    /// `subl {path}:{line}` or `kate -l {line} {path}`. Empty: the desktop's default editor is used when rustam knows its
+    /// line syntax, else the first known editor found on the PATH, else the file opens without the line.
+    pub open_at_line: String,
     /// Why config.toml was not used (it does not parse or cannot be read): everything above is then the built-in
     /// default, and the window says so once instead of quietly running with other roots.
     #[serde(skip)]
@@ -46,6 +50,7 @@ impl Default for Config {
             prompt_continue: CONTINUE_PROMPT.into(),
             session_memory_gb: 0.0,
             sessions_memory_gb: 0.0,
+            open_at_line: String::new(),
             load_error: None,
         }
     }
@@ -488,5 +493,17 @@ mod config_tests {
         fs::write(&path, "depth = 2\n").unwrap();
         let config = load_config(&path, None);
         assert_eq!((config.depth, config.load_error), (2, None));
+    }
+    #[test]
+    fn the_open_at_line_template_loads_and_an_old_config_without_it_loads_too() {
+        let dir = crate::test_dir::TestDir::new("projects", "config-open-at-line");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "depth = 2\nopen_at_line = \"subl {path}:{line}\"\n").unwrap();
+        let config = load_config(&path, None);
+        assert_eq!((config.open_at_line.as_str(), config.depth, config.load_error), ("subl {path}:{line}", 2, None));
+        fs::write(&path, "depth = 3\n").unwrap();
+        let config = load_config(&path, None);
+        assert_eq!((config.open_at_line.as_str(), config.depth, config.load_error), ("", 3, None));
     }
 }

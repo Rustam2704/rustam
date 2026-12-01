@@ -422,6 +422,8 @@ pub(super) struct Local {
     /// Where a relative name is looked for after the session's folder and the home: the session's project and the
     /// project roots of the settings, as the window gave them (`Pane::set_roots`).
     roots: Vec<PathBuf>,
+    /// The template that opens a file at a line, from the settings (`Pane::set_open_at_line`).
+    open_at_line: Option<String>,
     /// The number of the last text this node asked its session to paste (`Message::Paste`).
     pub(super) pastes: u64,
     /// What the context menu shown last acts on ("Open", "Show in file manager", "Copy path"): the path or address its
@@ -481,8 +483,13 @@ impl Pane {
             eprintln!("rustam: opening a path: the node has no event loop yet");
             return false;
         };
-        opener.start(job, Search { cwd: self.local.cwd.clone(), roots: self.local.roots.clone() });
+        opener.start(job, Search { cwd: self.local.cwd.clone(), roots: self.local.roots.clone(), open_at_line: self.local.open_at_line.clone() });
         true
+    }
+
+    /// The template of the settings that opens a file at a line (`Local::open_at_line`), from the window.
+    pub fn set_open_at_line(&mut self, template: Option<String>) {
+        self.local.open_at_line = template;
     }
 
     /// The search roots of the node's paths (`Local::roots`), from the window: the session's project, then the project
