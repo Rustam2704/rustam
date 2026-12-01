@@ -401,6 +401,9 @@ fn click_row(key: Key) -> Node {
 }
 /// The button over the terminal: the number of the shown session's questions, when it has any; it opens and closes the
 /// panel.
+/// The width of the panel's text buttons (Send, Dismiss): 110 where the panel has room, less in a panel narrower than its
+/// least (over the work area of a narrow window, `fold.rs`), so no button goes past its edge.
+fn button_w() -> rustam_tree::AxisRule { rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(110.0) } }
 pub fn button(count: usize, open: bool) -> Node {
     let label = if count == 0 { "Questions".to_owned() } else { format!("Questions {count}") };
     let mut n = icon_button(button_key(), &label);
@@ -491,12 +494,12 @@ impl Questions {
             let mut buttons = Node::new(set_key(id).child_text("buttons"), Kind::Row);
             buttons.size.w = fill(); buttons.flex.gap = 8.0;
             let mut send = text_button(send_key(id), if shown.sending.is_some() { "Sending…" } else { "Send" });
-            send.size.w = fixed(110.0); send.size.h = fixed(32.0);
+            send.size.w = button_w(); send.size.h = fixed(32.0);
             send.behave.tooltip = Some("Send the answers to the session (Ctrl+Enter)".into());
             send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
             ring(&mut send, focus == Some(Spot::Send(k)));
             let mut dismiss = text_button(dismiss_key(id), "Dismiss");
-            dismiss.size.w = fixed(110.0); dismiss.size.h = fixed(32.0);
+            dismiss.size.w = button_w(); dismiss.size.h = fixed(32.0);
             dismiss.behave.tooltip = Some("Drop these questions without an answer".into());
             ring(&mut dismiss, focus == Some(Spot::Dismiss(k)));
             buttons.children.push(if shown.sending.is_some() { super::view::dimmed(send) } else { send });
@@ -551,7 +554,7 @@ impl Questions {
         if !cards.is_empty() {
             let sending = own.is_some_and(|o| o.sending.is_some());
             let mut send = text_button(own_send_key(), if sending { "Sending…" } else { "Send" });
-            send.size.w = fixed(110.0); send.size.h = fixed(32.0);
+            send.size.w = button_w(); send.size.h = fixed(32.0);
             send.behave.tooltip = Some("Send your cards to the session as one message (Ctrl+Enter)".into());
             send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
             ring(&mut send, focus == Some(Spot::OwnSend));

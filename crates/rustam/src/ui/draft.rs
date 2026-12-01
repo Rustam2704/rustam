@@ -91,7 +91,9 @@ pub(super) struct Target { pub session: String, pub name: String, pub live: bool
 
 /// What the strip shows: the panel open or not, and the start of the selected session's draft.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct StripLook { pub open: bool, pub preview: Option<String>, pub name: Option<String> }
+pub struct StripLook { pub open: bool, pub preview: Option<String>, pub name: Option<String>,
+    /// The window is narrow enough that its columns hide (`fold.rs`): the keys' hint goes (its tooltip still says them).
+    pub narrow: bool }
 
 /// The strip at the bottom of the window (`view::view_with` puts it under the columns).
 pub fn strip(look: &StripLook) -> Node {
@@ -115,7 +117,7 @@ pub fn strip(look: &StripLook) -> Node {
     let mut preview = text(strip_key().child_text("preview"), said, color, 12.0, true);
     preview.size.w = fill();
     n.children.push(preview);
-    n.children.push(content(text(strip_key().child_text("keys"), KEY_HINT, MUTED, 11.0, false)));
+    if !look.narrow { n.children.push(content(text(strip_key().child_text("keys"), KEY_HINT, MUTED, 11.0, false))); }
     n.children.push(content(text(strip_key().child_text("arrow"), if look.open { "▾" } else { "▴" }, MUTED, 12.0, false)));
     n
 }
@@ -134,7 +136,8 @@ fn button(key: Key, label: &str, tooltip: String, enabled: bool, suggested: bool
         b.style.fill = Some(Fills { normal: BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
         b.style.stroke = Some(Stroke { color: EDGE, width: 1.0 });
     }
-    b.size.w = fixed(BUTTON_W); b.size.h = fixed(30.0);
+    // `BUTTON_W` where the panel has room; in a narrow window down to the label's own width, so both stay in it.
+    b.size.w = AxisRule { rule: SizeRule::Fill(1), min: None, max: Some(BUTTON_W) }; b.size.h = fixed(30.0);
     b.flex.justify = rustam_tree::Justify::Center;
     b.behave.tooltip = Some(tooltip);
     if enabled { b } else { super::view::dimmed(b) }
@@ -175,7 +178,7 @@ impl Ui {
     pub(super) fn draft_strip(&self) -> Node {
         let target = self.draft_target();
         let preview = target.as_ref().and_then(|t| preview_of(&self.draft_text(&t.session)));
-        strip(&StripLook { open: self.drafts.open, preview, name: target.map(|t| t.name) })
+        strip(&StripLook { open: self.drafts.open, preview, name: target.map(|t| t.name), narrow: self.state.room().hidden })
     }
     /// The panel opens (the editor takes the keyboard) or closes (the terminal takes it back when the editor had it).
     pub(super) fn draft_toggle(&mut self) -> bool {

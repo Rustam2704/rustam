@@ -928,13 +928,19 @@ impl Context<'_> {
                             })
                         }
                     };
+                    // Never larger than the window: a box wider or taller than a narrow window is given the window's
+                    // size, its parts that fill it narrowing and its scroll areas scrolling, instead of going past its
+                    // edges.
                     let size = SizePx {
-                        w: desired.w.max(if overlay.min_width_of_anchor {
-                            anchor.w
-                        } else {
-                            0
-                        }),
-                        h: desired.h,
+                        w: desired
+                            .w
+                            .max(if overlay.min_width_of_anchor {
+                                anchor.w
+                            } else {
+                                0
+                            })
+                            .min(self.window.w),
+                        h: desired.h.min(self.window.h),
                     };
                     let rect = self.overlay_rect(anchor, size, overlay.prefer);
                     path.push(i);

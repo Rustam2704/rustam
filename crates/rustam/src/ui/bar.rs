@@ -502,7 +502,10 @@ pub fn more_branch(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>, acts
         if tool.works(row) { b } else { let mut b = dimmed(b); b.behave.tooltip = off_reason(tool).map(Into::into); b }
     }));
     if acts && let Some(own) = &row.own { items.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim))); }
-    for item in &mut items { item.size.w = fill(); item.size.h = fixed(ROW); item.flex.justify = rustam_tree::Justify::Start; }
+    for item in &mut items {
+        item.size.w = fill(); item.size.h = fixed(ROW); item.flex.justify = rustam_tree::Justify::Start;
+        item.style.padding.left = 10.0; item.style.padding.right = 10.0;
+    }
     let mut list = Node::new(more_branch_key().child_text("list"), Kind::Col);
     list.size.w = fill();
     list.flex.gap = GAP;
