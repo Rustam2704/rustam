@@ -609,6 +609,13 @@ impl Pane {
         }
         shown
     }
+    /// The mark of `show_lines` goes (the chat panel's click found no place this time), drawn at once.
+    pub fn clear_mark(&mut self, cx: &mut Cx) {
+        if self.core.clear_mark() {
+            self.unconsumed = true;
+            self.settle(cx);
+        }
+    }
 
     pub(crate) fn size_message(&self) -> Resize {
         let (cols, rows) = self.core.size();

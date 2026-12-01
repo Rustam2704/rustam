@@ -255,6 +255,8 @@ impl Link {
     pub fn cancel_restore(&mut self) { if self.want.as_ref().is_some_and(|w| !w.by_owner) { self.want = None; } }
     #[cfg(test)]
     pub fn store(&self) -> Option<&Store> { self.store.as_ref() }
+    #[cfg(test)]
+    pub fn store_mut(&mut self) -> Option<&mut Store> { self.store.as_mut() }
     pub fn is_waiting(&self) -> bool { self.waiting.is_some() }
     /// The session id the tab of the start on its way stands for (its node waits for the session: `Pane::hold`).
     pub(super) fn starting(&self) -> Option<&str> { self.waiting.as_ref().map(Waiting::shown) }
