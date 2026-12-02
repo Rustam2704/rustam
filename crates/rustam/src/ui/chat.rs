@@ -74,6 +74,8 @@ const MORE: f32 = 24.0;
 const NEWER: f32 = 32.0;
 /// A message longer than this many characters shows its start until it is unfolded.
 const FOLD: usize = 1200;
+/// What the note of a message that is only in the panel adds: how to take its text (`Ui::chat_event`).
+const SELECT_HINT: &str = "Hold Shift and drag to select its text.";
 /// The most blocks the panel keeps: the newest (a conversation of days has tens of thousands).
 const KEEP: usize = 20_000;
 
@@ -153,6 +155,9 @@ pub struct Chat {
     viewport: i32,
     /// The terminal had the keyboard when the pointer pressed on the panel or its button: the click gives it back.
     keys_at_press: Option<bool>,
+    /// The last press of the left button on the messages was with Shift held: it only selects, so its click is no click on
+    /// a message, a link or «Show all» (`Ui::chat_click` takes it).
+    select_only: bool,
     /// The note line's height, device px (0: no note), measured in `prepare`.
     note_h: i32,
     /// How many messages of each kind the conversation kept has (`Sort as usize`): a kind it has none of has no switch.
@@ -186,7 +191,7 @@ impl Default for Chat {
     fn default() -> Self {
         Self { opened: BTreeSet::new(), showing: false, sorts: DEFAULT_SORTS, source: None, follow: None, generation: 0, tx: None, inbox: Rc::default(),
             body: Body::Reading, blocks: Vec::new(), first: 0, pager: Pager::new(0, 0), unfolded: BTreeSet::new(), note: None, marked: None,
-            to_end: false, frame: Frame::default(), scale: 0, width: 0, viewport: 0, keys_at_press: None, note_h: 0, counts: [0; SORTS.len()], rows: Vec::new(),
+            to_end: false, frame: Frame::default(), scale: 0, width: 0, viewport: 0, keys_at_press: None, select_only: false, note_h: 0, counts: [0; SORTS.len()], rows: Vec::new(),
             select: ReadSelect::default(), parsed: RefCell::default(), session: None, parked: HashMap::new(), partial: false, unseen: 0 }
     }
 }
@@ -601,7 +606,7 @@ impl Chat {
         n.style.radius = 6.0;
         n.style.fill = Some(Fills { normal: plate_of(sort), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
         if self.marked == Some(card.id) { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.5 }); }
-        n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Show in the terminal".into()), ..Behave::default() };
+        n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Click: show in the terminal. Shift+drag: select the text".into()), ..Behave::default() };
         let mut words = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(spec_of(block, &doc))));
         words.size.w = fill(); words.size.h = fill();
         // Named to the selection in the panel's order: a drag selects over messages, a copy puts a line between them. The
@@ -797,19 +802,25 @@ impl Ui {
         true
     }
     /// A press of the pointer on the panel or its button: whether the terminal had the keyboard, so the click gives it
-    /// back (`chat_click`). Takes nothing.
+    /// back (`chat_click`); and whether it is a press of the left button with Shift on the messages, which only selects
+    /// (`select_only`). Takes nothing.
     pub(super) fn chat_press(&mut self, ev: &InputEvent) {
-        let InputEvent::PointerButton { x, y, pressed: true, .. } = ev else { return };
+        let InputEvent::PointerButton { x, y, button, pressed: true } = ev else { return };
         let hit = rustam_tree::hit(&self.laid, self.point(*x, *y));
         // The window's own nodes holding it (a selection of the panel took it for Ctrl+C) count as the terminal's: a
         // click on a message gives it back.
         self.chat.keys_at_press = (hit.contains(&panel_key()) || hit.contains(&button_key())).then(|| self.term_keys() || self.keys == Holder::Window);
+        // On the messages: in their scroll, not on its bar's thumb (a press there drags the bar, Shift or not).
+        let thumb = hit.first().and_then(|k| self.laid.get(*k)).is_some_and(|i| i.kind_tag == rustam_tree::KindTag::ScrollThumb);
+        self.chat.select_only = *button == 0x110 && self.chat.showing && self.fields.shift() && hit.contains(&scroll_key()) && !thumb;
     }
     /// The selection of the messages' text, by the Reports panel's code (`read_select.rs`, `report_event`): the left
     /// button presses, drags and lets go (the tree still gets each, so a click without a move is a click on the message;
     /// a drag lets the tree's press go, so its release scrolls the terminal nowhere). A drag that selected puts the text
     /// on PRIMARY and takes the keyboard from the terminal, so Ctrl+C copies it there and not into the program; the
-    /// right button opens the text's menu (Copy, Select All). True when taken.
+    /// right button opens the text's menu (Copy, Select All). With Shift held a press on the messages only selects
+    /// (`chat_press`): it starts at the nearest place of their text (in a message's margin too), and its click scrolls the
+    /// terminal nowhere, marks nothing and opens nothing (`chat_click`). True when taken.
     pub(super) fn chat_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         if !self.chat.showing { return false; }
         let scale = self.state.scale120;
@@ -818,7 +829,7 @@ impl Ui {
                 let p = self.point(*x, *y);
                 if !rustam_tree::hit(&self.laid, p).contains(&panel_key()) { return false; }
                 match *button {
-                    0x110 => { if self.chat.select.press(&self.laid, p, (*x, *y), cx.now(), scale, cx) { self.rebuild(cx); } false }
+                    0x110 => { if self.chat.select.press(&self.laid, p, (*x, *y), cx.now(), scale, self.chat.select_only, cx) { self.rebuild(cx); } false }
                     0x111 => { self.open_report_menu(p, cx); true }
                     _ => false,
                 }
@@ -862,7 +873,9 @@ impl Ui {
     }
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn chat_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
-        let done = self.chat_click_key(key, cx);
+        // A press with Shift only selected: the click of a message, its link or its «Show all» does nothing more.
+        let message = self.chat.showing && self.chat.frame.cards.iter().any(|c| [message_key(c.id), message_key(c.id).child_text("text"), more_key(c.id), more_key(c.id).child_text("label")].contains(&key));
+        let done = if self.chat.select_only && message { Some(false) } else { self.chat_click_key(key, cx) };
         // The panel takes no keyboard: the terminal keeps what it had at the press.
         if done.is_some() && self.chat.keys_at_press.take() == Some(true) { self.give_keys(Holder::Terminal); }
         done
@@ -926,8 +939,9 @@ impl Ui {
         if found.is_err() { self.with_pane(cx, |pane, cx| pane.clear_mark(cx)); }
         self.chat.note = match found {
             Ok(place) => if self.with_pane(cx, |pane, cx| pane.show_lines(place.first, place.last, cx)) == Some(true) { None } else { Some("The terminal changed before it could scroll there.".into()) },
-            Err(find::Missing::NotDrawn) => Some(format!("Claude Code does not draw {} in the terminal.", sort.what())),
-            Err(find::Missing::NotFound) => Some(format!("This message is not in the terminal's history: {}.", match sort {
+            // The message is only here: the note says how to take its text.
+            Err(find::Missing::NotDrawn) => Some(format!("Claude Code does not draw {} in the terminal. {SELECT_HINT}", sort.what())),
+            Err(find::Missing::NotFound) => Some(format!("This message is not in the terminal's history: {}. {SELECT_HINT}", match sort {
                 Sort::Tools | Sort::Output => "Claude Code drew it folded, or the history begins after it",
                 _ => "the history begins after it (the conversation was resumed, cleared or compacted, or the history is shorter)",
             })),
@@ -1358,6 +1372,68 @@ mod tests {
         assert_eq!(r.ui.chat.marked, Some(2), "a click is still a click on the message");
         assert_eq!(r.ui.chat.select.selected(), None, "and takes the selection away");
         assert!(r.ui.term_keys(), "the terminal has the keyboard again");
+    }
+
+    /// With Shift held a press on the messages only selects: its click scrolls the terminal nowhere, marks nothing and
+    /// writes no note; a drag selects (PRIMARY, then Ctrl+C), from a message's margin too; two and three clicks select
+    /// the word and the line. Without Shift a click is still a click on the message, and its note says how to select.
+    #[test]
+    fn with_shift_a_press_on_the_messages_only_selects_and_without_it_a_click_jumps() {
+        use crate::app::Board;
+        use crate::wl::input::Modifiers;
+        let mut r = window("chat-shift", &(conversation() + &user("one more\nthe last line")));
+        open(&mut r);
+        let shift = |r: &mut Rig, on: bool| r.ui.event(InputEvent::Modifiers(Modifiers { shift: on, ..Modifiers::default() }), &mut r.cx);
+        let centre = |r: &Rig, key: Key| { let i = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is laid")).inner; (f64::from(i.x + i.w / 2), f64::from(i.y + i.h / 2)) };
+        let button = |r: &mut Rig, (x, y): (f64, f64), pressed: bool| r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed }, &mut r.cx);
+        // A click with Shift: nothing but the (empty) selection.
+        shift(&mut r, true);
+        click(&mut r, message_key(0).child_text("text"));
+        assert_eq!((r.ui.chat.marked, r.ui.chat.note.as_deref()), (None, None), "no jump, no mark, no note");
+        // A drag with Shift from the margin of message 7 (beside its text, on no text) to message 0.
+        let card = r.ui.laid.get(message_key(7)).unwrap().rect;
+        let margin = (f64::from(card.x + 2), f64::from(card.y + card.h / 2));
+        let (bx, by) = centre(&r, message_key(0).child_text("text"));
+        r.ui.event(InputEvent::PointerMove { x: margin.0, y: margin.1 }, &mut r.cx);
+        button(&mut r, margin, true);
+        r.ui.event(InputEvent::PointerMove { x: bx, y: by }, &mut r.cx);
+        r.cx.take_copies();
+        button(&mut r, (bx, by), false);
+        let copies = r.cx.take_copies();
+        let [(Board::Primary, text)] = copies.as_slice() else { panic!("one copy to PRIMARY: {copies:?}") };
+        // In the rig a place in a text is its end: from the end of message 0 to the end of message 7.
+        assert!(!text.contains("first question") && text.contains("first answer") && text.contains("second answer"), "{text:?}");
+        assert_eq!((r.ui.chat.marked, r.ui.chat.note.as_deref()), (None, None), "the drag scrolled the terminal nowhere");
+        shift(&mut r, false);
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        for pressed in [true, false] {
+            r.ui.event(InputEvent::Key { raw: 46, keysym: 0x63, unshifted: 0x63, base: 0x63, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
+        }
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, text.clone())], "Ctrl+C copies it");
+        r.ui.event(InputEvent::Modifiers(Modifiers::default()), &mut r.cx);
+        // Without Shift a press in the margin selects nothing: the drag is no selection.
+        let card = r.ui.laid.get(message_key(7)).unwrap().rect;
+        let margin = (f64::from(card.x + 2), f64::from(card.y + card.h / 2));
+        r.ui.event(InputEvent::PointerMove { x: margin.0, y: margin.1 }, &mut r.cx);
+        button(&mut r, margin, true);
+        r.ui.event(InputEvent::PointerMove { x: bx, y: by }, &mut r.cx);
+        button(&mut r, (bx, by), false);
+        assert_eq!(r.ui.chat.select.selected(), None);
+        // Two and three clicks with Shift on the last message (in the rig a place in a text is its end): its last word,
+        // then its last line; the terminal is not scrolled.
+        let last = message_key(9).child_text("text");
+        shift(&mut r, true);
+        click(&mut r, last);
+        click(&mut r, last);
+        assert_eq!(r.ui.chat.select.selected().as_deref(), Some("line"), "two clicks: the word");
+        click(&mut r, last);
+        assert_eq!(r.ui.chat.select.selected().as_deref(), Some("the last line"), "three clicks: the line");
+        assert_eq!((r.ui.chat.marked, r.ui.chat.note.as_deref()), (None, None));
+        shift(&mut r, false);
+        // Without Shift: a click on the message, and the note of a message the history does not hold says how to select.
+        click(&mut r, message_key(0).child_text("text"));
+        assert_eq!(r.ui.chat.marked, Some(0), "a click is a click on the message");
+        assert!(r.ui.chat.note.as_deref().is_some_and(|n| n.ends_with("Hold Shift and drag to select its text.")), "{:?}", r.ui.chat.note);
     }
 
     #[test]

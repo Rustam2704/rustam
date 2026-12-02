@@ -1,7 +1,7 @@
 //! The selection of read-only text over the text leaves of a panel (the Reports panel; any panel whose text is a tree of
 //! text leaves can hold one): a press and a drag of the left button select from the place pressed to the place under the
-//! pointer, two clicks select the word and the drag goes on by words, a click without a move leaves no selection. The
-//! places are found as the reader's (`reader::spot_in`, `reader::word_at`, the same clicks and slop); the selection is drawn
+//! pointer, two clicks select the word and the drag goes on by words, three the line and the drag goes on by lines, a
+//! click without a move leaves no selection. The places are found as the reader's (`reader::spot_in`, `reader::word_at`, the same clicks and slop); the selection is drawn
 //! as an editable field's is (the leaf's spans cut at its ends, the caret's `selection` on `SELECTION_BG`).
 //!
 //! The panel names each of its texts while it is made (`text`, in reading order) with what joins it to the next one in a
@@ -39,8 +39,16 @@ fn full_of(spec: &TextSpec) -> String { spec.spans.iter().map(|s| s.text.as_str(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct End { pub key: Key, pub at: usize }
 
-/// The left button held since a press on a text: the part the press selected, whether by words, whether it moved.
-type Held = ((End, End), bool, bool);
+/// What a press selects and its drag goes on by: one click a place, two a word, three a line (the text between two new
+/// lines, over the texts joined to it by `Join::Nothing` or `Join::Tab`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit { Place, Word, Line }
+impl Unit {
+    fn of(clicks: u8) -> Self { match clicks { 0 | 1 => Unit::Place, 2 => Unit::Word, _ => Unit::Line } }
+}
+
+/// The left button held since a press on a text: the part the press selected, by what unit, whether it moved.
+type Held = ((End, End), Unit, bool);
 
 #[derive(Default)]
 pub(in crate::ui) struct ReadSelect {
@@ -51,10 +59,10 @@ pub(in crate::ui) struct ReadSelect {
     next: RefCell<Vec<Piece>>,
     /// The selection: where it began and where it runs to (in any order).
     chosen: Cell<Option<(End, End)>>,
-    /// The left button held since a press on a text: the part the press selected, by words or not, whether it moved.
+    /// The left button held since a press on a text: the part the press selected, by what unit, whether it moved.
     drag: Cell<Option<Held>>,
-    /// The last press (time, logical point, key), to tell the second click.
-    clicks: Option<(Instant, (f64, f64), Key)>,
+    /// The last press (time, logical point, key, its count of clicks), to tell the second and the third click.
+    clicks: Option<(Instant, (f64, f64), Key, u8)>,
     /// The place in a text the last press of the left button was on (none: it was on no text).
     pressed: Option<End>,
 }
@@ -112,46 +120,82 @@ impl ReadSelect {
             None => placed.first().map(|(piece, _)| End { key: piece.key, at: 0 }),
         }
     }
-    fn part(&self, e: End, words: bool) -> (End, End) {
-        if !words { return (e, e); }
-        let full = self.order(e).and_then(|(r, _)| self.shown.borrow().get(r).map(|p| full_of(&p.spec))).unwrap_or_default();
-        let (a, b) = word_at(&full, e.at.min(full.len()));
-        (End { key: e.key, at: a }, End { key: e.key, at: b })
+    fn part(&self, e: End, unit: Unit) -> (End, End) {
+        match unit {
+            Unit::Place => (e, e),
+            Unit::Word => {
+                let full = self.order(e).and_then(|(r, _)| self.shown.borrow().get(r).map(|p| full_of(&p.spec))).unwrap_or_default();
+                let (a, b) = word_at(&full, e.at.min(full.len()));
+                (End { key: e.key, at: a }, End { key: e.key, at: b })
+            }
+            Unit::Line => self.line_at(e),
+        }
+    }
+    /// The line the place `e` is on: back to the new line before it, or to the start of the first text after one that ends
+    /// a line (`Join::Line`); on to the new line after it, or to the end of the text that ends its line. A new line is not
+    /// part of it, as a terminal's three clicks take a line.
+    fn line_at(&self, e: End) -> (End, End) {
+        let shown = self.shown.borrow();
+        let Some((rank, _)) = self.order(e) else { return (e, e) };
+        let end_of = |r: usize, at: usize| End { key: shown[r].key, at };
+        let (mut r, mut cut) = (rank, e.at);
+        let start = loop {
+            let full = full_of(&shown[r].spec);
+            if let Some(i) = full.get(..cut.min(full.len())).and_then(|s| s.rfind('\n')) { break end_of(r, i + 1); }
+            if r == 0 || shown[r - 1].join == Join::Line { break end_of(r, 0); }
+            (r, cut) = (r - 1, usize::MAX);
+        };
+        let (mut r, mut from) = (rank, e.at);
+        let end = loop {
+            let full = full_of(&shown[r].spec);
+            let from_c = from.min(full.len());
+            if let Some(i) = full.get(from_c..).and_then(|s| s.find('\n')) { break end_of(r, from_c + i); }
+            if shown[r].join == Join::Line || r + 1 == shown.len() { break end_of(r, full.len()); }
+            (r, from) = (r + 1, 0);
+        };
+        (start, end)
     }
     /// A press of the left button at the device point `p` (logical `at`): on a text it puts the selection's start there,
-    /// or selects the word on the second click; elsewhere the selection goes. True when what is shown changed.
-    pub(in crate::ui) fn press(&mut self, laid: &Laid, p: Point, at: (f64, f64), now: Instant, scale: u32, cx: &Cx) -> bool {
+    /// or selects the word on the second click and the line on the third; elsewhere the selection goes. `near`: a press
+    /// beside the texts (in a message's margin, between two messages) starts at the nearest place of them (`end_at`), as
+    /// a press on a text does. True when what is shown changed.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ui) fn press(&mut self, laid: &Laid, p: Point, at: (f64, f64), now: Instant, scale: u32, near: bool, cx: &Cx) -> bool {
         let had = self.ordered().is_some();
-        self.pressed = self.end_at(laid, p, scale, cx, true);
+        self.pressed = self.end_at(laid, p, scale, cx, !near);
         let Some(end) = self.pressed else {
             self.chosen.set(None); self.drag.set(None); self.clicks = None;
             return had;
         };
-        let second = self.clicks.is_some_and(|(t, q, key)| key == end.key && now.saturating_duration_since(t) <= MULTI_CLICK && (q.0 - at.0).abs() <= CLICK_SLOP && (q.1 - at.1).abs() <= CLICK_SLOP);
-        self.clicks = Some((now, at, end.key));
-        let part = self.part(end, second);
+        let count = match self.clicks {
+            Some((t, q, key, n)) if key == end.key && now.saturating_duration_since(t) <= MULTI_CLICK && (q.0 - at.0).abs() <= CLICK_SLOP && (q.1 - at.1).abs() <= CLICK_SLOP => if n >= 3 { 1 } else { n + 1 },
+            _ => 1,
+        };
+        self.clicks = Some((now, at, end.key, count));
+        let unit = Unit::of(count);
+        let part = self.part(end, unit);
         self.chosen.set(Some(part));
-        self.drag.set(Some((part, second, false)));
-        had || second
+        self.drag.set(Some((part, unit, false)));
+        had || unit != Unit::Place
     }
     /// The pointer moved with the button held since a press on a text: the selection runs from the part pressed to the
     /// place (or word) under it. True when it changed.
     pub(in crate::ui) fn drag_to(&mut self, laid: &Laid, p: Point, scale: u32, cx: &Cx) -> bool {
-        let Some((origin, words, _)) = self.drag.get() else { return false };
+        let Some((origin, unit, _)) = self.drag.get() else { return false };
         let Some(end) = self.end_at(laid, p, scale, cx, false) else { return false };
-        let (from, to) = self.part(end, words);
+        let (from, to) = self.part(end, unit);
         let (Some(o), Some(f)) = (self.order(origin.0), self.order(from)) else { return false };
         let next = if f < o { (origin.1, from) } else { (origin.0, to) };
         let changed = self.chosen.get() != Some(next);
-        if changed { self.drag.set(Some((origin, words, true))); }
+        if changed { self.drag.set(Some((origin, unit, true))); }
         self.chosen.set(Some(next));
         changed
     }
     /// The button went up: a click without a move leaves no selection (true when that took one off the screen); a drag
     /// leaves its selection. The selected text comes with it.
     pub(in crate::ui) fn release(&mut self) -> (bool, Option<String>) {
-        let Some((_, words, moved)) = self.drag.take() else { return (false, None) };
-        if !moved && !words { let had = self.ordered().is_some(); self.chosen.set(None); return (had, None); }
+        let Some((_, unit, moved)) = self.drag.take() else { return (false, None) };
+        if !moved && unit == Unit::Place { let had = self.ordered().is_some(); self.chosen.set(None); return (had, None); }
         (false, self.selected())
     }
     /// The text and the byte of it the last press of the left button was on (`end_at` at the press); none when it was on no
@@ -264,10 +308,31 @@ mod tests {
         sel.built();
         let none = (End { key: Key::from_text("t"), at: 0 }, End { key: Key::from_text("t"), at: 0 });
         sel.chosen.set(Some(none));
-        sel.drag.set(Some((none, false, false)));
+        sel.drag.set(Some((none, Unit::Place, false)));
         assert_eq!(sel.release(), (false, None));
-        sel.drag.set(Some((none, false, true)));
+        sel.drag.set(Some((none, Unit::Place, true)));
         sel.chosen.set(Some((End { key: Key::from_text("t"), at: 0 }, End { key: Key::from_text("t"), at: 3 })));
         assert_eq!(sel.release(), (false, Some("Tit".into())));
+    }
+
+    /// Three clicks take the line of the place: within a text between its new lines, and over the texts joined to it
+    /// without a new line (the words of a line of the Reports panel), up to the texts that end a line.
+    #[test]
+    fn a_line_is_the_text_between_new_lines_over_the_texts_of_one_line() {
+        let sel = ReadSelect::default();
+        let k = Key::from_text;
+        for (key, value, join) in [("m", "You · 20:24\nfirst line\nsecond line", Join::Line), ("w1", "one ", Join::Nothing), ("w2", "two", Join::Tab), ("w3", "three", Join::Line), ("n", "next", Join::Line)] {
+            let _ = sel.text(leaf(key, value), join);
+        }
+        sel.built();
+        let line = |sel: &ReadSelect, key: &str, at: usize| { sel.chosen.set(Some(sel.line_at(End { key: k(key), at }))); sel.selected().unwrap_or_default() };
+        assert_eq!(line(&sel, "m", 15), "first line", "the middle line of a message");
+        assert_eq!(line(&sel, "m", 2), "You · 20:24", "its first line, up to the new line");
+        assert_eq!(line(&sel, "m", 30), "second line", "its last line, up to its end");
+        assert_eq!(line(&sel, "w2", 1), "one two\tthree", "the texts of one line");
+        assert_eq!(line(&sel, "n", 0), "next");
+        assert_eq!(Unit::of(1), Unit::Place);
+        assert_eq!(Unit::of(2), Unit::Word);
+        assert_eq!(Unit::of(3), Unit::Line);
     }
 }
