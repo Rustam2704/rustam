@@ -43,11 +43,15 @@ pub struct Input {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskSet { pub session: String, pub id: String, pub title: Option<String>, pub questions: Vec<Question> }
 
-/// The owner's draft for a set; `answers[i]` is question `i` (missing entries = empty answer).
+/// The owner's draft for a set; `answers[i]` is question `i` (missing entries = empty answer). `done` lists the questions
+/// already sent or dismissed one by one (their places in the set, in rising order): the set's file is never changed, so
+/// each question keeps its number; a draft of a window before them has no `done` and means none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
     #[serde(default)]
     pub answers: Vec<Answer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,16 +219,27 @@ fn indent(line: &str) -> String {
     if line.trim().is_empty() { String::new() } else { format!("   {line}") }
 }
 
-/// The text the window sends back to Claude Code: each question with what was chosen and written.
+/// The text the window sends back to Claude Code: each question not yet done (`Draft::done`) with what was chosen and
+/// written, under its number in the set.
 pub fn answer_text(set: &AskSet, draft: &Draft) -> String {
+    answers_of(set, draft, (0..set.questions.len()).filter(|i| !draft.done.contains(i)))
+}
+
+/// The text of the answer to question `q` alone: the set's heading and that question under its number in the set.
+pub fn question_text(set: &AskSet, draft: &Draft, q: usize) -> String {
+    answers_of(set, draft, std::iter::once(q).filter(|q| *q < set.questions.len()))
+}
+
+fn answers_of(set: &AskSet, draft: &Draft, which: impl Iterator<Item = usize>) -> String {
     let header = match set.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         Some(title) => format!("Answers to your questions: {title}"),
         None => "Answers to your questions:".into(),
     };
     let mut lines = vec![header, String::new()];
     let empty = Answer::default();
-    for (i, question) in set.questions.iter().enumerate() {
-        if i > 0 { lines.push(String::new()); }
+    for (n, i) in which.enumerate() {
+        let question = &set.questions[i];
+        if n > 0 { lines.push(String::new()); }
         let mut short = question.short.trim_end().lines();
         lines.push(format!("{}. {}", i + 1, short.next().unwrap_or_default()));
         lines.extend(short.map(indent));
@@ -354,7 +369,7 @@ mod tests {
         let root = TestDir::new("ask", "draft");
         let id = write_set(&root, "s1", &input(), at(1)).unwrap();
         assert_eq!(read_draft(&root, "s1", &id), Draft::default());
-        let draft = Draft { answers: vec![Answer { chosen: vec![1], text: "because".into() }, Answer::default()] };
+        let draft = Draft { answers: vec![Answer { chosen: vec![1], text: "because".into() }, Answer::default()], done: Vec::new() };
         write_draft(&root, "s1", &id, &draft).unwrap();
         assert_eq!(read_draft(&root, "s1", &id), draft);
         assert_eq!(names(&root.join("s1")), [format!("{id}.answers.json"), format!("{id}.json")], "no temp file left");
@@ -422,16 +437,37 @@ mod tests {
     #[test]
     fn answer_text_lists_each_question() {
         let pick = Question { short: "Side?".into(), details: Some("ignored".into()), options: vec!["Left".into(), "Right".into(), "Top".into()], multi: true, images: Vec::new() };
-        let draft = Draft { answers: vec![
+        let mut draft = Draft { answers: vec![
             Answer { chosen: vec![2, 0, 9], text: "both\n\n  and more  \n\n".into() },
             Answer { chosen: vec![], text: "  ".into() },
-        ] };
-        let text = answer_text(&set(Some("Panel"), vec![pick, q("Why?\nReally?"), q("Third?")]), &draft);
+        ], done: Vec::new() };
+        let three = set(Some("Panel"), vec![pick, q("Why?\nReally?"), q("Third?")]);
+        let text = answer_text(&three, &draft);
         assert_eq!(text, "Answers to your questions: Panel\n\n1. Side?\n   Chosen: Left; Top\n   both\n\n     and more\n\n2. Why?\n   Really?\n   (no answer)\n\n3. Third?\n   (no answer)");
-        let only = Draft { answers: vec![Answer { chosen: vec![5], text: String::new() }] };
+        let only = Draft { answers: vec![Answer { chosen: vec![5], text: String::new() }], done: Vec::new() };
         assert_eq!(answer_text(&set(None, vec![q("One?")]), &only), "Answers to your questions:\n\n1. One?\n   (no answer)");
-        let typed = Draft { answers: vec![Answer { chosen: vec![], text: "yes".into() }] };
+        let typed = Draft { answers: vec![Answer { chosen: vec![], text: "yes".into() }], done: Vec::new() };
         assert_eq!(answer_text(&set(None, vec![q("One?")]), &typed), "Answers to your questions:\n\n1. One?\n   yes");
+        // One question alone: the set's heading and that question under its own number.
+        assert_eq!(question_text(&three, &draft, 0), "Answers to your questions: Panel\n\n1. Side?\n   Chosen: Left; Top\n   both\n\n     and more");
+        assert_eq!(question_text(&three, &draft, 2), "Answers to your questions: Panel\n\n3. Third?\n   (no answer)");
+        // The questions done one by one are not in the answer to the rest, which keep their numbers.
+        draft.done = vec![0];
+        assert_eq!(answer_text(&three, &draft), "Answers to your questions: Panel\n\n2. Why?\n   Really?\n   (no answer)\n\n3. Third?\n   (no answer)");
+    }
+
+    /// A draft with questions done reads back with them; a draft of a window before them (no `done`) reads as none done,
+    /// and a draft with none done is written without the field, as before.
+    #[test]
+    fn the_questions_done_are_kept_in_the_draft_and_an_old_draft_has_none() {
+        let root = TestDir::new("ask", "done");
+        let id = write_set(&root, "s1", &input(), at(1)).unwrap();
+        let draft = Draft { answers: vec![Answer::default(), Answer { chosen: vec![], text: "two".into() }], done: vec![0] };
+        write_draft(&root, "s1", &id, &draft).unwrap();
+        assert_eq!(read_draft(&root, "s1", &id), draft);
+        let old: Draft = serde_json::from_slice(br#"{"answers": [{"chosen": [1], "text": "x"}]}"#).unwrap();
+        assert!(old.done.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("done"));
     }
 
     type Seen = Rc<RefCell<Vec<AskChange>>>;
@@ -461,7 +497,7 @@ mod tests {
         write_set(&root, "s1", &input(), at(2)).unwrap();
         assert!(until(&mut loop_, || has(&seen, &session("s1"))), "a set in a known session folder is announced");
         seen.borrow_mut().clear();
-        write_draft(&root, "s1", &id, &Draft { answers: vec![Answer::default()] }).unwrap();
+        write_draft(&root, "s1", &id, &Draft { answers: vec![Answer::default()], done: Vec::new() }).unwrap();
         fs::write(root.join("s1/.note.json"), b"x").unwrap();
         write_cards(&root, "s1", &["mine".to_owned()]).unwrap();
         write_cards(&root, "s1", &[]).unwrap();
