@@ -157,6 +157,12 @@ pub fn sample_path() -> PathBuf { PathBuf::from("/rustam-sample/transcript.jsonl
 /// The transcript of the sample's saved conversation: a real file named by `RUSTAM_SAMPLE_TRANSCRIPT` (the rig measures the
 /// reader on a big conversation with it), otherwise the one made in memory.
 pub fn sample_conversation_path() -> PathBuf { std::env::var_os("RUSTAM_SAMPLE_TRANSCRIPT").map_or_else(sample_path, PathBuf::from) }
+/// The session behind the sample's terminal tab: a live session named by `RUSTAM_SAMPLE_TAB` (the rig measures a terminal with
+/// the Chat panel beside it with it: the tab's conversation is `sample_conversation_path`), otherwise "sample-tab", which no
+/// session has.
+pub fn sample_tab_session() -> String {
+    std::env::var("RUSTAM_SAMPLE_TAB").ok().filter(|id| rustam_proto::names::valid_id(id)).unwrap_or_else(|| "sample-tab".into())
+}
 /// A conversation of 300 blocks, made in memory.
 pub fn sample_transcript() -> Transcript {
     // The sample is one file read again and again: its times are the same at every reading (taken at the first one), as a file's are.
