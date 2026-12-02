@@ -294,44 +294,6 @@ fn trash_copy(session: &SessionMeta, source: &Path, sibling: &Path, base: &Path,
     }
     Ok(destination)
 }
-/// The old hub's trash entries copied into rustam's trash `base`, once (`import::carry_trash_and_usage`, which holds the
-/// settings folder's writers' lock around this call, as every caller of `trash_copy` does). The old hub kept the very
-/// same entries (`<stamp>-<folder>` with the transcript, the session's folder and `manifest.json`), so an entry is
-/// copied as it is, under its own name: through an `.incoming-*` folder renamed when complete, like `trash_copy`. An
-/// entry whose name rustam's trash already holds is that entry (copied before) and is not copied again; one without
-/// `manifest.json` is one the old hub did not finish and is no entry; anything that is not a folder is skipped. The old
-/// hub's trash is only read. Returns the number of entries copied; on an error the entry being copied is taken back
-/// and the error returned (the entries copied before it stay: a repeated call skips them by name).
-pub(crate) fn carry_old_trash(old: &Path, base: &Path) -> io::Result<usize> {
-    let entries = match fs::read_dir(old) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
-    remove_dead_incoming(base);
-    let mut copied = 0;
-    for entry in entries {
-        let entry = entry?.path();
-        let Some(name) = entry.file_name() else { continue };
-        let complete = fs::symlink_metadata(&entry).is_ok_and(|m| m.is_dir())
-            && fs::symlink_metadata(entry.join("manifest.json")).is_ok_and(|m| m.is_file());
-        let destination = base.join(name);
-        if !complete || name.to_str().is_some_and(|n| n.starts_with(INCOMING)) || destination.symlink_metadata().is_ok() { continue; }
-        fs::create_dir_all(base)?;
-        let incoming = base.join(format!("{INCOMING}{}-{}", std::process::id(), INCOMING_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
-        let filled = copy_tree(&entry, &incoming).and_then(|()| {
-            crate::trash::sync_dir(&incoming)?;
-            fs::rename(&incoming, &destination)?;
-            crate::trash::sync_dir(base)
-        });
-        if let Err(error) = filled {
-            let _ = fs::remove_dir_all(if incoming.exists() { &incoming } else { &destination });
-            return Err(io::Error::new(error.kind(), format!("{}: {error}", entry.display())));
-        }
-        copied += 1;
-    }
-    Ok(copied)
-}
 pub fn delete_to_trash_with_bg(places: &crate::load::Places, session: &SessionMeta, bg_ids: &[String]) -> io::Result<PathBuf> {
     let checked = validate(places, session, bg_ids)?;
     delete_validated(session, &checked, &trash_root(places))
