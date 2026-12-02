@@ -52,10 +52,12 @@ pub(super) fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (T
 const CHOSEN: Color = Color { r: 38, g: 79, b: 120, a: 255 };
 
 /// A paragraph of this many bytes of text or more is laid out on the reader's worker the first time it is measured: its first
-/// layout on the loop cost about 1.3 µs a byte (26 ms for 18 KB, a stall as it came into the view, 26.11).
-const LONG: usize = 4096;
-/// How much of the text such a paragraph shows until its layout comes (laid out on the loop: a few ms at most).
-const PREVIEW: usize = 3072;
+/// layout on the loop cost about 1.3 µs a byte of prose (26 ms for 18 KB, a stall as it came into the view, 26.11), and 2 to 9
+/// µs a byte of a tool's output (monospace, tables, many short words: 13 ms for 3.3 KB, 12.8 ms for 1.5 KB; 2.12, release, a
+/// 19 MB conversation), so a bound of 4 KB still let a paragraph take most of a frame on the loop.
+const LONG: usize = 1024;
+/// How much of the text such a paragraph shows until its layout comes (laid out on the loop: 3 ms at most at the cost above).
+const PREVIEW: usize = 768;
 /// The text whose width per character gives the estimate of a long paragraph's lines.
 const SAMPLE: &str = "The quick brown fox jumps over the lazy dog, 0123456789.";
 /// The height of a long paragraph until its layout comes: each line of its text as many lines of the width as its characters
@@ -1420,6 +1422,25 @@ mod tests {
         let (spec, width, scale) = (long.spec.clone(), r.width, r.frame.scale);
         ui.painted.adopt(&ui.measures);
         ui.painted.get(&spec, Some(width), scale, || panic!("the worker's layout is painted, not made again"));
+    }
+    /// A paragraph of two kilobytes like a tool's output (short words, columns) cost the loop up to 13 ms to lay out as it came
+    /// into the view (2.12): it is laid out on the worker as a longer one is, and the loop lays out only its start.
+    #[test]
+    fn a_paragraph_of_two_kilobytes_is_laid_out_on_the_worker_not_on_the_loop() {
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(Rc::new(RefCell::new(fonts)), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        let table = "a545aec2  TX  1.2K  ok  2026-11-25\n".repeat(60);
+        assert!((LONG..4096).contains(&table.len()), "{} bytes", table.len());
+        let blocks = (0..30).map(|i| Block { role: if i % 2 == 0 { Role::User } else { Role::Assistant }, time: None, text: if i == 25 { table.clone() } else { format!("message {i}") } }).collect();
+        open(&mut ui, &mut cx, Transcript { blocks, previous: None, truncated: false, total_lines: 30 });
+        assert!(ready_of(&ui).pending.contains_key(&25), "the paragraph waits for the worker");
+        let shown = para_of(&ui, 25);
+        assert!(shown.preview && shown.spec.spans.iter().map(|s| s.text.len()).sum::<usize>() <= PREVIEW, "the loop lays out its start only");
+        ui.reader_wake(&mut cx);
+        let laid = para_of(&ui, 25);
+        assert!(!laid.preview && laid.spec.spans.last().unwrap().text.len() == table.len(), "the whole text came with the worker's layout");
     }
     /// The search and the selection work on a long paragraph whose layout has not come: the search counts its hits and the
     /// step to one brings the paragraph into the view; the selection takes its whole text; the boxes of both come with the
