@@ -89,8 +89,8 @@ fn runnable(path: &Path) -> bool {
 }
 /// Variables as bytes (names and values that are not UTF-8).
 type RawEnv = Vec<(OsString, OsString)>;
-/// The not-UTF-8 inherited variables that go to the session's file (`write_env_file`), less those whose name the unit's
-/// own `Environment=` of `properties` sets: the session applies its file over `Environment=`, so an inherited copy of a
+/// The not-UTF-8 inherited variables that go to the session's credential (`prepared`), less those whose name the unit's
+/// own `Environment=` of `properties` sets: the session applies its credential over `Environment=`, so an inherited copy of a
 /// variable the launch sets (`RUSTAM_SESSION`, `RUSTAM_WORK_SLICE`) would reach the program over the launch's value.
 /// The UTF-8 copies are replaced in `Environment=` itself (`session_properties`); these are dropped here.
 fn launch_wins(properties: &[(String, PropValue)], raw: &[(OsString, OsString)]) -> RawEnv {
@@ -102,7 +102,13 @@ fn launch_wins(properties: &[(String, PropValue)], raw: &[(OsString, OsString)])
     raw.iter().filter(|(name, _)| !set.contains(&name.as_bytes())).cloned().collect()
 }
 /// `delegate_subgroup`: the manager takes `DelegateSubgroup=` (`units::delegate_subgroup_supported`). Gives the unit's
-/// properties and the variables for the session's file (`launch_wins`; empty: no file).
+/// properties and the variables of the session's credential (`launch_wins`; empty: no credential).
+///
+/// The variables that are not UTF-8 travel as bytes in the unit's own credential (`SetCredential=`, named
+/// `names::ENV_CREDENTIAL`), inside the very call that starts the unit: the unit owns them from its first instant,
+/// systemd hands them to the session in `$CREDENTIALS_DIRECTORY` and removes them when the unit stops. A file the window
+/// wrote before the call (as builds before this one did) had no owner while the window was between the file and the
+/// call: a window killed there left it until the machine stopped.
 fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_subgroup: bool) -> Result<(Vec<(String, PropValue)>, RawEnv), String> {
     let inherited_env = &inherited.utf8[..];
     if request.program.is_empty() { return Err("empty program".into()); }
@@ -127,14 +133,14 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_
     } else { (request.program.clone(), Vec::new()) };
     let session_bin = crate::sibling_binary("rustam-session")?;
     let session_bin = session_bin.to_str().ok_or("session binary path is not UTF-8")?;
-    let build = |env_file: bool| -> Result<Vec<(String, PropValue)>, String> {
+    let build = |credential: bool| -> Result<Vec<(String, PropValue)>, String> {
         let mut command = vec![session_bin.into(), "--id".into(), id.into(), "--name".into(), request.launch_name.clone(),
             "--cols".into(), request.cols.to_string(), "--rows".into(), request.rows.to_string(),
             "--cell-w".into(), request.cell_w.to_string(), "--cell-h".into(), request.cell_h.to_string()];
         if request.claude { command.push("--claude".into()); }
-        // The values go in a private file of the session's directory (`write_env_file`), never in the command line, which
-        // every user of the machine can read in /proc.
-        if env_file { command.push("--env-file".into()); }
+        // The values go in the unit's credential, never in the command line, which every user of the machine can read
+        // in /proc.
+        if credential { command.push("--env-credential".into()); }
         command.push("--".into());
         command.extend(program.iter().cloned());
         // A program that is not Claude Code (Codex, a shell) is heavy work whole: its unit is in the work slice.
@@ -146,108 +152,23 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_
     // The names `Environment=` sets do not depend on the command: the file's variables are known from the first build.
     let properties = build(false)?;
     let raw = launch_wins(&properties, &inherited.raw);
-    Ok((if raw.is_empty() { properties } else { build(true)? }, raw))
-}
-/// The session's runtime directory: the `RuntimeDirectory=` of its unit, `<runtime root>/rustam/s/<id>`.
-fn session_dir(runtime_root: &Path, id: &str) -> Result<PathBuf, String> {
-    Ok(runtime_root.join(names::runtime_directory(id).ok_or("invalid session id")?))
-}
-/// The folder of the sessions' runtime directories: the parent of every `session_dir`.
-fn sessions_root(runtime_root: &Path) -> PathBuf { runtime_root.join("rustam/s") }
-/// An exclusive `flock` of the session's directory `dir`, held while the lock lives. `wait`: wait for it; otherwise
-/// `None` when someone holds it. The launcher holds it from before the file is in the directory until systemd answered
-/// the start, so its holder is alive for as long as the file has no unit; the kernel lets it go however the holder ends.
-fn lock_dir(dir: &Path, wait: bool) -> std::io::Result<Option<File>> {
-    use std::os::fd::AsRawFd;
-    let folder = File::open(dir)?;
-    let how = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
-    // SAFETY: `folder` is an open descriptor for the whole call.
-    if unsafe { libc::flock(folder.as_raw_fd(), how) } == 0 { return Ok(Some(folder)); }
-    let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(error) }
-}
-/// Writes the variables of `raw` to the file `env` of the session's runtime directory `dir`, which it creates (0700):
-/// the file is new (`O_EXCL`, no symlink followed) and for its owner only (0600). The window made both, so it owns them
-/// until the unit runs: it holds the directory's lock (`lock_dir`, returned) from before the file is made. On a failure
-/// here nothing it made stays. A directory or file that was there already is an error and is left alone.
-fn write_env_file(dir: &Path, raw: &[(OsString, OsString)]) -> std::io::Result<File> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    if let Some(parent) = dir.parent() { std::fs::create_dir_all(parent)?; }
-    std::fs::DirBuilder::new().mode(0o700).create(dir)?;
-    let file = dir.join(names::ENV_FILE);
-    let written = lock_dir(dir, true).and_then(|lock| lock.ok_or_else(|| std::io::Error::other("the session directory's lock")))
-        .and_then(|lock| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&file)
-            .and_then(|mut f| {
-                let text: String = raw.iter().map(|(name, value)| names::env_hex_arg(name, value) + "\n").collect();
-                f.write_all(text.as_bytes()).inspect_err(|_| { let _ = std::fs::remove_file(&file); })
-            }).map(|()| lock));
-    if written.is_err() { let _ = std::fs::remove_dir(dir); }
-    written
-}
-/// The explicit reset, when the window's link to systemd opens (`units::open_bus`), of what a launch killed between
-/// writing the file `env` and sending its unit left in `<runtime root>/rustam/s/<id>`: nobody else would take it, and it
-/// would stay until the machine stops. A directory is such a leftover when it has the file, its lock is free (no
-/// launcher is between the file and systemd's answer: `write_env_file`) and, asked while that lock is held, systemd has
-/// no unit of its id (`loaded`; a unit that has it reads and removes the file itself, and systemd removes the directory
-/// when the unit stops). The others are not touched. Returns the directories removed.
-pub fn reset_left_env_files(runtime_root: &Path, loaded: impl Fn(&str) -> Result<bool, String>) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(sessions_root(runtime_root)) else { return Vec::new() };
-    let mut removed = Vec::new();
-    for entry in entries.flatten() {
-        let Some(id) = entry.file_name().to_str().filter(|id| names::valid_id(id)).map(str::to_owned) else { continue };
-        let dir = entry.path();
-        let file = dir.join(names::ENV_FILE);
-        if file.symlink_metadata().is_err() { continue; }
-        let Ok(Some(_lock)) = lock_dir(&dir, false) else { continue };
-        // Under the lock: the file is still there and no unit of this id is loaded.
-        if file.symlink_metadata().is_err() || loaded(&id) != Ok(false) { continue; }
-        if std::fs::remove_file(&file).is_ok() && std::fs::remove_dir(&dir).is_ok() { removed.push(dir); }
-    }
-    removed
-}
-/// Takes back what `write_env_file` made, when the unit did not start.
-fn remove_env_file(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join(names::ENV_FILE));
-    let _ = std::fs::remove_dir(dir);
-}
-/// One try of a start: makes the properties of the unit and, when there are variables for the session's file, the file
-/// (in the directory under `runtime_root`); `send` starts the unit. A unit that did not start leaves no file: the
-/// window made it and takes it back. `Err` is a failure before anything was sent, `Ok(Err)` the answer of `send`. A
-/// directory or file of this id that is there already belongs to someone else (a unit of that name is running, or its
-/// leftover is): the id is taken, which is `taken` — the same answer as a taken unit name, so the next id is tried —
-/// and what is there stays.
-fn attempt<T, E>(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_subgroup: bool, runtime_root: Option<&Path>,
-    taken: impl FnOnce() -> E, send: impl FnOnce(Vec<(String, PropValue)>) -> Result<T, E>) -> Result<Result<T, E>, String> {
-    let (properties, raw) = prepared(request, id, inherited, delegate_subgroup)?;
-    let dir = if raw.is_empty() { None } else {
-        let dir = session_dir(runtime_root.ok_or("XDG_RUNTIME_DIR is not set")?, id)?;
-        match write_env_file(&dir, &raw) {
-            Ok(lock) => Some((dir, lock)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Err(taken())),
-            Err(e) => return Err(format!("{}: {e}", dir.display())),
-        }
-    };
-    let sent = send(properties);
-    // The directory's lock is let go only after systemd answered (and a refused unit's file is taken back under it).
-    if let (Err(_), Some((dir, _lock))) = (&sent, &dir) { remove_env_file(dir); }
-    drop(dir);
-    Ok(sent)
+    if raw.is_empty() { return Ok((properties, raw)); }
+    let mut properties = build(true)?;
+    let text: String = raw.iter().map(|(name, value)| names::env_hex_arg(name, value) + "\n").collect();
+    properties.push(("SetCredential".into(), PropValue::Credentials(vec![(names::ENV_CREDENTIAL.into(), text.into_bytes())])));
+    Ok((properties, raw))
 }
 /// `next_id`: the id of each try (a taken unit name is tried again, three times in all, with the next one).
 fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest, mut next_id: impl FnMut() -> Result<String, String>) -> Result<(PendingSession, OwnedObjectPath), StartError> {
     let inherited_env = unit_env(env::vars_os());
-    let runtime_root = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let delegate_subgroup = units::delegate_subgroup_supported(proxy);
     for attempt_no in 0..3 {
         let id = next_id()?;
         let unit = names::session_unit(&id).ok_or("invalid session id")?;
-        let sent = attempt(request, &id, &inherited_env, delegate_subgroup, runtime_root.as_deref(), || StartError::NameTaken, |properties| {
-            let properties = units::dbus_properties(properties)?;
-            let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
-            proxy.call::<_, _, OwnedObjectPath>("StartTransientUnit", &(unit.as_str(), "fail", properties, aux))
-                .map_err(|error| if unit_exists(&error) { StartError::NameTaken } else { StartError::Message(error.to_string()) })
-        })?;
+        let properties = units::dbus_properties(prepared(request, &id, &inherited_env, delegate_subgroup)?.0)?;
+        let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+        let sent = proxy.call::<_, _, OwnedObjectPath>("StartTransientUnit", &(unit.as_str(), "fail", properties, aux))
+            .map_err(|error| if unit_exists(&error) { StartError::NameTaken } else { StartError::Message(error.to_string()) });
         let path = match sent {
             Ok(path) => path,
             Err(StartError::NameTaken) => {
@@ -370,7 +291,7 @@ mod tests {
     }
     /// A window or a `rustam-ctl run` started from inside Claude Code holds that program's own variables; a claude in
     /// the new session that got them took itself for its child and wrote no session file and no transcript. Neither the
-    /// unit's `Environment=` nor the bytes for the session's env file carry them; the launch's own for its claude stays.
+    /// unit's `Environment=` nor the bytes for the session's credential carry them; the launch's own for its claude stays.
     #[test]
     fn what_the_launching_claude_told_its_children_does_not_go_to_the_new_session() {
         let vars = vec![("PATH".into(), "/bin".into()), ("CLAUDECODE".into(), "1".into()), ("CLAUDE_CODE_CHILD_SESSION".into(), "1".into()),
@@ -416,131 +337,64 @@ mod tests {
         assert_eq!(inherited.utf8, vec![("PATH".to_owned(), "/bin".to_owned()), ("HOME".to_owned(), "/home/u".to_owned())]);
         assert_eq!(inherited.raw, vec![("BAD_VALUE".into(), bad()), (bad(), "x".into())]);
         let (properties, raw) = prepared(&request(false), "abc123def456", &inherited, true).unwrap();
-        assert_eq!(raw, inherited.raw, "no name of the launch's own: the file has them all");
+        assert_eq!(raw, inherited.raw, "no name of the launch's own: the credential has them all");
         let env = environment(&properties);
         assert!(env.contains(&"PATH=/bin".to_owned()) && env.contains(&"HOME=/home/u".to_owned()), "{env:?}");
         assert!(!env.iter().any(|entry| entry.starts_with("BAD_VALUE")), "{env:?}");
         let Some((_, PropValue::Strings(exec))) = properties.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
         let split = exec.iter().position(|a| a == "--").expect("no -- in the session command");
-        assert!(exec[..split].iter().any(|a| a == "--env-file"), "{exec:?}");
-        assert!(!exec.iter().any(|a| a == "--env-hex" || a.contains("4241445f56414c5545") || a.contains("61ff62")), "{exec:?}");
+        assert!(exec[..split].iter().any(|a| a == "--env-credential"), "{exec:?}");
+        assert!(!exec.iter().any(|a| a == "--env-file" || a == "--env-hex" || a.contains("4241445f56414c5545") || a.contains("61ff62")), "{exec:?}");
         assert!(exec[..split].iter().all(|a| a.is_ascii()), "{exec:?}");
-        // Nothing for the file: no key either.
+        assert_eq!(credential(&properties).as_deref(), Some("4241445f56414c5545=61ff62\n61ff62=78\n".as_bytes()), "the bytes travel in the unit's credential");
+        // Nothing for the credential: no key and no credential either.
         let plain = prepared(&request(false), "abc123def456", &unit_env(vec![("PATH".into(), "/bin".into())]), true).unwrap().0;
         let Some((_, PropValue::Strings(exec))) = plain.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
-        assert!(!exec.iter().any(|a| a == "--env-file" || a == "--env-hex"), "{exec:?}");
+        assert!(!exec.iter().any(|a| a == "--env-credential" || a == "--env-file" || a == "--env-hex"), "{exec:?}");
+        assert!(!plain.iter().any(|(name, _)| name == "SetCredential"));
+    }
+    /// The bytes of the session's credential among the unit's properties (`SetCredential`), if any.
+    fn credential(properties: &[(String, PropValue)]) -> Option<Vec<u8>> {
+        let (_, PropValue::Credentials(all)) = properties.iter().find(|(name, _)| name == "SetCredential")? else { panic!("SetCredential has the wrong type") };
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.iter().find(|(name, _)| name == names::ENV_CREDENTIAL).map(|(_, bytes)| bytes.clone())
     }
     #[test]
     fn the_launchs_own_value_wins_over_an_inherited_one_that_is_not_utf8() {
-        // An older session's variables, not UTF-8, inherited by a launch from inside it: the session would apply its file
-        // over `Environment=`, so the program would get the old session's id and slice.
+        // An older session's variables, not UTF-8, inherited by a launch from inside it: the session would apply its
+        // credential over `Environment=`, so the program would get the old session's id and slice.
         let inherited = unit_env(vec![(names::WORK_SLICE_ENV.into(), bad()), (names::SESSION_ENV.into(), bad()), ("TERM".into(), bad()),
             ("BAD_VALUE".into(), bad())]);
         assert_eq!(inherited.raw.len(), 4);
         let (properties, raw) = prepared(&request(false), "abc123def456", &inherited, true).unwrap();
-        assert_eq!(raw, vec![("BAD_VALUE".into(), bad())], "only the variable the launch does not set goes to the file");
+        assert_eq!(raw, vec![("BAD_VALUE".into(), bad())], "only the variable the launch does not set goes to the credential");
         let env = environment(&properties);
         assert!(env.contains(&format!("{}={}", names::WORK_SLICE_ENV, names::WORK_SLICE)) && env.contains(&format!("{}=abc123def456", names::SESSION_ENV)), "{env:?}");
-        // Only copies of the launch's own: no file and no `--env-file` at all.
+        // The credential holds what is left only.
+        assert_eq!(credential(&properties).as_deref(), Some("4241445f56414c5545=61ff62\n".as_bytes()));
+        // Only copies of the launch's own: no credential and no `--env-credential` at all.
         let (properties, raw) = prepared(&request(false), "abc123def456", &unit_env(vec![(names::SESSION_ENV.into(), bad())]), true).unwrap();
-        assert!(raw.is_empty());
+        assert!(raw.is_empty() && credential(&properties).is_none());
         let Some((_, PropValue::Strings(exec))) = properties.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
-        assert!(!exec.iter().any(|a| a == "--env-file"), "{exec:?}");
-        // The launch writes the file of what is left only.
-        let root_dir = rustam_testdir::TestDir::new("launch", "own-wins");
-        let root: &Path = &root_dir;
-        attempt(&request(false), "abc123def456", &inherited, true, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("rustam/s/abc123def456/env")).unwrap(), "4241445f56414c5545=61ff62\n");
-    }
-    #[test]
-    fn the_variables_go_to_a_private_file_and_a_failed_try_takes_it_back() {
-        use std::os::unix::fs::PermissionsExt;
-        let root_dir = rustam_testdir::TestDir::new("launch", "env-file");
-        let root: &Path = &root_dir;
-        let inherited = unit_env(vec![("PATH".into(), "/bin".into()), ("BAD_VALUE".into(), bad())]);
-        let dir = root.join("rustam/s/abc123def456");
-        let sent = attempt(&request(false), "abc123def456", &inherited, true, Some(root), || "taken", |properties| {
-            // At the moment the unit is sent the file is there, for its owner only, and the command line has no value.
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!((mode(&dir), mode(&dir.join("env"))), (0o700, 0o600));
-            assert_eq!(std::fs::read_to_string(dir.join("env")).unwrap(), "4241445f56414c5545=61ff62\n");
-            let Some((_, PropValue::Strings(exec))) = properties.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
-            assert!(exec.iter().any(|a| a == "--env-file") && !exec.iter().any(|a| a == "--env-hex" || a.contains("61ff62")), "{exec:?}");
-            // The launcher holds the directory's lock while systemd is asked: a reset meanwhile leaves the file.
-            assert!(lock_dir(&dir, false).unwrap().is_none(), "the lock is free while the unit is sent");
-            Err::<(), _>("refused")
-        }).unwrap();
-        assert_eq!(sent, Err("refused"));
-        assert!(!dir.exists(), "the failed try left its directory");
-        // A started unit owns the directory from then on: the window leaves it.
-        attempt(&request(false), "abc123def456", &inherited, true, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
-        assert!(dir.join("env").is_file());
-        // A directory that is there already (a running unit of that id has it) is not touched and is no failure of the
-        // start: the id is taken, so the next one is tried; nothing is sent, and the file there stays.
-        let mut sent_to_systemd = false;
-        let again = attempt(&request(false), "abc123def456", &inherited, true, Some(root), || "taken", |_| { sent_to_systemd = true; Ok::<_, &str>(()) });
-        assert_eq!(again, Ok(Err("taken")));
-        assert!(!sent_to_systemd);
-        assert_eq!(std::fs::read_to_string(dir.join("env")).unwrap(), "4241445f56414c5545=61ff62\n");
-        // The next id starts, beside the directory that is there.
-        attempt(&request(false), "abc123def457", &inherited, true, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
-        assert!(root.join("rustam/s/abc123def457/env").is_file() && dir.join("env").is_file());
-    }
-    /// A launch killed between its file and its unit leaves the directory with the file and a free lock: the reset at
-    /// the next opening of the link to systemd removes it. A launch between its file and systemd's answer (the lock
-    /// held), a unit systemd has (it takes the file itself), a running unit's directory without the file, an unknown
-    /// answer of systemd and a name that is no session id are left.
-    #[test]
-    fn the_file_of_a_launch_cut_short_is_reset_and_nothing_else() {
-        // The locks this test lets go must be free when it looks: no other test's child may hold a copy of them.
-        let _no_spawn = crate::testbus::no_spawn();
-        let root_dir = rustam_testdir::TestDir::new("launch", "env-reset");
-        let root: &Path = &root_dir;
-        let raw = [(OsString::from("BAD"), bad())];
-        let (left, starting, loaded, asked_error) = ("aaaaaaaaaaa1", "aaaaaaaaaaa2", "aaaaaaaaaaa3", "aaaaaaaaaaa4");
-        for id in [left, loaded, asked_error] { drop(write_env_file(&session_dir(root, id).unwrap(), &raw).unwrap()); }
-        let _launcher = write_env_file(&session_dir(root, starting).unwrap(), &raw).unwrap();
-        let running = session_dir(root, "aaaaaaaaaaa5").unwrap();
-        std::fs::create_dir_all(&running).unwrap();
-        let other = sessions_root(root).join("not-an-id");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join(names::ENV_FILE), "x").unwrap();
-        assert_eq!(session_dir(root, left).unwrap().parent(), Some(sessions_root(root).as_path()));
-        let asked = std::cell::RefCell::new(Vec::new());
-        let removed = reset_left_env_files(root, |id| {
-            asked.borrow_mut().push(id.to_owned());
-            match id { id if id == loaded => Ok(true), id if id == asked_error => Err("no bus".into()), _ => Ok(false) }
-        });
-        assert_eq!(removed, vec![session_dir(root, left).unwrap()]);
-        assert!(!session_dir(root, left).unwrap().exists());
-        for id in [starting, loaded, asked_error] { assert!(session_dir(root, id).unwrap().join("env").is_file(), "{id}"); }
-        assert!(running.is_dir() && other.join(names::ENV_FILE).is_file());
-        let mut asked = asked.into_inner();
-        asked.sort();
-        assert_eq!(asked, [left, loaded, asked_error], "systemd is asked only about a file whose launcher is gone");
-        // The launcher is done: its file is the next reset's.
-        drop(_launcher);
-        assert_eq!(reset_left_env_files(root, |_| Ok(false)).len(), 3);
+        assert!(!exec.iter().any(|a| a == "--env-credential"), "{exec:?}");
     }
     /// Stops the transient unit of a live test by its exact name when the test ends, also by a panic.
     struct StopUnit(String);
     impl Drop for StopUnit {
         fn drop(&mut self) {
-            let _spawn = crate::testbus::no_spawn();
             let _ = std::process::Command::new("systemctl").args(["--user", "stop", &self.0]).status();
         }
     }
-    /// Live, on the user's systemd: a unit started by the window's own path (`attempt`: the file in the session's
-    /// directory, then the unit that declares that directory as its `RuntimeDirectory=`) hands the program a variable
-    /// that is not UTF-8 as the bytes it was, and the file is gone once the session has read it. systemd keeps what is in
-    /// a runtime directory that was there before the unit started; the whole scheme stands on it. The unit has a name of
-    /// its own (a window lists `rustam-s-*` only) and the session writes its journal records to the test's socket.
-    /// The logic without systemd is covered by `the_variables_go_to_a_private_file_and_a_failed_try_takes_it_back`
-    /// (the window's side) and `rustam-session`'s `env_file_reaches_the_program_as_bytes_and_is_taken` (the session's).
+    /// Live, on the user's systemd: a unit started with the window's own properties (`prepared`: the bytes in the unit's
+    /// credential) hands the program a variable that is not UTF-8 as the bytes it was; the window made no file, the
+    /// program does not see the credentials' folder, and systemd removes the credential with the unit. The unit has a
+    /// name of its own (a window lists `rustam-s-*` only) and the session writes its journal records to the test's
+    /// socket. The logic without systemd is covered by `a_variable_that_is_not_utf8_goes_to_the_session_as_bytes` (the
+    /// window's side) and `rustam-session`'s `env_credential_reaches_the_program_as_bytes` (the session's).
     #[test]
     #[ignore = "starts a real transient unit in the user's systemd session; run on purpose after `cargo build --workspace`: \
         cargo test -p rustam-client a_live_unit_gets_the_bytes -- --ignored"]
-    fn a_live_unit_gets_the_bytes_from_the_file_in_its_runtime_directory() {
+    fn a_live_unit_gets_the_bytes_from_its_credential() {
         let work = rustam_testdir::TestDir::new("launch", "live-env");
         let work: &Path = &work;
         // The test executable may sit deep in the build directory: the built session is in the nearest folder above it.
@@ -550,7 +404,7 @@ mod tests {
         let id = random_id().unwrap();
         let unit = format!("qf7-live-{id}.service");
         let (out, listing) = (work.join("out.txt"), work.join("listing.txt"));
-        let script = format!("printf %s \"$QF7_RAW\" | od -An -tx1 > {out}; ls \"$RUNTIME_DIRECTORY\" > {listing}",
+        let script = format!("printf %s \"$QF7_RAW\" | od -An -tx1 > {out}; printf '%s|' \"x$CREDENTIALS_DIRECTORY\" > {listing}; ls \"$RUNTIME_DIRECTORY\" >> {listing}",
             out = out.display(), listing = listing.display());
         let mut request = request(false);
         request.program = vec!["sh".into(), "-c".into(), script];
@@ -558,35 +412,28 @@ mod tests {
         assert_eq!(inherited.raw.len(), 1);
         let journal = work.join("journal");
         let _journal = std::os::unix::net::UnixDatagram::bind(&journal).unwrap();
-        let dir = session_dir(&runtime_root, &id).unwrap();
         let _stop = StopUnit(unit.clone());
         let connection = units::connection().unwrap();
         let proxy = units::proxy(&connection).unwrap();
-        let sent = attempt(&request, &id, &inherited, true, Some(&runtime_root), || "taken".to_owned(), |mut properties| {
-            assert!(dir.join("env").is_file(), "the file is there before the unit starts");            let Some((_, PropValue::Strings(exec))) = properties.iter_mut().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
-            // The session built beside the test, and its journal records to the test's socket.
-            exec[0] = session_bin.to_str().unwrap().to_owned();
-            exec.splice(1..1, ["--journal".to_owned(), journal.to_str().unwrap().to_owned()]);
-            let properties = units::dbus_properties(properties)?;
-            let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
-            proxy.call::<_, _, OwnedObjectPath>("StartTransientUnit", &(unit.as_str(), "fail", properties, aux)).map_err(|e| e.to_string())
-        }).unwrap();
-        sent.expect("systemd did not start the unit");
+        let (mut properties, _) = prepared(&request, &id, &inherited, true).unwrap();
+        let Some((_, PropValue::Strings(exec))) = properties.iter_mut().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
+        // The session built beside the test, and its journal records to the test's socket.
+        exec[0] = session_bin.to_str().unwrap().to_owned();
+        exec.splice(1..1, ["--journal".to_owned(), journal.to_str().unwrap().to_owned()]);
+        let properties = units::dbus_properties(properties).unwrap();
+        let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+        let _: OwnedObjectPath = proxy.call("StartTransientUnit", &(unit.as_str(), "fail", properties, aux)).expect("systemd did not start the unit");
         let mut waited = 0;
         while !listing.exists() && waited < 300 { std::thread::sleep(std::time::Duration::from_millis(50)); waited += 1; }
         let printed = std::fs::read_to_string(&out).expect("the program did not run");
         assert_eq!(printed.trim(), "ff fe", "the program got other bytes than the window had");
         let listed = std::fs::read_to_string(&listing).unwrap();
-        assert!(!listed.lines().any(|l| l == "env"), "the program started with the file still in the directory: {listed:?}");
-        assert!(!dir.join("env").exists(), "the file stayed after the session read it");
-    }
-    #[test]
-    fn no_variables_for_the_file_no_file() {
-        let root_dir = rustam_testdir::TestDir::new("launch", "no-env-file");
-        let root: &Path = &root_dir;
-        let inherited = unit_env(vec![("PATH".into(), "/bin".into())]);
-        attempt(&request(false), "abc123def456", &inherited, true, Some(root), || (), |_| Ok::<_, ()>(())).unwrap().unwrap();
-        assert!(!root.join("rustam").exists());
+        // (systemd would expand a `${…}` of the command line itself: the script names the variable without braces)
+        assert!(listed.starts_with("x|"), "the program sees the unit's credentials: {listed:?}");
+        assert!(!listed.lines().any(|l| l.ends_with("env")), "a file of the variables is in the runtime directory: {listed:?}");
+        let credentials = runtime_root.join("credentials").join(&unit);
+        drop(_stop);
+        assert!(!credentials.exists(), "the credential outlived its unit: {}", credentials.display());
     }
     #[test]
     fn a_taken_unit_name_is_told_by_the_error_name_in_any_language() {

@@ -12,6 +12,8 @@ pub enum PropValue {
     Bytes(u64),
     /// A CPU weight (D-Bus `t`): 1–10000, or [`CPU_WEIGHT_IDLE`].
     Weight(u64),
+    /// Credentials of the unit (`SetCredential=`, D-Bus `a(say)`): each a name and its bytes.
+    Credentials(Vec<(String, Vec<u8>)>),
 }
 /// `CPUWeight=idle` as systemd takes it over the bus: the unit's cgroup gets `cpu.idle = 1`, and its processes run only
 /// when no sibling cgroup wants the CPU (taken so by systemd 262, 27.11).
