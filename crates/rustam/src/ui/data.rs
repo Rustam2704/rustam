@@ -145,6 +145,14 @@ pub struct World {
     /// a load that began after a later write brings them from the file: a load that began before the write does not
     /// take them back.
     written_names: BTreeMap<String, (String, i64, u64)>,
+    /// The last record of each Claude Code that ended since the load before (by its conversation), with the number of
+    /// loads begun when it went: what the program last said of its name (a `/rename` since the last load is only in
+    /// the record) until a load that began after the end has read the transcript (`replace`). Without it the name fell
+    /// back to the older one of the last load for the seconds of the load, and a Resume then gave Claude Code that
+    /// older name (RU-112 B3). A new record of the same conversation replaces it (`records`).
+    ended: BTreeMap<String, (LiveSession, u64)>,
+    /// The number of loads begun (`load_begins`): one load runs at a time, so the load that arrives is the last begun.
+    loads: u64,
     /// The names the window's tabs were started with, by the conversation each runs or ran (the tabs file's
     /// `launch_name` by `claude_session_id`): the name of a conversation the owner never named (`Naming::launch`).
     /// The window's copy of its tabs file (`set_tab_names`).
@@ -316,6 +324,9 @@ impl World {
         self.live = live;
         self.session_names = l.session_names;
         self.session_named_at = l.session_named_at;
+        // A program that ended before this load began has its last word in the transcripts the load read.
+        let loads = self.loads;
+        self.ended.retain(|_, (_, at)| *at >= loads);
         // A name written after this load began is newer than what the load read: it stays until a later load has it.
         // The number goes up before the file is written (`registry::save`), so a load that began at the very number
         // of the write may still have read the file before it: only a load that began after a later write is sure.
@@ -349,9 +360,20 @@ impl World {
         let launch = launch.or_else(|| self.tab_names.get(id).map(String::as_str));
         let meta = self.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id);
         match meta {
-            Some(meta) => meta.naming(self.hub_name(id), self.live.iter().find(|l| l.session_id == id), launch),
+            Some(meta) => meta.naming(self.hub_name(id), self.naming_record(id), launch),
             None => rustam_data::store::Naming { hub: self.hub_name(id).filter(|(n, _)| !n.trim().is_empty()), launch: launch.filter(|n| !n.trim().is_empty()), ..Default::default() },
         }
+    }
+    /// The record of Claude Code a name of the conversation `id` is chosen with: its running program's, else the last
+    /// one of a program that ended since the last load (`ended`).
+    fn naming_record(&self, id: &str) -> Option<&LiveSession> {
+        self.live.iter().find(|l| l.session_id == id).or_else(|| self.ended.get(id).map(|(l, _)| l))
+    }
+    /// A load begins: an end seen from now on is not in what it reads (`ended`).
+    pub fn load_begins(&mut self) { self.loads += 1; }
+    /// The records `gone` are of programs that ended: each is kept for the name until a later load (`ended`).
+    fn keep_ended(&mut self, gone: Vec<LiveSession>) {
+        for l in gone { self.ended.insert(l.session_id.clone(), (l, self.loads)); }
     }
     /// The name the owner gave the conversation `id` by his last action (`Naming::given`): the name a resume hands
     /// Claude Code. `None`: he never named it.
@@ -398,14 +420,19 @@ impl World {
         let known = self.known_ids();
         let unknown = fresh.iter().any(|l| !known.contains(l.session_id.as_str()) && self.seen.get(&l.session_id) != Some(&l.status));
         self.seen = fresh.iter().map(|s| (s.session_id.clone(), s.status.clone())).collect();
-        let ended = self.live.iter().any(|l| !fresh.iter().any(|f| f.session_id == l.session_id));
+        let gone: Vec<LiveSession> = self.live.iter().filter(|l| !fresh.iter().any(|f| f.session_id == l.session_id)).cloned().collect();
+        let ended = !gone.is_empty();
+        for f in &fresh { self.ended.remove(&f.session_id); }
+        self.keep_ended(gone);
         self.live = fresh;
         RecordsOutcome { changed, unknown, ended }
     }
     pub fn gone(&mut self, pid: u32) -> bool {
-        let before = self.live.len();
-        self.live.retain(|l| l.pid != pid);
-        self.live.len() != before
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.live).into_iter().partition(|l| l.pid == pid);
+        self.live = kept;
+        let ended = !gone.is_empty();
+        self.keep_ended(gone);
+        ended
     }
     pub fn set_bg(&mut self, list: Vec<BgSession>) -> bool {
         let key = |b: &BgSession| (b.id.clone(), b.state.clone(), b.status.clone(), b.waiting_for.clone(), b.name.clone(), b.cwd.clone());
@@ -484,7 +511,7 @@ impl World {
                 let hub = self.session_names.get(&s.id).map(|n| (n.as_str(), self.session_named_at.get(&s.id).copied()));
                 let (mut status, wait_text) = session_status(live);
                 if let Some(over) = stream.as_ref().and_then(|m| m.get(&s.id)) { status = *over; }
-                let name = session_name(s, live, hub, self.tab_names.get(&s.id).map(String::as_str));
+                let name = session_name(s, self.naming_record(&s.id), hub, self.tab_names.get(&s.id).map(String::as_str));
                 let subtitle = wait_text.unwrap_or_else(|| second_line(s, &name));
                 match owner {
                     Some(rid) => {
@@ -711,6 +738,7 @@ impl Data {
         if self.running { self.pending = true; return; }
         let Some(sender) = self.sender.clone() else { return };
         self.running = true;
+        self.world.load_begins();
         self.stats.loads.fetch_add(1, Ordering::Relaxed);
         let (paths, write_cache, running) = (self.places.paths.clone(), self.write_cache, self.world.running_folders());
         std::thread::spawn(move || {
@@ -2399,6 +2427,92 @@ mod ui_tests {
         ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "c-tab".into())], None));
         ui.run_commands(&mut cx);
         assert_eq!((requests.borrow()[4].launch_name.as_str(), requests.borrow()[4].rename), ("pinned-2", false));
+    }
+    /// RU-112 B3 and the ended tab: `/rename` in Claude Code → its end → Resume → the row. The `/rename` after the last
+    /// load is only in the program's record; when the program ends, its record goes and the load it starts takes
+    /// seconds. The window keeps the ended record for the name until a load that began after the end, so neither the
+    /// tab (its row, the card of a tab whose program ended) nor a Resume in those seconds falls back to the older name
+    /// — the window's "Rename…" before the `/rename`, or the name the tab was started with.
+    #[test]
+    fn a_rename_in_the_program_survives_its_end_and_the_resume() {
+        let ms = |h: u32| at(h).timestamp_millis();
+        let renamed = || { let mut s = live("a2", 2, "idle", "/w/pinned"); (s.name, s.name_since, s.name_source) = (Some("mine".into()), Some(ms(11)), Some("user".into())); s };
+        // the last load read the transcript before the /rename: the name of the start, no time
+        let made = |lives: Vec<LiveSession>, hub: bool| {
+            let mut l = loaded(lives, None);
+            l.projects[0].sessions[1].name = "pinned-1".into();
+            if hub { l.session_names.insert("a2".into(), "Owner".into()); l.session_named_at.insert("a2".into(), ms(10)); }
+            l
+        };
+        let name_of = |w: &World| w.model(now()).sessions.iter().find(|s| s.claude.as_deref() == Some("a2")).map(|s| s.name.clone()).unwrap();
+        for hub in [false, true] {
+            let mut w = World::default();
+            w.load_begins();
+            w.replace(made(vec![renamed()], hub));
+            w.set_tab_names([("a2".to_string(), "pinned-1".to_string())].into());
+            assert_eq!(name_of(&w), "mine", "hub {hub}: the running program renamed itself after everything");
+            // its record goes (`records`), or its process is seen gone first (`gone`)
+            assert!(if hub { w.gone(2) } else { w.records(Vec::new()).ended }, "the program ended");
+            assert_eq!((name_of(&w), w.given_name("a2").as_deref(), w.kept_name("a2").as_deref()), ("mine".into(), Some("mine"), Some("mine")),
+                "hub {hub}: no flip back to {} at the end", if hub { "the window's Rename…" } else { "the tab's start name" });
+            assert_eq!(w.tab_name(Some("a2"), "pinned-1"), "mine", "hub {hub}: the card of the ended tab");
+            // a load that began before the end knows nothing newer: the ended record stays
+            w.replace(made(Vec::new(), hub));
+            assert_eq!(name_of(&w), "mine", "hub {hub}: a load begun before the end");
+            // a load begun after it read the transcript: the /rename with its own time; the ended record is let go
+            w.load_begins();
+            let mut after = made(Vec::new(), hub);
+            (after.projects[0].sessions[1].name, after.projects[0].sessions[1].renamed_at) = ("mine".into(), Some(ms(11)));
+            w.replace(after);
+            assert!(w.ended.is_empty(), "the transcript has the last word now");
+            assert_eq!((name_of(&w), w.given_name("a2").as_deref()), ("mine".into(), Some("mine")), "hub {hub}: after the load");
+        }
+        // Resume in the seconds before the load: Claude Code is given the /rename's name, not the window's older one.
+        let mut w = World::default();
+        w.replace(made(vec![renamed()], true));
+        let (mut ui, mut cx, requests, _, path) = ui_with_state(&w, "rename-end-resume");
+        let root = path.parent().unwrap().join("data");
+        let mut data = Data::for_paths(rustam_data::load::Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
+        data.world = w;
+        assert!(data.world.records(Vec::new()).ended);
+        let model = data.model_now();
+        ui.data = Some(data);
+        ui.apply_model(model, &mut cx);
+        assert_eq!(ui.model.sessions.iter().find(|s| s.claude.as_deref() == Some("a2")).map(|s| (s.name.as_str(), s.live)), Some(("mine", false)), "the row of the ended program");
+        ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "a2".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!((requests.borrow()[0].launch_name.as_str(), requests.borrow()[0].resume.as_deref(), requests.borrow()[0].rename), ("mine", Some("a2"), true));
+        // the resumed program takes that name (`--name`): its record replaces the ended one, the row stays
+        let data = ui.data.as_mut().unwrap();
+        let resumed = { let mut s = renamed(); (s.pid, s.name_since) = (3, Some(ms(12))); s };
+        data.world.records(vec![resumed]);
+        assert!(data.world.ended.is_empty(), "a new record of the conversation replaces the ended one");
+        assert_eq!(name_of(&data.world), "mine");
+    }
+    /// RU-127 C2: a resume nobody names keeps the conversation's name (`Data::kept_name`) unless an open session of the
+    /// folder shows that name now — a tab that ran this conversation and went on to another by `/resume` or `/clear`
+    /// under the same name. Two open tabs of a folder never share a name: the resume takes the folder's next one.
+    #[test]
+    fn a_kept_name_another_open_session_of_the_folder_shows_is_not_taken() {
+        // a2 is known by its own name "pinned-2" (Claude Code's, never given); a1 runs under the same name
+        let made = |a1_name: &str| {
+            let mut l = loaded(vec![{ let mut s = live("a1", 1, "idle", "/w/pinned"); s.name = Some(a1_name.into()); s }], None);
+            l.projects[0].sessions[1].name = "pinned-2".into();
+            l.session_counters.insert(PathBuf::from("/w/pinned"), 7);
+            let mut w = World::default(); w.replace(l); w
+        };
+        for (a1_name, want) in [("pinned-2", "pinned-8"), ("pinned-5", "pinned-2")] {
+            let w = made(a1_name);
+            assert_eq!(w.kept_name("a2").as_deref(), Some("pinned-2"));
+            let (mut ui, mut cx, requests, _, path) = ui_with_state(&w, &format!("kept-taken-{a1_name}"));
+            let root = path.parent().unwrap().join("data");
+            let mut data = Data::for_paths(rustam_data::load::Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
+            data.world = w;
+            ui.data = Some(data);
+            ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "a2".into())], None));
+            ui.run_commands(&mut cx);
+            assert_eq!((requests.borrow()[0].launch_name.as_str(), requests.borrow()[0].rename), (want, false), "the open session shows {a1_name}");
+        }
     }
     /// o-rename (owner 26.11: "after the rename there is no refresh that would pull the new name"): "Rename…" is the
     /// conversation's name in the frame of the rename, without a load, a restart or a Resume, on every kind of row —
