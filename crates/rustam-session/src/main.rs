@@ -44,8 +44,12 @@ struct Args {
     /// environment cannot carry. The session's own environment is not changed.
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     /// `--env-file` (no value): more such variables are in the file `env` of the runtime directory, which the window
-    /// wrote for this session alone (private, unlike a command line); `run` reads it and removes it.
+    /// wrote for this session alone (private, unlike a command line); `run` reads it and removes it. Given by the windows
+    /// of older builds.
     env_file: bool,
+    /// `--env-credential` (no value): more such variables are in the unit's credential `names::ENV_CREDENTIAL`, which
+    /// systemd shows in `$CREDENTIALS_DIRECTORY` and removes with the unit; `run` reads it.
+    env_credential: bool,
     /// `--view-limit <bytes>`: how far a view may fall behind the live stream before it is told `TooSlow`
     /// (`conn::MAX_PENDING` when not given; the window never gives it, the tests give a smaller one).
     view_limit: usize,
@@ -68,6 +72,16 @@ fn take_env_file(runtime: &Path) -> io::Result<Vec<(std::ffi::OsString, std::ffi
         .map_err(|e| io::Error::new(e.kind(), format!("--env-file: cannot read {}: {e}", file.display())))?;
     std::fs::remove_file(&file)?;
     parse_env_file(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("--env-file: {e}")))
+}
+/// Reads the variables of the unit's credential (`--env-credential`) from `$CREDENTIALS_DIRECTORY`. The credential is the
+/// unit's: systemd made it from the call that started the unit and removes it when the unit stops, so it is not removed
+/// here. No folder or no credential is a failed start, not a program without its variables.
+fn read_env_credential(credentials: Option<&std::ffi::OsStr>) -> io::Result<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    let folder = credentials.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "--env-credential: CREDENTIALS_DIRECTORY missing"))?;
+    let file = Path::new(folder).join(rustam_proto::names::ENV_CREDENTIAL);
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| io::Error::new(e.kind(), format!("--env-credential: cannot read {}: {e}", file.display())))?;
+    parse_env_file(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("--env-credential: {e}")))
 }
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let split = args
@@ -92,6 +106,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut claude = false;
     let mut env = Vec::new();
     let mut env_file = false;
+    let mut env_credential = false;
     let mut view_limit = conn::MAX_PENDING;
     let mut i = 0;
     while i < split {
@@ -108,6 +123,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
         if key == "--env-file" {
             env_file = true;
+            i += 1;
+            continue;
+        }
+        if key == "--env-credential" {
+            env_credential = true;
             i += 1;
             continue;
         }
@@ -168,6 +188,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         claude,
         env,
         env_file,
+        env_credential,
         view_limit,
         command,
     })
@@ -954,6 +975,10 @@ fn run(mut args: Args) -> io::Result<()> {
         let taken = take_env_file(Path::new(&runtime))?;
         args.env.extend(taken);
     }
+    if args.env_credential {
+        let read = read_env_credential(std::env::var_os("CREDENTIALS_DIRECTORY").as_deref())?;
+        args.env.extend(read);
+    }
     let term = term_fd()?;
     let job = cgroup::Job::create(args.no_cgroup, &args.id)?;
     let pty = pty::Pty::open(args.size.clone())?;
@@ -1097,6 +1122,9 @@ mod tests {
         // The key takes no value: the next key still counts.
         let parsed = parse_args(&with(&["--env-file", "--claude"])).unwrap();
         assert!(parsed.env_file && parsed.claude && parsed.env.is_empty());
+        assert!(!parse_args(&with(&[])).unwrap().env_credential);
+        let parsed = parse_args(&with(&["--env-credential", "--claude"])).unwrap();
+        assert!(parsed.env_credential && !parsed.env_file && parsed.claude && parsed.env.is_empty());
         let lines = parse_env_file("41ff=80\n42=\n").unwrap();
         assert_eq!((lines[0].0.as_bytes(), lines[0].1.as_bytes()), (&b"A\xff"[..], &b"\x80"[..]));
         assert_eq!(lines.len(), 2);

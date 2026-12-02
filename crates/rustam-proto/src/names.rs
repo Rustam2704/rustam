@@ -84,8 +84,13 @@ pub fn runtime_directory(id: &str) -> Option<String> {
 }
 
 /// The file in the session's runtime directory that carries the program's environment variables a unit cannot hold
-/// (`--env-file`): one [`env_hex_arg`] line per variable.
+/// (`--env-file`): one [`env_hex_arg`] line per variable. Written by the windows of older builds; a session still reads it.
 pub const ENV_FILE: &str = "env";
+/// The credential of a session's unit (`SetCredential=`) that carries the program's environment variables `Environment=`
+/// cannot hold (`--env-credential`): one [`env_hex_arg`] line per variable. It travels inside the call that starts the
+/// unit, so the unit owns it from its first instant: systemd shows it to the session in `$CREDENTIALS_DIRECTORY` and
+/// removes it when the unit stops. No file of the window exists that a launch cut short could leave behind.
+pub const ENV_CREDENTIAL: &str = "rustam-env";
 
 pub fn socket_path(runtime_dir: &Path, id: &str) -> Option<PathBuf> {
     Some(runtime_dir.join(runtime_directory(id)?).join("sock"))

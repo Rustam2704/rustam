@@ -502,6 +502,63 @@ fn env_file_reaches_the_program_as_bytes_and_is_taken() {
     assert_eq!(fs::read_to_string(&out).unwrap().trim(), "61 ff 62 80");
 }
 
+/// `--env-credential`: the values come from the unit's credential in `$CREDENTIALS_DIRECTORY`, as bytes; the program
+/// does not see that folder, the credential is left to systemd (it is the unit's), and the session's command line has
+/// no value. No folder, no credential or a line that is no variable is a failed start.
+#[test]
+fn env_credential_reaches_the_program_as_bytes() {
+    let dir = TempDir::new("env-credential");
+    let out = dir.path().join("env.txt");
+    let run = dir.path().join("run");
+    let credentials = dir.path().join("credentials");
+    fs::create_dir(&run).unwrap();
+    fs::create_dir(&credentials).unwrap();
+    let credential = credentials.join(rustam_proto::names::ENV_CREDENTIAL);
+    fs::write(&credential, "525535345f4e414d45=61ff6280\n52553534ff=31\n").unwrap();
+    let script = format!("printf '%s|%s' \"${{CREDENTIALS_DIRECTORY-none}}\" \"$RU54_NAME\" | od -An -c > {out}; while test ! -e {go}; do :; done",
+        out = out.display(), go = dir.path().join("go").display());
+    let session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", &run)
+            .env("CREDENTIALS_DIRECTORY", &credentials)
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "ffffffffffff", "--name", "cred", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20", "--env-credential", "--", "sh", "-c", &script]),
+    );
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    wait_for_file(&out);
+    let cmdline = fs::read(format!("/proc/{}/cmdline", session.0.id())).unwrap();
+    let cmdline = String::from_utf8_lossy(&cmdline);
+    assert!(cmdline.contains("--env-credential") && !cmdline.contains("61ff62") && !cmdline.contains("--env-hex"), "{cmdline:?}");
+    fs::write(dir.path().join("go"), "").unwrap();
+    let mut session = session;
+    read_until_closing(&mut stream);
+    assert_eq!(session.wait().code(), Some(0));
+    let seen: String = fs::read_to_string(&out).unwrap().split_whitespace().collect();
+    assert_eq!(seen, "none|a377b200", "the program got the folder or other bytes");
+    assert!(credential.is_file(), "the session removed the unit's credential");
+    for (id, content) in [("aaaaaaaaaaab", None), ("aaaaaaaaaaac", Some("zz=41\n"))] {
+        let dir = TempDir::new("env-credential-bad");
+        let (run, credentials) = (dir.path().join("run"), dir.path().join("credentials"));
+        fs::create_dir(&run).unwrap();
+        fs::create_dir(&credentials).unwrap();
+        if let Some(content) = content { fs::write(credentials.join(rustam_proto::names::ENV_CREDENTIAL), content).unwrap(); }
+        let mut session = Session::spawn(
+            session_command()
+                .env("RUNTIME_DIRECTORY", &run)
+                .env("CREDENTIALS_DIRECTORY", &credentials)
+                .arg("--journal")
+                .arg(dir.path().join("journal"))
+                .args(["--no-cgroup", "--id", id, "--name", "cred", "--cols", "80", "--rows", "24",
+                    "--cell-w", "10", "--cell-h", "20", "--env-credential", "--", "sh", "-c", "exit 0"]),
+        );
+        assert_ne!(session.wait().code(), Some(0), "the session started without its credential");
+        assert!(!run.join("sock").exists());
+    }
+}
+
 /// `--env-file` with no file (or a line that is no variable) is a failed start with a text, not a program without
 /// its variables.
 #[test]
