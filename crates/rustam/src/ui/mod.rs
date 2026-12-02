@@ -388,6 +388,8 @@ pub struct Ui {
     /// This window gives the work slice its memory budget: it is the main window on the real folders (the one that
     /// holds the hub's name on the bus), never `--sample`, a test window or a copy. Given once, by `live_data`.
     limits_live: bool,
+    /// What the budget the main window gives waits for: the first load of `config.toml` and the sessions' bus.
+    budget_inputs: settings_dialog::BudgetInputs,
     /// What the window asked of the work slice (the budget it gave, or `None`: only watched), for the tests.
     #[cfg(test)]
     limits_asked: Vec<Option<rustam_proto::unit::MemoryLimits>>,
@@ -445,7 +447,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, budget_inputs: Default::default(), #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -466,6 +468,8 @@ impl Ui {
         // The live sessions' limits are the main window's on the real folders (the same rule that gives it the registry,
         // `write::access`): a test window or a copy never touches the units of the owner's sessions.
         self.limits_live = matches!(rustam_data::write::access(&places.paths, main_window), rustam_data::write::Access::Granted(rustam_data::write::Why::Owner));
+        // Until the first load of `config.toml` is taken the settings are the defaults: the budget waits for it.
+        self.budget_inputs.config_due = true;
         self.trash.go_live(places, main_window);
         self.memory_sync();
         self.alerts_wanted = true;
@@ -1244,7 +1248,7 @@ impl Content for Ui {
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) {
-            self.settings = settings::Settings::from_config(&config);
+            self.config_taken(&config);
             // the open terminal looks in the roots of the settings it was made with no more
             if let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) {
                 let roots = self.search_roots(&session);

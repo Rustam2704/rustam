@@ -1360,6 +1360,7 @@ impl Ui {
                 out.changed |= self.link.dead.len() != before;
                 // The memory budget of rustam: the main window gives the work slice its budget (and starts it), any other
                 // window only looks at it.
+                self.budget_inputs.bus_up = result.is_ok();
                 if result.is_ok() { self.apply_budget(true); }
             }
             // The answer to the budget given: its failure is said (the slice then runs on without it, or not at all).
