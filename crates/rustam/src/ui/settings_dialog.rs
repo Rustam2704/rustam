@@ -79,6 +79,17 @@ fn restore_now(folders: &Folders, entry: &TrashEntry) -> Done {
 /// The folders of the window the emptying is checked against again, and whether it is the main window.
 type Folders = (std::sync::Arc<rustam_data::load::Places>, bool);
 
+/// What the memory budget the main window gives the work slice waits for. The settings are the defaults until the first load
+/// of `config.toml` is taken, and that load is read on a worker while the sessions' bus opens on its own: whichever comes
+/// last gives the slice the budget (`apply_budget`, `config_taken`).
+#[derive(Default, Debug, Clone, Copy)]
+pub struct BudgetInputs {
+    /// The window reads `config.toml` and has not taken its first load yet.
+    pub config_due: bool,
+    /// The sessions' bus is up (`SessionEvent::UnitsReady` answered with the list).
+    pub bus_up: bool,
+}
+
 /// The right to empty and the one worker of the trash.
 #[derive(Default)]
 pub struct Trash {
@@ -473,12 +484,24 @@ impl super::Ui {
             if let Err(why) = rustam_data::store::projects::save_memory(&path, 0.0, gb) { self.toast_error(format!("Could not save the memory budget: {why}"), cx); }
         }
     }
-    /// Give the work slice the settings' budget. Only the main window on the real folders does (`limits_live`); at the start
-    /// (`start`) any other window only looks at the slice (`watch_budget`). The slice answers as `SessionEvent::BudgetSet`,
-    /// then `SessionEvent::Budget`.
+    /// A load of `config.toml` the window took: the settings are its. The main window gives the slice the budget it names
+    /// when it is the first load (the budget waited for it, `BudgetInputs`) or names another budget than the one in force,
+    /// once the sessions' bus is up (before it, `SessionEvent::UnitsReady` gives it).
+    pub(super) fn config_taken(&mut self, config: &rustam_data::store::projects::Config) {
+        let before = self.settings.memory;
+        let first = std::mem::take(&mut self.budget_inputs.config_due);
+        self.settings = Settings::from_config_on(config, self.settings.machine);
+        self.memory_sync();
+        if self.budget_inputs.bus_up && (first || self.settings.memory != before) { self.apply_budget(false); }
+    }
+    /// Give the work slice the settings' budget. Only the main window on the real folders does (`limits_live`), and only
+    /// once its settings are those of `config.toml` (`config_taken`): the sessions' bus can be up before the first load is
+    /// read, and the defaults given then stayed on the slice. At the start (`start`) any other window only looks at the
+    /// slice (`watch_budget`). The slice answers as `SessionEvent::BudgetSet`, then `SessionEvent::Budget`.
     pub(super) fn apply_budget(&mut self, start: bool) {
         let limits = self.limits_live.then_some(self.settings.memory);
         if limits.is_none() && !start { return; }
+        if limits.is_some() && self.budget_inputs.config_due { return; }
         #[cfg(test)]
         self.limits_asked.push(limits);
         let Some(sessions) = self.data.as_ref().and_then(super::data::Data::sessions) else { return };
@@ -1122,6 +1145,40 @@ mod tests {
         assert_eq!(ui.limits_asked, vec![None, Some(ui.settings.memory)]);
         ui.session_event(SessionEvent::BudgetSet(Err("no bus".into())), &mut cx);
         assert_eq!(ui.toasts.current(), Some(("Could not set the memory budget: no bus", true)));
+    }
+    /// The main window gives the slice the budget of `config.toml`, whether the sessions' bus is up before its first load
+    /// is read or after: the defaults of the settings before that load are never given (the owner's 20 GB stood at the
+    /// machine's 80 % on 2.12 after such a start). A later load that names another budget gives it; the same one does not.
+    #[test]
+    fn the_main_window_gives_the_slice_the_budget_of_config_toml_whichever_comes_first() {
+        use rustam_client::sessions::SessionEvent;
+        use rustam_data::store::projects::Config;
+        let with = |gb: f64| Config { sessions_memory_gb: gb, ..Config::default() };
+        // the bus first, then the config
+        let (mut ui, mut cx) = memory_rig();
+        let machine = ui.settings.machine;
+        (ui.limits_live, ui.budget_inputs.config_due) = (true, true);
+        ui.session_event(SessionEvent::UnitsReady(Ok(vec!["a".into()])), &mut cx);
+        assert_eq!(ui.limits_asked, vec![], "the settings are not config.toml's yet: nothing is given");
+        ui.config_taken(&with(3.0));
+        assert_eq!(ui.limits_asked, vec![Some(limits_over(machine, 3.0))], "the config's budget, once read");
+        assert_eq!(ui.state.memory.limit(), Some(3 * GIB), "the window shows the budget it gave");
+        ui.config_taken(&with(3.0));
+        assert_eq!(ui.limits_asked.len(), 1, "a load with the same budget gives nothing");
+        ui.config_taken(&with(5.0));
+        assert_eq!(ui.limits_asked.last(), Some(&Some(limits_over(machine, 5.0))), "another budget in the file is given");
+        // the config first, then the bus; a config without the key gives the machine's default
+        let (mut ui, mut cx) = memory_rig();
+        (ui.limits_live, ui.budget_inputs.config_due) = (true, true);
+        ui.config_taken(&with(3.0));
+        assert_eq!(ui.limits_asked, vec![], "the bus is not up: nothing is given yet");
+        ui.session_event(SessionEvent::UnitsReady(Ok(vec![])), &mut cx);
+        assert_eq!(ui.limits_asked, vec![Some(limits_over(machine, 3.0))]);
+        let (mut ui, mut cx) = memory_rig();
+        (ui.limits_live, ui.budget_inputs.config_due) = (true, true);
+        ui.session_event(SessionEvent::UnitsReady(Ok(vec![])), &mut cx);
+        ui.config_taken(&Config::default());
+        assert_eq!(ui.limits_asked, vec![Some(machine)], "the first load is given even when it names the default");
     }
     /// Shift+Tab on the question and the restore chooser walks their buttons back, as GTK does; it went forward.
     #[test]
