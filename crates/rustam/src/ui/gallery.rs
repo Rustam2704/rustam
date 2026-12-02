@@ -11,6 +11,10 @@
 //! shows any more is dropped. Without a loop (a test) a picture is made at once. The tree names a picture through
 //! `ImageSource::Raster` with an id of the reserved range `IDS` (`thumb_id`, `viewer_id`); the painter blends it into its
 //! leaf, fitted keeping the aspect (`fit`).
+//!
+//! The right button on a picture (a thumbnail, the viewer's picture) opens its menu, "Copy image" and "Copy path"
+//! (`Target::Image`). "Copy image" reads the file and makes it PNG on a thread of its own (`image_copy`); the copy comes
+//! back through the loop's channel and goes to the window's clipboard (`Cx::copy_image`) with a toast.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -125,9 +129,9 @@ type Made = (Want, Option<Pixmap>);
 type Copied = Result<ImageCopy, String>;
 enum Slot { Pending, Ready(Pixmap), Failed }
 struct Viewer { paths: Vec<PathBuf>, at: usize }
-/// The worker's jobs: a picture fitted in its box, or a file made ready for the clipboard.
-enum Job { Picture(Want), Copy(PathBuf) }
-enum Done { Picture(Made), Copy(Copied) }
+/// What comes back to the loop: a picture fitted in its box (the worker), or a file made ready for the clipboard (the thread
+/// of that copy), with the number of its ask.
+enum Done { Picture(Made), Copy(u64, Copied) }
 
 /// The decoding of a picture into its box (on the worker): `None` when the file cannot be read or decoded.
 fn make((path, (w, h)): &Want) -> Option<Pixmap> {
@@ -162,49 +166,63 @@ pub struct Gallery {
     /// The raster ids of the last prepare and the picture each names.
     ids: HashMap<u64, Want>,
     made: Rc<RefCell<VecDeque<Made>>>,
-    /// The copies the worker made ready, for the clipboard (`Ui::gallery_wake`).
-    copied: Rc<RefCell<VecDeque<Copied>>>,
-    jobs: Option<std::sync::mpsc::Sender<Job>>,
+    /// The copies made ready off the loop, each with the number of its ask (`Ui::gallery_wake`).
+    copied: Rc<RefCell<VecDeque<(u64, Copied)>>>,
+    /// The number of the last "Copy image" asked: only its copy goes to the clipboard, so a slow big picture that is
+    /// ready after a later one does not take its place.
+    asked: u64,
+    jobs: Option<std::sync::mpsc::Sender<Want>>,
+    /// The loop's channel, for the thread of each copy.
+    done: Option<channel::Sender<Done>>,
     /// The file the picture menu was opened on (`Target::Image`): its items act on it.
     menu: Option<PathBuf>,
 }
 impl Gallery {
-    /// Join the window's loop: the worker starts; what it makes lands in `made` and `copied` through the loop's channel. The
-    /// thread ends when the window drops its end of the queue.
+    /// Join the window's loop: the worker starts; what it and the copies' threads make lands in `made` and `copied` through
+    /// the loop's channel. The worker ends when the window drops its end of the queue.
     pub fn attach<D: 'static>(&mut self, handle: &LoopHandle<'static, D>) {
         let (tx, rx) = channel::channel::<Done>();
         let (made, copied) = (self.made.clone(), self.copied.clone());
         if let Err(error) = handle.insert_source(rx, move |event, _, _| match event {
             channel::Event::Msg(Done::Picture(done)) => made.borrow_mut().push_back(done),
-            channel::Event::Msg(Done::Copy(done)) => copied.borrow_mut().push_back(done),
+            channel::Event::Msg(Done::Copy(n, done)) => copied.borrow_mut().push_back((n, done)),
             channel::Event::Closed => {}
         }) {
             eprintln!("rustam: gallery channel: {error}");
             return;
         }
-        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
+        self.done = Some(tx.clone());
+        let (jobs, queue) = std::sync::mpsc::channel::<Want>();
         let worker = std::thread::Builder::new().name("rustam-gallery".into()).spawn(move || {
-            for job in queue {
+            for want in queue {
                 // A picture that panics the decoder takes only itself, and is told as unreadable.
-                let done = match job {
-                    Job::Picture(want) => {
-                        let pixmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&want))).ok().flatten();
-                        Done::Picture((want, pixmap))
-                    }
-                    Job::Copy(path) => Done::Copy(std::panic::catch_unwind(|| image_copy(&path)).unwrap_or_else(|_| Err("the picture cannot be decoded".into()))),
-                };
-                if tx.send(done).is_err() { break; }
+                let pixmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&want))).ok().flatten();
+                if tx.send(Done::Picture((want, pixmap))).is_err() { break; }
             }
         });
         match worker { Ok(_) => self.jobs = Some(jobs), Err(error) => eprintln!("rustam: gallery worker: {error}") }
     }
-    /// "Copy image": the file is read and made ready on the worker; the copy comes back through `take_copies`. Without
-    /// a loop (a test) it is made at once.
+    /// "Copy image": the file is read and made ready on a thread of its own (a big picture does not hold the thumbnails
+    /// back); the copy comes back through `take_copies`. Without a loop (a test) it is made at once.
     fn copy(&mut self, path: PathBuf) {
-        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(Job::Copy(path.clone())).is_ok());
-        if !sent { self.copied.borrow_mut().push_back(image_copy(&path)); }
+        self.asked += 1;
+        let n = self.asked;
+        if let Some(tx) = self.done.clone() {
+            let job = path.clone();
+            let thread = std::thread::Builder::new().name("rustam-copy".into()).spawn(move || {
+                // A picture that panics the decoder takes only its own thread, and is told as one that cannot be decoded.
+                let copied = std::panic::catch_unwind(|| image_copy(&job)).unwrap_or_else(|_| Err("the picture cannot be decoded".into()));
+                let _ = tx.send(Done::Copy(n, copied));
+            });
+            match thread { Ok(_) => return, Err(error) => eprintln!("rustam: copy thread: {error}") }
+        }
+        self.copied.borrow_mut().push_back((n, image_copy(&path)));
     }
-    fn take_copies(&mut self) -> Vec<Copied> { self.copied.borrow_mut().drain(..).collect() }
+    /// The copies made ready since the last take; only the last one asked counts (the earlier asks were replaced by it).
+    fn take_copies(&mut self) -> Vec<Copied> {
+        let asked = self.asked;
+        self.copied.borrow_mut().drain(..).filter(|(n, _)| *n == asked).map(|(_, copied)| copied).collect()
+    }
     /// The files the panels show as thumbnails, at the window's scale, and the viewer's pixel box: what is new is asked of
     /// the worker, what is shown no more goes.
     pub(super) fn prepare(&mut self, thumbs: &[PathBuf], scale120: u32, viewer_px: (u32, u32)) {
@@ -218,7 +236,7 @@ impl Gallery {
         self.ids = ids;
     }
     fn ask(&mut self, want: Want) {
-        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(Job::Picture(want.clone())).is_ok());
+        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(want.clone()).is_ok());
         let slot = if sent { Slot::Pending } else { make(&want).map_or(Slot::Failed, Slot::Ready) };
         self.slots.insert(want, slot);
     }
@@ -513,6 +531,22 @@ pub(in crate::ui) mod tests {
         std::fs::write(&text, "not a picture").unwrap();
         assert!(image_copy(&text).is_err_and(|why| why.contains("not a PNG")));
         assert!(image_copy(&dir.path().join("gone.png")).is_err());
+    }
+    /// Two "Copy image" asked one after the other: the copy of the first that is ready after the second's is dropped, so
+    /// the clipboard holds the picture asked last.
+    #[test]
+    fn only_the_last_asked_copy_goes_to_the_clipboard() {
+        let dir = rustam_testdir::TestDir::new("gallery", "last-copy");
+        let (a, b) = (png(dir.path(), "a.png", 4, 4), png(dir.path(), "b.png", 6, 6));
+        let mut g = Gallery::default();
+        g.copy(a.clone());
+        g.copy(b.clone());
+        // The first one's copy comes after the second's.
+        let first = g.copied.borrow_mut().pop_front().expect("a's copy");
+        g.copied.borrow_mut().push_back(first);
+        let paths: Vec<PathBuf> = g.take_copies().into_iter().map(|c| c.expect("copied").path).collect();
+        assert_eq!(paths, [b]);
+        assert!(g.take_copies().is_empty());
     }
 
     #[test]
