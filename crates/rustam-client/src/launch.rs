@@ -260,9 +260,6 @@ impl Daemon {
         properties
     }
 }
-/// Starts the daemon's unit unless it is active, and waits for the start job: a Codex session started before that job
-/// ended would find no server and raise one in its own unit. A job that ended otherwise than `done` is told, and the
-/// session starts all the same: its program then raises the daemon itself, as it does without rustam.
 /// How long systemd lets a daemon's start run: the starts measured take 0.04–0.5 s.
 const DAEMON_START_TIMEOUT_MICROS: u64 = 5_000_000;
 /// The daemon of a launch, when it needs one, before its session: a daemon that cannot be started is told and the session
@@ -273,6 +270,9 @@ fn daemon_for(request: &SessionRequest, connection: impl FnOnce() -> Result<zbus
         eprintln!("rustam: {} could not be started ({e}): the session starts without it", daemon.unit());
     }
 }
+/// Starts the daemon's unit unless it is active, and waits for the start job: a Codex session started before that job
+/// ended would find no server and raise one in its own unit. A job that ended otherwise than `done` is told, and the
+/// session starts all the same: its program then raises the daemon itself, as it does without rustam.
 fn ensure_daemon_on(connection: &zbus::blocking::Connection, daemon: Daemon, program: &str) -> Result<(), StartError> {
     let proxy = units::proxy(connection)?;
     // The daemon's unit takes the UTF-8 variables only: it is not a session and has no `--env-hex`.
