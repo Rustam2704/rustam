@@ -104,10 +104,10 @@ impl Composing {
     }
 }
 
-/// xkbcommon's modifier keysyms (`xkb_keysym_is_modifier`): Shift … Hyper, the ISO lock and group keys, Mode_switch and
+/// xkbcommon's modifier keysyms (`xkb_keysym_is_modifier`): Shift … Hyper, ISO_Lock … ISO_Level5_Lock, Mode_switch and
 /// Num_Lock. The compose state ignores them, so their press has no text and is still the window's.
 fn xkb_modifier(keysym: u32) -> bool {
-    (0xffe1..=0xffee).contains(&keysym) || (0xfe01..=0xfe0f).contains(&keysym) || matches!(keysym, 0xff7e | 0xff7f)
+    (0xffe1..=0xffee).contains(&keysym) || (0xfe01..=0xfe13).contains(&keysym) || matches!(keysym, 0xff7e | 0xff7f)
 }
 
 pub fn keypad_keysym(keysym: u32) -> bool {
