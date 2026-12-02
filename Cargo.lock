@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "rustam"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "calloop",
  "chrono",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "rustam-build"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "rustam-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "calloop",
  "libc",
@@ -1931,7 +1931,7 @@ dependencies = [
 
 [[package]]
 name = "rustam-data"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "calloop",
  "chrono",
@@ -1978,7 +1978,7 @@ version = "0.1.0"
 
 [[package]]
 name = "rustam-openpath"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "rustam-testdir",
@@ -1991,7 +1991,7 @@ version = "0.1.0"
 
 [[package]]
 name = "rustam-panel"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cosmic-text",
  "freetype-rs",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "rustam-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "rustam-build",
@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "rustam-release"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "minisign",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "rustam-session"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "alacritty_terminal",
  "calloop",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "rustam-testdir"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "rustam-tray"
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "rustam-update"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "minisign",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "rustam-voice"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-channel",
  "async-io",
