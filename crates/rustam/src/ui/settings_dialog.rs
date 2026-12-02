@@ -400,11 +400,7 @@ pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120:
         Ask::Empty(sizes) => ("Empty the hub trash?".to_owned(), format!("{} copies ({}) are removed for good.", sizes.entries, human_size(sizes.bytes)), "Empty", true),
         Ask::Back => {
             let label = page.about.back.as_ref().map_or("", |(_, label)| label.as_str());
-            let body = match page.about.back_newer {
-                0 => "The window restarts; sessions keep running.".to_owned(),
-                1 => format!("The window restarts; sessions keep running. 1 session was started by a newer rustam; {label} may not show it until it is ended and resumed."),
-                n => format!("The window restarts; sessions keep running. {n} sessions were started by a newer rustam; {label} may not show them until they are ended and resumed."),
-            };
+            let body = "The window restarts; sessions keep running.".to_owned();
             (format!("Go back to rustam {label}?"), body, "Go back", false)
         }
     };
