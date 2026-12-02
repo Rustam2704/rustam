@@ -23,6 +23,8 @@ pub const WORK_SCOPE_PREFIX: &str = "rustam-w-";
 pub const SHELL_PREFIX_ENV: &str = "CLAUDE_CODE_SHELL_PREFIX";
 pub const SESSION_UNIT_GLOB: &str = "rustam-s-*.service";
 pub const CLAUDE_DAEMON_UNIT: &str = "rustam-claude-daemon.service";
+/// The unit of Codex's app server (`codex app-server daemon start`), one per user, shared by all Codex sessions.
+pub const CODEX_DAEMON_UNIT: &str = "rustam-codex-daemon.service";
 pub const SESSION_ENV: &str = "RUSTAM_SESSION";
 pub const PROJECT_ENV: &str = "RUSTAM_PROJECT";
 pub const PROTO_ENV: &str = "RUSTAM_PROTO";

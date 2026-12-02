@@ -44,6 +44,8 @@ fn random_id() -> Result<String, String> {
     Ok(id)
 }
 pub fn is_claude(program: &str) -> bool { Path::new(program).file_name().is_some_and(|name| name == "claude") }
+/// The program is Codex: the file is called `codex` (the window's Codex sessions run `codex`, found in `PATH`).
+pub fn is_codex(program: &str) -> bool { Path::new(program).file_name().is_some_and(|name| name == "codex") }
 /// The error systemd answers `StartTransientUnit` with when a unit of that name already exists.
 const UNIT_EXISTS: &str = "org.freedesktop.systemd1.UnitExists";
 /// The unit name is taken: told by the D-Bus error name, not by its text (the text is free-form and may be translated).
@@ -182,7 +184,7 @@ fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest,
     Err(StartError::NameTaken)
 }
 pub fn start_session_nowait(request: SessionRequest) -> Result<PendingSession, StartError> {
-    if request.claude { ensure_claude_daemon(request.program.first().ok_or("empty program")?)?; }
+    if let Some((daemon, program)) = Daemon::of(&request) { ensure_daemon_on(&units::connection()?, daemon, program)?; }
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
@@ -193,13 +195,13 @@ pub fn start_ids() -> Result<[String; 3], String> { Ok([random_id()?, random_id(
 /// `start_session_nowait` over a connection that already hears the units (the window's one, `Sessions`): no new
 /// connection and no `Subscribe` of its own; the ids of its tries are `ids` (`start_ids`). Blocking: a worker thread's.
 pub(crate) fn start_on(connection: &zbus::blocking::Connection, request: &SessionRequest, ids: &[String]) -> Result<PendingSession, StartError> {
-    if request.claude { ensure_daemon_on(connection, request.program.first().ok_or("empty program")?)?; }
+    if let Some((daemon, program)) = Daemon::of(request) { ensure_daemon_on(connection, daemon, program)?; }
     let proxy = units::proxy(connection)?;
     let mut ids = ids.iter();
     start_with_proxy(&proxy, request, || ids.next().cloned().ok_or_else(|| "no session id left".to_owned())).map(|(pending, _)| pending)
 }
 pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
-    if request.claude { ensure_claude_daemon(request.program.first().ok_or("empty program")?)?; }
+    if let Some((daemon, program)) = Daemon::of(&request) { ensure_daemon_on(&units::connection()?, daemon, program)?; }
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
@@ -213,39 +215,89 @@ pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
     }
     Err(StartError::Message("systemd JobRemoved stream ended before the job completed".into()))
 }
-/// Starts the Claude Code daemon (`<program> daemon run`) unless its unit is there. `program` is the Claude Code
-/// program the session runs — `claude_bin` of the window's settings, which may be a wrapper under another name.
-pub fn ensure_claude_daemon(program: &str) -> Result<(), StartError> { ensure_daemon_on(&units::connection()?, program) }
-fn ensure_daemon_on(connection: &zbus::blocking::Connection, program: &str) -> Result<(), StartError> {
+/// A daemon the program of a session raises for itself, detached, one per user, outliving the session. Raised by the
+/// program, it lives in the unit of the session that raised it first, and that unit outlives its program, held by the
+/// daemon. Started first in a unit of its own, it lives there, and the program finds it running and raises none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Daemon {
+    /// Claude Code's supervisor (`<program> daemon run`). The program is `claude_bin` of the window's settings, which may
+    /// be a wrapper under another name: the launch says it is Claude Code (`SessionRequest::claude`).
+    Claude,
+    /// Codex's app server (`<program> app-server daemon start`), for a program whose file is called `codex`.
+    Codex,
+}
+impl Daemon {
+    /// The daemon a launch needs and the program that starts it; none for any other program.
+    fn of(request: &SessionRequest) -> Option<(Self, &str)> {
+        let program = request.program.first()?;
+        if request.claude { Some((Self::Claude, program)) } else if is_codex(program) { Some((Self::Codex, program)) } else { None }
+    }
+    fn unit(self) -> &'static str { match self { Self::Claude => names::CLAUDE_DAEMON_UNIT, Self::Codex => names::CODEX_DAEMON_UNIT } }
+    /// The properties of its unit: `executable` is the program's file, `environment` the launch's variables.
+    fn properties(self, executable: String, environment: Vec<String>) -> Vec<(String, PropValue)> {
+        let (description, kind, command) = match self {
+            Self::Claude => ("Rustam Claude daemon", "simple", vec![executable, "daemon".into(), "run".into()]),
+            // `daemon start` spawns the app server and exits once the server is published (its pid file and control
+            // socket): the start job ends there. systemd takes the one process left as the main PID (`daemon.pid` is JSON,
+            // which `PIDFile=` cannot read), and the unit ends when it exits. A server already running elsewhere leaves
+            // nothing behind: the unit ends at once with its job done, and that server stays where it is.
+            Self::Codex => ("Rustam Codex daemon", "forking", vec![executable, "app-server".into(), "daemon".into(), "start".into()]),
+        };
+        let mut properties = vec![
+            ("Description".into(), PropValue::String(description.into())),
+            ("Type".into(), PropValue::String(kind.into())),
+            ("ExecStart".into(), PropValue::Strings(command)),
+            ("Environment".into(), PropValue::Strings(environment)),
+            ("Restart".into(), PropValue::String("no".into())),
+            // A dead daemon leaves no unit behind, so the next launch starts it again.
+            ("CollectMode".into(), PropValue::String("inactive-or-failed".into())),
+        ];
+        // Codex's app server runs the agent and its commands: heavy work, in the work slice as a whole Codex session is.
+        if self == Self::Codex { properties.push(("Slice".into(), PropValue::String(names::WORK_SLICE.into()))); }
+        properties
+    }
+}
+/// Starts the daemon's unit unless it is active, and waits for the start job: a Codex session started before that job
+/// ended would find no server and raise one in its own unit. A job that ended otherwise than `done` is told, and the
+/// session starts all the same: its program then raises the daemon itself, as it does without rustam.
+fn ensure_daemon_on(connection: &zbus::blocking::Connection, daemon: Daemon, program: &str) -> Result<(), StartError> {
     let proxy = units::proxy(connection)?;
     // The daemon's unit takes the UTF-8 variables only: it is not a session and has no `--env-hex`.
-    ensure_daemon_with(program, env::var_os("PATH"), unit_env(env::vars_os()).utf8,
-        || Ok(!units::rows(&proxy, names::CLAUDE_DAEMON_UNIT)?.is_empty()),
+    ensure_daemon_with(daemon, program, env::var_os("PATH"), unit_env(env::vars_os()).utf8,
+        || Ok(units::rows(&proxy, daemon.unit())?.iter().any(|row| row.3 == "active")),
         |properties| {
-            let properties = units::dbus_properties(properties)?;
-            let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
-            let result: Result<OwnedObjectPath, _> = proxy.call("StartTransientUnit", &(names::CLAUDE_DAEMON_UNIT, "fail", properties, aux));
-            // Another launch started it meanwhile: the daemon is there, which is what was asked.
-            match result { Ok(_) => Ok(()), Err(e) if unit_exists(&e) => Ok(()), Err(e) => Err(StartError::Message(e.to_string())) }
+            let result = start_and_wait(&proxy, daemon.unit(), units::dbus_properties(properties)?)?;
+            if result != "done" { eprintln!("rustam: the start of {} ended {result}: the session starts without it", daemon.unit()); }
+            Ok(())
         })
 }
-/// The daemon's start with the bus calls passed in: `running` asks whether its unit exists, `start` starts the unit.
-fn ensure_daemon_with(program: &str, path_var: Option<OsString>, inherited_env: Vec<(String, String)>,
+/// Starts `unit` (`StartTransientUnit`; a unit that exists takes `StartUnit`, which joins the start job of another launch
+/// or, for an active unit, is done at once) and gives the result of that job (`done`, `failed`, …) once systemd removes
+/// it. The bus hands this connection the `JobRemoved` of this unit alone, asked for before the start: none of another
+/// unit's stands in the queue before the answers, and the job's own is not missed.
+fn start_and_wait(proxy: &zbus::blocking::Proxy<'_>, unit: &str, properties: Vec<(String, OwnedValue)>) -> Result<String, StartError> {
+    units::subscribed(proxy)?;
+    let removed = proxy.receive_signal_with_args("JobRemoved", &[(2, unit)]).map_err(|e| e.to_string())?;
+    let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+    let job: OwnedObjectPath = match proxy.call("StartTransientUnit", &(unit, "fail", properties, aux)) {
+        Ok(job) => job,
+        Err(e) if unit_exists(&e) => proxy.call("StartUnit", &(unit, "fail")).map_err(|e| e.to_string())?,
+        Err(e) => return Err(StartError::Message(e.to_string())),
+    };
+    for signal in removed {
+        let (_, path, _, result): (u32, OwnedObjectPath, String, String) = signal.body().deserialize().map_err(|e| e.to_string())?;
+        if path == job { return Ok(result); }
+    }
+    Err(StartError::Message(format!("systemd JobRemoved stream ended before the start of {unit} completed")))
+}
+/// The daemon's start with the bus calls passed in: `running` asks whether its unit is active, `start` starts the unit.
+fn ensure_daemon_with(daemon: Daemon, program: &str, path_var: Option<OsString>, inherited_env: Vec<(String, String)>,
     running: impl FnOnce() -> Result<bool, StartError>, start: impl FnOnce(Vec<(String, PropValue)>) -> Result<(), StartError>) -> Result<(), StartError> {
     if running()? { return Ok(()); }
     let executable = daemon_executable(program, path_var)?;
     let executable = executable.to_str().ok_or_else(|| format!("{}: path is not UTF-8", executable.display()))?;
-    let command = vec![executable.to_owned(), "daemon".into(), "run".into()];
     let environment: Vec<String> = inherited_env.into_iter().filter(|(k, _)| k != names::SESSION_ENV).map(|(k, v)| format!("{k}={v}")).collect();
-    start(vec![
-        ("Description".into(), PropValue::String("Rustam Claude daemon".into())),
-        ("Type".into(), PropValue::String("simple".into())),
-        ("ExecStart".into(), PropValue::Strings(command)),
-        ("Environment".into(), PropValue::Strings(environment)),
-        ("Restart".into(), PropValue::String("no".into())),
-        // A dead supervisor leaves no unit behind, so the next launch starts it again.
-        ("CollectMode".into(), PropValue::String("inactive-or-failed".into())),
-    ])
+    start(daemon.properties(executable.to_owned(), environment))
 }
 /// The file systemd runs: a path (`/opt/x/cc-wrapper`) as it is, made absolute; a bare name is looked up in the
 /// window's `PATH`, which systemd's own search path does not include (`~/.local/bin`).
@@ -435,6 +487,142 @@ mod tests {
         drop(_stop);
         assert!(!credentials.exists(), "the credential outlived its unit: {}", credentials.display());
     }
+    /// The `codex app-server --listen` processes of the machine and the cgroup each one lives in.
+    fn app_servers() -> Vec<(u32, String)> {
+        let pids = std::fs::read_dir("/proc").unwrap().filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok());
+        pids.filter_map(|pid| {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+            (args.get(1) == Some(&&b"app-server"[..]) && args.get(2) == Some(&&b"--listen"[..])).then_some(())?;
+            Some((pid, std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?.trim().to_owned()))
+        }).collect()
+    }
+    /// The processes of `unit` whose file is called `codex`.
+    fn codex_in(unit: &str) -> Vec<u32> {
+        use std::os::unix::ffi::OsStrExt;
+        let pids = std::fs::read_dir("/proc").unwrap().filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok());
+        pids.filter(|pid| {
+            let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let first = cmdline.split(|b| *b == 0).next().unwrap_or_default();
+            cgroup.contains(&format!("/{unit}")) && Path::new(std::ffi::OsStr::from_bytes(first)).file_name().is_some_and(|name| name == "codex")
+        }).collect()
+    }
+    fn until(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        loop {
+            if done() { return true; }
+            if std::time::Instant::now() > end { return false; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    /// What the session told its journal socket so far, as text.
+    fn told(journal: &std::os::unix::net::UnixDatagram, text: &mut String) -> String {
+        let mut buffer = vec![0; 65536];
+        while let Ok(n) = journal.recv(&mut buffer) { text.push_str(&String::from_utf8_lossy(&buffer[..n])); }
+        text.clone()
+    }
+    /// `codex` in a session unit started with the window's own properties (`prepared`) under a name of the test's (a window
+    /// lists `rustam-s-*` only), its journal records to the test's socket. Then the test waits six seconds, the time Codex
+    /// takes to raise its app server, ends `codex` with SIGTERM and gives the app servers it saw and what the session said.
+    fn codex_session(proxy: &zbus::blocking::Proxy<'_>, work: &Path, session_bin: &Path, codex: &Path) -> (Vec<(u32, String)>, String, StopUnit, String) {
+        let id = random_id().unwrap();
+        let unit = format!("qf7-codex-{id}.service");
+        let journal_path = work.join(format!("journal-{id}"));
+        let journal = std::os::unix::net::UnixDatagram::bind(&journal_path).unwrap();
+        journal.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+        let stop = StopUnit(unit.clone());
+        let mut request = request(false);
+        request.program = vec![codex.to_str().unwrap().to_owned()];
+        request.project_dir = work.to_owned();
+        let (mut properties, _) = prepared(&request, &id, &unit_env(env::vars_os()), true).unwrap();
+        let Some((_, PropValue::Strings(exec))) = properties.iter_mut().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
+        exec[0] = session_bin.to_str().unwrap().to_owned();
+        exec.splice(1..1, ["--journal".to_owned(), journal_path.to_str().unwrap().to_owned()]);
+        let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+        let _: OwnedObjectPath = proxy.call("StartTransientUnit", &(unit.as_str(), "fail", units::dbus_properties(properties).unwrap(), aux)).expect("systemd did not start the session");
+        assert!(until(5, || !codex_in(&unit).is_empty()), "codex did not start in {unit}");
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        let servers = app_servers();
+        for pid in codex_in(&unit) { let _ = std::process::Command::new("kill").arg(pid.to_string()).status(); }
+        let mut text = String::new();
+        until(10, || { let said = told(&journal, &mut text); said.contains("Exited") || said.contains("Leftover") });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        (servers, told(&journal, &mut text), stop, unit)
+    }
+    #[test]
+    #[ignore = "runs the real codex (no message goes to the model) in units of the user's systemd session and stops its app \
+        server at the end; run on purpose, with no app server running, after `cargo build --workspace`: \
+        cargo test -p rustam-client a_live_codex -- --ignored --nocapture"]
+    fn a_live_codex_session_ends_with_its_program_once_the_app_server_has_a_unit_of_its_own() {
+        assert_eq!(app_servers(), Vec::new(), "an app server runs already: this test starts from none");
+        let work = rustam_testdir::TestDir::new("launch", "live-codex");
+        let work: &Path = &work;
+        let session_bin = env::current_exe().unwrap().ancestors().skip(1).map(|dir| dir.join("rustam-session")).find(|p| p.is_file())
+            .expect("rustam-session is not built: run `cargo build --workspace` first");
+        let codex = daemon_executable("codex", env::var_os("PATH")).expect("codex is not in PATH");
+        let codex_cmd = |args: &[&str]| { let _ = std::process::Command::new(&codex).args(args).output(); };
+        let _stop_server = StopServer(codex.clone());
+        // As the window's connection: subscribed already.
+        let connection = units::connection().unwrap();
+        let proxy = units::proxy(&connection).unwrap();
+        units::subscribe(&proxy).unwrap();
+        let active = || units::rows(&proxy, names::CODEX_DAEMON_UNIT).unwrap().iter().any(|row| row.3 == "active");
+        let ensure = || ensure_daemon_on(&connection, Daemon::Codex, "codex").unwrap();
+
+        // Before: `codex` alone raises the server in its session's unit, and the session outlives it with "processes left over".
+        let (servers, said, stop, unit) = codex_session(&proxy, work, &session_bin, &codex);
+        eprintln!("without the unit: servers {servers:?}");
+        assert!(servers.len() == 1 && servers[0].1.contains(&unit), "codex raised no server in its session: {servers:?}");
+        assert!(said.contains("Leftover") && !said.contains("Exited"), "the session with the server in it: {said:?}");
+        drop(stop);
+        assert!(until(10, || app_servers().is_empty()), "the server outlived the session's unit");
+
+        // (a) No server: the launch raises the unit, the server lives in it, `codex` raises none and its session ends with it.
+        ensure();
+        let servers = app_servers();
+        eprintln!("(a) after the launch's start: active {}, servers {servers:?}", active());
+        assert!(active() && servers.len() == 1 && servers[0].1.contains(names::CODEX_DAEMON_UNIT), "{servers:?}");
+        ensure();
+        assert_eq!(app_servers(), servers, "a second launch starts nothing");
+        let (seen, said, _stop, _) = codex_session(&proxy, work, &session_bin, &codex);
+        eprintln!("(a) codex in its session: servers {seen:?}");
+        assert_eq!(seen, servers, "codex raised a server of its own");
+        assert!(said.contains("Exited") && !said.contains("Leftover"), "the session did not end with its program: {said:?}");
+
+        // (b) The server stopped: its unit goes with it, and the next launch raises both again.
+        codex_cmd(&["app-server", "daemon", "stop"]);
+        assert!(until(10, || !active() && app_servers().is_empty()), "the unit outlived its server");
+        assert!(units::rows(&proxy, names::CODEX_DAEMON_UNIT).unwrap().is_empty(), "the unit of a dead server is left");
+        ensure();
+        let servers = app_servers();
+        eprintln!("(b) after the stop and a new launch: active {}, servers {servers:?}", active());
+        assert!(active() && servers.len() == 1 && servers[0].1.contains(names::CODEX_DAEMON_UNIT), "{servers:?}");
+        codex_cmd(&["app-server", "daemon", "stop"]);
+        assert!(until(10, || units::rows(&proxy, names::CODEX_DAEMON_UNIT).unwrap().is_empty() && app_servers().is_empty()));
+
+        // (c) A server raised outside rustam (here in a unit of the test's): the launch's start ends at once and leaves it.
+        let foreign = format!("qf7-foreign-{}.service", random_id().unwrap());
+        let _stop_foreign = StopUnit(foreign.clone());
+        let properties = units::dbus_properties(vec![("Type".into(), PropValue::String("oneshot".into())), ("RemainAfterExit".into(), PropValue::Bool(true)),
+            ("ExecStart".into(), PropValue::Strings(vec![codex.to_str().unwrap().into(), "app-server".into(), "daemon".into(), "start".into()]))]).unwrap();
+        let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+        let _: OwnedObjectPath = proxy.call("StartTransientUnit", &(foreign.as_str(), "fail", properties, aux)).unwrap();
+        assert!(until(15, || app_servers().iter().any(|(_, cgroup)| cgroup.contains(&foreign))), "the foreign server did not start");
+        let servers = app_servers();
+        ensure();
+        eprintln!("(c) after the launch's start: unit listed {}, servers {:?}", !units::rows(&proxy, names::CODEX_DAEMON_UNIT).unwrap().is_empty(), app_servers());
+        assert!(units::rows(&proxy, names::CODEX_DAEMON_UNIT).unwrap().is_empty(), "the launch's unit stays without a server");
+        assert_eq!(app_servers(), servers);
+        let (seen, said, _stop, _) = codex_session(&proxy, work, &session_bin, &codex);
+        assert_eq!(seen, servers, "codex raised a server of its own");
+        assert!(said.contains("Exited") && !said.contains("Leftover"), "the session did not end with its program: {said:?}");
+    }
+    /// Stops the app server when the live test ends, also by a panic.
+    struct StopServer(PathBuf);
+    impl Drop for StopServer {
+        fn drop(&mut self) { let _ = std::process::Command::new(&self.0).args(["app-server", "daemon", "stop"]).output(); }
+    }
     #[test]
     fn a_taken_unit_name_is_told_by_the_error_name_in_any_language() {
         assert!(unit_exists(&reply(UNIT_EXISTS, "Unit rustam-abc.service was already loaded or has a fragment file.")));
@@ -446,14 +634,91 @@ mod tests {
     #[test]
     fn the_daemon_runs_the_configured_claude_program() {
         let mut started = None;
-        ensure_daemon_with("/opt/x/cc-wrapper", None, unit_env(vec![("PATH".into(), "/bin".into()), ("CLAUDE_X".into(), "1".into()), (names::SESSION_ENV.into(), "id".into())]).utf8,
+        ensure_daemon_with(Daemon::Claude, "/opt/x/cc-wrapper", None, unit_env(vec![("PATH".into(), "/bin".into()), ("CLAUDE_X".into(), "1".into()), (names::SESSION_ENV.into(), "id".into())]).utf8,
             || Ok(false), |properties| { started = Some(properties); Ok(()) }).unwrap();
         let properties = started.expect("the daemon's unit was not started");
         let exec = properties.iter().find(|(name, _)| name == "ExecStart").map(|(_, value)| value.clone());
         assert_eq!(exec, Some(PropValue::Strings(vec!["/opt/x/cc-wrapper".into(), "daemon".into(), "run".into()])));
+        assert_eq!(property(&properties, "Type"), Some(PropValue::String("simple".into())));
+        assert_eq!(property(&properties, "Slice"), None, "Claude Code's daemon is not heavy work");
         assert_eq!(environment(&properties), vec!["PATH=/bin".to_owned()]);
         // A running daemon is left alone.
-        ensure_daemon_with("/opt/x/cc-wrapper", None, Vec::new(), || Ok(true), |_| panic!("started twice")).unwrap();
+        ensure_daemon_with(Daemon::Claude, "/opt/x/cc-wrapper", None, Vec::new(), || Ok(true), |_| panic!("started twice")).unwrap();
+    }
+    fn property(properties: &[(String, PropValue)], name: &str) -> Option<PropValue> {
+        properties.iter().find(|(n, _)| n == name).map(|(_, value)| value.clone())
+    }
+    #[test]
+    fn the_codex_daemon_is_codex_app_server_in_a_unit_that_lives_with_the_server() {
+        let mut started = None;
+        ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, unit_env(vec![("PATH".into(), "/bin".into()), (names::SESSION_ENV.into(), "id".into())]).utf8,
+            || Ok(false), |properties| { started = Some(properties); Ok(()) }).unwrap();
+        let properties = started.expect("the daemon's unit was not started");
+        assert_eq!(property(&properties, "ExecStart"), Some(PropValue::Strings(vec!["/opt/x/codex".into(), "app-server".into(), "daemon".into(), "start".into()])));
+        // `daemon start` exits once the server is up: the unit follows the server it leaves, not the command, and goes
+        // with it; a unit that stayed "active" after its server died would keep the next launch from starting one.
+        assert_eq!(property(&properties, "Type"), Some(PropValue::String("forking".into())));
+        assert_eq!(property(&properties, "RemainAfterExit"), None);
+        assert_eq!(property(&properties, "CollectMode"), Some(PropValue::String("inactive-or-failed".into())));
+        assert_eq!(property(&properties, "Slice"), Some(PropValue::String(names::WORK_SLICE.into())), "the server runs Codex's commands");
+        assert_eq!(environment(&properties), vec!["PATH=/bin".to_owned()]);
+        ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, Vec::new(), || Ok(true), |_| panic!("started twice")).unwrap();
+    }
+    #[test]
+    fn a_launch_gets_the_daemon_of_its_program() {
+        let launch = |program: &str, claude: bool| SessionRequest { program: vec![program.into(), "--x".into()], ..request(claude) };
+        assert_eq!(Daemon::of(&launch("/opt/x/cc-wrapper", true)), Some((Daemon::Claude, "/opt/x/cc-wrapper")));
+        assert_eq!(Daemon::of(&launch("codex", false)), Some((Daemon::Codex, "codex")));
+        assert_eq!(Daemon::of(&launch("/usr/local/bin/codex", false)), Some((Daemon::Codex, "/usr/local/bin/codex")));
+        assert_eq!(Daemon::of(&launch("codex-task", false)), None);
+        assert_eq!(Daemon::of(&launch("bash", false)), None);
+        assert_eq!(Daemon::of(&SessionRequest { program: Vec::new(), ..request(true) }), None);
+        assert!(is_codex("/usr/bin/codex") && is_codex("codex") && !is_codex("codex-task") && !is_codex("/opt/codex/claude"));
+    }
+    /// A systemd manager on a test's bus. Each start emits, before its answer, `JobRemoved` of another unit and of another
+    /// job of the started unit (`done` both), then of its own job with `result`; a unit that `exists` refuses
+    /// `StartTransientUnit` as systemd does.
+    struct Manager { exists: bool, result: &'static str, calls: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>> }
+    #[derive(Debug, zbus::DBusError)]
+    #[zbus(prefix = "org.freedesktop.systemd1")]
+    enum ManagerError { #[zbus(error)] ZBus(zbus::Error), UnitExists(String) }
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl Manager {
+        fn subscribe(&self) {}
+        async fn start_transient_unit(&self, #[zbus(connection)] connection: &zbus::Connection, name: String, _mode: String,
+            _properties: Vec<(String, OwnedValue)>, _aux: Vec<(String, Vec<(String, OwnedValue)>)>) -> Result<OwnedObjectPath, ManagerError> {
+            self.calls.lock().unwrap().push("StartTransientUnit");
+            if self.exists { return Err(ManagerError::UnitExists(format!("Unit {name} was already loaded or has a fragment file."))); }
+            self.job(connection, &name, 7).await
+        }
+        async fn start_unit(&self, #[zbus(connection)] connection: &zbus::Connection, name: String, _mode: String) -> Result<OwnedObjectPath, ManagerError> {
+            self.calls.lock().unwrap().push("StartUnit");
+            self.job(connection, &name, 9).await
+        }
+    }
+    impl Manager {
+        async fn job(&self, connection: &zbus::Connection, unit: &str, id: u32) -> Result<OwnedObjectPath, ManagerError> {
+            let path = |n: u32| OwnedObjectPath::try_from(format!("/org/freedesktop/systemd1/job/{n}")).unwrap();
+            for (n, unit, result) in [(id - 1, "rustam-s-aaaaaaaaaaaa.service", "done"), (id + 1, unit, "done"), (id, unit, self.result)] {
+                connection.emit_signal(None::<zbus::names::BusName<'_>>, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "JobRemoved", &(n, path(n), unit, result)).await?;
+            }
+            Ok(path(id))
+        }
+    }
+    #[test]
+    fn the_daemon_start_waits_for_its_own_job_and_joins_the_job_of_a_unit_that_exists() {
+        for (tag, exists, result, calls) in [("new", false, "failed", vec!["StartTransientUnit"]), ("exists", true, "done", vec!["StartTransientUnit", "StartUnit"])] {
+            let bus = crate::testbus::PrivateBus::start(&format!("launch-daemon-{tag}"));
+            let open = || zbus::blocking::connection::Builder::address(bus.address.as_str()).unwrap();
+            let called = std::sync::Arc::default();
+            let _manager = open().serve_at("/org/freedesktop/systemd1", Manager { exists, result, calls: std::sync::Arc::clone(&called) }).unwrap()
+                .name("org.freedesktop.systemd1").unwrap().build().unwrap();
+            let client = open().build().unwrap();
+            let proxy = units::proxy(&client).unwrap();
+            // The result is the started job's, read from its own `JobRemoved`, not that of another job of the unit.
+            assert_eq!(start_and_wait(&proxy, names::CODEX_DAEMON_UNIT, Vec::new()), Ok(result.to_owned()), "{tag}");
+            assert_eq!(*called.lock().unwrap(), calls, "{tag}");
+        }
     }
     #[test]
     fn a_bare_program_name_is_found_in_the_path() {
