@@ -74,7 +74,13 @@ impl Ui {
     /// The field takes the keyboard by the same act as its click (each of them leaves a field that has it as it is).
     fn field_focus(&mut self, f: FieldId, cx: &mut Cx) {
         match f {
-            FieldId::Dialog(k) => { self.dialog_field_clicked(k); }
+            // A field half under the edge of a scrolled page (Settings) comes into view when a click gives it the keyboard,
+            // as when Tab does (`dialog_reveal`).
+            FieldId::Dialog(k) => {
+                let before = self.dialog.as_ref().and_then(dialog::Dialog::focused_node);
+                self.dialog_field_clicked(k);
+                self.dialog_reveal(before, cx);
+            }
             FieldId::Search => { self.search_click(search::field_key(), cx); }
             FieldId::IconSearch | FieldId::IconCustom => { self.icon_click(f.key(), cx); }
             FieldId::Title | FieldId::Quick | FieldId::Move => {}

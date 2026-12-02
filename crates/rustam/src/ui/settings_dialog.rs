@@ -665,6 +665,31 @@ mod tests {
         ui.run_script(parse_script(&format!("settings-prompt {last}")).unwrap().remove(0), &mut cx);
         assert!(whole(&ui, field_n_key(last)), "settings-prompt brings its field into view");
     }
+    /// RU-109 (8), the click: a prompt field whose top edge only shows under the page's view takes the keyboard by a click
+    /// there, and the page scrolls so the field stands whole in view (it stayed cut by the edge).
+    #[test]
+    fn a_prompt_field_clicked_at_the_pages_edge_comes_into_view() {
+        use crate::ui::dialog::{field_n_key, scroll_key};
+        if !std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::with_text(std::rc::Rc::new(std::cell::RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        ui.resize(Size { w: 1405, h: 400 }, 120, &mut cx);
+        ui.open_settings(&mut cx);
+        let last = Prompt::ALL.len() - 1;
+        let view = ui.laid.get(scroll_key()).unwrap().inner;
+        let field = ui.laid.get(field_n_key(last)).unwrap().rect;
+        // The page scrolled so that only the field's top 12 px show at the bottom of its view.
+        ui.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: field.y - (view.y + view.h - 12) });
+        ui.rebuild(&mut cx);
+        let field = ui.laid.get(field_n_key(last)).unwrap().rect;
+        assert!(field.y < view.y + view.h && field.y + field.h > view.y + view.h, "the field is cut by the view's bottom: {field:?} in {view:?}");
+        let at = (f64::from(field.x + 30), f64::from(view.y + view.h - 6));
+        ui.event(InputEvent::PointerMove { x: at.0, y: at.1 }, &mut cx);
+        for pressed in [true, false] { ui.event(InputEvent::PointerButton { x: at.0, y: at.1, button: 0x110, pressed }, &mut cx); }
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.field_focus() == Some(last)), "the click gave the field the keyboard");
+        let (field, view) = (ui.laid.get(field_n_key(last)).unwrap().rect, ui.laid.get(scroll_key()).unwrap().inner);
+        assert!(field.y >= view.y && field.y + field.h <= view.y + view.h, "the clicked field stands whole in view: {field:?} in {view:?}");
+    }
     /// The page did not move by the keys of the old hub's GtkScrolledWindow: off a prompt's field, Page Up / Page Down
     /// scroll it a page (nine tenths of its view), Home / End to its top and end; in a prompt's field they are the field's.
     #[test]

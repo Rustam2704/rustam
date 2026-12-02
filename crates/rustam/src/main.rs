@@ -5,7 +5,6 @@ mod demo;
 mod fonts;
 mod guard;
 mod kinetic;
-mod migrate;
 mod takeover;
 mod term;
 mod timing;
@@ -25,7 +24,7 @@ use std::sync::Arc;
 use std::error::Error;
 use std::time::Duration;
 use term::Pane;
-use rustam_instance::{Claim, Command, Handover, Instance, Request, Sent};
+use rustam_instance::{Claim, Command, Request, Sent};
 
 struct Options {
     blink: f64,
@@ -171,28 +170,6 @@ fn queued_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> 
         Ok(Some(Box::new(queued.instance) as wl::Guard))
     })
 }
-/// What the import-error window keeps alive: its claim of the bus name, and the `Handover` that holds the calls of the
-/// launches that reach it meanwhile. The window knows whether the move worked (`end`) before it leaves, so the guard
-/// settles the held calls when the window starts to leave (`closing`): taken when it worked, an error when it did not.
-struct ImportGuard { instance: Instance<'static, wl::Win>, handover: Handover, end: migrate::End }
-impl wl::Leaving for ImportGuard {
-    fn closing(&mut self) {
-        if self.end.borrow().is_some() { self.handover.imported(); }
-        self.instance.closing();
-    }
-    fn release(&mut self) -> Result<(), String> { self.instance.release() }
-}
-/// `single_instance` for the import-error window: the same name, but the calls that come are kept in `handover` and
-/// not answered until it is settled whether the main window takes them.
-fn import_instance(own: Request, inbox: ui::Inbox, handover: Handover, end: migrate::End) -> wl::BeforeWindow {
-    Box::new(move |handle| {
-        let claim = rustam_instance::claim_import(handle, own, handover.clone(), move |request, answer| inbox.borrow_mut().push((request, answer)), wl::Win::bus_lost)?;
-        Ok(match claim {
-            Claim::First(instance) => Some(Box::new(ImportGuard { instance, handover, end }) as wl::Guard),
-            Claim::Forwarded => None,
-        })
-    })
-}
 /// A control launch (`--quit`, `--close-tab ID`) only talks to the window that runs; it is not a window and does not
 /// touch the state, the data or the display. The modes that show something else (`--attach`, `--demo`, `--sample`) are not it.
 fn is_control_launch(options: &Options) -> bool {
@@ -212,72 +189,6 @@ fn serve_control(options: &Options) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
     }
-}
-/// How the import phase of the start ended.
-enum Import {
-    /// The old hub's data is in rustam (or there was none to move): go on. The commands that other launches handed to
-    /// the import-error window meanwhile come along, to be served by the main window.
-    Done(Vec<Command>),
-    /// The import-error window was left without a move (Quit, the close button, a signal, or the launch was handed to a
-    /// window that was already there): start nothing.
-    Quit,
-}
-/// Phase one of the start of the main window: the one-time import (`migrate.rs`). When it fails, a window of its own
-/// (`ui/import_gate.rs`) shows the error with Retry and Quit, on an empty model, with no state file, no live data and
-/// no tray, and holds the bus name like the main window, so a second launch raises it. Phase two (the main window)
-/// starts only after a move that worked.
-///
-/// `script`: the launch's `--script` goes to the import-error window when it opens (its steps `import-retry` and
-/// `import-quit` act there); the main window that follows a retry then starts without one.
-#[allow(clippy::too_many_arguments)]
-fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &Option<String>, render_stats: &Arc<RenderStats>, ui_font: &fonts::UiFont, script: &mut Vec<ui::ScriptAction>, exit_after: Option<Duration>, no_cursor_shape: bool, client_decorations: bool) -> Result<Import, Box<dyn Error>> {
-    let dirs = migrate::Dirs::from_places(places, state.to_path_buf());
-    let (outcome, carried) = match migrate::run(&dirs) {
-        Ok(outcome) => (outcome, Vec::new()),
-        Err(e) => {
-            eprintln!("rustam: the import from Demon Watcher failed: {e}");
-            let end: migrate::End = Rc::new(RefCell::new(None));
-            // What the launches that come while this window is open ask for is kept in `handover`, in arrival order, by
-            // the instance's claim itself (not by what the window's loop has dispatched by the time it leaves); the
-            // window's own inbox only shows it a `--quit`. The calls are answered when the window leaves: taken when the
-            // move worked (the main window serves the commands), an error when it did not (see `ImportGuard`).
-            let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
-            let handover = Handover::new();
-            let mut cx = Cx::new(clock::now());
-            let mut ui = Ui::with_places(places.clone(), Model::default(),Arc::new(UiStats::default()), render_stats.clone(), std::mem::take(script));
-            ui.set_inbox(inbox.clone());
-            ui.import_gate(migrate::Gate::new(dirs, &e, end.clone()), &mut cx);
-            ui.initial(&mut cx);
-            let before = import_instance(Request { commands: Vec::new(), activation_token: token.clone() }, inbox, handover.clone(), end.clone());
-            // `--exit-after` ends this window too (a test's window must not wait for an answer for ever).
-            wl::run(Box::new(ui), cx, exit_after, before, ui_font, no_cursor_shape, client_decorations, None)?;
-            let Some(outcome) = end.borrow_mut().take() else { return Ok(Import::Quit) };
-            (outcome, handover.requests().into_iter().flat_map(|request| request.commands).collect())
-        }
-    };
-    if let Some(line) = outcome.line() {
-        eprintln!("{line}");
-    }
-    // Before anything reads the config: the roots of a config that came from the old hub (`migrate::carry_roots`). A
-    // failure is said and the start goes on; the next start tries again.
-    let dirs = migrate::Dirs::from_places(places, state.to_path_buf());
-    match migrate::carry_roots(&dirs) {
-        Ok(true) => eprintln!("rustam: the former project roots were written to {}", places.paths.config.join("config.toml").display()),
-        Ok(false) => {}
-        Err(e) => eprintln!("rustam: the former project roots could not be written to the config: {e}"),
-    }
-    // Before the store reads the trash and the usage ring its saved answer (`migrate::carry_trash_and_usage`). A
-    // failure is said and the start goes on; the next start tries again.
-    match migrate::carry_trash_and_usage(&dirs) {
-        Ok(Some(carried)) => eprintln!(
-            "rustam: copied {} trash entries{} from Demon Watcher",
-            carried.trash_entries,
-            if carried.usage { " and the saved Claude usage" } else { "" }
-        ),
-        Ok(None) => {}
-        Err(e) => eprintln!("rustam: the trash or the saved usage of Demon Watcher could not be copied: {e}"),
-    }
-    Ok(Import::Done(carried))
 }
 /// SIGTERM, SIGINT and SIGHUP are held for this thread from here on, before the process has started any thread (the
 /// data loader, the bus, the workers): every thread started later inherits the mask, so such a signal can only wait for
@@ -367,9 +278,9 @@ fn start() -> Result<(), Box<dyn Error>> {
         demo.initial(&mut cx);
         Box::new(demo)
     } else {
-        let mut script = options.script;
+        let script = options.script;
         let state = if options.sample { None } else { Some(rustam_state::state_path(options.instance.as_deref(), &|name| std::env::var_os(name))?) };
-        if let Some(state) = &state {
+        if state.is_some() {
             // A window that runs already takes this launch's commands and its token now, before anything of a window is
             // made here: a launch that only hands them over (`rustam --select DIR` from a script) reads no state, starts
             // no data load and no import. No window: the start goes on, and the claim of the name in `single_instance`
@@ -380,14 +291,7 @@ fn start() -> Result<(), Box<dyn Error>> {
                 let request = Request { commands: options.commands.clone(), activation_token: token.clone() };
                 if rustam_instance::send(options.instance.as_deref(), &request)? == Sent::Delivered { return Ok(()); }
             }
-            // The first start of the owner's own window takes the old hub's data. An error opens a window of its own that
-            // shows it (Retry / Quit) before this window is made; nothing is left half done, the next start repeats the move.
-            // (The window it replaces has made the move already.)
             if options.instance.is_none() && !options.take_over {
-                match import_phase(&places, state,&token, &render_stats, &options.ui_font, &mut script, options.exit_after, options.no_cursor_shape, options.client_decorations)? {
-                    Import::Done(carried) => options.commands.extend(carried),
-                    Import::Quit => return Ok(()),
-                }
                 // A build that was downloaded and never switched to (its window ended without "Restart now") is what this
                 // start opens: it goes over to it by the guarded hand-over before it shows a window of its own.
                 match takeover::start_waiting(token.clone(), std::mem::take(&mut options.commands)) {

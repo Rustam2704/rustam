@@ -663,12 +663,13 @@ impl Ui {
     }
     /// The script's `menu project N` / `session N` / `background N`: the same step as the right button on that row.
     /// A saved or delegate row is counted by the script but laid out only while its folds are open ("Sessions", folded
-    /// at start, and "Delegate runs"): before a step acts on such a row, its folds open, as the owner opens them
+    /// at start, and "Delegate runs"; an open row: "Open"): before a step acts on such a row, its folds open, as the owner opens them
     /// before he can press the row (the folds are kept in memory only, as a click on them keeps them). True when a fold
     /// opened (the caller lays the window out again).
     pub(super) fn unfold_for(&mut self, row: u64) -> bool {
         let Some(s) = self.model.sessions.iter().find(|s| s.id == row) else { return false };
-        if s.live { return false; }
+        // An open row is laid out only while "Open" is not folded.
+        if s.live { return std::mem::replace(&mut self.state.open_folded, false); }
         let delegate = self.model.delegates.contains(&row);
         let opened = !self.state.sessions_open || (delegate && !self.state.delegates_open);
         self.state.sessions_open = true;

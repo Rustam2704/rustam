@@ -23,7 +23,6 @@ mod columns;
 mod fold;
 mod least;
 mod icons;
-mod import_gate;
 mod theme_icons;
 mod trust;
 mod conversation;
@@ -57,8 +56,6 @@ use self::script::key_events;
 mod search;
 mod selection;
 mod settings;
-/// The program of a session as the window settles it from `config.toml` (the import of the old hub's tabs uses it too).
-pub(crate) use self::settings::Settings;
 mod settings_dialog;
 pub(crate) mod text;
 mod toast;
@@ -246,11 +243,12 @@ impl Ui {
             Fixed::RegistryAside => self.ask_set_aside(cx),
         }
     }
-    /// The headers that fold: the four sections of the project column, the delegates, the sessions.
+    /// The headers that fold: the four sections of the project column, the delegates, the sessions, the open ones.
     fn click_toggle(&mut self, key: Key) -> Option<bool> {
         if let Some(i) = (0..4).find(|i| Key::from_text("section").child_number(*i as u64) == key) { self.state.collapsed[i] = !self.state.collapsed[i]; self.persist_collapsed(); }
         else if key == view::delegates_key() { self.state.delegates_open = !self.state.delegates_open; }
         else if key == view::sessions_header_key() { self.state.sessions_open = !self.state.sessions_open; }
+        else if key == view::open_header_key() { self.state.open_folded = !self.state.open_folded; }
         else { return None; }
         Some(true)
     }
@@ -335,8 +333,6 @@ pub struct Ui {
     reader: reader::Host,
     /// The dialog that is open, if any: the only copy of that fact (see `dialog.rs`).
     dialog: Option<Dialog>,
-    /// Set in the import-error window only: the failed one-time import its alert waits on (see `import_gate.rs`).
-    import: Option<crate::migrate::Gate>,
     /// The toasts: the queue, the one shown and its time (see `toast.rs`).
     toasts: toast::Toasts,
     /// The one owner of the project registry: the right to write and to delete, and the registry open for writing that
@@ -449,7 +445,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -644,7 +640,6 @@ impl Ui {
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
     /// `work` is the area the toast is centred over, ending above a reader composer when shown.
     fn compose(&self, work: RectPx) -> Node {
-        if self.import.is_some() { return self.compose_import_gate(); }
         let (search_field, search_rows) = self.search_parts();
         let (ask, mut ask_button) = self.right_parts();
         // The list «⋯» of the narrowest bar holds the same buttons (`fold.rs`).
@@ -1214,7 +1209,6 @@ impl Content for Ui {
     }
     fn attach(&mut self, handle: &LoopHandle<'static, Win>, cx: &mut Cx) {
         self.handle = Some(handle.clone());
-        if let Some(gate) = &mut self.import && let Err(error) = gate.attach(handle) { eprintln!("rustam: import channel: {error}"); }
         self.reader.attach(handle);
         self.overview.summaries.attach(handle);
         self.account.attach(handle); self.usage.attach(handle); self.trash.attach(handle);
@@ -1245,7 +1239,6 @@ impl Content for Ui {
         self.update.set_front(front, Instant::now());
     }
     fn wake(&mut self, cx: &mut Cx) {
-        if self.import.is_some() { self.import_wake(cx); return; }
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) {
