@@ -26,11 +26,13 @@ use rustam_instance::{Command, Request};
 use crate::app::HandOverAsk;
 
 /// How long the old window waits for the new one's "ready" mark. It bounds only that wait; the supervisor prints the
-/// measured times (`hand-over: ... ready after N ms` in the journal of the window's unit). Measured: 50–100 ms on the
-/// stand, 82 ms on the owner's window with 65 tabs and 16 sessions (1.12.2026). Ten seconds is a hundred times that:
-/// room for a slow disk and a cold program, and short enough that a build which never shows a window gives the
-/// screen back before the owner starts looking for the reason.
-pub const READY_DEADLINE: Duration = Duration::from_secs(10);
+/// measured times (`hand-over: ... ready after N ms` in the journal of the window's unit). Measured: 50–130 ms on the
+/// stand, 82 ms on the owner's window with 65 tabs and 16 sessions (1.12.2026), 316 ms for a debug build started by a
+/// plain start on a waiting build. While it runs no window is on the screen: the old window is gone before the new build
+/// is started ("Restart now", an install), and a plain start on a waiting build has shown none yet. So it is the time
+/// of a start, not a margin for anything: three seconds is ten times the slowest start seen, and a build that never
+/// shows a window gives the screen back in the time a slow program takes to open.
+pub const READY_DEADLINE: Duration = Duration::from_secs(3);
 
 /// How the outcome of a hand-over begins when the new build has the window and is not the installed one: the launch that
 /// asked tells this case from "it did not come up".
@@ -46,17 +48,22 @@ pub const FROM: &str = "RUSTAM_TAKE_OVER_FROM";
 pub const WHY: &str = "RUSTAM_TAKE_OVER_WHY";
 /// The variable that tells a window started on the way back the unit the failed build ran in.
 pub const UNIT: &str = "RUSTAM_TAKE_OVER_UNIT";
+/// The variable (`1`) that tells a window started on the way back that the name is held for it: it says `R` at its first
+/// frame and gets the name then (`handover::Windows::start`). A window of a build that does not know it waits for the
+/// name before `R`; such a window is never started with it (the way back of a hand-over is the old window's own build).
+pub const HELD: &str = "RUSTAM_TAKE_OVER_HELD";
 
 /// The variables that go to a new window besides the environment of this one: the token of the first start only (the
 /// compositor honours it once), and, on the way back, the id of the build that did not come up with why and the unit it
-/// ran in (what the old window knows of the first attempt; each only when it is known).
-fn extra_environment(token: Option<String>, failed: Option<&str>, story: &Story) -> Vec<(String, String)> {
+/// ran in (what the old window knows of the first attempt; each only when it is known), and whether the name is held for it.
+fn extra_environment(token: Option<String>, failed: Option<&str>, held: bool, story: &Story) -> Vec<(String, String)> {
     let mut extra = Vec::new();
     if let Some(token) = token.filter(|token| !token.is_empty()) { extra.push((TOKEN.to_owned(), token)); }
     if let Some(id) = failed {
         extra.push((FAILED.to_owned(), id.to_owned()));
         if let Some(why) = &story.why { extra.push((WHY.to_owned(), why.clone())); }
         if let Some(unit) = &story.unit { extra.push((UNIT.to_owned(), unit.clone())); }
+        if held { extra.push((HELD.to_owned(), "1".to_owned())); }
     }
     extra
 }
@@ -111,8 +118,8 @@ fn back_name(name: String, starts: u32) -> String {
 struct Units { connection: Bus, token: Option<String>, starts: u32, story: Rc<RefCell<Story>> }
 
 impl Windows for Units {
-    fn start(&mut self, exe: &Path, socket: OwnedFd, failed: Option<&str>) -> Result<String, String> {
-        let mut extra = extra_environment(self.token.take(), failed, &self.story.borrow());
+    fn start(&mut self, exe: &Path, socket: OwnedFd, failed: Option<&str>, held: bool) -> Result<String, String> {
+        let mut extra = extra_environment(self.token.take(), failed, held, &self.story.borrow());
         extra.extend(from_variable(&rustam_proto::build::Build::own()));
         let name = unit_name(self.starts);
         self.starts += 1;
@@ -261,6 +268,8 @@ pub struct Received {
     pub why: Option<String>,
     /// `RUSTAM_TAKE_OVER_UNIT`: the unit the build that did not come up ran in.
     pub unit: Option<String>,
+    /// `RUSTAM_TAKE_OVER_HELD`: on the way back, the name is held for this window (`R` at its first frame).
+    pub held: bool,
     /// `RUSTAM_TAKE_OVER_FROM`: the build of the window that handed over (none from a window of an older build).
     pub from: Option<rustam_proto::build::Build>,
 }
@@ -271,7 +280,7 @@ const NOT_A_COMMAND: &str = "--take-over is how rustam starts its next window; i
 /// The first thing a `--take-over` start does, before any thread exists and before anything is started: the socket on
 /// standard input moves to a descriptor of its own that no program started later inherits (any helper holding it would keep
 /// the window that waits from seeing the end of this process), `/dev/null` takes its place on descriptor 0, and the
-/// variable of the way back leaves the environment.
+/// variables of the hand-over leave the environment.
 pub fn receive() -> Result<Received, String> {
     let stream = dup_socket(0)?;
     let null = std::fs::File::open("/dev/null").map_err(|e| format!("/dev/null: {e}"))?;
@@ -281,9 +290,10 @@ pub fn receive() -> Result<Received, String> {
     let text = |name: &str| std::env::var(name).ok().filter(|text| !text.is_empty());
     let (why, unit) = (text(WHY), text(UNIT));
     let from = std::env::var(FROM).ok().and_then(|json| serde_json::from_str(&json).ok());
+    let held = std::env::var(HELD).is_ok_and(|value| value == "1");
     // SAFETY: called at the start of `start`, before this process has started any thread.
-    unsafe { std::env::remove_var(FAILED); std::env::remove_var(WHY); std::env::remove_var(UNIT); std::env::remove_var(FROM); }
-    Ok(Received { stream, failed, why, unit, from })
+    unsafe { for name in [FAILED, WHY, UNIT, FROM, HELD] { std::env::remove_var(name); } }
+    Ok(Received { stream, failed, why, unit, held, from })
 }
 
 /// A copy of the socket on `fd` with close-on-exec set, on a descriptor above 2. Anything that is not a socket (a
@@ -396,9 +406,8 @@ fn tell_guard(stream: &UnixStream, byte: u8) { write_mark(stream, byte) }
 
 /// The new window's side of the marks. It is told three facts, in any order, each when it becomes true: the first frame is
 /// drawn and committed to the compositor (`frame_drawn`), the content says it is ready (`content_ready`), and the bus gave
-/// this window the name (`name_acquired`). `R` is written once, when the first two hold; a window on the way back (`back`: the
-/// build it replaced did not come up) needs no content, it ran a moment ago and whatever is wrong with a session is not its
-/// fault. The commit starts when `R` is written and the name is acquired, on a thread named `install`, and its outcome is
+/// this window the name (`name_acquired`). `R` is written once, when the first two hold; a window on the way back (the
+/// build it replaced did not come up) needs no content (`ReadyOn`). The commit starts when `R` is written and the name is acquired, on a thread named `install`, and its outcome is
 /// the last mark: `C` when the build is the installed one (or has nothing to install), `F` when it could not make itself
 /// that (the old window waits for the mark or for the end of this process, and the window is up). A peer that is gone (the
 /// old window died first) is not an error: the window goes on alone.
@@ -422,27 +431,43 @@ pub struct Child {
     content: bool,
     name: bool,
     ready_sent: bool,
-    /// This window is the old build coming back: `R` does not wait for the content, but it does wait for the name (a
-    /// launch that took the free name meanwhile keeps its window, and this one never says it is ready).
-    back: bool,
+    /// What `R` waits for besides the first frame.
+    ready_on: ReadyOn,
     acted: bool,
     settled: bool,
     confirmed: bool,
+}
+
+/// What `R` waits for besides the first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadyOn {
+    /// A build taking over: its content (one session attached).
+    Content,
+    /// The old build coming back, with nobody holding the name for it (the guard's way back): the name. A launch that
+    /// took the free name meanwhile keeps its window, and this one never says it is ready.
+    Name,
+    /// The old build coming back, with the name held for it (`HELD`): nothing more; the name comes at `R`. It needs no
+    /// content either: it ran a moment ago, and whatever is wrong with a session is not its fault.
+    Frame,
 }
 
 impl Child {
     /// The window of `--take-over`: `commit_layout` is its commit, `start_guard` its guard (none on the way back: that
     /// build ran a moment ago).
     pub fn new(received: Received) -> Child {
-        let back = received.failed.is_some();
-        let arm: Arm = if back { Box::new(|| None) } else { Box::new(start_guard) };
-        Child::with_commit(received.stream, back, commit_layout, arm)
+        let ready_on = match (received.failed.is_some(), received.held) {
+            (false, _) => ReadyOn::Content,
+            (true, false) => ReadyOn::Name,
+            (true, true) => ReadyOn::Frame,
+        };
+        let arm: Arm = if ready_on == ReadyOn::Content { Box::new(start_guard) } else { Box::new(|| None) };
+        Child::with_commit(received.stream, ready_on, commit_layout, arm)
     }
 
-    fn with_commit(stream: UnixStream, back: bool, commit: impl FnOnce() -> Result<(), String> + Send + 'static, arm: Arm) -> Child {
+    fn with_commit(stream: UnixStream, ready_on: ReadyOn, commit: impl FnOnce() -> Result<(), String> + Send + 'static, arm: Arm) -> Child {
         Child {
             stream: Some(Arc::new(stream)), commit: Some(Box::new(commit)), arm: Some(arm), install: None,
-            guard: Arc::new(Mutex::new(Guarding::Unknown)), frame: false, content: false, name: false, ready_sent: false, back,
+            guard: Arc::new(Mutex::new(Guarding::Unknown)), frame: false, content: false, name: false, ready_sent: false, ready_on,
             acted: false, settled: false, confirmed: false,
         }
     }
@@ -481,10 +506,11 @@ impl Child {
     pub fn name_acquired(&mut self) { self.name = true; self.advance(); }
     /// Whether the window still has to ask its content (`R` is not written, and the content has not said it yet). A window
     /// on the way back never does.
-    pub fn waits_for_content(&self) -> bool { !self.back && !self.content && !self.ready_sent }
+    pub fn waits_for_content(&self) -> bool { self.ready_on == ReadyOn::Content && !self.content && !self.ready_sent }
 
     fn advance(&mut self) {
-        if !self.ready_sent && self.frame && (if self.back { self.name } else { self.content }) {
+        let besides = match self.ready_on { ReadyOn::Content => self.content, ReadyOn::Name => self.name, ReadyOn::Frame => true };
+        if !self.ready_sent && self.frame && besides {
             self.ready_sent = true;
             if let Some(stream) = &self.stream { write_mark(stream, READY); }
         }
@@ -568,11 +594,21 @@ mod tests {
     #[test]
     fn the_first_start_carries_the_token_and_the_way_back_names_the_build_that_failed() {
         let none = Story::default();
-        assert_eq!(extra_environment(Some("t0k".into()), None, &none), [("XDG_ACTIVATION_TOKEN".to_owned(), "t0k".to_owned())]);
-        assert_eq!(extra_environment(None, Some("b-2"), &none), [("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned())]);
-        assert_eq!(extra_environment(Some("t0k".into()), Some("b-2"), &none).len(), 2);
-        assert!(extra_environment(None, None, &none).is_empty());
-        assert!(extra_environment(Some(String::new()), None, &none).is_empty(), "an empty token is none");
+        assert_eq!(extra_environment(Some("t0k".into()), None, false, &none), [("XDG_ACTIVATION_TOKEN".to_owned(), "t0k".to_owned())]);
+        assert_eq!(extra_environment(None, Some("b-2"), false, &none), [("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned())]);
+        assert_eq!(extra_environment(Some("t0k".into()), Some("b-2"), false, &none).len(), 2);
+        assert!(extra_environment(None, None, false, &none).is_empty());
+        assert!(extra_environment(Some(String::new()), None, false, &none).is_empty(), "an empty token is none");
+    }
+
+    #[test]
+    fn a_way_back_with_the_name_held_for_it_is_told_so_and_a_first_start_never_is() {
+        let none = Story::default();
+        assert_eq!(extra_environment(None, Some("b-2"), true, &none), [
+            ("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned()),
+            ("RUSTAM_TAKE_OVER_HELD".to_owned(), "1".to_owned()),
+        ]);
+        assert!(extra_environment(None, None, true, &none).is_empty(), "the build taking over does not wait for the name before R anyway");
     }
 
     #[test]
@@ -581,15 +617,15 @@ mod tests {
         story.unit = Some("app-rustam-1-2.service".into());
         for line in ["started app-rustam-1-2.service for /x/rustam", "app-rustam-1-2.service: ready after 5 ms", "b-2: exited before its window was ready", "returning to a-1", "b-2: a later line"] { story.said(line); }
         assert_eq!(story.why.as_deref(), Some("exited before its window was ready"), "the first line of the target is the reason");
-        let back = extra_environment(None, Some("b-2"), &story);
+        let back = extra_environment(None, Some("b-2"), false, &story);
         assert_eq!(back, [
             ("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned()),
             ("RUSTAM_TAKE_OVER_WHY".to_owned(), "exited before its window was ready".to_owned()),
             ("RUSTAM_TAKE_OVER_UNIT".to_owned(), "app-rustam-1-2.service".to_owned()),
         ]);
-        assert!(extra_environment(Some("t".into()), None, &story).iter().all(|(name, _)| name == "XDG_ACTIVATION_TOKEN"), "a first start has no reason and no unit");
+        assert!(extra_environment(Some("t".into()), None, false, &story).iter().all(|(name, _)| name == "XDG_ACTIVATION_TOKEN"), "a first start has no reason and no unit");
         let only_unit = Story { unit: Some("u.service".into()), ..Story::default() };
-        assert_eq!(extra_environment(None, Some("b-2"), &only_unit).len(), 2, "what is not known is not passed");
+        assert_eq!(extra_environment(None, Some("b-2"), false, &only_unit).len(), 2, "what is not known is not passed");
     }
 
     #[test]
@@ -623,11 +659,11 @@ mod tests {
     use std::sync::mpsc;
 
     /// A child on one end of a pair whose commit reports the name of its thread, in the order it ran.
-    fn pair(commit: Result<(), String>) -> (Child, UnixStream, mpsc::Receiver<Option<String>>) { pair_on(false, commit) }
-    fn pair_on(back: bool, commit: Result<(), String>) -> (Child, UnixStream, mpsc::Receiver<Option<String>>) {
+    fn pair(commit: Result<(), String>) -> (Child, UnixStream, mpsc::Receiver<Option<String>>) { pair_on(ReadyOn::Content, commit) }
+    fn pair_on(ready_on: ReadyOn, commit: Result<(), String>) -> (Child, UnixStream, mpsc::Receiver<Option<String>>) {
         let (ours, peer) = UnixStream::pair().unwrap();
         let (told, ran) = mpsc::channel();
-        let child = Child::with_commit(ours, back, move || { told.send(std::thread::current().name().map(str::to_owned)).unwrap(); commit }, Box::new(|| None));
+        let child = Child::with_commit(ours, ready_on, move || { told.send(std::thread::current().name().map(str::to_owned)).unwrap(); commit }, Box::new(|| None));
         (child, peer, ran)
     }
 
@@ -636,7 +672,7 @@ mod tests {
         let (ours, peer) = UnixStream::pair().unwrap();
         let (window_end, guard_end) = UnixStream::pair().unwrap();
         let (told, ran) = mpsc::channel();
-        let child = Child::with_commit(ours, false, move || { told.send(()).unwrap(); Ok(()) }, Box::new(move || Some(window_end)));
+        let child = Child::with_commit(ours, ReadyOn::Content, move || { told.send(()).unwrap(); Ok(()) }, Box::new(move || Some(window_end)));
         (child, peer, guard_end, ran)
     }
 
@@ -810,7 +846,7 @@ mod tests {
 
     #[test]
     fn a_window_on_the_way_back_writes_ready_at_its_first_frame_with_the_name_and_never_asks_its_content() {
-        let (mut child, mut peer, ran) = pair_on(true, Ok(()));
+        let (mut child, mut peer, ran) = pair_on(ReadyOn::Name, Ok(()));
         assert!(!child.waits_for_content(), "the way back is never gated on sessions");
         assert!(available(&mut peer).is_empty());
         child.frame_drawn();
@@ -827,13 +863,50 @@ mod tests {
         peer.read_to_end(&mut rest).unwrap();
         assert_eq!(rest, b"C");
         // The name alone is not enough: without a frame nothing is written.
-        let (mut child, mut peer, _ran) = pair_on(true, Ok(()));
+        let (mut child, mut peer, _ran) = pair_on(ReadyOn::Name, Ok(()));
         child.name_acquired();
         assert!(available(&mut peer).is_empty());
         // A first start still waits for its content.
-        let (mut child, mut peer, _ran) = pair_on(false, Ok(()));
+        let (mut child, mut peer, _ran) = pair_on(ReadyOn::Content, Ok(()));
         child.frame_drawn();
         assert!(available(&mut peer).is_empty() && child.waits_for_content());
+    }
+
+    #[test]
+    fn a_way_back_with_the_name_held_for_it_writes_ready_at_its_first_frame_and_commits_when_the_name_comes() {
+        let (mut child, mut peer, ran) = pair_on(ReadyOn::Frame, Ok(()));
+        assert!(!child.waits_for_content());
+        child.frame_drawn();
+        assert_eq!(available(&mut peer), b"R", "the name is let go to it at this mark: it cannot wait for the name first");
+        assert!(ran.try_recv().is_err(), "no commit before the name");
+        child.name_acquired();
+        assert_eq!(ran.recv().unwrap().as_deref(), Some("install"));
+        drop(child);
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"C");
+        // Closed between its R and the name: Q, as any window that said R.
+        let (mut child, mut peer, _ran) = pair_on(ReadyOn::Frame, Ok(()));
+        child.frame_drawn();
+        child.left();
+        assert_eq!(available(&mut peer), b"RQ");
+    }
+
+    #[test]
+    fn a_build_that_dies_after_its_first_session_and_before_the_rest_is_the_guards_to_take_back() {
+        // "Ready" needs one session; the build is confirmed only when every session of its list is settled and the user
+        // acted. One that dies on its second session (after C, used or not) leaves the guard armed with no word: the
+        // guard's `listen` reads that as a failure on trial and takes the build back (`crate::guard`, `handover::restore`).
+        let (mut child, _peer, mut guard, ran) = guarded();
+        up(&mut child);
+        ran.recv().unwrap();
+        while matches!(*child.guard.lock().unwrap(), Guarding::Unknown) { std::thread::yield_now(); }
+        child.acted();
+        drop(child);
+        let mut heard = Vec::new();
+        guard.read_to_end(&mut heard).unwrap();
+        assert_eq!(heard, [crate::guard::ARM]);
+        assert_eq!(crate::guard::listen(&mut &heard[..]), crate::guard::Heard::Failed, "the guard takes it back");
     }
 
     #[test]

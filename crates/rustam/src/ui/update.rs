@@ -129,9 +129,6 @@ pub struct About {
     pub back: Option<(String, String)>,
     /// The label of the previous build when it is older than the hand-over: "Go back" cannot be offered for it.
     pub stale_back: Option<String>,
-    /// How many running sessions were started by a build newer than the one "Go back" restarts on: that build may not
-    /// show them (the question says so).
-    pub back_newer: usize,
 }
 
 /// What the window knows of the newest release.
@@ -336,7 +333,7 @@ impl Update {
             Some((_, label, false)) => (None, Some(label)),
             None => (None, None),
         };
-        About { own: format!("rustam {}", name(&self.own)), line, back, stale_back, back_newer: 0 }
+        About { own: format!("rustam {}", name(&self.own)), line, back, stale_back }
     }
 
     /// The build "Restart on …" would restart on: the one that is ready, or the install's current when it is not the
@@ -406,22 +403,11 @@ fn older_than(builds: &[Option<Build>], from: &str) -> usize {
 }
 
 
-/// How many of these sessions were started by a build newer than version `to` (both read as three numbers; a session
-/// from before builds were told, or a version that does not read, is not counted).
-fn newer_than(builds: &[Option<Build>], to: &str) -> usize {
-    let Some(to) = numbers(to) else { return 0 };
-    builds.iter().filter(|build| build.as_ref().and_then(|build| numbers(&build.version)).is_some_and(|version| version > to)).count()
-}
-
 impl Ui {
-    /// What the Settings page says of the build, with the count of sessions the build of "Go back" may not show.
-    pub(super) fn settings_about(&self) -> About {
-        let mut about = self.update.about();
-        if let (Some((id, _)), Some(hooks)) = (&about.back, &self.update.hooks) {
-            about.back_newer = newer_than(&(hooks.sessions)(self), &(hooks.known)(id).name);
-        }
-        about
-    }
+    /// What the Settings page says of the build. "Go back" does not count the sessions newer builds started: the formats
+    /// between a window and its sessions change only by additions, so an older build shows them (the release gate holds
+    /// it: a session started by the new release is listed by the one before after the way back).
+    pub(super) fn settings_about(&self) -> About { self.update.about() }
     /// "Restart to update": the window hands over to the build, unless something in it would be lost.
     pub(super) fn update_restart(&mut self, cx: &mut Cx) {
         let Some(id) = self.update.restart_target() else { return };
@@ -841,18 +827,6 @@ mod tests {
         let ask = r.cx.take_hand_over().expect("the window hands over");
         assert_eq!(ask.id, "0.2.0");
         assert!(ask.answer.is_none() && ask.rest.is_empty() && r.toast().is_none());
-    }
-
-    #[test]
-    fn go_back_counts_the_sessions_of_newer_builds() {
-        let builds = [Some(build("0.3.0", true)), Some(build("0.2.0", true)), None, Some(build("x", false)), Some(build("0.2.1", true))];
-        assert_eq!(newer_than(&builds, "0.2.0"), 2, "0.3.0 and 0.2.1; the same, an untold and an unreadable one are not");
-        assert_eq!(newer_than(&builds, "0.3.0"), 0);
-        assert_eq!(newer_than(&builds, "0.2.0-dev (abc)"), 0, "a label that does not read counts none");
-        let mut r = rig(Mode::Updating, "a");
-        { let mut w = r.world.lock().unwrap(); w.previous = Some(("old".into(), "0.1.0".into())); w.known.insert("old".into(), ("0.1.0".into(), true)); w.sessions = vec![Some(build("0.2.0", true))]; }
-        r.open(START);
-        assert_eq!(r.ui.settings_about().back_newer, 1);
     }
 
     #[test]

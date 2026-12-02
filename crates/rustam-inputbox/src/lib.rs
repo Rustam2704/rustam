@@ -905,20 +905,67 @@ mod tests {
     }
     /// Owner 27.11: the box highlighted by Ctrl+Shift+A is emptied by Backspace — every character of the draft.
     /// RU-130(4): by arrows and DEL, which Claude Code keeps no copy of (Ctrl+Y brought back what Ctrl+K/Ctrl+U took).
+    /// Claude Code's line editor as the keys rustam sends act on it (2.1.322, checked by sending them to the program):
+    /// Left and Right move the caret a character, DEL removes the one before it, Ctrl+K removes to the line's end and at
+    /// a line's end joins the next line, Ctrl+U removes to the line's start and at a line's start joins the line before.
+    /// The draft as its characters and the caret's index; what is left of it after `keys`.
+    fn typed_after(draft: &str, caret: usize, keys: &[u8]) -> String {
+        let (mut text, mut at, mut rest) = (draft.chars().collect::<Vec<char>>(), caret, keys);
+        while !rest.is_empty() {
+            let key = [ARROW_LEFT, ARROW_RIGHT, DEL, KILL_TO_LINE_END, KILL_TO_LINE_START].into_iter().find(|k| rest.starts_with(k.as_bytes())).unwrap_or_else(|| panic!("a key Claude Code was not checked with: {rest:?}"));
+            rest = &rest[key.len()..];
+            match key {
+                ARROW_LEFT => at = at.saturating_sub(1),
+                ARROW_RIGHT => at = (at + 1).min(text.len()),
+                DEL if at > 0 => { at -= 1; text.remove(at); }
+                KILL_TO_LINE_END if text.get(at) == Some(&'\n') => { text.remove(at); }
+                KILL_TO_LINE_END => { let end = text[at..].iter().position(|c| *c == '\n').map_or(text.len(), |n| at + n); text.drain(at..end); }
+                KILL_TO_LINE_START if at > 0 && text[at - 1] == '\n' => { at -= 1; text.remove(at); }
+                KILL_TO_LINE_START => { let start = text[..at].iter().rposition(|c| *c == '\n').map_or(0, |n| n + 1); text.drain(start..at); at = start; }
+                _ => {}
+            }
+        }
+        text.into_iter().collect()
+    }
+    /// The box of a draft of these lines, each on its own row (the first after `❯ `, the others indented two), and every
+    /// place the caret can stand in it: (index in the draft, its cell on the screen).
+    fn draft_screen(lines: &[&str]) -> (Vec<String>, Vec<(usize, Cell)>) {
+        let shown: Vec<String> = lines.iter().enumerate().map(|(k, l)| format!("{}{l}", if k == 0 { "\u{276F} " } else { "  " })).collect();
+        let (rows, _) = screen(&shown.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut places = Vec::new();
+        let mut index = 0;
+        for (k, line) in lines.iter().enumerate() {
+            for col in 0..=line.chars().count() { places.push((index + col, (3 + k, 2 + col))); }
+            index += line.chars().count() + 1;
+        }
+        (rows, places)
+    }
+    /// Owner 27.11: the box highlighted by Ctrl+Shift+A is emptied by Backspace — every character of the draft, wherever
+    /// the caret stands. RU-130(4): by arrows and DEL, which Claude Code keeps no copy of (Ctrl+Y brought back what
+    /// Ctrl+K/Ctrl+U took); past `MAX_ARROWS` characters or with the caret out of view, by Ctrl+K and Ctrl+U. RU-130(6):
+    /// judged by what the keys leave of the draft, not by the count of keys.
     #[test]
     fn delete_draft_removes_all_that_is_typed() {
-        let kills = |rows: usize| [KILL_TO_LINE_END.repeat(2 * rows), KILL_TO_LINE_START.repeat(2 * rows)].concat().into_bytes();
         let (r, _) = screen(&["\u{276F} hello world"]);
-        assert_eq!(delete_draft(&r, 80, Some((3, 13))), Some(keys(0, 0, 11)), "the caret at the end: 11 DEL");
-        assert_eq!(delete_draft(&r, 80, Some((3, 5))), Some(keys(0, 8, 11)), "the caret inside: to the end first");
-        let (r, _) = screen(&["\u{276F} one", "  two"]);
-        assert_eq!(delete_draft(&r, 80, Some((3, 3))), Some(keys(0, 6, 7)), "both rows and the break between them");
-        assert_eq!(delete_draft(&r, 80, None), Some(kills(2)), "the caret out of view: two presses a row, each way");
-        assert_eq!(delete_draft(&r, 80, Some((0, 3))), Some(kills(2)), "the caret not in the box: the same");
-        let long = "w".repeat(78);
-        let many: Vec<&str> = std::iter::once("\u{276F} start").chain(std::iter::repeat_n(long.as_str(), 70)).collect();
-        let (r, b) = screen(&many);
-        assert_eq!(delete_draft(&r, 80, Some((b.1 - 1, 80))), Some(kills(71)), "more than 4000 characters: the length is not counted");
+        assert_eq!(delete_draft(&r, 80, Some((3, 13))), Some(keys(0, 0, 11)), "the caret at the end: 11 DEL, no kill key");
+        let long = "w".repeat(77);
+        let many: Vec<&str> = std::iter::once("start").chain(std::iter::repeat_n(long.as_str(), 60)).collect();
+        assert!(many.iter().map(|l| l.len() + 1).sum::<usize>() > MAX_ARROWS);
+        for lines in [&["hello world"][..], &["one", "two"], &["first line here", "", "third one", "x"], &many] {
+            let draft = lines.join("\n");
+            let (r, places) = draft_screen(lines);
+            for &(index, cell) in places.iter().step_by(if lines.len() > 4 { 397 } else { 1 }) {
+                let sent = delete_draft(&r, 80, Some(cell)).expect("a draft");
+                assert_eq!(typed_after(&draft, index, &sent), "", "{lines:?}, the caret at {cell:?}");
+                let has = |key: &str| sent.windows(key.len()).any(|w| w == key.as_bytes());
+                assert_eq!(has(KILL_TO_LINE_END) || has(KILL_TO_LINE_START), draft.chars().count() > MAX_ARROWS, "kill keys only past the limit");
+                // the caret out of view or not in the box: the keys do not depend on where it is
+                for caret in [None, Some((0, 3))] {
+                    let sent = delete_draft(&r, 80, caret).expect("a draft");
+                    assert_eq!(typed_after(&draft, index, &sent), "", "{lines:?}, the program's caret at {index}, {caret:?} on the screen");
+                }
+            }
+        }
         let (r, _) = screen(&["\u{276F} "]);
         assert_eq!(delete_draft(&r, 80, Some((3, 2))), None, "nothing is typed");
         assert_eq!(delete_draft(&question(), 80, Some((5, 5))), None, "a question is up");

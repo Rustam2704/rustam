@@ -87,6 +87,17 @@ pub enum TouchPhase {
 
 /// The fingers now on the screen and the last point of each, in the order they came down. The owner of the
 /// "last known point" the end events need; knows nothing of Wayland.
+/// The keyboard left the window (the compositor's `leave`, or the seat lost its keyboard): the modifiers it held are let
+/// go, and that is said before the focus goes. The window's copy is the one source of Shift and Ctrl for all it holds (a
+/// Ctrl+click in the reader or the Chat panel, a Shift+click in a field, the terminal's mouse and its Ctrl hover); the
+/// release of a key held while the keyboard went never comes to this window, so without this they stayed held until
+/// the next change of a modifier (critic 4, C5).
+pub fn keyboard_gone(mods: &mut Modifiers, events: &mut Vec<InputEvent>) {
+    *mods = Modifiers::default();
+    events.push(InputEvent::Modifiers(*mods));
+    events.push(InputEvent::KeyboardFocus(false));
+}
+
 #[derive(Default)]
 pub struct TouchTable {
     points: Vec<Finger>,

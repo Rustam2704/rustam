@@ -68,6 +68,48 @@ impl Layouts {
     }
 }
 
+/// The keys the keyboard's compose state took (RU-127(3)). smithay's keyboard feeds every press to the compose state of
+/// the locale's table and gives the press its text only when the state says so: `None` for a dead key, the Compose key
+/// and every key of a sequence not ended yet (`Composing`), for a key that breaks a sequence (`Cancelled`, which
+/// xkbcommon says to drop) and for a modifier (`Ignored`); the key that ends a sequence carries the composed character.
+/// Such a press is the compose state's, not a key for anything in the window: given on, it dismissed the highlighted
+/// input box before the composed character came, and the terminal's encoder typed the keysym of a key inside a sequence
+/// (`o` of Compose, o, e). A press without text that is not a modifier is dropped here, with its repeats and its release.
+#[derive(Default)]
+pub struct Composing {
+    /// The raw codes whose press the compose state took and whose release has not come.
+    taken: Vec<u32>,
+}
+
+impl Composing {
+    /// Whether the key event goes on to the window: `false` for a press, a repeat or a release of a key the compose state
+    /// took. `text` is smithay's `KeyEvent::utf8` (a release has none).
+    pub fn passes(&mut self, raw: u32, keysym: u32, text: Option<&str>, pressed: bool) -> bool {
+        if !pressed {
+            let Some(at) = self.taken.iter().position(|r| *r == raw) else { return true };
+            self.taken.remove(at);
+            return false;
+        }
+        if text.is_some() || xkb_modifier(keysym) {
+            return true;
+        }
+        if !self.taken.contains(&raw) {
+            self.taken.push(raw);
+        }
+        false
+    }
+    /// The keyboard left: no release comes for what is held.
+    pub fn clear(&mut self) {
+        self.taken.clear();
+    }
+}
+
+/// xkbcommon's modifier keysyms (`xkb_keysym_is_modifier`): Shift … Hyper, ISO_Lock … ISO_Level5_Lock, Mode_switch and
+/// Num_Lock. The compose state ignores them, so their press has no text and is still the window's.
+fn xkb_modifier(keysym: u32) -> bool {
+    (0xffe1..=0xffee).contains(&keysym) || (0xfe01..=0xfe13).contains(&keysym) || matches!(keysym, 0xff7e | 0xff7f)
+}
+
 pub fn keypad_keysym(keysym: u32) -> bool {
     (0xff80..=0xffbd).contains(&keysym)
 }
@@ -183,6 +225,68 @@ mod tests {
             'с' as u32
         );
         assert_eq!(base, b'c' as u32);
+    }
+
+    /// RU-127(3): a dead key and the keys of a Compose sequence reached the window as keys without text: the terminal
+    /// took the highlighted input box away at the dead key (the composed character then went after the draft) and typed
+    /// the keysym of a key inside a sequence. The presses here get their text as smithay gives it (its
+    /// `wl_keyboard::Event::Key`: the compose state of a table, the key's own text when the state has nothing to do).
+    #[test]
+    fn the_keys_a_compose_sequence_takes_stay_out_of_the_window() {
+        let table = xkb::compose::Table::new_from_buffer(
+            &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+            "<dead_acute> <e> : \"é\"\n<Multi_key> <o> <e> : \"œ\"\n",
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("the compose table");
+        let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        let mut composing = Composing::default();
+        let (shift, dead_acute, multi, left) = (0xffe1, 0xfe51, 0xff20, 0xff51);
+        let (e, o, q) = (u32::from('e'), u32::from('o'), u32::from('q'));
+        // (raw code, keysym, the key's own text, pressed): what goes on to the window, with which text
+        /// What goes on to the window: `None` nothing, else the text it carries.
+        type Goes<'t> = Option<Option<&'t str>>;
+        let steps: [(u32, u32, &str, bool, Goes); 17] = [
+            (50, shift, "", true, Some(None)),
+            (50, shift, "", false, Some(None)),
+            (48, dead_acute, "", true, None),
+            (48, dead_acute, "", false, None),
+            (18, e, "e", true, Some(Some("é"))),
+            (18, e, "e", false, Some(None)),
+            (37, multi, "", true, None),
+            (37, multi, "", false, None),
+            (32, o, "o", true, None),
+            (32, o, "o", false, None),
+            (18, e, "e", true, Some(Some("œ"))),
+            (18, e, "e", false, Some(None)),
+            (113, left, "", true, Some(Some(""))),
+            (48, dead_acute, "", true, None),
+            (24, q, "q", true, None), // breaks the sequence: xkbcommon says to drop it
+            (24, q, "q", false, None),
+            (24, q, "q", true, Some(Some("q"))),
+        ];
+        for (k, (raw, keysym, own, pressed, wanted)) in steps.into_iter().enumerate() {
+            let text = pressed.then(|| match compose.feed(xkb::Keysym::new(keysym)) {
+                xkb::FeedResult::Ignored => None,
+                xkb::FeedResult::Accepted => match compose.status() {
+                    xkb::Status::Composed => compose.utf8(),
+                    xkb::Status::Nothing => Some(own.to_owned()),
+                    _ => None,
+                },
+            }).flatten();
+            let passed = composing.passes(raw, keysym, text.as_deref(), pressed).then_some(text.as_deref());
+            assert_eq!(passed, wanted, "step {k}");
+        }
+        // a held dead key: smithay repeats its press as it came (no text), and the repeats and the release are dropped
+        assert!(!composing.passes(48, dead_acute, None, true));
+        assert!(!composing.passes(48, dead_acute, None, true));
+        assert!(!composing.passes(48, dead_acute, None, false));
+        // the keyboard left with a key of a sequence held: its release, if one came, is a key of its own again
+        assert!(!composing.passes(32, o, None, true));
+        composing.clear();
+        assert!(composing.passes(32, o, None, false));
     }
 
     #[test]

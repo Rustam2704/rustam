@@ -67,7 +67,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 
 use super::clipboard::{self, Clipboard, Target};
 use super::clock::Clock;
-use super::input::{InputEvent, Modifiers as InputMods, TouchTable};
+use super::input::{InputEvent, Modifiers as InputMods, TouchTable, keyboard_gone};
 use super::text_input::TextInput;
 use crate::app::{Canvas, Content, Cx, HandOverAsk, PasteAsk, Pasted, Rect, Size, device_size};
 use super::present::{Chain, Frame, NoBuffer, ShmBuffer};
@@ -185,6 +185,8 @@ pub struct Win {
     drag_answer: Option<bool>,
     mods: InputMods,
     layouts: super::keys::Layouts,
+    /// The keys the compose state took: not the window's (`keys::Composing`).
+    composing: super::keys::Composing,
     events: Vec<InputEvent>,
     logical: Size,
     scale120: u32,
@@ -641,8 +643,11 @@ impl Win {
         Ok(())
     }
     fn push_key(&mut self, event: KeyEvent, pressed: bool, repeat: bool) {
-        let (unshifted, base) = self.layouts.levels(event.raw_code);
         let keysym = event.keysym.raw();
+        if !self.composing.passes(event.raw_code, keysym, event.utf8.as_deref(), pressed) {
+            return;
+        }
+        let (unshifted, base) = self.layouts.levels(event.raw_code);
         self.events.push(InputEvent::Key {
             raw: event.raw_code,
             keysym,
@@ -1437,6 +1442,7 @@ pub fn run(
         drag_answer: None,
         mods: InputMods::default(),
         layouts: super::keys::Layouts::default(),
+        composing: super::keys::Composing::default(),
         events: Vec::new(),
         logical: start_size,
         scale120: 120,
@@ -1729,10 +1735,10 @@ impl SeatHandler for Win {
                 if let Some(k) = self.keyboard.take() {
                     k.release();
                 }
-                self.mods = InputMods::default();
                 self.layouts = super::keys::Layouts::default();
+                self.composing.clear();
                 self.text_input.detach(&mut self.events);
-                self.events.push(InputEvent::KeyboardFocus(false));
+                keyboard_gone(&mut self.mods, &mut self.events);
             }
             Capability::Pointer => {
                 std::mem::replace(&mut self.pointer_image, PointerImage::None).destroy();
@@ -1777,8 +1783,8 @@ impl KeyboardHandler for Win {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
-        self.mods = InputMods::default();
-        self.events.push(InputEvent::KeyboardFocus(false));
+        self.composing.clear();
+        keyboard_gone(&mut self.mods, &mut self.events);
     }
     fn press_key(
         &mut self,

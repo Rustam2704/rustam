@@ -1224,6 +1224,29 @@ mod tests {
         hub.unit_event(UnitEvent::Gone("d".into()));
         assert_eq!(removed(&events).last().map(String::as_str), Some("d"));
     }
+    /// RU-122(6): the list a reload's end asks for cannot even be asked (no bus connection and nobody to open one): the
+    /// refusal is that call's answer, told from the loop, and it ends the wait as a list that failed does — the units'
+    /// news kept for the list is told, the window hears that the units are lost, and a later reload waits again.
+    #[test]
+    fn a_reload_whose_list_cannot_be_asked_ends_its_wait_from_the_loop() {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        hub.state.borrow_mut().bus = Bus::Down;
+        assert!(hub.state.borrow().restart.is_none(), "nobody opens the bus again");
+        hub.state.borrow_mut().launched.insert("a".to_owned());
+        hub.unit_event(UnitEvent::Reloading);
+        hub.unit_event(UnitEvent::Reloaded);
+        hub.unit_event(UnitEvent::Gone("a".into()));
+        assert!(events.borrow().is_empty(), "nothing is told from inside the events: {:?}", events.borrow());
+        assert!(matches!(hub.state.borrow().reload, Reload::Listing { .. }));
+        loop_.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        assert!(matches!(&events.borrow()[..], [SessionEvent::UnitsLost(why), SessionEvent::Removed(gone, _)] if why == NOT_CONNECTED && gone == "a"), "{:?}", events.borrow());
+        assert!(matches!(hub.state.borrow().reload, Reload::Idle), "the wait is over");
+        // the next reload is a reload as any: its going and coming of units is no news
+        hub.unit_event(UnitEvent::Reloading);
+        hub.unit_event(UnitEvent::Gone("b".into()));
+        assert_eq!(events.borrow().len(), 2, "{:?}", events.borrow());
+    }
     #[test]
     fn a_start_does_not_wait_its_answer_is_an_event_and_its_units_news_comes_after_it() {
         let loop_ = EventLoop::<()>::try_new().unwrap();
