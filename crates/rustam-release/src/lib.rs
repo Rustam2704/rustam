@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: xtask install [--prefix <dir>]\n       xtask dist [--out <dir>]\n       xtask keygen --out <file>\n\
+const USAGE: &str = "usage: xtask install [--prefix <dir>]\n       xtask dist [--out <dir>] [--target <triple>]\n       xtask keygen --out <file>\n\
     \x20      xtask manifest --version <V> --dir <dir> --key <file> [--notes-url <url>] [--attaches-from <A.B.C>] [--base-url <url>]\n\
     \x20      xtask publish --version <V> --key <file> [--gate <program>] [--attaches-from <A.B.C>] [--repo <owner/name>] [--dir <dir>]\n\n\
     install   build @PACKAGES@ in release mode, stage the build as a package and install it\n\
@@ -14,7 +14,8 @@ const USAGE: &str = "usage: xtask install [--prefix <dir>]\n       xtask dist [-
     \x20         (default prefix: $HOME/.local; the package is target/install/package)\n\
     dist      build the committed, clean tree as a release (version = the workspace's), and write the archive\n\
     \x20         @NAME@-<version>-<platform>.tar.gz and its .json (size, sha256, unpacked) to <dir>\n\
-    \x20         (default: target/dist; the build is in target/dist-build)\n\
+    \x20         (default: target/dist; the build is in target/dist-build); --target builds for another platform\n\
+    \x20         (a cross build: the packaged rustam-ctl must run here, as under qemu-user, to name the platform)\n\
     keygen    make a release key pair: the secret key (encrypted with a password of 16 or more characters) goes to <file>,\n\
     \x20         the public key is printed as one line for @KEYS_FILE@\n\
     manifest  check the archives that dist wrote to <dir>, sign the manifest with the key and write <dir>/update.json\n\
@@ -111,8 +112,15 @@ fn identity(product: &Product<'_>, root: &Path) -> Vec<(&'static str, String)> {
     told
 }
 
-/// Builds the programs into `target_dir`; `told` is what the binaries learn about their source.
-fn build(product: &Product<'_>, root: &Path, target_dir: &Path, told: &[(&'static str, String)]) -> io::Result<()> {
+/// Where `build` puts the programs in `target_dir`: cargo writes a build for a named target under that target's triple.
+fn built_dir(target_dir: &Path, target: Option<&str>) -> PathBuf {
+    match target { Some(triple) => target_dir.join(triple).join("release"), None => target_dir.join("release") }
+}
+
+/// Builds the programs into `target_dir`, for the platform `target` names (a triple) or for this one; `told` is what the
+/// binaries learn about their source. The caller's CARGO_BUILD_TARGET is not taken: the target is said or there is none,
+/// so the programs are where `built_dir` says.
+fn build(product: &Product<'_>, root: &Path, target_dir: &Path, target: Option<&str>, told: &[(&'static str, String)]) -> io::Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     // A variable of the caller's shell that this build does not set must not reach the binaries.
@@ -120,12 +128,14 @@ fn build(product: &Product<'_>, root: &Path, target_dir: &Path, told: &[(&'stati
         command.env_remove(name);
     }
     command.envs(told.iter().map(|(name, value)| (*name, value)));
+    command.env_remove("CARGO_BUILD_TARGET");
     let status = command
         .current_dir(root)
         .args(["build", "--release", "--locked"])
         .args(product.packages.iter().flat_map(|package| ["-p", *package]))
         .arg("--target-dir")
         .arg(target_dir)
+        .args(target.map(|triple| ["--target", triple]).into_iter().flatten())
         .status()?;
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("build failed: {status}"))) }
 }
@@ -188,7 +198,7 @@ fn install(product: &Product<'_>, tree: &Tree<'_>, args: &[String]) -> Result<()
     };
     let root = tree.root.canonicalize().map_err(fail)?;
     let bin = bin_dir(prefix.as_deref(), &|name| std::env::var_os(name)).map_err(fail)?;
-    build(product, &root, &root.join("target/install"), &identity(product, &root)).map_err(fail)?;
+    build(product, &root, &root.join("target/install"), None, &identity(product, &root)).map_err(fail)?;
     let package = root.join("target/install/package");
     stage(product, &root.join("target/install/release"), &root.join("dist"), &package).map_err(fail)?;
     ctl(product, &package, &["package".as_ref(), package.as_os_str()]).map_err(fail)?;
@@ -310,14 +320,9 @@ fn ctl_output(product: &Product<'_>, package: &Path, args: &[&std::ffi::OsStr]) 
 }
 
 fn dist(product: &Product<'_>, tree: &Tree<'_>, args: &[String]) -> Result<(), String> {
-    let mut out: Option<PathBuf> = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--out" => out = Some(it.next().ok_or("--out needs a directory")?.into()),
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
+    let found = flags(args, &["out", "target"])?;
+    let out: Option<PathBuf> = found.get("out").map(PathBuf::from);
+    let triple = found.get("target").map(String::as_str);
     let fail = |e: io::Error| e.to_string();
     let root = tree.root.canonicalize().map_err(fail)?;
     let out = match out {
@@ -329,9 +334,9 @@ fn dist(product: &Product<'_>, tree: &Tree<'_>, args: &[String]) -> Result<(), S
     let version = tree_version(&fs::read_to_string(root.join("Cargo.toml")).map_err(fail)?).ok_or("Cargo.toml has no [workspace.package] version or [package] version")?;
     let time: u64 = told.iter().find(|(name, _)| *name == "RUSTAM_BUILD_COMMIT_TIME").and_then(|(_, t)| t.parse().ok()).ok_or("the commit time is not a number")?;
     let target = root.join("target/dist-build");
-    build(product, &root, &target, &told).map_err(fail)?;
+    build(product, &root, &target, triple, &told).map_err(fail)?;
     let package = target.join("package");
-    stage(product, &target.join("release"), &root.join("dist"), &package).map_err(fail)?;
+    stage(product, &built_dir(&target, triple), &root.join("dist"), &package).map_err(fail)?;
     let sealed = ctl_output(product, &package, &["package".as_ref(), package.as_os_str()]).map_err(fail)?;
     let id = sealed.lines().last().unwrap_or_default().trim();
     if id != version { return Err(format!("the package's id is {id:?} but the workspace version is {version:?}")) }
@@ -1418,6 +1423,12 @@ mod tests {
     }
 
 
+    #[test]
+    fn a_build_for_a_named_target_is_staged_from_its_triple() {
+        let dir = Path::new("/w/target/dist-build");
+        assert_eq!(built_dir(dir, None), Path::new("/w/target/dist-build/release"));
+        assert_eq!(built_dir(dir, Some("aarch64-unknown-linux-gnu")), Path::new("/w/target/dist-build/aarch64-unknown-linux-gnu/release"));
+    }
     #[test]
     fn flags_are_named_valued_and_known() {
         let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
