@@ -282,6 +282,18 @@ pub enum Pasted {
     Empty,
 }
 
+/// A picture to put on the clipboard (`Cx::copy_image`), made off the loop from its file: the file's bytes in the file's own
+/// type (told by its content), the same picture as PNG when the file is not one (most programs paste only `image/png`), and
+/// the file's path for `text/uri-list` (a file manager pastes the file itself).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageCopy {
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+    /// `None` when the file is a PNG: `bytes` serve `image/png`.
+    pub png: Option<Vec<u8>>,
+    pub path: PathBuf,
+}
+
 /// Where the input method is wanted: the cell of the text cursor, in points of the window. The candidate
 /// popup of the input method stands next to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,6 +327,7 @@ pub struct Cx {
     now: Instant,
     ime: Option<Option<ImeArea>>,
     copies: Vec<(Board, String)>,
+    image_copies: Vec<ImageCopy>,
     /// The pastes asked in this pass, each with the ticket of whoever asked (`PasteAsk`).
     pastes: Vec<PasteAsk>,
     picture_pastes: Vec<PasteAsk>,
@@ -343,7 +356,7 @@ impl Default for Cx {
 impl Cx {
     /// A pass at `now`, without the text engine.
     pub fn new(now: Instant) -> Self {
-        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), shift: Shift::None, marked: (0, 0), deadline: None, timer: None, quit: false, hand_over: None, hide_pointer: None, cursor: None, text: None, scale120: 0, resize: None }
+        Self { now, ime: None, copies: Vec::new(), image_copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), shift: Shift::None, marked: (0, 0), deadline: None, timer: None, quit: false, hand_over: None, hide_pointer: None, cursor: None, text: None, scale120: 0, resize: None }
     }
     pub fn with_text(text: Rc<RefCell<Fonts>>, scale120: u32, now: Instant) -> Self {
         Self { text: Some(text), scale120, ..Self::new(now) }
@@ -391,6 +404,13 @@ impl Cx {
     /// Become the owner of the selection with this text (call it while handling a key or button event).
     pub fn copy(&mut self, board: Board, text: String) {
         self.copies.push((board, text));
+    }
+    /// Become the owner of the clipboard with this picture (its bytes were read and encoded on a worker).
+    pub fn copy_image(&mut self, image: ImageCopy) {
+        self.image_copies.push(image);
+    }
+    pub fn take_image_copies(&mut self) -> Vec<ImageCopy> {
+        std::mem::take(&mut self.image_copies)
     }
     /// Ask for what lies in the selection; the answer comes as `InputEvent::Pasted`.
     pub fn paste(&mut self, board: Board) {

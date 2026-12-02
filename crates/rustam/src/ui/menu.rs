@@ -45,6 +45,8 @@ pub enum Act {
     ReaderCopy, ReaderSelectAll,
     /// The items of the menu of the Reports panel's text (`Target::Report`, `report.rs`).
     ReportCopy, ReportSelectAll,
+    /// The items of the menu of a picture (`Target::Image`, `gallery.rs`): the picture, its path, to the clipboard.
+    CopyImage, CopyImagePath,
     /// The items of the menu of a one-line field (`Target::Field`, `field_mouse.rs`): GtkText's Cut, Copy, Paste, Delete,
     /// Select All. Each is the field's own key (`Ui::field_menu_act`).
     FieldCut, FieldCopy, FieldPaste, FieldDelete, FieldSelectAll,
@@ -60,6 +62,8 @@ pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of t
     Reader,
     /// The menu of the Reports panel's text (right button on the panel): Copy, Select All.
     Report,
+    /// The menu of a picture (right button on a thumbnail or on the viewer's picture): Copy image, Copy path.
+    Image,
     /// The menu of the one-line field that has the keyboard (right button on it): Cut, Copy, Paste, Delete, Select All.
     Field,
     /// The list of all that the notice lane tells (a click on the lane while it tells of more than one): `permission.rs`.
@@ -230,6 +234,8 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
         Target::Reader => None,
         // Made by the Reports panel from its selection (`open_report_menu`).
         Target::Report => None,
+        // Made by the gallery for the picture under the pointer (`gallery_menu_press`).
+        Target::Image => None,
         // Made by the field from its editor when the menu is asked for (`open_field_menu`).
         Target::Field => None,
         Target::Notices => None,
@@ -506,7 +512,9 @@ impl Ui {
         let term = self.pane.is_some();
         let text = self.reader_menu_holds();
         let report = self.report_menu_holds();
+        let image = self.image_menu_holds();
         let Some(menu) = self.menu.as_mut() else { return };
+        if menu.target == Target::Image { if !image { self.menu = None; } return; }
         // The text's menu keeps its items too; it goes with the text it was opened on.
         if menu.target == Target::Reader { if !text { self.menu = None; } return; }
         if menu.target == Target::Report { if !report { self.menu = None; } return; }
@@ -613,6 +621,7 @@ impl Ui {
             (Act::Term(act), Target::Terminal) => { self.with_pane(cx, |pane, cx| pane.menu_act(act, cx)); }
             (Act::ReaderCopy | Act::ReaderSelectAll, Target::Reader) => self.reader_menu_act(act, cx),
             (Act::ReportCopy | Act::ReportSelectAll, Target::Report) => self.report_menu_act(act, cx),
+            (Act::CopyImage | Act::CopyImagePath, Target::Image) => self.image_menu_act(act, cx),
             (Act::FieldCut | Act::FieldCopy | Act::FieldPaste | Act::FieldDelete | Act::FieldSelectAll, Target::Field) => self.field_menu_act(act, cx),
             _ => {}
         }

@@ -1,5 +1,5 @@
 //! Wayland clipboard and primary selection: the compositor knows what lies in them; the window keeps only the
-//! text it offered itself (until the compositor cancels the source) and takes the current offers from the devices
+//! text or the picture it offered itself (until the compositor cancels the source) and takes the current offers from the devices
 //! as events deliver them. Pipes are calloop sources: nothing here blocks the loop, nothing polls.
 
 use std::fs::File;
@@ -24,7 +24,7 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 
 use super::window::Win;
-use crate::app::{Board, PasteAsk, Pasted};
+use crate::app::{Board, ImageCopy, PasteAsk, Pasted};
 
 /// Reading more than this from a pipe is cut off: the paste becomes `Pasted::Empty`.
 pub const READ_LIMIT: usize = 64 * 1024 * 1024;
@@ -162,9 +162,51 @@ fn finish(kind: &Kind, bytes: &[u8]) -> Pasted {
     }
 }
 
+/// What this window put on a board: its text (offered as `OFFERED`), or a picture in each of the types it offers.
+enum Held {
+    Text(Rc<str>),
+    Image(Vec<(&'static str, Rc<[u8]>)>),
+}
+impl Held {
+    /// The bytes to write for a send request of type `mime`: `None` for a type this window did not offer.
+    fn bytes_for(&self, mime: &str) -> Option<Rc<[u8]>> {
+        match self {
+            Held::Text(text) => OFFERED.iter().any(|m| m.eq_ignore_ascii_case(mime)).then(|| Rc::<[u8]>::from(text.clone())),
+            Held::Image(types) => types.iter().find(|(m, _)| m.eq_ignore_ascii_case(mime)).map(|(_, bytes)| bytes.clone()),
+        }
+    }
+}
+
+/// The types a copied picture is offered in, each with its bytes, best first: the file's own type, `image/png` (the
+/// picture made PNG when the file is not one: most programs paste only that), and `text/uri-list` with the file's URI.
+pub fn image_types(image: ImageCopy) -> Vec<(&'static str, Rc<[u8]>)> {
+    let ImageCopy { mime, bytes, png, path } = image;
+    let mut types = vec![(mime, Rc::<[u8]>::from(bytes))];
+    if let Some(png) = png {
+        types.push(("image/png", Rc::from(png)));
+    }
+    types.push((URI_LIST, Rc::from(format!("{}\r\n", file_uri(&path)).into_bytes())));
+    types
+}
+
+/// `file://` and the path, every byte but the unreserved ones and `/` written as `%XX` (RFC 8089; `parse_uri_list` reads it
+/// back).
+pub fn file_uri(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
+            uri.push(char::from(b));
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
 struct Own<S> {
     source: S,
-    text: Rc<str>,
+    held: Held,
 }
 
 /// Devices, managers and the sources this window owns. One instance in `Win`.
@@ -231,7 +273,7 @@ impl Clipboard {
                 };
                 let source = m.create_copy_paste_source(qh, OFFERED);
                 source.set_selection(d, self.serial);
-                self.own_clipboard = Some(Own { source, text });
+                self.own_clipboard = Some(Own { source, held: Held::Text(text) });
             }
             Board::Primary => {
                 let (Some(m), Some(d)) = (&self.primary_manager, &self.primary_device) else {
@@ -240,15 +282,31 @@ impl Clipboard {
                 };
                 let source = m.create_selection_source(qh, OFFERED);
                 source.set_selection(d, self.serial);
-                self.own_primary = Some(Own { source, text });
+                self.own_primary = Some(Own { source, held: Held::Text(text) });
             }
         }
     }
-    /// The text of the selection if this window is its owner.
+    /// Become the owner of the clipboard with this picture: the source offers `image_types` and holds their bytes until
+    /// the compositor cancels it.
+    pub fn copy_image(&mut self, image: ImageCopy, qh: &QueueHandle<Win>) {
+        let (Some(m), Some(d)) = (&self.data_manager, &self.data_device) else {
+            eprintln!("rustam: no data device manager, image copy dropped");
+            return;
+        };
+        let types = image_types(image);
+        let source = m.create_copy_paste_source(qh, types.iter().map(|(mime, _)| *mime));
+        source.set_selection(d, self.serial);
+        self.own_clipboard = Some(Own { source, held: Held::Image(types) });
+    }
+    /// The text of the selection if this window is its owner with a text.
     pub fn own_text(&self, board: Board) -> Option<Rc<str>> {
-        match board {
-            Board::Clipboard => self.own_clipboard.as_ref().map(|o| o.text.clone()),
-            Board::Primary => self.own_primary.as_ref().map(|o| o.text.clone()),
+        let own = match board {
+            Board::Clipboard => self.own_clipboard.as_ref().map(|o| &o.held),
+            Board::Primary => self.own_primary.as_ref().map(|o| &o.held),
+        };
+        match own? {
+            Held::Text(text) => Some(text.clone()),
+            Held::Image(_) => None,
         }
     }
     pub fn clipboard_cancelled(&mut self, source: &WlDataSource) {
@@ -261,14 +319,12 @@ impl Clipboard {
             self.own_primary = None;
         }
     }
-    /// The text to write for a send request on our clipboard source, if the source is ours and the type is one we offered.
-    pub fn clipboard_send_text(&self, source: &WlDataSource, mime: &str) -> Option<Rc<str>> {
-        let own = self.own_clipboard.as_ref().filter(|o| o.source.inner() == source)?;
-        OFFERED.iter().any(|m| m.eq_ignore_ascii_case(mime)).then(|| own.text.clone())
+    /// The bytes to write for a send request on our clipboard source, if the source is ours and the type is one we offered.
+    pub fn clipboard_send(&self, source: &WlDataSource, mime: &str) -> Option<Rc<[u8]>> {
+        self.own_clipboard.as_ref().filter(|o| o.source.inner() == source)?.held.bytes_for(mime)
     }
-    pub fn primary_send_text(&self, source: &ZwpPrimarySelectionSourceV1, mime: &str) -> Option<Rc<str>> {
-        let own = self.own_primary.as_ref().filter(|o| o.source.inner() == source)?;
-        OFFERED.iter().any(|m| m.eq_ignore_ascii_case(mime)).then(|| own.text.clone())
+    pub fn primary_send(&self, source: &ZwpPrimarySelectionSourceV1, mime: &str) -> Option<Rc<[u8]>> {
+        self.own_primary.as_ref().filter(|o| o.source.inner() == source)?.held.bytes_for(mime)
     }
     /// Types of the offer the compositor currently shows for this board.
     fn offered_types(&self, board: Board) -> Option<Vec<String>> {
@@ -410,8 +466,9 @@ fn start_read(
     Ok(())
 }
 
-/// Write the text into the pipe of whoever asked, as the pipe takes it; the loop is never blocked.
-pub fn start_write(handle: &LoopHandle<'static, Win>, pipe: WritePipe, text: Rc<str>) {
+/// Write the bytes (a text, a picture) into the pipe of whoever asked, as the pipe takes it: a write that would block
+/// waits for the pipe to be writable again, so a big picture never blocks the loop.
+pub fn start_write(handle: &LoopHandle<'static, Win>, pipe: WritePipe, bytes: Rc<[u8]>) {
     if let Err(e) = set_nonblocking(pipe.as_fd()) {
         eprintln!("rustam: copy: cannot make the pipe non-blocking: {e}");
         return;
@@ -419,7 +476,6 @@ pub fn start_write(handle: &LoopHandle<'static, Win>, pipe: WritePipe, text: Rc<
     let mut done = 0usize;
     let inserted = handle.insert_source(pipe, move |(), file, _| {
         let mut file: &File = file;
-        let bytes = text.as_bytes();
         while done < bytes.len() {
             match file.write(&bytes[done..]) {
                 Ok(0) => return PostAction::Remove,
@@ -528,5 +584,36 @@ mod tests {
             Pasted::Picture { mime: "image/png".into(), bytes: b"\x89PNG".to_vec() }
         );
         assert_eq!(finish(&Kind::Picture("image/png".into()), b""), Pasted::Picture { mime: "image/png".into(), bytes: Vec::new() }, "its receiver tells it could not be read");
+    }
+
+    fn offered(types: &[(&'static str, Rc<[u8]>)]) -> Vec<&'static str> {
+        types.iter().map(|(m, _)| *m).collect()
+    }
+    #[test]
+    fn a_copied_picture_is_offered_in_its_own_type_as_png_and_as_its_file() {
+        let jpeg = ImageCopy { mime: "image/jpeg", bytes: vec![0xff, 0xd8, 1], png: Some(b"\x89PNG-made".to_vec()), path: "/home/someone/My shots/a#1.jpg".into() };
+        let types = image_types(jpeg);
+        assert_eq!(offered(&types), ["image/jpeg", "image/png", "text/uri-list"]);
+        let held = Held::Image(types);
+        assert_eq!(held.bytes_for("image/jpeg").as_deref(), Some(&[0xff, 0xd8, 1][..]), "the file's own bytes");
+        assert_eq!(held.bytes_for("IMAGE/PNG").as_deref(), Some(&b"\x89PNG-made"[..]), "the picture made PNG");
+        let uri = held.bytes_for("text/uri-list").expect("the file's URI");
+        assert_eq!(&*uri, b"file:///home/someone/My%20shots/a%231.jpg\r\n");
+        assert_eq!(parse_uri_list(&String::from_utf8_lossy(&uri)), [PathBuf::from("/home/someone/My shots/a#1.jpg")], "read back as the same path");
+        assert_eq!(held.bytes_for("text/plain"), None, "a type not offered is not written");
+
+        let png = ImageCopy { mime: "image/png", bytes: b"\x89PNG".to_vec(), png: None, path: "/p/b.png".into() };
+        let types = image_types(png);
+        assert_eq!(offered(&types), ["image/png", "text/uri-list"], "a PNG is offered once, in its own bytes");
+        assert_eq!(Held::Image(types).bytes_for("image/png").as_deref(), Some(&b"\x89PNG"[..]));
+    }
+    #[test]
+    fn a_copied_text_is_written_in_every_text_type_it_offers() {
+        let held = Held::Text("привет".into());
+        for mime in OFFERED {
+            assert_eq!(held.bytes_for(mime).as_deref(), Some("привет".as_bytes()));
+        }
+        assert_eq!(held.bytes_for("image/png"), None);
+        assert_eq!(file_uri(std::path::Path::new("/a/привет")), "file:///a/%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82");
     }
 }

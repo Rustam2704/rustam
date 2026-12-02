@@ -326,6 +326,9 @@ impl Win {
         for (board, text) in cx.take_copies() {
             self.clipboard.copy(board, text, &self.qh);
         }
+        for image in cx.take_image_copies() {
+            self.clipboard.copy_image(image, &self.qh);
+        }
         if let Some(area) = cx.take_ime() {
             self.text_input.want(area.map(|a| a.rect));
             let mut out = Vec::new();
@@ -2067,8 +2070,8 @@ impl DataSourceHandler for Win {
         mime: String,
         fd: WritePipe,
     ) {
-        if let Some(text) = self.clipboard.clipboard_send_text(source, &mime) {
-            clipboard::start_write(&self.loop_handle, fd, text);
+        if let Some(bytes) = self.clipboard.clipboard_send(source, &mime) {
+            clipboard::start_write(&self.loop_handle, fd, bytes);
         }
     }
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
@@ -2090,8 +2093,8 @@ impl PrimarySelectionSourceHandler for Win {
         mime: String,
         fd: WritePipe,
     ) {
-        if let Some(text) = self.clipboard.primary_send_text(source, &mime) {
-            clipboard::start_write(&self.loop_handle, fd, text);
+        if let Some(bytes) = self.clipboard.primary_send(source, &mime) {
+            clipboard::start_write(&self.loop_handle, fd, bytes);
         }
     }
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &ZwpPrimarySelectionSourceV1) {

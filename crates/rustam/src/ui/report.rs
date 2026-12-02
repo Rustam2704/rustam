@@ -557,6 +557,8 @@ pub enum Step {
     Image(usize, usize, usize),
     /// `report-remove R`: «×» of report R.
     Remove(usize),
+    /// `report-image-menu R S I`: the right button on picture I of section S of report R (its menu: Copy image, Copy path).
+    ImageMenu(usize, usize, usize),
 }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
@@ -574,6 +576,7 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "report-archive" => Ok(Step::Archive),
         "report-unfold" => numbers(1).map(|n| Step::Unfold(n[0])),
         "report-image" => numbers(3).map(|n| Step::Image(n[0], n[1], n[2])),
+        "report-image-menu" => numbers(3).map(|n| Step::ImageMenu(n[0], n[1], n[2])),
         "report-remove" => numbers(1).map(|n| Step::Remove(n[0])),
         _ => return None,
     })
@@ -943,14 +946,24 @@ impl Ui {
             }
             for s in 0..*sections {
                 if key == heading_key(session, id, s) { self.reports.flip(session, id, s); return Some(true); }
-                let images = self.reports.list(session).iter().find(|r| &r.id == id).and_then(|r| r.input.sections.get(s)).map(|sec| sec.images.clone()).unwrap_or_default();
-                if let Some(i) = super::gallery::hit(images_key(session, id, s), key, images.len()) {
-                    self.gallery_open(images.into_iter().map(PathBuf::from).collect(), i, cx);
-                    return Some(true);
-                }
             }
         }
+        if let Some((paths, i)) = self.report_image_at(key) {
+            self.gallery_open(paths, i, cx);
+            return Some(true);
+        }
         None
+    }
+    /// The pictures of the section whose thumbnail `key` is, and which of them it is: of the session's own reports, and of
+    /// the closed tabs' while their band is unfolded (`gallery.rs` opens the viewer or the picture's menu on it).
+    pub(super) fn report_image_at(&self, key: Key) -> Option<(Vec<PathBuf>, usize)> {
+        if !self.reports.showing { return None; }
+        let session = self.questions.shown_session()?;
+        let closed = if self.reports.closed_open.contains(session) { self.closed_reports(session) } else { Vec::new() };
+        self.reports.list(session).iter().chain(closed).find_map(|r| r.input.sections.iter().enumerate().find_map(|(s, sec)| {
+            let at = super::gallery::hit(images_key(&r.session, &r.id, s), key, sec.images.len())?;
+            Some((sec.images.iter().map(PathBuf::from).collect(), at))
+        }))
     }
     /// The «N older reports ↓» line: the panel scrolls so the «Archive» band stands at its top (as far as the panel goes).
     fn report_to_archive(&mut self) -> bool {
@@ -988,6 +1001,11 @@ impl Ui {
                 if i >= images.len() { return (0, 0); }
                 self.gallery_open(images.into_iter().map(PathBuf::from).collect(), i, cx);
                 true
+            }
+            Step::ImageMenu(r, s, i) => {
+                let Some(report) = self.reports.nth(&session, r) else { return (0, 0) };
+                let strip = images_key(&report.session, &report.id, s);
+                return self.script_thumb_menu(strip, i, cx);
             }
         };
         if !done { return (0, 0); }
@@ -1035,6 +1053,66 @@ mod tests {
         id
     }
     fn laid(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some() }
+
+    /// The right button on a report's thumbnail opens the picture's menu (not the text's): "Copy image" puts the picture on
+    /// the clipboard in its own type and as PNG (a JPEG made PNG) with a toast, "Copy path" its path. In the viewer the right
+    /// button on the picture opens the same menu; on the backdrop beside it nothing. On the panel's text the text's menu
+    /// stays.
+    #[test]
+    fn the_right_button_on_a_picture_opens_its_menu_and_copies_it() {
+        use super::super::script::ScriptAction;
+        use super::super::gallery::Step as G;
+        use crate::app::Content;
+        let (mut r, root, _) = window("report-image-menu");
+        let png = super::super::gallery::tests::png(&r.scratch, "shot.png", 40, 30);
+        let jpeg = r.scratch.join("photo.jpg");
+        std::fs::write(&jpeg, include_bytes!("../../assets/testdata/red-4x3.jpg")).unwrap();
+        let mut with_images = input("Pictures");
+        with_images.sections[0].images = vec![png.display().to_string(), jpeg.display().to_string()];
+        let id = report(&mut r, &root, "s1", &with_images);
+        let menu = |r: &Rig| r.ui.menu.as_ref().map(|m| (m.target, m.items.iter().map(|i| (i.label, i.act.is_some())).collect::<Vec<_>>()));
+        let image_menu = Some((super::super::menu::Target::Image, vec![("Copy image", true), ("Copy path", true)]));
+        assert!(laid(&r, images_key("s1", &id, 0).child_number(1)), "the thumbnail is laid");
+
+        r.ui.run_script(ScriptAction::Report(Step::ImageMenu(0, 0, 1)), &mut r.cx);
+        assert_eq!(menu(&r), image_menu, "the picture's menu, not the text's");
+        r.ui.run_script(ScriptAction::MenuItem(0), &mut r.cx);
+        let copies = r.cx.take_image_copies();
+        assert_eq!(copies.len(), 1, "Copy image puts one picture on the clipboard");
+        let copy = &copies[0];
+        assert_eq!((copy.mime, copy.path.clone()), ("image/jpeg", jpeg.clone()), "in the file's own type, with its path");
+        assert_eq!(copy.bytes, std::fs::read(&jpeg).unwrap(), "the file's own bytes");
+        let made = tiny_skia::Pixmap::decode_png(copy.png.as_deref().expect("a JPEG is made PNG too")).expect("a PNG");
+        assert_eq!((made.width(), made.height()), (4, 3));
+        assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()).as_deref(), Some("Image copied!"));
+        assert!(r.ui.menu.is_none(), "the choice closes the menu");
+
+        r.ui.run_script(ScriptAction::Report(Step::ImageMenu(0, 0, 0)), &mut r.cx);
+        r.ui.run_script(ScriptAction::MenuItem(1), &mut r.cx);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, png.display().to_string())], "Copy path copies the path");
+        assert!(r.cx.take_image_copies().is_empty());
+
+        // The panel's text keeps its own menu.
+        let time = r.ui.laid.get(report_key("s1", &id).child_text("time")).unwrap().inner;
+        let (tx, ty) = (f64::from(time.x + time.w / 2), f64::from(time.y + time.h / 2));
+        for pressed in [true, false] { r.ui.event(InputEvent::PointerButton { x: tx, y: ty, button: 0x111, pressed }, &mut r.cx); }
+        assert_eq!(menu(&r).map(|(t, _)| t), Some(super::super::menu::Target::Report), "the text's menu on the text");
+        r.ui.run_script(ScriptAction::MenuClose, &mut r.cx);
+
+        // The viewer: the right button on its picture, then "Copy image" by the script's own step.
+        r.ui.run_script(ScriptAction::Report(Step::Image(0, 0, 0)), &mut r.cx);
+        assert!(r.ui.gallery_is_open());
+        r.ui.run_script(ScriptAction::Gallery(G::Menu), &mut r.cx);
+        assert_eq!(menu(&r), image_menu, "the viewer's picture has the same menu");
+        r.ui.run_script(ScriptAction::Gallery(G::Copy), &mut r.cx);
+        let copies = r.cx.take_image_copies();
+        assert_eq!(copies.iter().map(|c| (c.mime, c.png.is_none(), c.path.clone())).collect::<Vec<_>>(), [("image/png", true, png.clone())], "a PNG is copied as it is");
+        assert!(r.ui.gallery_is_open(), "the viewer stays open under the menu");
+        // The backdrop beside the picture (its top left corner, in the margin) opens nothing.
+        let corner = r.ui.laid.get(super::super::gallery::viewer_key()).unwrap().rect;
+        for pressed in [true, false] { r.ui.event(InputEvent::PointerButton { x: f64::from(corner.x + 4), y: f64::from(corner.y + 4), button: 0x111, pressed }, &mut r.cx); }
+        assert!(r.ui.menu.is_none(), "no menu off the picture");
+    }
     /// w11-glyphs: two sessions' reports with the same id (written in the same millisecond) each keep their own fold of
     /// a section and their own unfolding in the archive, and «×» of one leaves the other's: the folds are kept by session
     /// and id, as the reports are.
@@ -1660,6 +1738,7 @@ mod tests {
         assert_eq!(parse_step("report-show /tmp/r.json"), Some(Ok(Step::Show("/tmp/r.json".into()))));
         assert_eq!(parse_step("report-section 0 2"), Some(Ok(Step::Section(0, 2))));
         assert_eq!(parse_step("report-image 0 1 2"), Some(Ok(Step::Image(0, 1, 2))));
+        assert_eq!(parse_step("report-image-menu 0 1 2"), Some(Ok(Step::ImageMenu(0, 1, 2))));
         assert!(matches!(parse_step("report-section 0"), Some(Err(_))));
         assert!(matches!(parse_step("report-show"), Some(Err(_))));
         assert_eq!(parse_step("ask-toggle"), None);

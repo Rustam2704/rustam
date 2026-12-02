@@ -325,18 +325,27 @@ fn file(path: &Path, size: u32) -> Option<Pixmap> {
 /// The bytes of a PNG, a JPEG, a GIF (its first frame), a WebP or a BMP (told by their first bytes) as width, height and
 /// premultiplied RGBA; the one decoder of the window's pictures (the badges, and the reader's pasted pictures and thumbnails).
 pub(crate) fn decode_picture(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        let pixmap = Pixmap::decode_png(bytes).ok()?;
-        Some((pixmap.width() as usize, pixmap.height() as usize, pixmap.data().to_vec()))
-    } else if bytes.starts_with(&[0xff, 0xd8]) {
-        decode_jpeg(bytes)
-    } else if bytes.starts_with(b"GIF8") {
-        decode_other(bytes, image::ImageFormat::Gif)
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        decode_other(bytes, image::ImageFormat::WebP)
-    } else if bytes.starts_with(b"BM") {
-        decode_other(bytes, image::ImageFormat::Bmp)
-    } else { None }
+    match picture_mime(bytes)? {
+        "image/png" => {
+            let pixmap = Pixmap::decode_png(bytes).ok()?;
+            Some((pixmap.width() as usize, pixmap.height() as usize, pixmap.data().to_vec()))
+        }
+        "image/jpeg" => decode_jpeg(bytes),
+        "image/gif" => decode_other(bytes, image::ImageFormat::Gif),
+        "image/webp" => decode_other(bytes, image::ImageFormat::WebP),
+        _ => decode_other(bytes, image::ImageFormat::Bmp),
+    }
+}
+
+/// The type of a picture the decoder takes, told by its first bytes (never by a file's name): `image/png`, `image/jpeg`,
+/// `image/gif`, `image/webp` or `image/bmp`.
+pub(crate) fn picture_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { Some("image/png") }
+    else if bytes.starts_with(&[0xff, 0xd8]) { Some("image/jpeg") }
+    else if bytes.starts_with(b"GIF8") { Some("image/gif") }
+    else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" { Some("image/webp") }
+    else if bytes.starts_with(b"BM") { Some("image/bmp") }
+    else { None }
 }
 
 /// Premultiplied RGBA of a GIF (the first frame, as gdk-pixbuf's static image of it), a WebP or a BMP.

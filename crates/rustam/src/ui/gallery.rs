@@ -21,9 +21,10 @@ use calloop::{LoopHandle, channel};
 use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Point, RectPx, Side, Wrap, logical_px};
 use tiny_skia::Pixmap;
 use super::Ui;
+use super::menu::{Act, Menu, Target, WIDTH, item};
 use super::reader::{fit_in, is_image_file, shrink, thumbable};
 use super::widgets::{HOVER, MUTED, PRESSED, fill, fixed, text};
-use crate::app::Cx;
+use crate::app::{Board, Cx, ImageCopy};
 use crate::wl::input::InputEvent;
 
 /// The box of a thumbnail (logical points); the picture is fitted in it keeping its aspect.
@@ -120,8 +121,13 @@ pub fn viewer_px(area: RectPx, scale120: u32) -> (u32, u32) {
 /// A picture asked for: the file and the pixel box it is fitted in.
 type Want = (PathBuf, (u32, u32));
 type Made = (Want, Option<Pixmap>);
+/// What the picture menu's "Copy image" made of its file on the worker (`image_copy`).
+type Copied = Result<ImageCopy, String>;
 enum Slot { Pending, Ready(Pixmap), Failed }
 struct Viewer { paths: Vec<PathBuf>, at: usize }
+/// The worker's jobs: a picture fitted in its box, or a file made ready for the clipboard.
+enum Job { Picture(Want), Copy(PathBuf) }
+enum Done { Picture(Made), Copy(Copied) }
 
 /// The decoding of a picture into its box (on the worker): `None` when the file cannot be read or decoded.
 fn make((path, (w, h)): &Want) -> Option<Pixmap> {
@@ -132,6 +138,22 @@ fn make((path, (w, h)): &Want) -> Option<Pixmap> {
     shrink(sw, sh, &rgba, dw.unsigned_abs(), dh.unsigned_abs())
 }
 
+/// A picture file made ready for the clipboard (on the worker): its bytes in its own type, told by its content, and a PNG
+/// of it when it is not one (the window's decoder, encoded by tiny-skia). The error says why it cannot be copied.
+pub(crate) fn image_copy(path: &Path) -> Copied {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > crate::wl::clipboard::READ_LIMIT as u64 { return Err(format!("it is over {} MiB", crate::wl::clipboard::READ_LIMIT >> 20)); }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mime = super::icons::picture_mime(&bytes).ok_or("it is not a PNG, JPEG, GIF, WebP or BMP picture")?;
+    let png = if mime == "image/png" { None } else {
+        let (w, h, rgba) = super::icons::decode_picture(&bytes).ok_or("the picture cannot be decoded")?;
+        let size = tiny_skia::IntSize::from_wh(u32::try_from(w).map_err(|e| e.to_string())?, u32::try_from(h).map_err(|e| e.to_string())?).ok_or("the picture is empty")?;
+        let pixmap = Pixmap::from_vec(rgba, size).ok_or("the picture cannot be decoded")?;
+        Some(pixmap.encode_png().map_err(|e| e.to_string())?)
+    };
+    Ok(ImageCopy { mime, bytes, png, path: path.to_owned() })
+}
+
 /// The viewer and the pixels of the pictures shown (see the module's head).
 #[derive(Default)]
 pub struct Gallery {
@@ -140,28 +162,49 @@ pub struct Gallery {
     /// The raster ids of the last prepare and the picture each names.
     ids: HashMap<u64, Want>,
     made: Rc<RefCell<VecDeque<Made>>>,
-    jobs: Option<std::sync::mpsc::Sender<Want>>,
+    /// The copies the worker made ready, for the clipboard (`Ui::gallery_wake`).
+    copied: Rc<RefCell<VecDeque<Copied>>>,
+    jobs: Option<std::sync::mpsc::Sender<Job>>,
+    /// The file the picture menu was opened on (`Target::Image`): its items act on it.
+    menu: Option<PathBuf>,
 }
 impl Gallery {
-    /// Join the window's loop: the worker starts; what it makes lands in `made` through the loop's channel. The thread ends
-    /// when the window drops its end of the queue.
+    /// Join the window's loop: the worker starts; what it makes lands in `made` and `copied` through the loop's channel. The
+    /// thread ends when the window drops its end of the queue.
     pub fn attach<D: 'static>(&mut self, handle: &LoopHandle<'static, D>) {
-        let (tx, rx) = channel::channel::<Made>();
-        let made = self.made.clone();
-        if let Err(error) = handle.insert_source(rx, move |event, _, _| { if let channel::Event::Msg(done) = event { made.borrow_mut().push_back(done); } }) {
+        let (tx, rx) = channel::channel::<Done>();
+        let (made, copied) = (self.made.clone(), self.copied.clone());
+        if let Err(error) = handle.insert_source(rx, move |event, _, _| match event {
+            channel::Event::Msg(Done::Picture(done)) => made.borrow_mut().push_back(done),
+            channel::Event::Msg(Done::Copy(done)) => copied.borrow_mut().push_back(done),
+            channel::Event::Closed => {}
+        }) {
             eprintln!("rustam: gallery channel: {error}");
             return;
         }
-        let (jobs, queue) = std::sync::mpsc::channel::<Want>();
+        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
         let worker = std::thread::Builder::new().name("rustam-gallery".into()).spawn(move || {
-            for want in queue {
+            for job in queue {
                 // A picture that panics the decoder takes only itself, and is told as unreadable.
-                let pixmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&want))).ok().flatten();
-                if tx.send((want, pixmap)).is_err() { break; }
+                let done = match job {
+                    Job::Picture(want) => {
+                        let pixmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&want))).ok().flatten();
+                        Done::Picture((want, pixmap))
+                    }
+                    Job::Copy(path) => Done::Copy(std::panic::catch_unwind(|| image_copy(&path)).unwrap_or_else(|_| Err("the picture cannot be decoded".into()))),
+                };
+                if tx.send(done).is_err() { break; }
             }
         });
         match worker { Ok(_) => self.jobs = Some(jobs), Err(error) => eprintln!("rustam: gallery worker: {error}") }
     }
+    /// "Copy image": the file is read and made ready on the worker; the copy comes back through `take_copies`. Without
+    /// a loop (a test) it is made at once.
+    fn copy(&mut self, path: PathBuf) {
+        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(Job::Copy(path.clone())).is_ok());
+        if !sent { self.copied.borrow_mut().push_back(image_copy(&path)); }
+    }
+    fn take_copies(&mut self) -> Vec<Copied> { self.copied.borrow_mut().drain(..).collect() }
     /// The files the panels show as thumbnails, at the window's scale, and the viewer's pixel box: what is new is asked of
     /// the worker, what is shown no more goes.
     pub(super) fn prepare(&mut self, thumbs: &[PathBuf], scale120: u32, viewer_px: (u32, u32)) {
@@ -175,7 +218,7 @@ impl Gallery {
         self.ids = ids;
     }
     fn ask(&mut self, want: Want) {
-        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(want.clone()).is_ok());
+        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(Job::Picture(want.clone())).is_ok());
         let slot = if sent { Slot::Pending } else { make(&want).map_or(Slot::Failed, Slot::Ready) };
         self.slots.insert(want, slot);
     }
@@ -255,6 +298,10 @@ pub enum Step {
     Prev,
     /// `gallery-close`: Esc.
     Close,
+    /// `gallery-menu`: the right button on the viewer's picture (its menu: Copy image, Copy path).
+    Menu,
+    /// `image-copy`: "Copy image" of the open picture menu.
+    Copy,
 }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
@@ -263,6 +310,8 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "gallery-next" => Ok(Step::Next),
         "gallery-prev" => Ok(Step::Prev),
         "gallery-close" => Ok(Step::Close),
+        "gallery-menu" => Ok(Step::Menu),
+        "image-copy" => Ok(Step::Copy),
         "gallery-open" => {
             let (mut paths, mut at) = (Vec::new(), 0);
             for w in rest.split_whitespace() {
@@ -294,10 +343,74 @@ impl Ui {
     pub(super) fn gallery_branch(&self) -> Option<Node> { self.gallery.branch(self.viewer_area(), self.state.scale120) }
     /// What the viewer covers: the whole window, over all its parts, as a lightbox.
     pub(super) fn viewer_area(&self) -> RectPx { RectPx { x: 0, y: 0, w: self.state.viewport.w, h: self.state.viewport.h } }
-    /// The pictures made on the worker: the window is laid out again when one it shows came.
-    pub(super) fn gallery_wake(&mut self, cx: &mut Cx) { if self.gallery.take() { self.rebuild(cx); } }
-    /// The open viewer takes the keyboard: Left, Right, Esc; every other key is kept from what is under it.
+    /// The pictures made on the worker: the window is laid out again when one it shows came. A copy made ready goes to
+    /// the clipboard.
+    pub(super) fn gallery_wake(&mut self, cx: &mut Cx) {
+        if self.gallery.take() { self.rebuild(cx); }
+        self.gallery_copies(cx);
+    }
+    /// The copies the worker made ready: each becomes the clipboard's, and a toast says so (or why it could not).
+    fn gallery_copies(&mut self, cx: &mut Cx) {
+        for copied in self.gallery.take_copies() {
+            match copied {
+                Ok(image) => { cx.copy_image(image); self.toast("Image copied!", cx); }
+                Err(why) => self.toast_error(format!("Could not copy the image: {why}"), cx),
+            }
+        }
+    }
+    /// The file of the picture at the device point `p`: the open viewer's picture (where it is drawn in its box), or, with
+    /// the viewer closed, a thumbnail of a panel.
+    fn picture_at(&self, p: Point) -> Option<PathBuf> {
+        let hits = rustam_tree::hit(&self.laid, p);
+        if let Some(v) = &self.gallery.viewer {
+            let picture = viewer_key().child_text("picture");
+            let item = self.laid.get(picture).filter(|_| hits.contains(&picture))?;
+            let drawn = self.gallery.pixmap(viewer_id(v.at)).map_or(item.rect, |px| fit(item.rect, px.width(), px.height()));
+            let inside = p.x >= drawn.x && p.x < drawn.x + drawn.w && p.y >= drawn.y && p.y < drawn.y + drawn.h;
+            return inside.then(|| v.paths[v.at].clone());
+        }
+        hits.iter().find_map(|k| self.ask_image_at(*k).or_else(|| self.report_image_at(*k))).map(|(mut paths, at)| paths.swap_remove(at))
+    }
+    /// The right button on a picture (`picture_at`): its menu opens at the point, "Copy image" and "Copy path" (a menu already
+    /// open was closed by the press). True when it opened; elsewhere the press goes on (the panel's text menu).
+    fn gallery_menu_press(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        let InputEvent::PointerButton { x, y, button: 0x111, pressed: true } = *ev else { return false };
+        let p = self.point(x, y);
+        let Some(path) = self.picture_at(p) else { return false };
+        self.gallery.menu = Some(path);
+        let items = vec![item("Copy image", Act::CopyImage, true), item("Copy path", Act::CopyImagePath, true)];
+        self.show_menu(Menu { anchor: p, around: None, target: Target::Image, items, actions: false, sends: false, width: WIDTH });
+        self.rebuild(cx);
+        true
+    }
+    /// Whether the picture the menu was opened on is still known (`refresh_menu`).
+    pub(super) fn image_menu_holds(&self) -> bool { self.gallery.menu.is_some() }
+    /// An item of the picture's menu: the picture to the clipboard (made ready on the worker, `gallery_wake`), or its path.
+    pub(super) fn image_menu_act(&mut self, act: Act, cx: &mut Cx) {
+        let Some(path) = self.gallery.menu.take() else { return };
+        match act {
+            Act::CopyImage => { self.gallery.copy(path); self.gallery_copies(cx); }
+            Act::CopyImagePath => { cx.copy(Board::Clipboard, path.display().to_string()); self.toast("Path copied!", cx); }
+            _ => {}
+        }
+    }
+    /// The right button at the centre of the laid node `key` (its picture's centre for the viewer's), by the pointer's own
+    /// route, as a script step.
+    fn script_right_click(&mut self, key: Key, cx: &mut Cx) -> (usize, u64) {
+        let Some(r) = self.laid.get(key).map(|i| i.rect) else { return (0, 0) };
+        let k = f64::from(self.state.scale120) / 120.0;
+        let (x, y) = ((f64::from(r.x) + f64::from(r.w) / 2.0) / k, (f64::from(r.y) + f64::from(r.h) / 2.0) / k);
+        for ev in [InputEvent::PointerMove { x, y }, InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, InputEvent::PointerButton { x, y, button: 0x111, pressed: false }] {
+            crate::app::Content::event(self, ev, cx);
+        }
+        (0, 0)
+    }
+    /// The script's `report-image-menu R S I`: the right button on thumbnail I of section S of report R.
+    pub(super) fn script_thumb_menu(&mut self, strip: Key, i: usize, cx: &mut Cx) -> (usize, u64) { self.script_right_click(strip.child_number(i as u64), cx) }
+    /// The open viewer takes the keyboard: Left, Right, Esc; every other key is kept from what is under it. The right
+    /// button on a picture (a thumbnail, the viewer's) opens its menu.
     pub(super) fn gallery_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        if self.gallery_menu_press(ev, cx) { return true; }
         if !self.gallery_is_open() { return false; }
         let InputEvent::Key { keysym, pressed, .. } = ev else { return false };
         let changed = *pressed && match *keysym {
@@ -325,6 +438,13 @@ impl Ui {
             Step::Next => self.gallery.step(1),
             Step::Prev => self.gallery.step(-1),
             Step::Close => self.gallery.close(),
+            Step::Menu => return self.script_right_click(viewer_key().child_text("picture"), cx),
+            Step::Copy => {
+                if self.menu.as_ref().is_none_or(|m| m.target != Target::Image) { return (0, 0); }
+                self.menu = None;
+                self.image_menu_act(Act::CopyImage, cx);
+                true
+            }
         };
         if done { self.rebuild(cx) } else { (0, 0) }
     }
@@ -371,10 +491,36 @@ pub(in crate::ui) mod tests {
         assert_eq!(fit(RectPx { x: 0, y: 0, w: 100, h: 100 }, 50, 40), RectPx { x: 25, y: 30, w: 50, h: 40 }, "centred, not blown up");
     }
 
+    /// A copied picture's type is told by its content, not its name; a JPEG is made PNG as well (its pixels kept), a PNG is
+    /// not made again; a file that is no picture is not copied, and says why.
+    #[test]
+    fn a_copied_picture_keeps_its_own_bytes_and_a_jpeg_is_made_png() {
+        let dir = rustam_testdir::TestDir::new("gallery", "copy");
+        let jpeg = dir.path().join("named-as.png");
+        std::fs::write(&jpeg, include_bytes!("../../assets/testdata/red-4x3.jpg")).unwrap();
+        let copy = image_copy(&jpeg).expect("copied");
+        assert_eq!(copy.mime, "image/jpeg", "by the content, not by the name");
+        let made = Pixmap::decode_png(copy.png.as_deref().expect("made PNG")).expect("a PNG");
+        assert_eq!((made.width(), made.height()), (4, 3));
+        let px = made.pixel(1, 1).unwrap();
+        assert!(px.red().abs_diff(200) < 12 && px.green().abs_diff(60) < 12 && px.blue().abs_diff(40) < 12 && px.alpha() == 255, "the colour is kept: {px:?}");
+
+        let png = png(dir.path(), "a.png", 8, 6);
+        let copy = image_copy(&png).expect("copied");
+        assert_eq!((copy.mime, copy.png.is_none(), copy.bytes), ("image/png", true, std::fs::read(&png).unwrap()));
+
+        let text = dir.path().join("notes.png");
+        std::fs::write(&text, "not a picture").unwrap();
+        assert!(image_copy(&text).is_err_and(|why| why.contains("not a PNG")));
+        assert!(image_copy(&dir.path().join("gone.png")).is_err());
+    }
+
     #[test]
     fn script_steps_parse() {
         assert_eq!(parse_step("gallery-open /a.png /b.png @1"), Some(Ok(Step::Open(vec!["/a.png".into(), "/b.png".into()], 1))));
         assert_eq!(parse_step("gallery-next"), Some(Ok(Step::Next)));
+        assert_eq!(parse_step("gallery-menu"), Some(Ok(Step::Menu)));
+        assert_eq!(parse_step("image-copy"), Some(Ok(Step::Copy)));
         assert!(matches!(parse_step("gallery-open @x"), Some(Err(_))));
         assert!(matches!(parse_step("gallery-open"), Some(Err(_))));
         assert_eq!(parse_step("ask-toggle"), None);

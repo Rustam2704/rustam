@@ -65,7 +65,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
         // `perm-ask ID TEXT`, `perm-clear ID`, `perm-show`: a session asks for permission (see `permission.rs`).
         if let Some(step) = super::permission::parse_step(part) { return step.map(ScriptAction::Permission); }
         if let Some(step) = super::draft::parse_step(part) { return step.map(ScriptAction::Draft); }
-        // `gallery-open PATH… [@N]`, `gallery-next`, `gallery-prev`, `gallery-close`: the picture viewer (see `gallery.rs`).
+        // `gallery-open PATH… [@N]`, `gallery-next`, `gallery-prev`, `gallery-close`: the picture viewer; `gallery-menu`: the
+        // right button on its picture; `image-copy`: "Copy image" of the open picture menu (see `gallery.rs`).
         if let Some(step) = super::gallery::parse_step(part) { return step.map(ScriptAction::Gallery); }
         // `reader-search TEXT`: the rest of the part is the search text.
         if let Some(text) = part.trim().strip_prefix("reader-search ") { return Ok(ScriptAction::ReaderSearch(text.to_string())); }

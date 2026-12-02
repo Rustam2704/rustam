@@ -996,6 +996,11 @@ impl Ui {
     }
     /// The window leaves: every changed draft is written.
     pub(super) fn ask_flush(&mut self) { self.questions.save_all(); }
+    /// The pictures of the shown question whose thumbnail `key` is, and which of them it is (`gallery.rs`).
+    pub(super) fn ask_image_at(&self, key: Key) -> Option<(Vec<PathBuf>, usize)> {
+        let session = self.questions.shown.as_deref()?;
+        self.questions.image_at(session, key)
+    }
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn ask_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         if let Some(done) = self.report_click(key, cx) { return Some(done); }
