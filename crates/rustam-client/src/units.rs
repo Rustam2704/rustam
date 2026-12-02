@@ -50,14 +50,18 @@ pub(crate) fn delegate_subgroup_supported(proxy: &Proxy<'_>) -> bool {
 pub(crate) fn subscribe(proxy: &Proxy<'_>) -> Result<(), String> {
     proxy.call("Subscribe", &()).map_err(|e| e.to_string())
 }
+/// `Subscribe` that a connection subscribed already (the window's one) passes too.
+pub(crate) fn subscribed(proxy: &Proxy<'_>) -> Result<(), String> {
+    match proxy.call::<_, _, ()>("Subscribe", &()) {
+        Ok(()) => Ok(()),
+        Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == ALREADY_SUBSCRIBED => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
 /// Subscribe again and list the units: what the manager that came back owes this window.
 pub(crate) fn relist(connection: &Connection) -> Result<Vec<UnitInfo>, String> {
     let proxy = proxy(connection)?;
-    match proxy.call::<_, _, ()>("Subscribe", &()) {
-        Ok(()) => {}
-        Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == ALREADY_SUBSCRIBED => {}
-        Err(e) => return Err(e.to_string()),
-    }
+    subscribed(&proxy)?;
     list_with_proxy(&proxy)
 }
 /// The unit event of one manager signal; `None` for signals of other units and other members.
