@@ -627,6 +627,30 @@ fn a_start_removes_a_record_whose_build_is_missing_broken_failed_or_cannot_take_
 }
 
 #[test]
+fn a_start_never_goes_over_to_a_waiting_build_that_is_not_newer_than_itself() {
+    let td = TestDir::new("update", "pending-older");
+    let dirs = Dirs::under(&RUSTAM, &td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let base = add(&dirs, &lock, &package(&td, "base", "base", true)).unwrap().id;
+    switch(&dirs, &lock, &base).unwrap();
+    let sealed = |name: &str, version: &str, release: bool| {
+        let build = Build { version: version.into(), release, commit: None, commit_time: None, dirty: false };
+        add(&dirs, &lock, &Package::seal(&RUSTAM, &files(&td, name, name), &build).unwrap()).unwrap().id
+    };
+    // an older release, and a developer build of the same version (the release is newer)
+    for (name, version, release) in [("older", "0.2.1", true), ("dev", "0.3.0", false)] {
+        let waiting = sealed(name, version, release);
+        mark_pending(&dirs, &lock, &waiting).unwrap();
+        assert_eq!(take_pending(&dirs, &lock, &base).unwrap(), None, "{name}");
+        assert_eq!(pending(&dirs), None, "{name}: the record goes");
+    }
+    let newer = sealed("newer", "0.3.1", true);
+    mark_pending(&dirs, &lock, &newer).unwrap();
+    assert_eq!(take_pending(&dirs, &lock, &base).unwrap().as_deref(), Some(newer.as_str()));
+    assert!(pending(&dirs).is_some(), "the record stays until a switch");
+}
+
+#[test]
 fn collect_keeps_the_waiting_build_and_a_record_whose_folder_is_gone_goes() {
     let td = TestDir::new("update", "pending-collect");
     let (dirs, lock, _base, waiting) = with_waiting(&td);

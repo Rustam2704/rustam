@@ -682,8 +682,9 @@ pub fn clear_pending(dirs: &Dirs, _lock: &Lock, only: Option<&str>) -> io::Resul
 }
 
 /// The build a plain start of build `own` goes over to: the one the record names, when `own` is the current build. A
-/// record whose build is not there, is not whole (`Package::open`), cannot take the window over, has failed or is the
-/// current build itself is removed, and the start is a plain one. Under the lock.
+/// record whose build is not there, is not whole (`Package::open`), cannot take the window over, has failed, is the
+/// current build itself or is not newer than it (`Build::age`: a downloaded build is always newer when it is recorded,
+/// and a start never goes back by itself) is removed, and the start is a plain one. Under the lock.
 pub fn take_pending(dirs: &Dirs, lock: &Lock, own: &str) -> io::Result<Option<String>> {
     let Some(record) = pending(dirs) else {
         // nothing, or a record that does not read
@@ -694,7 +695,12 @@ pub fn take_pending(dirs: &Dirs, lock: &Lock, own: &str) -> io::Result<Option<St
     if current.as_deref() != Some(own) { return Ok(None) }
     let whole = || Package::open(dirs.app, &dirs.version(&record.id)).is_ok_and(|package| package.id == record.id);
     let failed = failed(dirs).is_some_and(|failed| failed.id == record.id);
-    if !valid_id(&record.id) || current.as_deref() == Some(record.id.as_str()) || failed || !takes_over(dirs, &record.id) || !whole() {
+    let newer = || match (build_of(dirs, &record.id), build_of(dirs, own)) {
+        (Some(waiting), Some(running)) => waiting.age(&running) == Some(std::cmp::Ordering::Greater),
+        // what cannot be read cannot be told newer
+        _ => false,
+    };
+    if !valid_id(&record.id) || current.as_deref() == Some(record.id.as_str()) || failed || !takes_over(dirs, &record.id) || !whole() || !newer() {
         clear_pending(dirs, lock, None)?;
         return Ok(None);
     }

@@ -894,15 +894,25 @@ impl<D> Instance<'_, D> {
 
     /// The window that hands over to a new build (`Command::HandOver`) lets the name go while its connection stays open: the
     /// outcome of the hand-over call is still to be answered through it (`Answer::give`), and `drop` lets it out before the
-    /// connection goes. The bus gives the name to the first build queued for it (`claim_queued`) at that instant, and to
-    /// nobody if none is.
+    /// connection goes. The bus gives the name to the first build queued for it (`claim_queued`) at that instant.
+    ///
+    /// Then this instance stands in the queue behind it, until it is dropped: when the build that got the name ends before
+    /// it has taken over, the bus gives the name back here at that instant, and the window of the way back gets it from
+    /// here as the first build did (another `release`). The name is never free while a hand-over is under way, so a
+    /// launch that comes meanwhile is told this owner is closing and goes to the window that has the name in the end; it
+    /// never takes the name for a window of its own beside that one.
     pub fn release(&mut self) -> Result<(), String> {
         let connection = self.connection.as_ref().ok_or("the connection is gone")?;
-        if connection.release_name(self.name.as_str()).map_err(|e| e.to_string())? {
-            self.released = true;
-            Ok(())
-        } else {
-            Err(format!("the name {} was not this instance's to let go", self.name))
+        if !connection.release_name(self.name.as_str()).map_err(|e| e.to_string())? {
+            return Err(format!("the name {} was not this instance's to let go", self.name));
+        }
+        self.released = true;
+        // No flags: not `DoNotQueue`, which zbus makes the default of the set.
+        let queueing = std::iter::empty::<RequestNameFlags>().collect();
+        match connection.request_name_with_flags(self.name.as_str(), queueing) {
+            Ok(RequestNameReply::InQueue | RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(()),
+            Ok(reply) => Err(format!("standing behind the next owner of {}: unexpected reply {reply}", self.name)),
+            Err(e) => Err(format!("standing behind the next owner of {}: {e}", self.name)),
         }
     }
 }
@@ -1600,10 +1610,16 @@ mod tests {
         let (old, new) = (args.old_owner().as_ref().map(ToString::to_string), args.new_owner().as_ref().map(ToString::to_string));
         assert_eq!(old.as_deref(), Some(parent.as_str()));
         assert!(new.as_deref().is_some_and(|new| !new.is_empty() && new != parent), "the name went to the second: {new:?}");
+        // The first stood behind the second: the second's end gives the name back to it, not to nobody (a launch in that
+        // instant would have opened a window of its own beside the window of the way back).
         let change = changes.next().unwrap();
         let args = change.args().unwrap();
-        assert_eq!((args.old_owner().as_ref().map(ToString::to_string), args.new_owner().is_none()), (new, true));
+        assert_eq!((args.old_owner().as_ref().map(ToString::to_string), args.new_owner().as_ref().map(ToString::to_string)), (new, Some(parent.clone())));
+        // The first's own end leaves it free.
         drop(first);
+        let change = changes.next().unwrap();
+        let args = change.args().unwrap();
+        assert_eq!((args.old_owner().as_ref().map(ToString::to_string), args.new_owner().is_none()), (Some(parent), true));
     }
 
     #[test]
