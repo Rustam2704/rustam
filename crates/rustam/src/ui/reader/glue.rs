@@ -213,7 +213,11 @@ impl Ui {
         for (session, file) in self.reader.take_terminal_pictures() {
             match file {
                 Ok(path) => self.paste_saved_picture(&session, &path, cx),
-                Err(why) => self.toast_error(why, cx),
+                Err(why) => {
+                    // nothing is pasted: the node that asked replaces nothing
+                    if self.pane.as_ref().is_some_and(|open| open.session == session) { self.with_pane(cx, |pane, _| pane.picture_not_saved()); }
+                    self.toast_error(why, cx);
+                }
             }
         }
         if changed { self.rebuild(cx); }

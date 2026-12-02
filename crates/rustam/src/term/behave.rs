@@ -151,7 +151,6 @@ const KEY_Z: u32 = b'z' as u32;
 /// Control, Shift, Alt, Super, Meta, Level3 and Caps Lock: they do not dismiss the highlighted input box. (original :178)
 const MODIFIER_KEYS: [u32; 12] =
     [0xffe3, 0xffe4, 0xffe1, 0xffe2, 0xffe9, 0xffea, 0xffeb, 0xffec, 0xffe7, 0xffe8, 0xfe03, 0xffe5];
-
 /// The chord table of the original (:196-227), the part this node can run. A positive `Lines` / `Pages` goes towards
 /// older history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,6 +421,17 @@ pub(super) struct BoxSelection {
     pub(super) draft: String,
 }
 
+/// What a paste of the clipboard (Ctrl+V, the menu's Paste) takes the place of, decided when the paste is asked, as a
+/// text field decides it at Ctrl+V. The board answers later; whatever the program draws meanwhile does not change the
+/// decision (RU-127(1): idle Claude Code's redrawing took the highlight away first and the paste went after the draft).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Replaces {
+    /// The draft highlighted by Ctrl+Shift+A, by its text: the box's draft is removed when it still is that text.
+    Draft(String),
+    /// The mouse selection, when it still stands in the typed text of the input box.
+    Selection,
+}
+
 /// Cells of the visible screen: `(row, from column, to column exclusive)` for each row, as `rustam_term::Link` has them.
 type Spans = Vec<(u16, u16, u16)>;
 
@@ -464,6 +474,10 @@ pub(super) struct Local {
     /// Screen rows (inclusive) whose highlight came or went since the pane last marked them for drawing; `settle`
     /// marks them.
     pub(super) box_marks: Option<(u16, u16)>,
+    /// What the clipboard paste asked last takes the place of (`Replaces`), until its answer is pasted: set by the
+    /// paste's ask (`run_chord`), taken by its answer (`pasted`, a picture's by `paste_picture_file` or
+    /// `picture_not_saved`), dropped when a key empties the draft first (`delete_draft`).
+    pub(super) paste_replaces: Option<Replaces>,
     /// Key symbols whose press a chord took: their release is not the program's either.
     swallowed: Vec<u32>,
     pub(super) cwd: Option<PathBuf>,
@@ -506,6 +520,7 @@ impl Local {
         self.keep = false;
         self.box_sel = None;
         self.box_marks = None;
+        self.paste_replaces = None;
     }
 }
 
@@ -628,6 +643,12 @@ impl Pane {
             SelectBox::Empty => self.local.asks.push(Ask::Toast(INPUT_BOX_EMPTY)),
             SelectBox::Rows { first, last, draft } => {
                 let (first, last) = (first as u16, last as u16);
+                // all of the draft selected is the one selection, as Select All in a text field: a mouse selection made
+                // before goes, or it stood on after Backspace removed the draft under it (RU-127(5))
+                if self.core.has_selection() {
+                    self.core.select_clear();
+                    self.unconsumed = true;
+                }
                 self.drop_box_selection();
                 self.local.box_sel = Some(BoxSelection { first, last, draft });
                 self.local.mark_box_rows(first, last);
@@ -704,8 +725,15 @@ impl Pane {
                     cx.copy(Board::Clipboard, text);
                 }
             }
-            // A bare picture on the board is read too: the window saves it and the program gets its path.
-            Chord::Paste => cx.paste_picture(Board::Clipboard),
+            // A bare picture on the board is read too: the window saves it and the program gets its path. What it takes
+            // the place of is decided now (`Replaces`), not by what stands when the board answers.
+            Chord::Paste => {
+                self.local.paste_replaces = match &self.local.box_sel {
+                    Some(sel) => Some(Replaces::Draft(sel.draft.clone())),
+                    None => self.core.has_selection().then_some(Replaces::Selection),
+                };
+                cx.paste_picture(Board::Clipboard);
+            }
             Chord::PastePrimary => cx.paste(Board::Primary),
             Chord::Undo => self.send_input(CTRL_UNDERSCORE.to_vec(), cx),
             Chord::Redo => {
@@ -785,11 +813,22 @@ impl Pane {
     /// The input box highlighted by Ctrl+Shift+A is emptied: the keys that remove all its typed text, and the
     /// highlight goes. `false`: nothing was sent (no highlight, or the box is not what it was).
     fn delete_draft(&mut self, cx: &mut Cx) -> bool {
-        if self.local.box_sel.is_none() { return false; }
+        let Some(draft) = self.local.box_sel.as_ref().map(|sel| sel.draft.clone()) else { return false };
+        // a paste asked before this key would remove the draft again: it is gone now, the paste goes after the key
+        self.local.paste_replaces = None;
+        self.delete_draft_of(&draft, cx)
+    }
+
+    /// The box's typed text is removed when it is `draft` (the highlighted one, as the screen shows it now); the
+    /// highlight goes either way. `false`: nothing was sent.
+    fn delete_draft_of(&mut self, draft: &str, cx: &mut Cx) -> bool {
+        let rows = self.screen_rows();
+        let same = matches!(inputbox::select_box(&rows), SelectBox::Rows { draft: now, .. } if now == draft);
         let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
-        let Some(bytes) = inputbox::delete_draft(&self.screen_rows(), usize::from(self.core.size().0), caret) else { return false };
-        self.send_input(bytes, cx);
+        let bytes = if same { inputbox::delete_draft(&rows, usize::from(self.core.size().0), caret) } else { None };
         self.drop_box_selection();
+        let Some(bytes) = bytes else { return false };
+        self.send_input(bytes, cx);
         true
     }
 
@@ -806,18 +845,35 @@ impl Pane {
         if self.local.box_sel.is_some() { self.delete_draft(cx); } else if self.core.has_selection() { self.delete_selection_in_box(cx); }
     }
 
+    /// What the clipboard paste whose content comes now was asked to replace (`Replaces`, decided at its ask) is removed.
+    fn replace_for_paste(&mut self, cx: &mut Cx) {
+        match self.local.paste_replaces.take() {
+            Some(Replaces::Draft(draft)) => { self.delete_draft_of(&draft, cx); }
+            Some(Replaces::Selection) => { self.delete_selection_in_box(cx); }
+            None => {}
+        }
+    }
+
+    /// The window could not save the picture of a paste (`Ask::Picture`): nothing is pasted, so nothing is replaced.
+    pub fn picture_not_saved(&mut self) {
+        self.local.paste_replaces = None;
+    }
+
     // ---- paste ----
 
     /// The answer to `Cx::paste_picture`. (original `paste_like_kitty`, :401: files as quoted paths, anything else as a
     /// normal paste; a picture there was Ctrl+V for the program to read the board itself, here the window reads it)
     ///
-    /// `replaces`: the content is the clipboard's (Ctrl+V, the menu's Paste) and takes the place of a selection in the
-    /// input box (owner 27.11). A middle-click paste and dropped files do not: the selection is what they carry.
+    /// `replaces`: the content is the clipboard's (Ctrl+V, the menu's Paste) and takes the place of what was selected in
+    /// the input box when it was asked (owner 27.11; `Replaces`). A middle-click paste and dropped files do not: the
+    /// selection is what they carry.
     pub(super) fn pasted(&mut self, content: Pasted, replaces: bool, cx: &mut Cx) {
         let comes = match &content { Pasted::Text(text) => !text.is_empty(), Pasted::Files(files) => files_path_text(files).is_some(), Pasted::Picture { .. } => false, Pasted::Image | Pasted::Empty => false };
         // a picture takes the selection's place when its file is saved (`paste_picture_file`): a failed save pastes
-        // nothing and so removes nothing
-        if replaces && comes { self.replace_selection(cx); }
+        // nothing and so removes nothing (`picture_not_saved`); an empty board or an unreadable picture removes nothing
+        if replaces && !matches!(content, Pasted::Picture { .. }) {
+            if comes { self.replace_for_paste(cx); } else { self.local.paste_replaces = None; }
+        }
         match content {
             Pasted::Text(text) => {
                 if !text.is_empty() {
@@ -841,7 +897,7 @@ impl Pane {
     /// The file of a picture pasted into the node (saved by the window): its path as a normal paste (`picture_path_text`);
     /// Claude Code takes a pasted path of a picture as an attached image.
     pub fn paste_picture_file(&mut self, path: &Path, cx: &mut Cx) {
-        self.replace_selection(cx);
+        self.replace_for_paste(cx);
         self.scroll_to_bottom();
         self.send_pending(Pending::Paste(picture_path_text(path)), cx);
     }

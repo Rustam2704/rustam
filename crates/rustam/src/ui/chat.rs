@@ -1430,4 +1430,23 @@ mod tests {
         assert!(r.ui.reader.open_jobs.is_empty(), "without Ctrl nothing is opened");
         assert_eq!(r.ui.chat.marked, Some(1), "a click on the message");
     }
+    /// Critic 4 (C5): Ctrl held while the keyboard leaves the window (Alt+Tab with Ctrl down, a shortcut of the desktop)
+    /// is let go with it: the release never comes to a window without the keyboard, and a click when it is back was a
+    /// Ctrl+click that opened the path.
+    #[test]
+    fn ctrl_held_when_the_keyboard_left_is_let_go_with_it() {
+        use crate::wl::input::{Modifiers, keyboard_gone};
+        let mut r = window("chat-ctrl-left", &(user("a question") + &answer("see /tmp/x.txt")));
+        open(&mut r);
+        let mut mods = Modifiers { ctrl: true, ..Modifiers::default() };
+        r.ui.event(InputEvent::Modifiers(mods), &mut r.cx);
+        let mut events = Vec::new();
+        keyboard_gone(&mut mods, &mut events);
+        for ev in events { r.ui.event(ev, &mut r.cx); }
+        r.ui.event(InputEvent::KeyboardFocus(true), &mut r.cx);
+        assert!(!mods.ctrl && !r.ui.fields.ctrl(), "the window's copy and the window's places let Ctrl go");
+        click(&mut r, message_key(1).child_text("text"));
+        assert!(r.ui.reader.open_jobs.is_empty(), "a plain click opens nothing");
+        assert_eq!(r.ui.chat.marked, Some(1), "a click on the message");
+    }
 }

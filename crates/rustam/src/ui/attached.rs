@@ -138,7 +138,11 @@ impl Attached {
         for (_, file) in self.pictures.take() {
             match file {
                 Ok(path) => self.with_pane(cx, |pane, cx| pane.paste_picture_file(&path, cx)),
-                Err(why) => self.toast(why, cx),
+                Err(why) => {
+                    // nothing is pasted: the node replaces nothing
+                    self.with_pane(cx, |pane, _| pane.picture_not_saved());
+                    self.toast(why, cx);
+                }
             }
         }
     }

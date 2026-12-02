@@ -36,6 +36,10 @@ pub const LIST_ROWS: usize = 5;
 const LANE: Color = Color { r: 12, g: 15, b: 18, a: 255 };
 const RED: Color = Color { r: 196, g: 30, b: 36, a: 255 };
 const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
+/// The strip under the pointer while it opens the list, and its count while the list is open: a darker red.
+const STRIP_HOVER: Color = Color { r: 140, g: 18, b: 24, a: 255 };
+/// What a click on the strip does while more than one ask waits.
+const LIST_TIP: &str = "Show all that wait";
 /// The ground of a row whose session asks: red, darker than the strip, so its name stays readable.
 const ROW_GROUND: Color = Color { r: 92, g: 16, b: 20, a: 255 };
 
@@ -75,13 +79,17 @@ pub fn strip(model: &Model) -> Option<Node> {
     sign.size.w = AxisRule::new(SizeRule::Content);
     n.children.push(sign);
     // One line: a narrow window cuts the command with "…"; the whole of it is the tooltip.
-    // More than one waits: the strip itself is the button of their list.
+    // More than one waits: the strip itself is the button of their list, and looks it (RU-130(5)): it darkens under the
+    // pointer, the pointer is the hand, as over the other wide places a click acts on (a message of the Chat panel, a
+    // link of a report), and the count with its "▾" says what the click does in its tooltip.
     if more.is_some() {
-        n.behave = rustam_tree::Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, tooltip: Some("Show all that wait".into()), ..rustam_tree::Behave::default() };
+        n.behave = rustam_tree::Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Hand, tooltip: Some(LIST_TIP.into()), ..rustam_tree::Behave::default() };
+        if let Some(fills) = &mut n.style.fill { fills.hover = Some(STRIP_HOVER); }
     }
     let mut said = text(strip_key().child_text("words"), &line, WHITE, 13.0, true);
     if let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut said.kind { for s in &mut spec.spans { s.weight = 700; } }
-    said.behave.tooltip = Some(line);
+    // over the words, which fill most of the strip, the tooltip says what the click does too
+    said.behave.tooltip = Some(if more.is_some() { format!("{line}\n{LIST_TIP}") } else { line });
     n.children.push(said);
     if let Some(more) = more {
         // "▾": the count opens a list (the strip is its button).
@@ -89,7 +97,8 @@ pub fn strip(model: &Model) -> Option<Node> {
         count.size.w = AxisRule::new(SizeRule::Content);
         // While the list is open under it the count is lit (`menu::light` takes the hover fill): a darker red, not the
         // window's hover colour.
-        count.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(Color { r: 140, g: 18, b: 24, a: 255 }), pressed: None, disabled: None, selected: None });
+        count.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(STRIP_HOVER), pressed: None, disabled: None, selected: None });
+        count.behave.tooltip = Some(LIST_TIP.into());
         count.style.radius = 4.0;
         count.style.padding = Edges { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 };
         n.children.push(count);
@@ -333,6 +342,8 @@ mod tests {
     use super::super::foreign::tests::{Rig, click, rig};
     use super::super::model::SessionRow;
     use super::super::view::session_key;
+    use crate::app::Content;
+    use crate::wl::input::InputEvent;
 
     /// The rig's window with a second terminal row (`s4`, row 4) beside `s1` (row 1), the first one shown.
     fn window(name: &str) -> Rig {
@@ -474,6 +485,107 @@ mod tests {
         assert_eq!(more_text(&r), None, "one ask: no list, no sign");
         step(&mut r, "perm-ask s1 approve Bash: b");
         assert_eq!(more_text(&r).as_deref(), Some("+1 more waiting ▾"), "two asks: the count with the sign of a list");
+    }
+
+    /// RU-130 (5): while the strip opens the list it looks like a thing to click: the hand over it, a darker red under
+    /// the pointer, and a tooltip that says what the click does over the strip, its count and its words. With one ask
+    /// the strip opens nothing and shows none of it.
+    #[test]
+    fn the_strip_that_opens_the_list_shows_it_can_be_clicked() {
+        let mut r = window("perm-hand");
+        let behave = |r: &Rig, key: Key| strip(&r.ui.model).and_then(|s| std::iter::once(&s).chain(&s.children).find(|n| n.key == key).map(|n| (n.behave.clone(), n.style.fill.as_ref().and_then(|f| f.hover))));
+        step(&mut r, "perm-ask s4 approve Bash: a");
+        let (one, hover) = behave(&r, strip_key()).unwrap();
+        assert!(!one.click && hover.is_none() && one.tooltip.is_none(), "one ask: the strip is no button");
+        assert_eq!(behave(&r, strip_key().child_text("words")).unwrap().0.tooltip.as_deref(), Some("«second» in p asks permission: a"));
+        step(&mut r, "perm-ask s1 approve Bash: b");
+        let (two, hover) = behave(&r, strip_key()).unwrap();
+        assert_eq!((two.click, two.cursor, two.tooltip.as_deref()), (true, rustam_tree::Cursor::Hand, Some(LIST_TIP)));
+        assert_eq!(hover, Some(STRIP_HOVER), "it darkens under the pointer");
+        assert_eq!(behave(&r, strip_key().child_text("more")).unwrap().0.tooltip.as_deref(), Some(LIST_TIP));
+        assert!(behave(&r, strip_key().child_text("words")).unwrap().0.tooltip.is_some_and(|t| t.ends_with(LIST_TIP)));
+        // the window gives the pointer the hand over the strip
+        let words = r.ui.laid.get(strip_key().child_text("words")).unwrap().rect;
+        r.cx.take_cursor();
+        r.ui.event(InputEvent::PointerMove { x: f64::from(words.x + 4), y: f64::from(words.y + words.h / 2) }, &mut r.cx);
+        assert_eq!(r.cx.take_cursor(), Some(rustam_tree::Cursor::Hand));
+    }
+
+    /// The asks of the rig's window: `s4`, `s1`, and seven more of their own rows (`x0`…`x6`, rows 10…16), the longest
+    /// wait first.
+    fn nine_asks(name: &str) -> Rig {
+        let mut r = window(name);
+        click(&mut r, session_key(1));
+        let mut model = r.ui.model.clone();
+        for k in 0..7u64 { model.sessions.push(SessionRow { id: 10 + k, name: format!("x{k}"), terminal: Some(format!("x{k}")), claude: None, ..model.sessions[0].clone() }); }
+        model.permission.insert("s4".into(), PermissionAsk { what: "ls".into(), order: 1 });
+        model.permission.insert("s1".into(), PermissionAsk { what: "ls".into(), order: 2 });
+        for k in 0..7u64 { model.permission.insert(format!("x{k}"), PermissionAsk { what: format!("ls {k}"), order: 10 + k }); }
+        r.ui.apply_model(model, &mut r.cx);
+        r
+    }
+    fn esc(r: &mut Rig) {
+        for pressed in [true, false] { r.ui.event(InputEvent::Key { raw: 1, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: crate::wl::input::Modifiers::default(), pressed, repeat: false }, &mut r.cx); }
+    }
+    /// The line `k` of the open list is laid out and seen whole inside it.
+    fn line_seen(r: &Rig, k: usize) -> bool {
+        use super::super::menu;
+        let Some(m) = r.ui.laid.get(menu::body_key()).map(|i| i.rect) else { return false };
+        let Some(it) = r.ui.menu.as_ref().and_then(|menu| menu.items.get(k)) else { return false };
+        r.ui.laid.get(menu::item_key_of(k, it)).is_some_and(|i| i.rect.y >= m.y && i.rect.bottom() <= m.bottom())
+    }
+
+    /// RU-130 (6): Esc closes the lane's list and nothing else; the strip opens it again.
+    #[test]
+    fn esc_closes_the_lanes_list() {
+        let mut r = nine_asks("perm-esc");
+        click(&mut r, strip_key());
+        assert!(r.ui.menu.is_some());
+        esc(&mut r);
+        assert!(r.ui.menu.is_none() && !laid(&r, super::super::menu::body_key()), "Esc closed the list");
+        assert_eq!(r.ui.state.selected_session, Some(1), "and went nowhere");
+        assert!(!r.cx.take_quit());
+        click(&mut r, strip_key());
+        assert!(r.ui.menu.is_some(), "the strip opens it again");
+    }
+
+    /// RU-130 (6): the list shows five lines; the wheel brings the sixth and the ones after it into view, and a click on
+    /// the seventh goes to its session.
+    #[test]
+    fn the_lanes_list_scrolls_to_its_lines_past_the_fifth() {
+        use super::super::menu;
+        let mut r = nine_asks("perm-scroll");
+        click(&mut r, strip_key());
+        assert_eq!(r.ui.menu.as_ref().map(|m| m.items.len()), Some(9));
+        assert!((0..LIST_ROWS).all(|k| line_seen(&r, k)) && !line_seen(&r, 5) && !line_seen(&r, 6), "five lines at a time");
+        let body = r.ui.laid.get(menu::body_key()).unwrap().rect;
+        let (x, y) = (f64::from(body.x + body.w / 2), f64::from(body.y + body.h / 2));
+        r.ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 10.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut r.cx);
+        assert!(line_seen(&r, 6) && line_seen(&r, 8) && !line_seen(&r, 0), "the wheel brought the last lines");
+        let seventh = menu::item_key_of(6, &r.ui.menu.as_ref().unwrap().items[6]);
+        click(&mut r, seventh);
+        assert!(r.ui.menu.is_none());
+        assert_eq!(r.ui.state.selected_session, Some(14), "the seventh line is x4's ask");
+    }
+
+    /// RU-130 (6): a line whose ask went between the press and the release chooses nothing: the line is gone from the
+    /// list, the press does not become a click on the line that took its place, and the act of a gone ask goes nowhere.
+    #[test]
+    fn a_line_whose_ask_went_chooses_nothing() {
+        use super::super::menu;
+        let mut r = nine_asks("perm-gone");
+        click(&mut r, strip_key());
+        let first = menu::item_key_of(0, &r.ui.menu.as_ref().unwrap().items[0]);
+        let b = r.ui.laid.get(first).unwrap().rect;
+        let (x, y) = (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2));
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        step(&mut r, "perm-clear s4");
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
+        assert_eq!(r.ui.state.selected_session, Some(1), "no session was chosen");
+        assert!(!laid(&r, first), "the line of the gone ask is not in the list");
+        assert!(!r.ui.show_notice(1, &mut r.cx), "the act of the gone ask goes nowhere");
+        assert_eq!(r.ui.state.selected_session, Some(1));
     }
 
     /// Critic C1: the same prompt asks for another command: the notification says the new one.

@@ -1034,9 +1034,98 @@ fn the_highlighted_draft_is_removed_by_backspace_and_replaced_by_typing_and_by_c
     assert!(p.local.box_sel.is_some() && inputs(&mut p).len() == 3, "nothing is removed before the board answers");
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Empty }, &mut cx);
     assert!(p.local.box_sel.is_some() && inputs(&mut p).len() == 3, "an empty board removes nothing");
+    p.event(letter('v', true, false, false), &mut cx);
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("new".into()) }, &mut cx);
     assert_eq!(inputs(&mut p)[3..], [all, b"new".to_vec()]);
     assert!(p.local.box_sel.is_none());
+}
+
+/// RU-127(1): the paste replaces the draft that was highlighted when Ctrl+V was pressed, whatever comes before the board
+/// answers. Output that moves the box takes the highlight away; the paste then went after the draft.
+#[test]
+fn ctrl_v_decides_at_its_press_that_the_paste_replaces_the_highlighted_draft() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(letter('v', true, false, false), &mut cx);
+    assert_eq!(cx.take_picture_pastes(), vec![Board::Clipboard]);
+    // a line of output scrolls the box up a row, the caret goes back to the draft's end: the highlight is gone
+    out(&mut p, &mut cx, b"\x1b[6;1H\r\nnew output\x1b[3;14H");
+    assert!(p.local.box_sel.is_none(), "the box moved: no highlight");
+    assert_eq!(p.core.row_text(2), "\u{276F} hello world");
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("new".into()) }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(0, 11), b"new".to_vec()], "the draft goes, the paste takes its place");
+    sent(&mut p).clear();
+    // the decision is used once: a paste asked with nothing highlighted goes after the draft
+    out(&mut p, &mut cx, b"\x1b[3;1H\x1b[2K\xe2\x9d\xaf hello world\x1b[3;14H");
+    p.event(letter('v', true, false, false), &mut cx);
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("more".into()) }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"more".to_vec()]);
+    sent(&mut p).clear();
+    // a draft the box no longer holds (the program changed it meanwhile) is not removed
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(letter('v', true, false, false), &mut cx);
+    out(&mut p, &mut cx, b"\x1b[3;1H\x1b[2K\xe2\x9d\xaf other text\x1b[3;13H");
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("x".into()) }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"x".to_vec()]);
+    sent(&mut p).clear();
+    // a key that empties the highlighted draft before the board answers: the paste goes after it, nothing more is removed
+    out(&mut p, &mut cx, b"\x1b[3;1H\x1b[2K\xe2\x9d\xaf hello world\x1b[3;14H");
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(letter('v', true, false, false), &mut cx);
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("y".into()) }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(0, 11), b"y".to_vec()]);
+}
+
+/// RU-127(6): a picture pasted over the highlighted draft that the window could not save pastes nothing, so it removes
+/// nothing; the draft goes only with a picture whose file was saved.
+#[test]
+fn a_picture_that_was_not_saved_replaces_nothing() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    let picture = || Pasted::Picture { mime: "image/png".into(), bytes: b"\x89PNG".to_vec() };
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(letter('v', true, false, false), &mut cx);
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: picture() }, &mut cx);
+    assert!(matches!(p.take_asks()[..], [Ask::Picture { .. }]));
+    assert!(inputs(&mut p).is_empty(), "nothing before the file is saved");
+    p.picture_not_saved();
+    assert!(inputs(&mut p).is_empty(), "the save failed: nothing removed");
+    // the next picture, saved: its path takes the draft's place
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(letter('v', true, false, false), &mut cx);
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: picture() }, &mut cx);
+    p.paste_picture_file(std::path::Path::new("/c/paste/1.png"), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(0, 11), b"/c/paste/1.png ".to_vec()]);
+}
+
+/// RU-127(3): the keys of a compose sequence stay with the window's compose state (`wl::keys::Composing`), so the
+/// highlight stands until the key that ends the sequence; that key comes with the composed character as its text (its
+/// keysym is the last key's) and takes the draft's place as any typed character does.
+#[test]
+fn a_composed_character_replaces_the_highlighted_draft() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(chord_event(u32::from('e'), u32::from('e'), mods(false, false, false), Some("é")), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(0, 11), "é".as_bytes().to_vec()]);
+}
+
+/// RU-127(5): Ctrl+Shift+A selects all of the draft as the one selection: a mouse selection made before goes, so none
+/// is left standing over the emptied box after Backspace.
+#[test]
+fn ctrl_shift_a_takes_the_place_of_a_mouse_selection() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    drag(&mut p, &mut cx, (5, 3), (9, 3));
+    assert!(p.core.has_selection());
+    sent(&mut p).clear();
+    p.event(letter('a', true, true, false), &mut cx);
+    assert!(!p.core.has_selection(), "the highlight is the selection now");
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(0, 11)], "the whole draft, once");
+    assert!(!p.core.has_selection() && p.local.box_sel.is_none());
 }
 
 /// Owner 27.11: Ctrl+V with a mouse selection in the draft replaces it. A middle-click paste does not: the selection
@@ -1047,6 +1136,8 @@ fn ctrl_v_replaces_a_mouse_selection_in_the_draft_and_a_middle_click_paste_does_
     box_screen(&mut p, &mut cx);
     drag(&mut p, &mut cx, (5, 3), (9, 3)); // "lo wo"
     sent(&mut p).clear();
+    // Ctrl+V asks the board; a middle-click paste answered before it does not take what Ctrl+V was asked to replace
+    p.event(letter('v', true, false, false), &mut cx);
     p.event(InputEvent::Pasted { board: Board::Primary, content: Pasted::Text("mid".into()) }, &mut cx);
     assert_eq!(inputs(&mut p), vec![b"mid".to_vec()]);
     assert!(p.core.has_selection());
@@ -1165,6 +1256,69 @@ fn a_draft_taller_than_the_screen_has_its_top_only_in_the_history_once_per_drawi
     out(&mut p, &mut cx, redraw.as_bytes());
     assert_eq!(tops(&p), 2, "one copy of the top per drawing");
     assert_eq!((0..6).map(|r| p.core.row_text(r)).collect::<Vec<_>>(), screen, "the screen is the same");
+}
+
+/// RU-130 (2), recorded 02.12 from Claude Code 2.1.322 in a bare pty at 100×30 (`claude_tall_edit_2_1_322.bin`):
+/// 34 lines typed with Shift+Enter (`L01 line of the tall draft` … `L34 …`), `X` at the end, Up 33 times to the first
+/// line, `Y` and `Z` typed there, Down, `W`. Claude Code draws only what is on the screen: each new line scrolls one row
+/// of the box into the history (one copy of the top, no redraw from the top row), and an edit of a row that has left
+/// the screen sends no text at all — `Y` is `ESC[1C`, the caret's move, and nothing else. The caret itself stops at the
+/// screen's first row (`ESC[1A` from row 0 moves nothing) while the program's caret goes on up. So the history keeps
+/// the box's top as it was when it scrolled out: the terminal holds no copy of the draft as it is, and the caret's row
+/// says nothing about where the program's caret is. The highlight and the keys that remove the draft need both, which
+/// is why no box is taken from the history and Ctrl+Shift+A still goes to the program as Ctrl+A here.
+#[test]
+fn a_draft_edited_above_the_screen_is_not_redrawn_there() {
+    const RECORDING: &[u8] = include_bytes!("claude_tall_edit_2_1_322.bin");
+    // where the output after `Y` (the step after the last Up) begins
+    const AT_Y: usize = 22548;
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, &RECORDING[..AT_Y]);
+    assert_eq!(p.core.cursor_cell(), Some((0, 28)), "33 Up: the caret stops at the screen's first row");
+    let tops = |p: &Pane| p.core.all_lines().iter().filter(|(l, _)| l.contains("L01 line of the tall draft")).count();
+    assert_eq!(tops(&p), 1, "one copy of the box's top, in the history");
+    assert!(p.core.all_lines().iter().any(|(l, _)| l.starts_with("\u{276F}\u{a0}L01 line of the tall draft")));
+    let typed = &RECORDING[AT_Y..AT_Y + 16];
+    assert_eq!(typed, b"\x1b[?25l\x1b[1C\x1b[?25h", "`Y` on the first line: the caret moves, nothing is written");
+    out(&mut p, &mut cx, &RECORDING[AT_Y..]);
+    let lines: Vec<String> = p.core.all_lines().into_iter().map(|(l, _)| l).collect();
+    assert!(lines.iter().all(|l| !l.contains("draftY") && !l.contains("draftW")), "the edits above the screen are nowhere");
+    assert!(lines.iter().any(|l| l.contains("L34 line of the tall draftX")), "the edit on the screen is drawn");
+    assert_eq!(p.core.cursor_cell(), Some((1, 29)));
+    p.event(letter('a', true, true, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![1u8]], "no box on the screen: Ctrl+A goes to the program");
+}
+
+/// Claude Code 2.1.322's own bytes (recorded 02.12 like `claude_draft`): `first line here`, Shift+Enter, `second line
+/// with words`, Shift+Enter, `third one`, Up, Left 3 times — the caret after `second` (row 7, column 8), in the middle
+/// of the draft.
+fn claude_mid_caret() -> (Pane, Cx) {
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_mid_caret_2_1_322.bin"));
+    assert_eq!(p.core.row_text(7), "  second line with words");
+    assert_eq!(p.core.cursor_cell(), Some((7, 8)));
+    sent(&mut p).clear();
+    (p, cx)
+}
+
+/// RU-122(6): with the caret in the middle of a real draft, Ctrl+Shift+A and Backspace go to the draft's end first (26
+/// Right: ` line with words`, the break, `third one`) and remove all of its 48 characters; Backspace on a selection of
+/// `line with` goes to the selection's end (10 Right) and removes its 9. Both were sent to the program 02.12 after the
+/// same keys, then `#`: the box held `#` alone, and `second # words`.
+#[test]
+fn the_keys_of_a_real_draft_with_the_caret_in_its_middle() {
+    let rights = |n: usize| "\x1b[C".repeat(n).into_bytes();
+    let dels = |n: usize| vec![0x7fu8; n];
+    let (mut p, mut cx) = claude_mid_caret();
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![[rights(26), dels(48)].concat()]);
+    let (mut p, mut cx) = claude_mid_caret();
+    drag(&mut p, &mut cx, (9, 7), (17, 7));
+    assert_eq!(p.core.selection_text().as_deref(), Some("line with"));
+    sent(&mut p).clear();
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![[rights(10), dels(9)].concat()]);
 }
 
 #[test]
