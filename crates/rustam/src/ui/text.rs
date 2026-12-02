@@ -484,7 +484,8 @@ impl Measure for TextMeasure<'_> {
         // The journal names a text whose layout alone takes a share of a frame.
         if took.as_secs_f64() > 0.001 {
             let head: String = spec.spans.iter().flat_map(|s| s.text.chars()).take(32).collect();
-            crate::timing::mark(format_args!("slow text {:.2} ms, wrap {} width {width:?}: {head:?}", took.as_secs_f64() * 1000.0, spec.wrap));
+            let bytes: usize = spec.spans.iter().map(|s| s.text.len()).sum();
+            crate::timing::mark(format_args!("slow text {:.2} ms, {bytes} B, wrap {} width {width:?}: {head:?}", took.as_secs_f64() * 1000.0, spec.wrap));
         }
         let measured = lines.size;
         self.cache.put(key, lines, spec.wrap);
