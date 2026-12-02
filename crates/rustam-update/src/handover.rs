@@ -5,7 +5,9 @@
 //! [`READY`] (its window is shown and its sessions are attached) and [`COMMITTED`] (it made itself the installed build).
 //! On `READY` the parent lets the bus name go to the child, which queued for it. The one deadline bounds only the wait
 //! for `READY`. The end of the child's process is the end of the stream: the parent sees EOF a moment after it.
-//! When the target does not come up, the build that was running is started the same way and gets the window back.
+//! When the target does not come up, the build that was running is started the same way and gets the window back. The
+//! parent stands in the bus queue behind every window it lets the name go to, so the name is never free until the last
+//! window it started has it: a launch that comes in between is never a window of its own beside it.
 
 use crate::layout::{self, Dirs, Lock};
 use std::io::{self, Read};
@@ -31,7 +33,13 @@ pub const LEFT: u8 = b'Q';
 pub trait Windows {
     /// Starts `exe --take-over` with `socket` as its standard input. `failed`: on the way back, the id of the build
     /// that did not come up (the returning window tells the user). Returns the name of what it started.
-    fn start(&mut self, exe: &Path, socket: OwnedFd, failed: Option<&str>) -> Result<String, String>;
+    ///
+    ///
+    /// `held`: the name is held for this window (the caller of `supervise` holds it, or stands next in line for it), so a
+    /// window of the way back says `READY` at its first frame and gets the name when it is let go at that mark. Not held
+    /// (`restore`: nothing holds the name), a window of the way back says `READY` only once it has the name: a launch may
+    /// have taken the free name meanwhile, and that launch's window is the one that stays.
+    fn start(&mut self, exe: &Path, socket: OwnedFd, failed: Option<&str>, held: bool) -> Result<String, String>;
     /// Asks what `start` named to end; returns at once (the supervisor waits for EOF on the socket).
     fn stop(&mut self, started: &str);
 }
@@ -107,20 +115,21 @@ fn wait_for_end(stream: &mut UnixStream) {
 fn secs(duration: Duration) -> String { format!("{}", duration.as_secs_f64()) }
 
 /// One attempt to hand the window to `exe`. `Ok`: it has the window, and whether it made itself the installed build.
-/// `Err` is the reason it did not come up, one phrase.
+/// `Err` is the reason it did not come up, one phrase. `release`: the name is held for the window (`Windows::start`), and
+/// this lets it go at `READY`; `None`: nothing holds it.
 fn attempt(plan: &Plan, windows: &mut dyn Windows, exe: &Path, failed: Option<&str>,
-    release: &mut dyn FnMut() -> Result<(), String>, say: &mut dyn FnMut(&str)) -> Result<bool, Failure> {
+    release: Option<&mut dyn FnMut() -> Result<(), String>>, say: &mut dyn FnMut(&str)) -> Result<bool, Failure> {
     let fail = |text: String| Failure::Failed(text);
     let (mut parent, child) = UnixStream::pair().map_err(|e| fail(format!("could not make the socket pair: {e}")))?;
     let began = Instant::now();
     // `start` takes the child's end: the parent keeps no copy of it, or EOF would never come.
-    let started = windows.start(exe, child.into(), failed).map_err(|e| fail(format!("could not be started: {e}")))?;
+    let started = windows.start(exe, child.into(), failed, release.is_some()).map_err(|e| fail(format!("could not be started: {e}")))?;
     say(&format!("started {started} for {}", exe.display()));
     let ms = |began: Instant| began.elapsed().as_millis();
     match read_mark(&mut parent, Some(began + plan.deadline)) {
         Mark::Byte(READY) => {
             say(&format!("{started}: ready after {} ms", ms(began)));
-            if let Err(e) = release() { say(&format!("letting the bus name go failed: {e} (it leaves with this process anyway)")) }
+            if let Some(release) = release && let Err(e) = release() { say(&format!("letting the bus name go: {e} (it leaves with this process anyway)")) }
             match read_mark(&mut parent, None) {
                 Mark::Byte(COMMITTED) => { say(&format!("{started}: installed after {} ms", ms(began))); Ok(true) }
                 Mark::Byte(NOT_INSTALLED) => { say(&format!("{started}: has the window but did not make itself the installed build (after {} ms)", ms(began))); Ok(false) }
@@ -170,21 +179,36 @@ fn fail(dirs: &Dirs, target: &str, say: &mut dyn FnMut(&str)) -> Option<String> 
     trouble
 }
 
-/// Hands the window to `plan.target` and watches it come up. `release`: called once per attempt at `READY`; lets the bus
-/// name go to the queued window. `say`: one line per step for the journal (what was started, how many ms until `READY`,
-/// until `COMMITTED`, every failure).
+/// A target that has the window but could not make itself the installed build is no longer the downloaded build that
+/// waits for a start: the record that names it goes (under the lock), or every later start would hand over to it again
+/// and end the same way. It is not recorded as failed: it came up, and what failed was the install's own step (a full
+/// disk, a lock), which a later "Update" may get past.
+fn wait_no_more(dirs: &Dirs, target: &str, say: &mut dyn FnMut(&str)) {
+    let cleared = Lock::take(dirs).and_then(|lock| layout::clear_pending(dirs, &lock, Some(target)));
+    match cleared {
+        Ok(true) => say(&format!("{target} no longer waits for a start")),
+        Ok(false) => {}
+        Err(e) => say(&format!("removing the record of {target} as the build that waits: {e}")),
+    }
+}
+
+/// Hands the window to `plan.target` and watches it come up. `release`: called at the `READY` of each window that is
+/// started; lets the bus name go to that window, which queued for it, and leaves the caller standing in the queue behind
+/// it, so the name comes back to the caller when that window ends before it has taken over. The caller holds the name, or
+/// stands next in line for it, until the last window started says `READY`: a launch that comes meanwhile never finds
+/// the name free. `say`: one line per step for the journal (what was started, how many ms until `READY`, until
+/// `COMMITTED`, every failure).
 pub fn supervise(plan: &Plan, windows: &mut dyn Windows, release: &mut dyn FnMut() -> Result<(), String>, say: &mut dyn FnMut(&str)) -> Verdict {
     let target_exe = plan.dirs.version(plan.target).join(plan.dirs.app.window);
     // The target was the installed build before the attempt (the same build restarted): its failure is not a switch
     // there is to take back.
     let was_current = layout::current(plan.dirs).as_deref() == Some(plan.target);
-    // The name is let go once: at the target's `R`, or, when the target never said it, before the way back starts (that
-    // window takes the name before it says `R`, so a launch that took the free name meanwhile is never answered by two).
-    let mut released = false;
-    let mut once = || -> Result<(), String> { if released { return Ok(()) } released = true; release() };
-    let first = match attempt(plan, windows, &target_exe, None, &mut once, say) {
+    let first = match attempt(plan, windows, &target_exe, None, Some(&mut *release), say) {
         Ok(true) => return Verdict::TookOver,
-        Ok(false) => return Verdict::TookOverNotInstalled,
+        Ok(false) => {
+            wait_no_more(plan.dirs, plan.target, say);
+            return Verdict::TookOverNotInstalled;
+        }
         Err(Failure::Closed) => {
             if !was_current {
                 match Lock::take(plan.dirs) {
@@ -204,8 +228,10 @@ pub fn supervise(plan: &Plan, windows: &mut dyn Windows, release: &mut dyn FnMut
     };
     let own = plan.own_id.map_or_else(|| plan.own_exe.display().to_string(), str::to_owned);
     say(&format!("returning to {own}"));
-    if let Err(e) = once() { say(&format!("letting the bus name go failed: {e} (it leaves with this process anyway)")) }
-    match attempt(plan, windows, plan.own_exe, Some(plan.target), &mut once, say) {
+    // The name is the caller's still (the target never said `R`), or again (it ended after `R`, and the name came back
+    // to the caller, who stood behind it): the window of the way back says `R` at its first frame and gets the name then
+    // (`Windows::start`).
+    match attempt(plan, windows, plan.own_exe, Some(plan.target), Some(release), say) {
         Ok(_) => Verdict::Returned { why: format!("Build {} {first}; build {own} has the window again.", plan.target) },
         Err(Failure::Closed) => Verdict::Closed,
         Err(Failure::Failed(second)) => {
@@ -242,7 +268,7 @@ pub fn restore(dirs: &Dirs, failed: &str, deadline: Duration, windows: &mut dyn 
     let exe = dirs.version(&back).join(dirs.app.window);
     let plan = Plan { dirs, target: failed, own_exe: &exe, own_id: Some(&back), deadline };
     // Nothing holds the name: the window that had it is gone.
-    match attempt(&plan, windows, &exe, Some(failed), &mut || Ok(()), say) {
+    match attempt(&plan, windows, &exe, Some(failed), None, say) {
         Ok(_) | Err(Failure::Closed) => Verdict::Returned { why: format!("Build {failed} closed unexpectedly after it started; build {back} has the window again.") },
         Err(Failure::Failed(e)) => { say(&format!("{back}: {e}")); lost(format!("Build {failed} closed unexpectedly after it started, and build {back} {e}.")) }
     }
@@ -272,6 +298,9 @@ mod tests {
         Unknown,
         /// Writes `R`, waits for the release, drops the socket.
         ReadyThenDies,
+        /// Writes `R`, waits for the release, writes `F` without switching (its switch failed) and holds the socket until
+        /// it is stopped.
+        NotInstalled,
         /// Writes `R`, waits for the release, makes `id` current, writes `F` and holds the socket until it is stopped.
         SwitchesThenNotInstalled { dirs: Dirs, id: String },
         /// Writes `R`, waits for the release, makes `id` current, drops the socket without `C`.
@@ -285,31 +314,34 @@ mod tests {
         began: Vec<Instant>,
         stop_tx: Arc<Mutex<Option<Sender<()>>>>,
         release_tx: Arc<Mutex<Option<Sender<()>>>>,
-        /// The name was let go: a stand-in started after that does not wait for it.
-        name_free: Arc<std::sync::atomic::AtomicBool>,
+        /// Per start: whether the name was held for that window (`Windows::start`).
+        held: Vec<bool>,
         threads: Vec<JoinHandle<()>>,
     }
 
     impl Stand {
         fn new(script: Vec<Child>) -> Stand {
-            Stand { script, started: vec![], stopped: vec![], began: vec![], stop_tx: Arc::default(), release_tx: Arc::default(), name_free: Arc::default(), threads: vec![] }
+            Stand { script, started: vec![], stopped: vec![], began: vec![], stop_tx: Arc::default(), release_tx: Arc::default(), held: vec![], threads: vec![] }
         }
         fn join(self) { for t in self.threads { t.join().unwrap(); } }
     }
 
-    fn wait(rx: &Receiver<()>) { rx.recv().expect("the supervisor released"); }
+    /// A stand-in waits for the name: a supervisor that never lets it go fails the test instead of hanging it.
+    fn wait(rx: &Receiver<()>) { rx.recv_timeout(Duration::from_secs(20)).expect("the supervisor released"); }
 
     impl Windows for Stand {
-        fn start(&mut self, exe: &Path, socket: OwnedFd, failed: Option<&str>) -> Result<String, String> {
+        fn start(&mut self, exe: &Path, socket: OwnedFd, failed: Option<&str>, held: bool) -> Result<String, String> {
             let n = self.started.len();
             let name = format!("stand-in-{n}");
             self.started.push((exe.display().to_string(), failed.map(str::to_owned)));
+            self.held.push(held);
             self.began.push(Instant::now());
             let child = self.script.get(n).cloned().ok_or("no more stand-ins")?;
             let (stop_tx, stop_rx) = channel();
             let (release_tx, release_rx) = channel();
             *self.stop_tx.lock().unwrap() = Some(stop_tx);
-            if self.name_free.load(std::sync::atomic::Ordering::SeqCst) { release_tx.send(()).unwrap(); }
+            // Nothing holds the name: the stand-in has it at once.
+            if !held { release_tx.send(()).unwrap(); }
             *self.release_tx.lock().unwrap() = Some(release_tx);
             let mut stream = UnixStream::from(socket);
             self.threads.push(thread::spawn(move || match child {
@@ -319,6 +351,12 @@ mod tests {
                 Child::Silent => { let _ = stop_rx.recv(); }
                 Child::Unknown => { stream.write_all(b"X").unwrap(); let _ = stop_rx.recv(); }
                 Child::ReadyThenDies => { stream.write_all(&[READY]).unwrap(); wait(&release_rx); }
+                Child::NotInstalled => {
+                    stream.write_all(&[READY]).unwrap();
+                    wait(&release_rx);
+                    stream.write_all(&[NOT_INSTALLED]).unwrap();
+                    let _ = stop_rx.recv();
+                }
                 Child::SwitchesThenNotInstalled { dirs, id } => {
                     stream.write_all(&[READY]).unwrap();
                     wait(&release_rx);
@@ -360,14 +398,12 @@ mod tests {
         let own = dirs.version("old").join("rustam");
         let plan = Plan { dirs, target: "new", own_exe: &own, own_id: Some("old"), deadline };
         let release_tx = stand.release_tx.clone();
-        let name_free = stand.name_free.clone();
         let mut released = 0;
         let mut said = Vec::new();
         let verdict = {
             let stand_ptr = &mut stand;
             let mut release = || {
                 released += 1;
-                name_free.store(true, std::sync::atomic::Ordering::SeqCst);
                 if let Some(tx) = release_tx.lock().unwrap().take() { let _ = tx.send(()); }
                 Ok(())
             };
@@ -508,15 +544,52 @@ mod tests {
     }
 
     #[test]
-    fn the_name_is_let_go_before_the_way_back_starts_and_only_once() {
-        let td = TestDir::new("handover", "name-before-back");
+    fn the_name_is_held_for_the_way_back_and_let_go_at_its_ready() {
+        // The target never said R: the name was never let go, and the way back gets it at its own R (its stand-in writes
+        // C only after the release).
+        let td = TestDir::new("handover", "name-held-back");
         let dirs = layout_with(&td);
         let r = run(&dirs, vec![Child::Dies, Child::Comes], LONG);
         assert!(matches!(r.verdict, Verdict::Returned { .. }), "{:?}", r.verdict);
-        assert_eq!(r.released, 1, "once, before the way back: that window takes the name before it says R");
+        assert_eq!(r.released, 1, "once, at the R of the way back: not before it starts");
+        assert_eq!(r.stand.held, [true, true], "both windows are told the name is held for them");
         let at = r.said.iter().position(|l| l == "returning to old").unwrap();
-        assert!(r.said[at + 1].starts_with("started stand-in-1"), "{:?}", r.said);
+        assert!(r.said[at + 1].starts_with("started stand-in-1") && r.said[at + 2].starts_with("stand-in-1: ready after"), "{:?}", r.said);
         r.stand.join();
+        // The target said R and got the name, then died: the name came back to the caller, who stood behind it, and is let
+        // go again at the R of the way back.
+        let td = TestDir::new("handover", "name-back-again");
+        let dirs = layout_with(&td);
+        let r = run(&dirs, vec![Child::ReadyThenDies, Child::Comes], LONG);
+        assert!(matches!(r.verdict, Verdict::Returned { .. }), "{:?}", r.verdict);
+        assert_eq!(r.released, 2, "at each window's R");
+        r.stand.join();
+    }
+
+    #[test]
+    fn a_target_that_has_the_window_but_could_not_switch_waits_for_no_later_start() {
+        let td = TestDir::new("handover", "not-installed-waiting");
+        let dirs = layout_with(&td);
+        waiting(&dirs);
+        let r = run(&dirs, vec![Child::NotInstalled], LONG);
+        assert_eq!(r.verdict, Verdict::TookOverNotInstalled);
+        assert_eq!(layout::pending(&dirs), None, "the next plain start does not hand over to it again");
+        assert_eq!(layout::failed(&dirs), None, "it came up: it is not recorded as a build that failed");
+        assert_eq!(layout::current(&dirs).as_deref(), Some("old"));
+        assert!(r.said.iter().any(|l| l == "new no longer waits for a start"), "{:?}", r.said);
+        let mut stand = r.stand;
+        stand.stop("stand-in-0");
+        stand.join();
+        // The record of another build stays: only the target's goes.
+        let td = TestDir::new("handover", "not-installed-other");
+        let dirs = layout_with(&td);
+        std::fs::write(dirs.root().join("pending"), r#"{"id":"other","version":"other","release":true}"#).unwrap();
+        let r = run(&dirs, vec![Child::NotInstalled], LONG);
+        assert_eq!(r.verdict, Verdict::TookOverNotInstalled);
+        assert_eq!(layout::pending(&dirs).map(|p| p.id).as_deref(), Some("other"));
+        let mut stand = r.stand;
+        stand.stop("stand-in-0");
+        stand.join();
     }
 
     #[test]
@@ -583,7 +656,6 @@ mod tests {
 
     fn run_restore(dirs: &Dirs, script: Vec<Child>) -> (Verdict, Stand, Vec<String>) {
         let mut stand = Stand::new(script);
-        stand.name_free.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut said = Vec::new();
         let verdict = restore(dirs, "new", LONG, &mut stand, &mut |line| said.push(line.to_owned()));
         (verdict, stand, said)
@@ -601,6 +673,7 @@ mod tests {
         assert!(layout::previous(&dirs).is_none(), "the failed build is never the one to go back to");
         assert_eq!(layout::failed(&dirs).map(|f| f.id).as_deref(), Some("new"));
         assert_eq!(stand.started, vec![(dirs.version("old").join("rustam").display().to_string(), Some("new".to_owned()))], "the way back is told which build failed");
+        assert_eq!(stand.held, [false], "nothing holds the name for the guard's way back: that window waits for it before R");
         // The record goes when any build is confirmed later (its guard), and once only.
         let lock = Lock::take(&dirs).unwrap();
         assert!(layout::clear_failed(&dirs, &lock).unwrap());

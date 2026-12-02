@@ -25,7 +25,7 @@ pub const CONFIRMED: u8 = b'K';
 
 /// What the stream came to.
 #[derive(Debug, PartialEq, Eq)]
-enum Heard {
+pub(crate) enum Heard {
     /// The window confirmed the build.
     Confirmed,
     /// The stream ended before `ARM`: the hand-over's supervisor owns that failure.
@@ -35,7 +35,7 @@ enum Heard {
 }
 
 /// Reads the window's bytes until one decides; bytes it does not know are passed over (a later build may say more).
-fn listen(stream: &mut impl Read) -> Heard {
+pub(crate) fn listen(stream: &mut impl Read) -> Heard {
     let mut armed = false;
     let mut byte = [0u8];
     loop {
@@ -93,7 +93,7 @@ fn go_back(dirs: &Dirs, id: &str, windows: &mut dyn handover::Windows) -> Result
 struct NoWindows(String);
 
 impl handover::Windows for NoWindows {
-    fn start(&mut self, _: &std::path::Path, _: std::os::fd::OwnedFd, _: Option<&str>) -> Result<String, String> { Err(self.0.clone()) }
+    fn start(&mut self, _: &std::path::Path, _: std::os::fd::OwnedFd, _: Option<&str>, _: bool) -> Result<String, String> { Err(self.0.clone()) }
     fn stop(&mut self, _: &str) {}
 }
 
