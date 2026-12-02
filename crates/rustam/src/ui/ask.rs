@@ -541,7 +541,6 @@ impl Questions {
         content.size.w = fill();
         content.flex.gap = 10.0;
         content.style.padding = Edges { left: PAD, top: 0.0, right: PAD, bottom: PAD };
-        let mut number = 0;
         for (k, shown) in self.list(session).iter().enumerate() {
             let id = &shown.set.id;
             let mut block = Node::new(set_key(id), Kind::Col);
@@ -549,8 +548,9 @@ impl Questions {
             if let Some(title) = shown.set.title.as_deref().filter(|t| !t.trim().is_empty()) { block.children.push(wrapped(set_key(id).child_text("title"), title, ACCENT, 14.0)); }
             let several = shown.left_count() > 1;
             for (q, question) in shown.set.questions.iter().enumerate() {
-                // A question done by itself is not shown; the others keep their numbers.
-                number += 1;
+                // Each set is numbered from 1, as its answer is (a second set showed 4 and 5 and was answered as 1 and 2);
+                // a question done by itself is not shown, and the others keep their numbers.
+                let number = q + 1;
                 let card = &shown.cards[q];
                 if card.done { continue; }
                 let mut node = Node::new(question_key(id, q), Kind::Col);
@@ -1766,6 +1766,14 @@ mod tests {
         assert!(laid(&r, panel_key()), "the panel stays");
         let short = |r: &Rig, q: usize| node(r, question_key(&id, q).child_text("short")).and_then(|n| match &n.kind { Kind::Leaf(Leaf::Text(s)) => Some(s.spans[0].text.clone()), _ => None });
         assert_eq!(short(&r, 1).as_deref(), Some("2. What to keep?"), "the others keep their numbers");
+        // A second set of the session is numbered from 1, as its answer is (critic 5, third pass: it showed 4 and 5).
+        let second = ask(&mut r, &root, "s1", &Input { title: None, questions: vec![q("Where?", &[], false), q("When?", &[], false)] });
+        let short_of = |r: &Rig, q: usize| node(r, question_key(&second, q).child_text("short")).and_then(|n| match &n.kind { Kind::Leaf(Leaf::Text(s)) => Some(s.spans[0].text.clone()), _ => None });
+        assert_eq!((short_of(&r, 0).as_deref(), short_of(&r, 1).as_deref()), (Some("1. Where?"), Some("2. When?")));
+        click(&mut r, dismiss_one_key(&second, 0));
+        assert_eq!(short_of(&r, 1).as_deref(), Some("2. When?"), "its number stays when the first went");
+        click(&mut r, dismiss_key(&second));
+        assert_eq!(r.ui.questions.count("s1"), 2, "the second set is gone, the first keeps its two");
         assert_eq!(store::read_draft(&root, "s1", &id).done, vec![2], "the draft says which went");
         assert_eq!(files(&root, "s1"), 2, "the set's file stays, with its draft");
         assert_eq!(r.ui.questions.count("s1"), 2);
