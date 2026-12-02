@@ -1252,9 +1252,11 @@ impl Ui {
     }
     /// The tab of a session that is not in the file and whose terminal this window shows now: built from its row (its
     /// project and name) and from what the session last said of itself. `None`: not shown here, or no row, or no store.
+    /// A node that another window kept out (`Busy`) or took the view from (`Evicted`) is not this window's view of the
+    /// session: the window that has the view makes the tab, and a second window (`--instance`) makes no copy of it.
     fn viewed_tab(&self, id: &str, last: Option<&rustam_client::sessions::SessionInfo>) -> Option<Tab> {
         self.link.store.as_ref()?;
-        self.pane.as_ref().filter(|open| open.session == id)?;
+        self.pane.as_ref().filter(|open| open.session == id && !matches!(open.pane.state(), crate::term::PaneState::Busy | crate::term::PaneState::Evicted))?;
         let row = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id))?;
         let project = self.model.projects.iter().find(|p| p.id == row.project_id)?.dir.clone();
         Some(Tab { session: id.to_owned(), project, launch_name: row.name.clone(), program: last.and_then(|l| l.program.clone()).unwrap_or_default(),
@@ -2132,6 +2134,31 @@ mod tests {
         assert!(ui.model.sessions.iter().find(|s| s.id == stable_id("x-run")).and_then(|s| s.card.clone()).is_some_and(|c| c.ended));
         ui.flush_state();
         assert!(saved(&path).tabs.iter().any(|t| t.session == "x-run" && t.program == "sh" && t.project == Path::new(P)), "it is a tab of the file now");
+    }
+    /// The same session shown by a second window that is not its view (another window has it: `Busy`, or took it:
+    /// `Evicted`): at its end this window makes no tab and holds no screen; the window that had the view keeps the card.
+    #[test]
+    fn a_session_another_window_views_leaves_no_tab_here_when_it_ends() {
+        use super::super::model::OwnState;
+        for (name, told) in [("busy", rustam_proto::frame::Message::Busy), ("evicted", rustam_proto::frame::Message::Evicted)] {
+            let (mut ui, mut cx, _, path) = window(&format!("ctl-run-{name}"), |_| {});
+            let mut model = ui.model.clone();
+            model.sessions.retain(|s| s.card.is_none());
+            model.sessions.push(SessionRow { own: Some(OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0, shell: None }), claude: None, ..live_row("x-run", "") });
+            ui.apply_model(model.clone(), &mut cx);
+            ui.state.selected_session = Some(stable_id("x-run"));
+            ui.sync_pane(true);
+            ui.rebuild(&mut cx);
+            ui.pane.as_mut().expect("the terminal shows it").pane.test_receive(told, &mut cx);
+            let last = rustam_client::sessions::SessionInfo { program_state: None, stream_status: None, agents: Agents::default(), title: None,
+                program: Some("sh".into()), cwd: Some(P.into()), pid: Some(7), claude_session_id: None, activity: None, build: None, claude: None };
+            model.sessions.retain(|s| s.terminal.as_deref() != Some("x-run"));
+            ui.session_news(Some(model), vec![SessionEvent::Removed("x-run".into(), Some(last))], &mut cx);
+            assert!(ui.state.held.is_none(), "{name}: no last screen held");
+            assert!(ui.link.dead_sessions().iter().all(|s| *s != "x-run"), "{name}: no card");
+            ui.flush_state();
+            assert!(saved(&path).tabs.iter().all(|t| t.session != "x-run"), "{name}: no tab in this window's file");
+        }
     }
     /// The last screen held after its session ended keeps the bar with the name and the four icon buttons (rules of the row
     /// that stands for the tab now); its "Read transcript" shows the reader in the screen's place.
