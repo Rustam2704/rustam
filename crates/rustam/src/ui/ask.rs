@@ -57,8 +57,16 @@ fn option_key(id: &str, q: usize, o: usize) -> Key { question_key(id, q).child_t
 /// The strip of a question's pictures (`gallery::strip`); thumbnail i is `images_key(id, q).child_number(i)`.
 fn images_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("images") }
 pub fn field_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("field") }
+/// «Send all» and «Dismiss all» under a set (in a set with one question left, «Send» and «Dismiss» of the same look).
 fn send_key(id: &str) -> Key { set_key(id).child_text("send") }
 fn dismiss_key(id: &str) -> Key { set_key(id).child_text("dismiss") }
+/// «Send» and «Dismiss» of one question, in its card.
+fn send_one_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("send") }
+fn dismiss_one_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("dismiss") }
+/// The line that asks before «Dismiss all» drops the set, and its two buttons.
+fn confirm_key(id: &str) -> Key { set_key(id).child_text("confirm") }
+fn confirm_yes_key(id: &str) -> Key { confirm_key(id).child_text("yes") }
+fn confirm_no_key(id: &str) -> Key { confirm_key(id).child_text("no") }
 fn own_key() -> Key { Key::from_text("ask-own") }
 fn own_card_key(n: u64) -> Key { own_key().child_text("card").child_number(n) }
 pub fn own_field_key(n: u64) -> Key { own_card_key(n).child_text("field") }
@@ -97,11 +105,15 @@ impl Own {
     fn field_mut(&mut self, n: u64) -> Option<&mut LinesField> { self.cards.iter_mut().find(|c| c.n == n).map(|c| &mut c.field) }
 }
 
-/// One question as the owner answers it: the marks of its options, the field, whether its details are shown.
-struct Card { chosen: Vec<bool>, field: LinesField, details: bool }
+/// One question as the owner answers it: the marks of its options, the field, whether its details are shown, and whether
+/// it is done (sent or dismissed by itself; it stays in the set's file, so the others keep their numbers).
+struct Card { chosen: Vec<bool>, field: LinesField, details: bool, done: bool }
+/// What a paste of a set carries: the answers to all the questions left, or to question `q` alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part { All, One(usize) }
 /// A set in the panel: the set as its file has it, the owner's answers, whether they changed since the draft was written,
-/// and the number of the paste that carries them while the session has not answered it.
-struct Shown { set: AskSet, cards: Vec<Card>, dirty: bool, sending: Option<u64> }
+/// and the number of the paste that carries them (and what it carries) while the session has not answered it.
+struct Shown { set: AskSet, cards: Vec<Card>, dirty: bool, sending: Option<(u64, Part)> }
 impl Shown {
     fn new(set: AskSet, draft: Draft) -> Self {
         let cards = set.questions.iter().enumerate().map(|(k, q)| {
@@ -110,13 +122,21 @@ impl Shown {
             for i in answer.chosen { if let Some(on) = chosen.get_mut(i) { *on = true; } }
             // One choice: the first mark of the file holds.
             if !q.multi && let Some(first) = chosen.iter().position(|on| *on) { for (i, on) in chosen.iter_mut().enumerate() { *on = i == first; } }
-            Card { chosen, field: LinesField::new(&answer.text), details: false }
+            Card { chosen, field: LinesField::new(&answer.text), details: false, done: draft.done.contains(&k) }
         }).collect();
         Self { set, cards, dirty: false, sending: None }
     }
     fn draft(&self) -> Draft {
-        Draft { answers: self.cards.iter().map(|c| Answer { chosen: c.chosen.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect(), text: c.field.text() }).collect() }
+        Draft {
+            answers: self.cards.iter().map(|c| Answer { chosen: c.chosen.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect(), text: c.field.text() }).collect(),
+            done: self.cards.iter().enumerate().filter(|(_, c)| c.done).map(|(q, _)| q).collect(),
+        }
     }
+    /// The places of the questions not done yet.
+    fn left(&self) -> impl Iterator<Item = usize> + '_ { self.cards.iter().enumerate().filter(|(_, c)| !c.done).map(|(q, _)| q) }
+    fn left_count(&self) -> usize { self.cards.iter().filter(|c| !c.done).count() }
+    /// Question `q` is open: in the set and not done.
+    fn is_left(&self, q: usize) -> bool { self.cards.get(q).is_some_and(|c| !c.done) }
     /// A mark of option `o` of question `q`: several may be marked in a `multi` question, else one (a second press takes it off).
     fn choose(&mut self, q: usize, o: usize) {
         let multi = self.set.questions.get(q).is_some_and(|q| q.multi);
@@ -131,13 +151,15 @@ impl Shown {
 
 /// What has the keyboard in the panel: (set, question[, option]) by their places in the shown session's list; the
 /// owner's own cards by their lasting numbers.
+/// `Send`/`Dismiss`: «Send all»/«Dismiss all» of a set; `SendOne`/`DismissOne`: the buttons of one question;
+/// `DismissYes`/`DismissNo`: the buttons of the line that asks before «Dismiss all».
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Spot { Details(usize, usize), Choice(usize, usize, usize), Field(usize, usize), Send(usize), Dismiss(usize), Own(u64), OwnRemove(u64), OwnAdd, OwnSend }
+pub enum Spot { Details(usize, usize), Choice(usize, usize, usize), Field(usize, usize), SendOne(usize, usize), DismissOne(usize, usize), Send(usize), Dismiss(usize), DismissYes(usize), DismissNo(usize), Own(u64), OwnRemove(u64), OwnAdd, OwnSend }
 impl Spot {
     /// The set of a place of the sets; none for the owner's own cards.
     fn set(self) -> Option<usize> {
         match self {
-            Spot::Details(s, _) | Spot::Choice(s, _, _) | Spot::Field(s, _) | Spot::Send(s) | Spot::Dismiss(s) => Some(s),
+            Spot::Details(s, _) | Spot::Choice(s, _, _) | Spot::Field(s, _) | Spot::SendOne(s, _) | Spot::DismissOne(s, _) | Spot::Send(s) | Spot::Dismiss(s) | Spot::DismissYes(s) | Spot::DismissNo(s) => Some(s),
             Spot::Own(_) | Spot::OwnRemove(_) | Spot::OwnAdd | Spot::OwnSend => None,
         }
     }
@@ -161,6 +183,9 @@ pub struct Questions {
     shown: Option<String>,
     inbox: Rc<RefCell<Vec<AskChange>>>,
     watch: Option<AskWatch<'static, Win>>,
+    /// (session, set id) whose «Dismiss all» was pressed and waits for «Dismiss all» or «Cancel» of the line under it; the
+    /// window's memory only. Any other press in the panel, closing it, or the set going ends the asking.
+    confirm: Option<(String, String)>,
     /// The divider in the hand: the panel's width and the pointer's x when it was taken.
     drag: Option<(f32, i32)>,
     /// Dictation into the answer fields (Space held in a field).
@@ -193,9 +218,15 @@ impl Questions {
             match old.iter().position(|s| s.set.id == set.id) {
                 Some(k) => list.push(old.swap_remove(k)),
                 None => {
-                    news.push(set.id.clone());
                     let draft = store::read_draft(&root, session, &set.id);
-                    list.push(Shown::new(set, draft));
+                    let shown = Shown::new(set, draft);
+                    // Every question done one by one, the set is over (a window that left before it removed the files).
+                    if shown.left_count() == 0 {
+                        if let Err(e) = store::remove_set(&root, session, &shown.set.id) { eprintln!("rustam: questions: remove {session}/{}: {e}", shown.set.id); }
+                        continue;
+                    }
+                    news.push(shown.set.id.clone());
+                    list.push(shown);
                 }
             }
         }
@@ -224,8 +255,13 @@ impl Questions {
         self.closed.extend(saved.iter().flat_map(|(session, ids)| ids.iter().map(|id| (session.clone(), id.clone()))));
     }
     fn list(&self, session: &str) -> &[Shown] { self.sets.get(session).map_or(&[], Vec::as_slice) }
-    /// The number of questions the session's sets hold.
-    pub fn count(&self, session: &str) -> usize { self.list(session).iter().map(|s| s.set.questions.len()).sum() }
+    /// The number of questions the session's sets hold and that are not done.
+    pub fn count(&self, session: &str) -> usize { self.list(session).iter().map(Shown::left_count).sum() }
+    /// The set at place `k` shows the line that asks before «Dismiss all»: it was pressed, and two questions or more are left.
+    fn confirming(&self, session: &str, k: usize) -> bool {
+        let Some((s, id)) = &self.confirm else { return false };
+        s == session && self.list(session).get(k).is_some_and(|shown| shown.set.id == *id && shown.left_count() > 1)
+    }
     /// The panel shows for the session: it has a set the owner did not close the panel for, or he opened it himself.
     pub fn open_for(&self, session: &str) -> bool {
         self.opened.contains(session) || self.list(session).iter().any(|s| !self.closed.contains(&(session.to_owned(), s.set.id.clone())))
@@ -237,6 +273,7 @@ impl Questions {
             self.save(session);
             self.closed.extend(ids);
             self.opened.remove(session);
+            if self.confirm.as_ref().is_some_and(|(s, _)| s == session) { self.confirm = None; }
         } else {
             for id in ids { self.closed.remove(&id); }
             self.opened.insert(session.to_owned());
@@ -273,6 +310,18 @@ impl Questions {
         if let Some(root) = &self.root && let Err(e) = store::remove_set(root, session, id) { eprintln!("rustam: questions: remove {session}/{id}: {e}"); }
         if let Some(list) = self.sets.get_mut(session) { list.retain(|s| s.set.id != id); if list.is_empty() { self.sets.remove(session); } }
         self.closed.remove(&(session.to_owned(), id.to_owned()));
+        if self.confirm.as_ref().is_some_and(|(s, c)| s == session && c == id) { self.confirm = None; }
+    }
+    /// Question `q` of the set is done by itself (sent and taken, or dismissed): the draft says so and is written. The
+    /// last question of the set done, the set is over (`finish`). True when the set is over.
+    fn close_question(&mut self, session: &str, id: &str, q: usize) -> bool {
+        let Some(shown) = self.sets.get_mut(session).and_then(|l| l.iter_mut().find(|s| s.set.id == id)) else { return false };
+        let Some(card) = shown.cards.get_mut(q) else { return false };
+        card.done = true;
+        shown.dirty = true;
+        if shown.left_count() == 0 { self.finish(session, id); return true; }
+        self.save(session);
+        false
     }
     /// The session's unit is gone: its folder goes with what is in it.
     fn forget(&mut self, session: &str) {
@@ -281,18 +330,28 @@ impl Questions {
         self.own.remove(session);
         self.opened.remove(session);
         self.closed.retain(|(s, _)| s != session);
+        if self.confirm.as_ref().is_some_and(|(s, _)| s == session) { self.confirm = None; }
     }
     /// The places of the panel in the order Tab walks them, for the session's sets.
     fn spots(&self, session: &str) -> Vec<Spot> {
         let mut out = Vec::new();
         for (k, shown) in self.list(session).iter().enumerate() {
-            for (q, question) in shown.set.questions.iter().enumerate() {
+            // Each question its own buttons only while it is not the set's last one (`panel`).
+            let several = shown.left_count() > 1;
+            for q in shown.left() {
+                let question = &shown.set.questions[q];
                 if question.details.as_deref().is_some_and(|d| !d.trim().is_empty()) { out.push(Spot::Details(k, q)); }
                 out.extend((0..question.options.len()).map(|o| Spot::Choice(k, q, o)));
                 out.push(Spot::Field(k, q));
+                if several { out.push(Spot::SendOne(k, q)); out.push(Spot::DismissOne(k, q)); }
             }
-            out.push(Spot::Send(k));
-            out.push(Spot::Dismiss(k));
+            if self.confirming(session, k) {
+                out.push(Spot::DismissYes(k));
+                out.push(Spot::DismissNo(k));
+            } else {
+                out.push(Spot::Send(k));
+                out.push(Spot::Dismiss(k));
+            }
         }
         let cards = self.own_cards(session);
         for card in cards { out.push(Spot::Own(card.n)); out.push(Spot::OwnRemove(card.n)); }
@@ -345,8 +404,12 @@ impl Questions {
             Spot::Details(k, q) => details_key(&id(k)?, q),
             Spot::Choice(k, q, o) => option_key(&id(k)?, q, o),
             Spot::Field(k, q) => field_key(&id(k)?, q),
+            Spot::SendOne(k, q) => send_one_key(&id(k)?, q),
+            Spot::DismissOne(k, q) => dismiss_one_key(&id(k)?, q),
             Spot::Send(k) => send_key(&id(k)?),
             Spot::Dismiss(k) => dismiss_key(&id(k)?),
+            Spot::DismissYes(k) => confirm_yes_key(&id(k)?),
+            Spot::DismissNo(k) => confirm_no_key(&id(k)?),
             Spot::Own(n) => own_field_key(n),
             Spot::OwnRemove(n) => own_remove_key(n),
             Spot::OwnAdd => own_add_key(),
@@ -372,7 +435,11 @@ impl Questions {
             let id = &s.set.id;
             if key == send_key(id) { return Some(Spot::Send(k)); }
             if key == dismiss_key(id) { return Some(Spot::Dismiss(k)); }
+            if key == confirm_yes_key(id) { return Some(Spot::DismissYes(k)); }
+            if key == confirm_no_key(id) { return Some(Spot::DismissNo(k)); }
             for (q, question) in s.set.questions.iter().enumerate() {
+                if key == send_one_key(id, q) { return Some(Spot::SendOne(k, q)); }
+                if key == dismiss_one_key(id, q) { return Some(Spot::DismissOne(k, q)); }
                 if key == details_key(id, q) { return Some(Spot::Details(k, q)); }
                 if key == field_key(id, q) { return Some(Spot::Field(k, q)); }
                 if let Some(o) = (0..question.options.len()).find(|o| key == option_key(id, q, *o)) { return Some(Spot::Choice(k, q, o)); }
@@ -406,6 +473,24 @@ fn click_row(key: Key) -> Node {
 /// The width of the panel's text buttons (Send, Dismiss): 110 where the panel has room, less in a panel narrower than its
 /// least (over the work area of a narrow window, `fold.rs`), so no button goes past its edge.
 fn button_w() -> rustam_tree::AxisRule { rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(110.0) } }
+/// The ground of a question's «Send».
+const SEND_BG: rustam_tree::Color = rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 };
+/// The ground of the set's «Send all», brighter than a question's «Send», and under the pointer.
+const SEND_ALL_BG: rustam_tree::Color = rustam_tree::Color { r: 0x12, g: 0x6e, b: 0xa0, a: 255 };
+const SEND_ALL_HOVER: rustam_tree::Color = rustam_tree::Color { r: 0x19, g: 0x84, b: 0xbd, a: 255 };
+/// The ground of the set's «Dismiss all» and «Cancel», brighter than a question's «Dismiss».
+fn plain_fill() -> Fills {
+    Fills { normal: rustam_tree::Color { r: 0x3a, g: 0x47, b: 0x52, a: 255 }, hover: Some(rustam_tree::Color { r: 0x48, g: 0x57, b: 0x64, a: 255 }), pressed: Some(PRESSED), disabled: None, selected: None }
+}
+/// A button of the set's foot: a step taller and wider than a question's, its label a step bigger and bold.
+fn big_button(key: Key, label: &str, fills: Fills) -> Node {
+    let mut n = text_button(key, label);
+    n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(140.0) };
+    n.size.h = fixed(38.0);
+    n.style.fill = Some(fills);
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size = 14.0; s.weight = 600; s.color = rustam_tree::Color { r: 255, g: 255, b: 255, a: 255 }; } }
+    n
+}
 pub fn button(count: usize, open: bool) -> Node {
     let label = if count == 0 { "Questions".to_owned() } else { format!("Questions {count}") };
     let mut n = icon_button(button_key(), &label);
@@ -462,9 +547,12 @@ impl Questions {
             let mut block = Node::new(set_key(id), Kind::Col);
             block.size.w = fill(); block.flex.gap = 8.0;
             if let Some(title) = shown.set.title.as_deref().filter(|t| !t.trim().is_empty()) { block.children.push(wrapped(set_key(id).child_text("title"), title, ACCENT, 14.0)); }
+            let several = shown.left_count() > 1;
             for (q, question) in shown.set.questions.iter().enumerate() {
+                // A question done by itself is not shown; the others keep their numbers.
                 number += 1;
                 let card = &shown.cards[q];
+                if card.done { continue; }
                 let mut node = Node::new(question_key(id, q), Kind::Col);
                 node.size.w = fill(); node.flex.gap = 6.0;
                 node.style.padding = Edges { left: CARD_PAD, top: CARD_PAD, right: CARD_PAD, bottom: CARD_PAD };
@@ -491,22 +579,28 @@ impl Questions {
                 }
                 let field = card.field.node(field_key(id, q), focus == Some(Spot::Field(k, q)), HINT, SIZE);
                 node.children.push(self.voice.with_meter(session, &voice::Target::Answer { set: id.clone(), question: q }, field));
+                // The question's own pair, while it is not the set's last one: the pair under the set is then its only one.
+                if several {
+                    let sending = shown.sending.map(|(_, part)| part) == Some(Part::One(q));
+                    let mut send = text_button(send_one_key(id, q), if sending { "Sending…" } else { "Send" });
+                    send.size.w = button_w(); send.size.h = fixed(32.0);
+                    send.behave.tooltip = Some("Send the answer to this question only".into());
+                    send.style.fill = Some(Fills { normal: SEND_BG, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+                    ring(&mut send, focus == Some(Spot::SendOne(k, q)));
+                    let mut dismiss = text_button(dismiss_one_key(id, q), "Dismiss");
+                    dismiss.size.w = button_w(); dismiss.size.h = fixed(32.0);
+                    dismiss.behave.tooltip = Some("Drop this question only, without an answer".into());
+                    dismiss.style.fill = Some(Fills { normal: super::widgets::BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+                    ring(&mut dismiss, focus == Some(Spot::DismissOne(k, q)));
+                    let mut buttons = Node::new(question_key(id, q).child_text("buttons"), Kind::Row);
+                    buttons.size.w = fill(); buttons.flex.gap = 8.0;
+                    buttons.children.push(if shown.sending.is_some() { super::view::dimmed(send) } else { send });
+                    buttons.children.push(dismiss);
+                    node.children.push(buttons);
+                }
                 block.children.push(node);
             }
-            let mut buttons = Node::new(set_key(id).child_text("buttons"), Kind::Row);
-            buttons.size.w = fill(); buttons.flex.gap = 8.0;
-            let mut send = text_button(send_key(id), if shown.sending.is_some() { "Sending…" } else { "Send" });
-            send.size.w = button_w(); send.size.h = fixed(32.0);
-            send.behave.tooltip = Some("Send the answers to the session (Ctrl+Enter)".into());
-            send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-            ring(&mut send, focus == Some(Spot::Send(k)));
-            let mut dismiss = text_button(dismiss_key(id), "Dismiss");
-            dismiss.size.w = button_w(); dismiss.size.h = fixed(32.0);
-            dismiss.behave.tooltip = Some("Drop these questions without an answer".into());
-            ring(&mut dismiss, focus == Some(Spot::Dismiss(k)));
-            buttons.children.push(if shown.sending.is_some() { super::view::dimmed(send) } else { send });
-            buttons.children.push(dismiss);
-            block.children.push(buttons);
+            block.children.push(self.set_foot(session, k, shown, focus));
             content.children.push(block);
         }
         content.children.push(self.own_section(session, focus));
@@ -514,6 +608,51 @@ impl Questions {
         scroll.size.w = fill(); scroll.size.h = fill();
         scroll.children.push(content);
         panel(panel_key(), Some(width), vec![head, scroll])
+    }
+    /// The foot of a set, under its last card past a line: «Send all» and «Dismiss all» (one question left: «Send» and
+    /// «Dismiss»), a step bigger and brighter than a question's own pair, so they cannot be taken for the last question's.
+    /// Pressed, «Dismiss all» gives way to the line that asks before the set goes.
+    fn set_foot(&self, session: &str, k: usize, shown: &Shown, focus: Option<Spot>) -> Node {
+        let id = &shown.set.id;
+        let left = shown.left_count();
+        let mut foot = Node::new(set_key(id).child_text("foot"), Kind::Col);
+        foot.size.w = fill(); foot.flex.gap = 10.0;
+        foot.style.padding.top = 6.0;
+        let mut line = Node::new(set_key(id).child_text("line"), Kind::Row);
+        line.size.w = fill(); line.size.h = fixed(1.0);
+        line.style.fill = Some(Fills { normal: super::widgets::EDGE, hover: None, pressed: None, disabled: None, selected: None });
+        foot.children.push(line);
+        let mut buttons = Node::new(set_key(id).child_text("buttons"), Kind::Row);
+        buttons.size.w = fill(); buttons.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+        if self.confirming(session, k) {
+            let mut confirm = Node::new(confirm_key(id), Kind::Col);
+            confirm.size.w = fill(); confirm.flex.gap = 8.0;
+            confirm.children.push(wrapped(confirm_key(id).child_text("text"), format!("Dismiss all {left} questions?"), TEXT, SIZE));
+            let mut yes = big_button(confirm_yes_key(id), "Dismiss all", Fills { normal: super::widgets::DANGER_BG, hover: Some(super::widgets::DANGER_HOVER), pressed: Some(super::widgets::DANGER_PRESSED), disabled: None, selected: None });
+            yes.behave.tooltip = Some(format!("Drop all {left} questions of this set without an answer"));
+            ring(&mut yes, focus == Some(Spot::DismissYes(k)));
+            let mut no = big_button(confirm_no_key(id), "Cancel", plain_fill());
+            no.behave.tooltip = Some("Keep the questions".into());
+            ring(&mut no, focus == Some(Spot::DismissNo(k)));
+            buttons.children.push(yes);
+            buttons.children.push(no);
+            confirm.children.push(buttons);
+            foot.children.push(confirm);
+            return foot;
+        }
+        let all = left > 1;
+        let sending = shown.sending.map(|(_, part)| part) == Some(Part::All);
+        let label = match (sending, all) { (true, _) => "Sending…", (false, true) => "Send all", (false, false) => "Send" };
+        let mut send = big_button(send_key(id), label, Fills { normal: SEND_ALL_BG, hover: Some(SEND_ALL_HOVER), pressed: Some(SEND_BG), disabled: None, selected: None });
+        send.behave.tooltip = Some(if all { format!("Send the answers to all {left} questions of this set (Ctrl+Enter)") } else { "Send the answer to the session (Ctrl+Enter)".into() });
+        ring(&mut send, focus == Some(Spot::Send(k)));
+        let mut dismiss = big_button(dismiss_key(id), if all { "Dismiss all" } else { "Dismiss" }, plain_fill());
+        dismiss.behave.tooltip = Some(if all { format!("Drop all {left} questions of this set without an answer") } else { "Drop this question without an answer".into() });
+        ring(&mut dismiss, focus == Some(Spot::Dismiss(k)));
+        buttons.children.push(if shown.sending.is_some() { super::view::dimmed(send) } else { send });
+        buttons.children.push(dismiss);
+        foot.children.push(buttons);
+        foot
     }
     /// The owner's own cards under the sets: each its number, its field and «×»; then «+» and, with a card, «Send».
     fn own_section(&self, session: &str, focus: Option<Spot>) -> Node {
@@ -578,9 +717,16 @@ pub enum Step {
     Choose(usize, usize, usize),
     /// `ask-type S Q TEXT`: the field takes the keyboard and TEXT is typed at its caret (`\n` a new line).
     Type(usize, usize, String),
-    /// `ask-send S`, `ask-dismiss S`.
+    /// `ask-send S`, `ask-dismiss S`: «Send all» and «Dismiss all» of set S («Dismiss all» of two questions or more
+    /// shows the line that asks first).
     Send(usize),
     Dismiss(usize),
+    /// `ask-send-one S Q`, `ask-dismiss-one S Q`: «Send» and «Dismiss» in the card of question Q (its place in the set).
+    SendOne(usize, usize),
+    DismissOne(usize, usize),
+    /// `ask-dismiss-yes S`, `ask-dismiss-no S`: «Dismiss all» and «Cancel» of the line that asks before set S goes.
+    DismissYes(usize),
+    DismissNo(usize),
     /// `ask-own-add`: «+» under the owner's own cards.
     OwnAdd,
     /// `ask-own-type N TEXT`: the owner's card N (its place, from 0) takes the keyboard and TEXT is typed at its caret.
@@ -613,6 +759,10 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "ask-choose" => numbers(3).map(|n| Step::Choose(n[0], n[1], n[2])),
         "ask-send" => numbers(1).map(|n| Step::Send(n[0])),
         "ask-dismiss" => numbers(1).map(|n| Step::Dismiss(n[0])),
+        "ask-send-one" => numbers(2).map(|n| Step::SendOne(n[0], n[1])),
+        "ask-dismiss-one" => numbers(2).map(|n| Step::DismissOne(n[0], n[1])),
+        "ask-dismiss-yes" => numbers(1).map(|n| Step::DismissYes(n[0])),
+        "ask-dismiss-no" => numbers(1).map(|n| Step::DismissNo(n[0])),
         "ask-own-add" => Ok(Step::OwnAdd),
         "ask-own-remove" => numbers(1).map(|n| Step::OwnRemove(n[0])),
         "ask-own-send" => Ok(Step::OwnSend),
@@ -648,7 +798,7 @@ impl Ui {
     /// The pictures of the questions the open panel shows (thumbnails under each `short`), for the gallery's prepare.
     pub(super) fn ask_images(&self) -> Vec<PathBuf> {
         let Some(session) = self.questions.shown.as_deref().filter(|_| self.state.ask_open) else { return Vec::new() };
-        self.questions.list(session).iter().flat_map(|s| s.set.questions.iter()).flat_map(|q| q.images.iter().map(PathBuf::from)).collect()
+        self.questions.list(session).iter().flat_map(|s| s.left().map(|q| &s.set.questions[q])).flat_map(|q| q.images.iter().map(PathBuf::from)).collect()
     }
     /// Where the sets are (`<state>/rustam/ask`, from `main`); without it the window has no questions.
     pub fn set_ask_root(&mut self, root: Option<PathBuf>) { self.questions.set_root(root); }
@@ -683,7 +833,7 @@ impl Ui {
         let shown = self.ask_session();
         for (session, ids) in news.into_iter().filter(|(_, ids)| !ids.is_empty()) {
             if shown.as_deref() == Some(session.as_str()) { continue; }
-            let count: usize = self.questions.list(&session).iter().filter(|s| ids.contains(&s.set.id)).map(|s| s.set.questions.len()).sum();
+            let count: usize = self.questions.list(&session).iter().filter(|s| ids.contains(&s.set.id)).map(Shown::left_count).sum();
             let name = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str())).map(|r| r.name.clone());
             let what = if count == 1 { "1 question".to_owned() } else { format!("{count} questions") };
             // The button names the session, not a row: the row is found when it is pressed, in whatever project it is.
@@ -744,7 +894,7 @@ impl Ui {
         let measure = |s: &str, st: &crate::panel_render::text::TextStyle| cx.measure_text(s, st);
         let scroll = &mut self.state.tree.scroll;
         for shown in self.questions.sets.get_mut(&session).into_iter().flatten() {
-            for (q, card) in shown.cards.iter_mut().enumerate() { card.field.fit(field_key(&shown.set.id, q), width, scale, SIZE, scroll, measure); }
+            for (q, card) in shown.cards.iter_mut().enumerate().filter(|(_, c)| !c.done) { card.field.fit(field_key(&shown.set.id, q), width, scale, SIZE, scroll, measure); }
         }
         for card in self.questions.own.get_mut(&session).into_iter().flat_map(|o| o.cards.iter_mut()) {
             card.field.fit(own_field_key(card.n), width, scale, SIZE, scroll, measure);
@@ -909,6 +1059,9 @@ impl Ui {
     /// Press or toggle the place: a mark, the details, Send, Dismiss; a field takes the keyboard.
     fn ask_activate(&mut self, spot: Spot, cx: &mut Cx) -> bool {
         let Some(session) = self.questions.shown.clone() else { return false };
+        // Any press but the asking line's own two (and «Dismiss all» pressed again) ends the asking: «Dismiss all» is pressed
+        // anew when it is meant.
+        if !matches!(spot, Spot::Dismiss(_) | Spot::DismissYes(_) | Spot::DismissNo(_)) { self.questions.confirm = None; }
         match spot {
             Spot::Choice(k, q, o) => {
                 self.ask_focus(Some(spot));
@@ -920,30 +1073,70 @@ impl Ui {
             Spot::OwnRemove(n) => self.own_remove(n),
             Spot::OwnAdd => self.own_add(cx),
             Spot::OwnSend => return self.own_send(cx),
-            Spot::Send(k) => return self.ask_send(k, cx),
+            Spot::Send(k) => return self.ask_send(k, Part::All, cx),
+            Spot::SendOne(k, q) => return self.ask_send(k, Part::One(q), cx),
+            Spot::DismissOne(k, q) => {
+                let Some(id) = self.questions.list(&session).get(k).filter(|s| s.is_left(q)).map(|s| s.set.id.clone()) else { return false };
+                self.ask_part_done(&session, &id, Part::One(q));
+            }
+            // «Dismiss all» of two questions or more asks first, in the line that takes its place; the keyboard on it goes
+            // to «Cancel», so a second press of Space or Enter drops nothing.
             Spot::Dismiss(k) => {
+                let Some(shown) = self.questions.list(&session).get(k) else { return false };
+                let id = shown.set.id.clone();
+                if shown.left_count() > 1 && !self.questions.confirming(&session, k) {
+                    self.questions.confirm = Some((session.clone(), id));
+                    if self.ask_spot() == Some(Spot::Dismiss(k)) { self.give_keys(Holder::Questions(Spot::DismissNo(k))); }
+                    return true;
+                }
+                self.ask_part_done(&session, &id, Part::All);
+            }
+            Spot::DismissYes(k) => {
+                if !self.questions.confirming(&session, k) { return false; }
                 let Some(id) = self.questions.list(&session).get(k).map(|s| s.set.id.clone()) else { return false };
-                self.questions.finish(&session, &id);
-                self.ask_places_gone(&session);
-                if self.questions.count(&session) == 0 { self.ask_to_terminal(); }
+                self.ask_part_done(&session, &id, Part::All);
+            }
+            Spot::DismissNo(k) => {
+                self.questions.confirm = None;
+                if matches!(self.ask_spot(), Some(Spot::DismissYes(_) | Spot::DismissNo(_))) { self.give_keys(Holder::Questions(Spot::Dismiss(k))); }
             }
         }
         true
+    }
+    /// What a paste or a dismiss took is done: the set (`All`), or one question of it. The places of the panel that went
+    /// give the keyboard up; the last question of the session gone, it is the terminal's again.
+    fn ask_part_done(&mut self, session: &str, id: &str, part: Part) {
+        let over = match part {
+            Part::All => { self.questions.finish(session, id); true }
+            Part::One(q) => self.questions.close_question(session, id, q),
+        };
+        // A set gone renumbers the places of the panel; a question gone takes only its own.
+        if over { self.ask_places_gone(session); }
+        else if self.questions.shown.as_deref() == Some(session) && self.ask_spot().is_some_and(|spot| !self.questions.spots(session).contains(&spot)) { self.rest_keys(); }
+        if self.questions.shown.as_deref() == Some(session) && self.questions.count(session) == 0 { self.ask_to_terminal(); }
     }
     /// "Send": the answers of the set as one text into the session. Claude Code takes it in its input box as a paste the
     /// session makes (`Paste`, the path of the window's other texts), and Enter sends it once the session says it went in
     /// (`ask_pasted`); a refusal is the session's reason in a toast, the set and its draft stay. Any other program (a
     /// shell, Codex) gets it as a paste at its prompt through the terminal, with nothing pressed, and the set is done.
-    fn ask_send(&mut self, k: usize, cx: &mut Cx) -> bool {
+    /// `part`: the answers to all the questions left («Send all»), or to question `q` alone (its own «Send»: the set's
+    /// heading and that question under its number, `store::question_text`); taken, that question alone is done and the
+    /// others stay. One paste of a set at a time.
+    fn ask_send(&mut self, k: usize, part: Part, cx: &mut Cx) -> bool {
         let Some(session) = self.questions.shown.clone() else { return false };
         let Some(shown) = self.questions.list(&session).get(k).filter(|s| s.sending.is_none()) else { return false };
-        let (id, text) = (shown.set.id.clone(), store::answer_text(&shown.set, &shown.draft()));
+        let text = match part {
+            Part::All => store::answer_text(&shown.set, &shown.draft()),
+            Part::One(q) if shown.is_left(q) => store::question_text(&shown.set, &shown.draft(), q),
+            Part::One(_) => return false,
+        };
+        let id = shown.set.id.clone();
         self.questions.save(&session);
         let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str()));
         let name = row.map_or(session.clone(), |r| r.name.clone());
         if row.is_some_and(|r| r.claude.is_some()) {
             match self.paste_to(&session, &name, text, false) {
-                Ok(ask) => if let Some(shown) = self.questions.shown_mut(&session, k) { shown.sending = Some(ask); },
+                Ok(ask) => if let Some(shown) = self.questions.shown_mut(&session, k) { shown.sending = Some((ask, part)); },
                 Err(why) => self.toast_error(why, cx),
             }
             return true;
@@ -951,9 +1144,7 @@ impl Ui {
         let pasted = self.pane.as_ref().is_some_and(|o| o.session == session)
             && self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx)).is_some();
         if !pasted { self.toast_error(format!("Not sent: the terminal of {name} is not shown"), cx); return true; }
-        self.questions.finish(&session, &id);
-        self.ask_places_gone(&session);
-        if self.questions.count(&session) == 0 { self.ask_to_terminal(); }
+        self.ask_part_done(&session, &id, part);
         true
     }
     /// The session's answer to a paste: the set it carried is done when it went in (Enter sends it in Claude Code's box),
@@ -969,17 +1160,15 @@ impl Ui {
             self.rebuild(cx);
             return;
         }
-        let Some(k) = self.questions.list(session).iter().position(|s| s.sending == Some(answer.id)) else { return };
+        let Some(k) = self.questions.list(session).iter().position(|s| s.sending.is_some_and(|(id, _)| id == answer.id)) else { return };
+        let Some((_, part)) = self.questions.shown_mut(session, k).and_then(|s| s.sending.take()) else { return };
         if answer.refused.is_some() {
-            if let Some(shown) = self.questions.shown_mut(session, k) { shown.sending = None; }
             self.rebuild(cx);
             return;
         }
         if self.pane.as_ref().is_some_and(|o| o.session == session) { self.with_pane(cx, |pane, cx| pane.press_enter(cx)); }
         let id = self.questions.list(session)[k].set.id.clone();
-        self.questions.finish(session, &id);
-        self.ask_places_gone(session);
-        if self.questions.shown.as_deref() == Some(session) && self.questions.count(session) == 0 { self.ask_to_terminal(); }
+        self.ask_part_done(session, &id, part);
         self.rebuild(cx);
     }
     /// The session's unit went: its sets go with its folder.
@@ -1068,7 +1257,7 @@ impl Ui {
                 let Some(spot) = self.ask_spot() else { return false };
                 let enter = matches!(keysym, 0xff0d | 0xff8d);
                 if enter && mods.ctrl {
-                    match spot.set() { Some(k) => { self.ask_send(k, cx); } None => { self.own_send(cx); } }
+                    match spot.set() { Some(k) => { self.ask_send(k, Part::All, cx); } None => { self.own_send(cx); } }
                     self.rebuild(cx);
                     return true;
                 }
@@ -1147,8 +1336,12 @@ impl Ui {
                 if let Some(shown) = self.questions.shown_mut(&session, k) { shown.dirty = true; }
                 true
             }
-            Step::Send(k) => self.ask_send(k, cx),
+            Step::Send(k) => self.ask_activate(Spot::Send(k), cx),
             Step::Dismiss(k) => self.ask_activate(Spot::Dismiss(k), cx),
+            Step::SendOne(k, q) => self.ask_activate(Spot::SendOne(k, q), cx),
+            Step::DismissOne(k, q) => self.ask_activate(Spot::DismissOne(k, q), cx),
+            Step::DismissYes(k) => self.ask_activate(Spot::DismissYes(k), cx),
+            Step::DismissNo(k) => self.ask_activate(Spot::DismissNo(k), cx),
             Step::Show(path) => {
                 let (Some(root), Some(session)) = (self.questions.root.clone(), self.questions.shown.clone()) else { return (0, 0) };
                 match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| store::parse_input(&b)).and_then(|input| store::write_set(&root, &session, &input, std::time::SystemTime::now()).map_err(|e| e.to_string())) {
@@ -1404,13 +1597,13 @@ mod tests {
         let text = sent.borrow().last().cloned().expect("a paste was asked");
         assert_eq!(text.0, "s1");
         assert_eq!(text.1, "Answers to your questions: Plan\n\n1. Which way?\n   Chosen: Right\n\n2. What to keep?\n   (no answer)\n\n3. Anything else?\n   see the log");
-        let ask_id = r.ui.questions.list("s1")[0].sending.expect("waits for the session's answer");
+        let ask_id = r.ui.questions.list("s1")[0].sending.map(|(id, _)| id).expect("waits for the session's answer");
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: ask_id, refused: Some("Claude Code is not at its input box".into()) }), &mut r.cx);
         assert_eq!(toast(&mut r).as_deref(), Some("Claude Code is not at its input box"));
         assert_eq!(r.ui.questions.count("s1"), 3, "the set stays");
         assert!(files(&root, "s1") >= 1);
         click(&mut r, send_key(&id));
-        let ask_id = r.ui.questions.list("s1")[0].sending.unwrap();
+        let ask_id = r.ui.questions.list("s1")[0].sending.unwrap().0;
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: ask_id, refused: None }), &mut r.cx);
         assert_eq!(r.ui.questions.count("s1"), 0);
         assert_eq!(files(&root, "s1"), 0, "both files went");
@@ -1429,7 +1622,7 @@ mod tests {
         click(&mut r, field_key(&id, 0));
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Questions(Spot::Field(0, 0))), "a click in a field");
         key(&mut r, 0xff09, None, Modifiers::default());
-        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Questions(Spot::Choice(0, 1, 0))), "Tab walks the panel");
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Questions(Spot::SendOne(0, 0))), "Tab walks the panel");
         key(&mut r, 0xff1b, None, Modifiers::default());
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "Esc: the terminal");
         click(&mut r, field_key(&id, 0));
@@ -1464,11 +1657,11 @@ mod tests {
         key(&mut r, 0xff0d, None, Modifiers::default());
         key(&mut r, 0x62, Some("b"), Modifiers::default());
         assert_eq!(r.ui.questions.list("s1")[0].cards[0].field.text(), "a\nb", "Enter is a new line in the field");
-        key(&mut r, 0xff09, None, Modifiers::default());
-        assert_eq!(r.ui.ask_spot(), Some(Spot::Choice(0, 1, 0)));
+        for _ in 0..3 { key(&mut r, 0xff09, None, Modifiers::default()); }
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Choice(0, 1, 0)), "past the question's own Send and Dismiss");
         key(&mut r, 0x20, Some(" "), Modifiers::default());
         assert!(r.ui.questions.list("s1")[0].cards[1].chosen[0]);
-        key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() });
+        for _ in 0..3 { key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() }); }
         assert_eq!(r.ui.ask_spot(), Some(Spot::Field(0, 0)));
         key(&mut r, 0xff1b, None, Modifiers::default());
         assert!(r.ui.term_keys() && !r.ui.ask_keys());
@@ -1489,7 +1682,8 @@ mod tests {
             item.y >= view.y && item.y + item.h <= view.y + view.h
         };
         // Down to the last question's field: each place Tab gives the keyboard to is in view.
-        for _ in 0..(13 * 3) {
+        // Each question: two options, the field, its Send and Dismiss.
+        for _ in 0..(13 * 5) {
             key(&mut r, 0xff09, None, Modifiers::default());
             let spot = r.ui.ask_spot().unwrap();
             let k = r.ui.questions.spot_key("s1", spot).unwrap();
@@ -1529,6 +1723,151 @@ mod tests {
         click(&mut r, dismiss_key(&second));
         assert_eq!(r.ui.questions.count("s4"), 0);
         assert_eq!(files(&root, "s4"), 0);
+    }
+
+    fn node(r: &Rig, key: Key) -> Option<&Node> {
+        fn find(n: &Node, k: Key) -> Option<&Node> { if n.key == k { return Some(n); } n.children.iter().find_map(|c| find(c, k)) }
+        find(&r.ui.root, key)
+    }
+    /// A button's label and its size.
+    fn label(r: &Rig, key: Key) -> Option<(String, f32)> {
+        match &node(r, key)?.children.first()?.kind {
+            Kind::Leaf(Leaf::Text(spec)) => Some((spec.spans.iter().map(|s| s.text.as_str()).collect(), spec.spans.first()?.size)),
+            _ => None,
+        }
+    }
+    fn laid(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some() }
+    fn accept(r: &mut Rig, session: &str) {
+        let id = r.ui.questions.list(session)[0].sending.map(|(id, _)| id).expect("waits for the session's answer");
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted(session.into(), rustam_proto::Pasted { id, refused: None }), &mut r.cx);
+    }
+
+    /// The owner's word (3.12): «Send» of one question sends the answer to it alone, under the set's heading and its own
+    /// number; taken, that question goes and the others stay, with their numbers. «Send all» then sends the rest.
+    #[test]
+    fn send_of_one_question_pastes_its_answer_alone_and_only_that_question_goes() {
+        let (mut r, root, sent) = window("ask-send-one");
+        let id = ask(&mut r, &root, "s1", &input());
+        click(&mut r, option_key(&id, 0, 1));
+        r.ui.run_script(super::super::ScriptAction::Ask(Step::Type(0, 2, "see the log".into())), &mut r.cx);
+        click(&mut r, send_one_key(&id, 2));
+        assert_eq!(sent.borrow().last().cloned(), Some(("s1".to_owned(), "Answers to your questions: Plan\n\n3. Anything else?\n   see the log".to_owned())));
+        assert_eq!(r.ui.questions.list("s1")[0].sending.map(|(_, part)| part), Some(Part::One(2)));
+        assert_eq!(label(&r, send_one_key(&id, 2)).map(|l| l.0).as_deref(), Some("Sending…"), "the pressed one says it is sending");
+        assert_eq!(label(&r, send_key(&id)).map(|l| l.0).as_deref(), Some("Send all"));
+        // A refusal keeps all three.
+        let ask_id = r.ui.questions.list("s1")[0].sending.unwrap().0;
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: ask_id, refused: Some("busy".into()) }), &mut r.cx);
+        assert_eq!(r.ui.questions.count("s1"), 3);
+        click(&mut r, send_one_key(&id, 2));
+        accept(&mut r, "s1");
+        assert_eq!(r.ui.questions.count("s1"), 2, "only that question went");
+        assert!(!laid(&r, question_key(&id, 2)) && laid(&r, question_key(&id, 0)) && laid(&r, question_key(&id, 1)), "the others stay");
+        assert!(laid(&r, panel_key()), "the panel stays");
+        let short = |r: &Rig, q: usize| node(r, question_key(&id, q).child_text("short")).and_then(|n| match &n.kind { Kind::Leaf(Leaf::Text(s)) => Some(s.spans[0].text.clone()), _ => None });
+        assert_eq!(short(&r, 1).as_deref(), Some("2. What to keep?"), "the others keep their numbers");
+        assert_eq!(store::read_draft(&root, "s1", &id).done, vec![2], "the draft says which went");
+        assert_eq!(files(&root, "s1"), 2, "the set's file stays, with its draft");
+        assert_eq!(r.ui.questions.count("s1"), 2);
+        click(&mut r, send_key(&id));
+        assert_eq!(sent.borrow().last().map(|s| s.1.clone()).as_deref(), Some("Answers to your questions: Plan\n\n1. Which way?\n   Chosen: Right\n\n2. What to keep?\n   (no answer)"), "«Send all» sends the rest");
+        accept(&mut r, "s1");
+        assert_eq!((r.ui.questions.count("s1"), files(&root, "s1")), (0, 0), "all gone: both files go");
+        // A shell takes one question's answer at once.
+        click(&mut r, session_key(4));
+        let id = ask(&mut r, &root, "s4", &Input { title: None, questions: vec![q("Go?", &[], false), q("Now?", &[], false)] });
+        let before = sent.borrow().len();
+        click(&mut r, send_one_key(&id, 0));
+        assert_eq!(sent.borrow().len(), before, "no paste is asked of the session");
+        assert_eq!(r.ui.questions.count("s4"), 1);
+    }
+
+    /// «Dismiss» of one question drops it alone, without asking; a window that starts again does not show it; the last
+    /// question left has the set's pair only, which drops the set without asking.
+    #[test]
+    fn dismiss_of_one_question_drops_it_alone_and_the_last_one_left_has_one_pair() {
+        let (mut r, root, sent) = window("ask-dismiss-one");
+        let id = ask(&mut r, &root, "s1", &input());
+        click(&mut r, dismiss_one_key(&id, 1));
+        assert_eq!(r.ui.questions.count("s1"), 2, "one went");
+        assert!(r.ui.questions.confirm.is_none() && !laid(&r, confirm_key(&id)), "nothing is asked");
+        assert!(!laid(&r, question_key(&id, 1)) && laid(&r, question_key(&id, 0)) && laid(&r, question_key(&id, 2)));
+        assert!(sent.borrow().is_empty());
+        let mut again = Questions::default();
+        again.set_root(Some(root.clone()));
+        again.reread_all();
+        assert_eq!(again.count("s1"), 2, "a new window does not show it");
+        click(&mut r, dismiss_one_key(&id, 0));
+        assert_eq!(r.ui.questions.count("s1"), 1);
+        assert!(!laid(&r, send_one_key(&id, 2)) && !laid(&r, dismiss_one_key(&id, 2)), "the last question has no pair of its own");
+        assert_eq!(label(&r, send_key(&id)).map(|l| l.0).as_deref(), Some("Send"));
+        assert_eq!(label(&r, dismiss_key(&id)).map(|l| l.0).as_deref(), Some("Dismiss"));
+        click(&mut r, dismiss_key(&id));
+        assert_eq!((r.ui.questions.count("s1"), files(&root, "s1")), (0, 0), "one question: no asking, the set goes");
+        // A set whose every question was done one by one, its files left behind, is over when it is read.
+        let left = store::write_set(&root, "s1", &input(), SystemTime::now()).unwrap();
+        store::write_draft(&root, "s1", &left, &Draft { answers: Vec::new(), done: vec![0, 1, 2] }).unwrap();
+        let mut again = Questions::default();
+        again.set_root(Some(root.clone()));
+        again.reread_all();
+        assert_eq!((again.count("s1"), files(&root, "s1")), (0, 0));
+    }
+
+    /// «Dismiss all» of two questions or more asks in a line of the panel; «Cancel», another press or the keyboard's
+    /// second press keeps the set; «Dismiss all» of the line drops it.
+    #[test]
+    fn dismiss_all_asks_first_in_the_panel_and_only_its_yes_drops_the_set() {
+        let (mut r, root, _) = window("ask-dismiss-all");
+        let id = ask(&mut r, &root, "s1", &input());
+        assert_eq!(label(&r, dismiss_key(&id)).map(|l| l.0).as_deref(), Some("Dismiss all"));
+        click(&mut r, dismiss_key(&id));
+        assert_eq!(r.ui.questions.count("s1"), 3, "nothing went yet");
+        let text = node(&r, confirm_key(&id).child_text("text")).and_then(|n| match &n.kind { Kind::Leaf(Leaf::Text(s)) => Some(s.spans[0].text.clone()), _ => None });
+        assert_eq!(text.as_deref(), Some("Dismiss all 3 questions?"));
+        assert!(laid(&r, confirm_yes_key(&id)) && laid(&r, confirm_no_key(&id)) && !laid(&r, dismiss_key(&id)) && !laid(&r, send_key(&id)));
+        assert_eq!(label(&r, confirm_yes_key(&id)).map(|l| l.0).as_deref(), Some("Dismiss all"));
+        assert_eq!(label(&r, confirm_no_key(&id)).map(|l| l.0).as_deref(), Some("Cancel"));
+        click(&mut r, confirm_no_key(&id));
+        assert!(laid(&r, dismiss_key(&id)) && !laid(&r, confirm_key(&id)) && r.ui.questions.count("s1") == 3, "Cancel keeps the set");
+        click(&mut r, dismiss_key(&id));
+        click(&mut r, option_key(&id, 0, 0));
+        assert!(!laid(&r, confirm_key(&id)), "another press ends the asking");
+        // The keyboard: Space on «Dismiss all» asks and moves to «Cancel», so a second Space drops nothing.
+        click(&mut r, field_key(&id, 2));
+        for _ in 0..4 { key(&mut r, 0xff09, None, Modifiers::default()); }
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Dismiss(0)));
+        key(&mut r, 0x20, Some(" "), Modifiers::default());
+        assert_eq!(r.ui.ask_spot(), Some(Spot::DismissNo(0)));
+        key(&mut r, 0x20, Some(" "), Modifiers::default());
+        assert_eq!((r.ui.ask_spot(), r.ui.questions.count("s1")), (Some(Spot::Dismiss(0)), 3), "Cancel: back on «Dismiss all»");
+        r.ui.run_script(super::super::ScriptAction::Ask(Step::Dismiss(0)), &mut r.cx);
+        assert!(r.ui.run_script(super::super::ScriptAction::Ask(Step::DismissYes(0)), &mut r.cx) != (0, 0));
+        assert_eq!((r.ui.questions.count("s1"), files(&root, "s1")), (0, 0), "its yes drops the set");
+        assert!(r.ui.term_keys());
+    }
+
+    /// The set's pair is apart from the last card and a step bigger and brighter than a question's; a set of one question
+    /// has that pair only.
+    #[test]
+    fn the_sets_pair_stands_apart_bigger_and_brighter_and_a_set_of_one_question_has_only_it() {
+        let (mut r, root, _) = window("ask-pairs");
+        let id = ask(&mut r, &root, "s1", &input());
+        let (one, all) = (r.ui.laid.get(send_one_key(&id, 2)).unwrap().rect, r.ui.laid.get(send_key(&id)).unwrap().rect);
+        assert!(all.h > one.h && all.w >= one.w, "bigger: {all:?} against {one:?}");
+        assert!(label(&r, send_key(&id)).unwrap().1 > label(&r, send_one_key(&id, 2)).unwrap().1, "a bigger label");
+        let ground = |r: &Rig, key: Key| node(r, key).and_then(|n| n.style.fill.as_ref()).map(|f| f.normal).unwrap();
+        let light = |c: rustam_tree::Color| u32::from(c.r) + u32::from(c.g) + u32::from(c.b);
+        assert!(light(ground(&r, send_key(&id))) > light(ground(&r, send_one_key(&id, 2))), "Send all is brighter");
+        assert!(light(ground(&r, dismiss_key(&id))) > light(ground(&r, dismiss_one_key(&id, 2))), "Dismiss all is brighter");
+        let card = r.ui.laid.get(question_key(&id, 2)).unwrap().rect;
+        assert!(all.y >= card.bottom() + 14, "apart from the last card: {all:?} under {card:?}");
+        assert!(laid(&r, set_key(&id).child_text("line")), "past a line");
+        assert_eq!(label(&r, send_key(&id)).map(|l| l.0).as_deref(), Some("Send all"));
+        let single = ask(&mut r, &root, "s1", &Input { title: None, questions: vec![q("Go?", &["Yes", "No"], false)] });
+        assert!(!laid(&r, send_one_key(&single, 0)) && !laid(&r, dismiss_one_key(&single, 0)), "one question: one pair");
+        assert_eq!(label(&r, send_key(&single)).map(|l| l.0).as_deref(), Some("Send"));
+        assert_eq!(label(&r, dismiss_key(&single)).map(|l| l.0).as_deref(), Some("Dismiss"));
+        assert_eq!(r.ui.laid.get(send_key(&single)).unwrap().rect.h, all.h, "in the set's look");
     }
 
     #[test]
@@ -1705,6 +2044,11 @@ mod tests {
         assert_eq!(parse_step("ask-details 1 0"), Some(Ok(Step::Details(1, 0))));
         assert_eq!(parse_step("ask-send 0"), Some(Ok(Step::Send(0))));
         assert_eq!(parse_step("ask-dismiss 0"), Some(Ok(Step::Dismiss(0))));
+        assert_eq!(parse_step("ask-send-one 0 2"), Some(Ok(Step::SendOne(0, 2))));
+        assert_eq!(parse_step("ask-dismiss-one 1 0"), Some(Ok(Step::DismissOne(1, 0))));
+        assert_eq!(parse_step("ask-dismiss-yes 0"), Some(Ok(Step::DismissYes(0))));
+        assert_eq!(parse_step("ask-dismiss-no 0"), Some(Ok(Step::DismissNo(0))));
+        assert!(matches!(parse_step("ask-send-one 0"), Some(Err(_))));
         assert!(matches!(parse_step("ask-choose 0"), Some(Err(_))));
         assert_eq!(parse_step("ask-own-add"), Some(Ok(Step::OwnAdd)));
         assert_eq!(parse_step("ask-own-type 1 первый\\nвторой"), Some(Ok(Step::OwnType(1, "первый\nвторой".into()))));
@@ -1858,8 +2202,8 @@ mod tests {
         assert!(r.ui.laid.get(own_key().child_text("title")).is_some(), "the cards stand under Claude's set");
         click(&mut r, field_key(&id, 2));
         let mut walk = Vec::new();
-        for _ in 0..8 { key(&mut r, 0xff09, None, Modifiers::default()); walk.push(r.ui.ask_spot()); }
-        assert_eq!(walk, [Some(Spot::Send(0)), Some(Spot::Dismiss(0)), Some(Spot::Own(a)), Some(Spot::OwnRemove(a)), Some(Spot::Own(b)), Some(Spot::OwnRemove(b)), Some(Spot::OwnAdd), Some(Spot::OwnSend)]);
+        for _ in 0..10 { key(&mut r, 0xff09, None, Modifiers::default()); walk.push(r.ui.ask_spot()); }
+        assert_eq!(walk, [Some(Spot::SendOne(0, 2)), Some(Spot::DismissOne(0, 2)), Some(Spot::Send(0)), Some(Spot::Dismiss(0)), Some(Spot::Own(a)), Some(Spot::OwnRemove(a)), Some(Spot::Own(b)), Some(Spot::OwnRemove(b)), Some(Spot::OwnAdd), Some(Spot::OwnSend)]);
         key(&mut r, 0xff09, None, Modifiers::default());
         assert_eq!(r.ui.ask_spot(), Some(Spot::Details(0, 0)), "and round to the first place");
         key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() });
