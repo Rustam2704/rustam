@@ -2,7 +2,23 @@
 //! the state root, plain path parts, atomic writes of new items with time ids, and removal.
 use std::{ffi::OsString, fs, io::{self, Write}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
-use crate::import::rename_no_replace;
+/// `rename(2)` that fails with `AlreadyExists` instead of replacing `to` (`renameat2` with `RENAME_NOREPLACE`): a
+/// plain rename of a directory replaces an empty directory in its place.
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: both are valid NUL-terminated strings that live through the call.
+    let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    Err(match e.raw_os_error() {
+        Some(libc::EEXIST | libc::ENOTEMPTY) => io::Error::new(io::ErrorKind::AlreadyExists, e),
+        _ => e,
+    })
+}
 
 /// `$XDG_STATE_HOME/rustam/<leaf>`, without the variable `$HOME/.local/state/rustam/<leaf>`.
 pub(crate) fn state_root(env: &impl Fn(&str) -> Option<OsString>, leaf: &str) -> Result<PathBuf, String> {

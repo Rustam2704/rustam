@@ -11,7 +11,7 @@ use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderFindClear, ReaderScroll(i32), ReaderWheel(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, UsageReading(u8), AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), Ask(ask::Step), Report(report::Step), Chat(super::chat::Step), Memory(super::memory::Step), SettingsMemory(String), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), /** The right button on the search field (`None`) or a dialog's field `k`. */ FieldMenu(Option<usize>), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit, TermPicture(std::path::PathBuf), Gallery(super::gallery::Step), Permission(super::permission::Step), Draft(super::draft::Step),
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderFindClear, ReaderScroll(i32), ReaderWheel(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, UsageReading(u8), AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle, OpenToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), Ask(ask::Step), Report(report::Step), Chat(super::chat::Step), Memory(super::memory::Step), SettingsMemory(String), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), /** The right button on the search field (`None`) or a dialog's field `k`. */ FieldMenu(Option<usize>), Leave, Key(KeyStep), Mods(Modifiers), TermPicture(std::path::PathBuf), Gallery(super::gallery::Step), Permission(super::permission::Step), Draft(super::draft::Step),
     /** `resize W H`: the window sizes itself, as a drag of its edge (logical points). */ Resize(u32, u32),
     /** `columns-handle`: the handle of the hidden columns (`fold.rs`); `bar-more`: «⋯» of the narrowest bar. */ FoldClick(Key) }
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
@@ -136,6 +136,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
                 _ => Err(format!("invalid open row numbers: {from} {to}")),
             },
             ["sessions-toggle"] => Ok(ScriptAction::SessionsToggle),
+            ["open-toggle"] => Ok(ScriptAction::OpenToggle),
             ["search-pick", n] => n.parse().map(ScriptAction::SearchPick).map_err(|_| format!("invalid result number: {n}")),
             ["select-project", n] => n.parse().map(ScriptAction::SelectProject).map_err(|_| format!("invalid project number: {n}")),
             ["select-session", n] => n.parse().map(ScriptAction::SelectSession).map_err(|_| format!("invalid session number: {n}")),
@@ -176,9 +177,6 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["resize", w, h] => match (w.parse(), h.parse()) { (Ok(w), Ok(h)) => Ok(ScriptAction::Resize(w, h)), _ => Err(format!("invalid size: {w} {h}")) },
             ["columns-handle"] => Ok(ScriptAction::FoldClick(super::fold::handle_key())),
             ["bar-more"] => Ok(ScriptAction::FoldClick(bar::more_key())),
-            // `import-retry` / `import-quit`: the two buttons of the import-error window (nothing in a window without it).
-            ["import-retry"] => Ok(ScriptAction::ImportRetry),
-            ["import-quit"] => Ok(ScriptAction::ImportQuit),
             ["new-session"] => Ok(ScriptAction::NewSession),
             ["new-dialog"] => Ok(ScriptAction::NewDialog),
             // `new-project`: the dialog of a new project; `new-project-here N`: the same from the menu of project N.
@@ -462,8 +460,6 @@ impl Ui {
             ScriptAction::Leave => { self.event(InputEvent::PointerLeave, cx); (0, 0) }
             ScriptAction::Resize(w, h) => { cx.resize(crate::app::Size { w, h }); (0, 0) }
             ScriptAction::FoldClick(key) => if self.fold_click(key).or_else(|| self.bar_click(key, cx)).unwrap_or(false) { self.rebuild(cx) } else { (0, 0) },
-            ScriptAction::ImportRetry => { self.import_retry(cx); (0, 0) }
-            ScriptAction::ImportQuit => { self.import_quit(cx); (0, 0) }
             ScriptAction::Key(step) => {
                 for ev in step.events() { self.event(ev, cx); }
                 (0, 0)
@@ -537,6 +533,7 @@ impl Ui {
             ScriptAction::DragPinned(from, to) => self.script_drag(reorder::List::Pinned, from, to, cx),
             ScriptAction::DragOpen(from, to) => self.script_drag(reorder::List::Open, from, to, cx),
             ScriptAction::SessionsToggle => { self.state.sessions_open = !self.state.sessions_open; self.rebuild(cx) }
+            ScriptAction::OpenToggle => { self.state.open_folded = !self.state.open_folded; self.rebuild(cx) }
             ScriptAction::Wait(_) => (0, 0),
             ScriptAction::Touch(phase, at) => { self.script_touch(phase, at, cx); (0, 0) }
             ScriptAction::Pointer(step, x, y) => {

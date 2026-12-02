@@ -149,7 +149,7 @@ pub enum Claim<'l, D> {
     Forwarded,
 }
 
-struct Hub { sender: channel::Sender<(Request, Answer)>, handover: Option<Handover>, outcomes: Outcomes }
+struct Hub { sender: channel::Sender<(Request, Answer)>, outcomes: Outcomes }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
 
@@ -231,92 +231,20 @@ impl Outcomes {
     fn close(&self, ticket: u64) -> Option<Reply> { locked(&self.0).1.remove(&ticket) }
 }
 
-#[derive(Default)]
-struct HandoverState {
-    /// Every request taken since the claim, in the order it arrived (the order of the lock, which `accept` holds while it
-    /// passes the request on, so a request the window has seen is always in here too).
-    kept: Vec<Request>,
-    /// The calls that wait for an answer, each with whether it carries a `Quit`.
-    held: Vec<(Reply, bool)>,
-    imported: bool,
-    closed: bool,
-}
-
-/// The promise of a window that is only a stop on the way to the main window (the import-error window; it holds the bus
-/// name like the main one). A launch that reaches it carries commands the main window has to serve, and the stop cannot
-/// serve them: so it keeps them, in arrival order, and does not answer the call until it is settled what becomes of them.
-/// `imported` (the move worked: the main window follows and gets them from `requests`) answers every call with success.
-/// When the window goes without it, every call is answered with an error (a `Quit` is served by that very going, so it
-/// is answered with success): no launch is told "taken" for a command that is lost. A launch with no command (a bare
-/// raise) has nothing to lose and is answered at once.
-#[derive(Clone, Default)]
-pub struct Handover(Arc<Mutex<HandoverState>>);
-impl Handover {
-    pub fn new() -> Self { Self::default() }
-    /// The move worked and the main window follows: the calls held so far, and every later one, are taken.
-    pub fn imported(&self) {
-        let mut state = locked(&self.0);
-        state.imported = true;
-        for (reply, _) in state.held.drain(..) { reply.answer(Ok(())); }
-    }
-    /// The commands of every call taken, in arrival order. Called once the window is gone (`Instance` dropped).
-    pub fn requests(&self) -> Vec<Request> { std::mem::take(&mut locked(&self.0).kept) }
-    /// Whether a call that comes now is held: neither the move has worked nor the window has begun to leave.
-    fn unsettled(&self) -> bool {
-        let state = locked(&self.0);
-        !state.imported && !state.closed
-    }
-    /// The window is closing: the calls still held get their answer; calls that come later are told it is closing.
-    fn close(&self) {
-        let mut state = locked(&self.0);
-        state.closed = true;
-        for (reply, quit) in state.held.drain(..) { reply.answer(if quit { Ok(()) } else { Err(NOT_TAKEN.to_owned()) }); }
-    }
-    /// Keeps `request` and passes it to the window's loop, under one lock. `Err`: the window is closing, nothing was kept.
-    /// The handover answers the call itself, so what goes to the loop carries an answer nobody waits for.
-    fn accept(&self, request: Request, sender: &channel::Sender<(Request, Answer)>) -> Result<Reply, ()> {
-        let mut state = locked(&self.0);
-        if state.closed { return Err(()); }
-        sender.send((request.clone(), Answer::none())).map_err(|_| ())?;
-        let reply = Reply::default();
-        if state.imported || request.commands.is_empty() {
-            reply.answer(Ok(()));
-        } else {
-            state.held.push((reply.clone(), request.commands.contains(&Command::Quit)));
-        }
-        state.kept.push(request);
-        Ok(reply)
-    }
-}
-
 /// The answer of a first instance whose window loop is gone: it is closing, its name is about to be free.
 const CLOSING: &str = "window event loop is unavailable";
-/// The answer of a `Handover` to a call whose command was not taken.
-const NOT_TAKEN: &str = "the import window was left before it took the command";
 
 impl Hub {
-    /// Hands one launch's request to the window's loop and returns when the loop has taken it (a handover: when the
-    /// handover answers). `outcome`: where the window gives what came of the commands (`Take`).
+    /// Hands one launch's request to the window's loop and returns when the loop has taken it. `outcome`: where the
+    /// window gives what came of the commands (`Take`).
     async fn pass(&self, commands: Vec<WireCommand>, activation_token: String, outcome: Option<Reply>) -> zbus::fdo::Result<()> {
         let commands = commands.into_iter().map(Command::from_wire)
             .collect::<Result<Vec<_>, _>>()
             .map_err(zbus::fdo::Error::InvalidArgs)?;
         let activation_token = if activation_token.is_empty() { None } else { Some(activation_token) };
         let request = Request { commands, activation_token };
-        let closing = || zbus::fdo::Error::Failed(CLOSING.to_owned());
-        let reply = match &self.handover {
-            None => {
-                let reply = Reply::default();
-                self.sender.send((request, Answer { taken: Some(reply.clone()), outcome })).map_err(|_| closing())?;
-                reply
-            }
-            // The import window keeps the commands for the main window: their outcome is not its to tell (the dropped
-            // outcome says done).
-            Some(handover) => {
-                if let Some(outcome) = outcome { outcome.answer(Ok(())); }
-                handover.accept(request, &self.sender).map_err(|()| closing())?
-            }
-        };
+        let reply = Reply::default();
+        self.sender.send((request, Answer { taken: Some(reply.clone()), outcome })).map_err(|_| zbus::fdo::Error::Failed(CLOSING.to_owned()))?;
         reply.await.map_err(zbus::fdo::Error::Failed)
     }
 }
@@ -347,8 +275,9 @@ impl Hub {
         reply.await.map_err(zbus::fdo::Error::Failed)
     }
 
-    /// Whether a call to `Run` may be held for long on purpose (a `Handover` that is not settled yet); see `run_on_owner`.
-    async fn holds_calls(&self) -> bool { self.handover.as_ref().is_some_and(Handover::unsettled) }
+    /// Whether a call to `Run` may be held for long on purpose: never in this window. The method stays on the interface
+    /// for the launches of builds that ask it.
+    async fn holds_calls(&self) -> bool { false }
 }
 
 /// Claims the bus name, or forwards `own` to its current owner.
@@ -368,14 +297,7 @@ pub fn claim<'l, D: 'l>(
     on_request: impl FnMut(Request, Answer) + 'l,
     on_lost: impl FnMut(&mut D) + 'l,
 ) -> Result<Claim<'l, D>, String> {
-    claim_on(&Builder::session, handle, instance, own, on_request, on_lost, None)
-}
-
-/// `claim` for the main window's name, for a window that only stands in for it for a while (see `Handover`): the calls it
-/// takes are kept in `handover` and answered by it. The window's `Instance` closes the handover (`closing`), and its drop
-/// lets the answers out before the connection goes.
-pub fn claim_import<'l, D: 'l>(handle: &LoopHandle<'l, D>, own: Request, handover: Handover, on_request: impl FnMut(Request, Answer) + 'l, on_lost: impl FnMut(&mut D) + 'l) -> Result<Claim<'l, D>, String> {
-    claim_on(&Builder::session, handle, None, own, on_request, on_lost, Some(handover))
+    claim_on(&Builder::session, handle, instance, own, on_request, on_lost)
 }
 
 /// Runs `future` on this thread to its end; the thread sleeps until a waker of the future wakes it.
@@ -441,12 +363,12 @@ struct Wire {
     receiver: channel::Channel<(Request, Answer)>,
 }
 
-fn connect(bus: Bus<'_>, instance: Option<&str>, handover: Option<Handover>) -> Result<Wire, String> {
+fn connect(bus: Bus<'_>, instance: Option<&str>) -> Result<Wire, String> {
     let name = bus_name(instance)?;
     let (sender, receiver) = channel::channel();
     let connection = quick(bus)
         .map_err(|e| e.to_string())?
-        .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), handover, outcomes: Outcomes::default() })
+        .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), outcomes: Outcomes::default() })
         .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())?;
@@ -460,7 +382,6 @@ fn start<'l, D: 'l>(
     own: Request,
     on_request: impl FnMut(Request, Answer) + 'l,
     on_lost: impl FnMut(&mut D) + 'l,
-    handover: Option<Handover>,
 ) -> Result<Instance<'l, D>, String> {
     let Wire { connection, name, sender, receiver } = wire;
     let mut on_request = on_request;
@@ -480,7 +401,7 @@ fn start<'l, D: 'l>(
     let watch = Watch::start(&connection, lost)?;
     Ok(Instance {
         connection: Some(connection), name, handle: handle.clone(), token: Some(token), lost: Some(lost_token),
-        watch: Some(watch), acquired: None, acquire: None, released: false, handover,
+        watch: Some(watch), acquired: None, acquire: None, released: false,
     })
 }
 
@@ -492,9 +413,8 @@ fn claim_on<'l, D: 'l>(
     own: Request,
     on_request: impl FnMut(Request, Answer) + 'l,
     on_lost: impl FnMut(&mut D) + 'l,
-    handover: Option<Handover>,
 ) -> Result<Claim<'l, D>, String> {
-    let Wire { connection, name, sender, receiver } = connect(bus, instance, handover.clone())?;
+    let Wire { connection, name, sender, receiver } = connect(bus, instance)?;
     let mut changes = DBusProxy::new(&connection)
         .and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, name.as_str())]))
         .map_err(|e| e.to_string())?;
@@ -502,7 +422,7 @@ fn claim_on<'l, D: 'l>(
         match connection.request_name_with_flags(name.as_str(), RequestNameFlags::DoNotQueue.into()) {
             Ok(RequestNameReply::PrimaryOwner) => {
                 let wire = Wire { connection, name, sender, receiver };
-                return start(wire, handle, own, on_request, on_lost, handover).map(Claim::First);
+                return start(wire, handle, own, on_request, on_lost).map(Claim::First);
             }
             // With `DoNotQueue`, zbus reports an already-owned name as `NameTaken`.
             Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => {
@@ -574,7 +494,7 @@ fn claim_queued_on<'l, D: 'l>(
     on_lost: impl FnMut(&mut D) + 'l,
     on_acquired: impl FnMut(&mut D) + 'l,
 ) -> Result<Queued<'l, D>, String> {
-    let wire = connect(bus, instance, None)?;
+    let wire = connect(bus, instance)?;
     let signal = Acquire::subscribe(&wire.connection, &wire.name)?;
     // No flags: not `DoNotQueue`, which zbus makes the default of the set.
     let queueing = std::iter::empty::<RequestNameFlags>().collect();
@@ -585,7 +505,7 @@ fn claim_queued_on<'l, D: 'l>(
         Err(e) => return Err(e.to_string()),
     };
     let (told, acquired) = channel::channel::<()>();
-    let mut instance = start(wire, handle, own, on_request, on_lost, None)?;
+    let mut instance = start(wire, handle, own, on_request, on_lost)?;
     let mut on_acquired = on_acquired;
     instance.acquired = Some(handle.insert_source(acquired, move |event, _, data| {
         if let channel::Event::Msg(()) = event { on_acquired(data); }
@@ -740,11 +660,6 @@ fn owner_closing(error: &zbus::Error) -> bool {
 
 /// The one `Run` call of a launch, on the launch's own connection (`quick`, which gives up after `CALL_TIMEOUT`).
 ///
-/// A window that is only a stop on the way to the main window (`Handover`) answers late on purpose: it holds the call
-/// until the owner has decided, which may take minutes. So the launch first asks the owner (`HoldsCalls`, answered at
-/// once by every window) whether it does, and then waits for the answer on a connection with no limit. A window of an
-/// older build has no such method; it is called with the limit, as any other.
-///
 /// `outcome`: the launch waits for what came of its commands (`--close-tab`), not only for their being taken. It calls
 /// `Take` instead of `Run` — answered, with the same limit, when the window's loop has the request — and then asks for the
 /// outcome (`Outcome`) on a connection with no limit: the command may wait its turn in the window's queue, and a launch
@@ -757,18 +672,10 @@ fn owner_closing(error: &zbus::Error) -> bool {
 fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, owner: Option<&str>, commands: &[WireCommand], token: String, outcome: bool) -> zbus::Result<()> {
     let name = owner.unwrap_or(name);
     let proxy = Proxy::new(connection, name, OBJECT_PATH, INTERFACE)?;
-    let holds = match proxy.call::<_, _, bool>("HoldsCalls", &()) {
-        Ok(holds) => holds,
-        // The owner holds the name and answers nothing, not even this: no need to wait for a second limit.
-        Err(error) if no_reply(&error) => return Err(error),
-        Err(_) => false,
-    };
-    let patient = if holds { Some(bus()?.build()?) } else { None };
-    let caller = match &patient { Some(patient) => Proxy::new(patient, name, OBJECT_PATH, INTERFACE)?, None => proxy };
-    if !outcome { return caller.call::<_, _, ()>("Run", &(commands, token)); }
-    match caller.call::<_, _, u64>("Take", &(commands, &token)) {
+    if !outcome { return proxy.call::<_, _, ()>("Run", &(commands, token)); }
+    match proxy.call::<_, _, u64>("Take", &(commands, &token)) {
         Ok(ticket) => {
-            let patient = match patient { Some(patient) => patient, None => bus()?.build()? };
+            let patient = bus()?.build()?;
             // The outcome is asked of the owner that took the command: the ticket is only known to the one that gave it.
             match Proxy::new(&patient, name, OBJECT_PATH, INTERFACE)?.call::<_, _, ()>("Outcome", &(ticket,)) {
                 // The window took the command and left before it was asked what came of it (it served it, or it dropped
@@ -778,7 +685,7 @@ fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, owner: Option
             }
         }
         Err(zbus::Error::MethodError(error, ..)) if error.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" => {
-            caller.call::<_, _, ()>("Run", &(commands, token))
+            proxy.call::<_, _, ()>("Run", &(commands, token))
         }
         Err(error) => Err(error),
     }
@@ -876,20 +783,16 @@ pub struct Instance<'l, D> {
     acquire: Option<Acquire>,
     /// The name was let go (`release`) while the connection stays: answers may be on their way out through it.
     released: bool,
-    /// The calls this instance holds for a window that stands in for the main one (`claim_import`).
-    handover: Option<Handover>,
 }
 
 impl<D> Instance<'_, D> {
     /// The window is leaving: no more requests are taken. The source (and with it the receiver) goes, so `Hub::run`
     /// answers `CLOSING` from now on and a launch that comes waits for the name; the connection — and the name —
-    /// stay until the instance is dropped (or released). The calls a `Handover` still holds are answered now. Once only: a
-    /// second call does nothing.
+    /// stay until the instance is dropped (or released). Once only: a second call does nothing.
     pub fn closing(&mut self) {
         if let Some(token) = self.token.take() { self.handle.remove(token); }
         if let Some(token) = self.lost.take() { self.handle.remove(token); }
         if let Some(token) = self.acquired.take() { self.handle.remove(token); }
-        if let Some(handover) = &self.handover { handover.close(); }
     }
 
     /// The window that hands over to a new build (`Command::HandOver`) lets the name go while its connection stays open: the
@@ -922,12 +825,12 @@ impl<D> Drop for Instance<'_, D> {
         self.closing();
         drop(self.watch.take());
         drop(self.acquire.take());
-        // The answers of the held calls leave through this connection from tasks of its own; closing it at once could cut
+        // The answers of the calls leave through this connection from tasks of its own; closing it at once could cut
         // them off. `graceful_shutdown` returns when the last of those tasks has let go of it. It is run where answers are
-        // expected to be on their way: for a `Handover`, and after a `release` (the outcome of the hand-over call is given
-        // right before the drop). Not always: a window that holds a `Take` outcome it has not given would make the drop wait
-        // for it, and a plain window's drop does not wait for anyone.
-        if (self.handover.is_some() || self.released) && let Some(connection) = self.connection.take() { connection.graceful_shutdown(); }
+        // expected to be on their way: after a `release` (the outcome of the hand-over call is given right before the
+        // drop). Not always: a window that holds a `Take` outcome it has not given would make the drop wait for it, and a
+        // plain window's drop does not wait for anyone.
+        if self.released && let Some(connection) = self.connection.take() { connection.graceful_shutdown(); }
     }
 }
 
@@ -1023,7 +926,7 @@ mod tests {
         drop(receiver);
         let (told, came) = std::sync::mpsc::channel();
         let first = Builder::address(bus.address.as_str()).unwrap()
-            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None, outcomes: Outcomes::default() }, told }).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, outcomes: Outcomes::default() }, told }).unwrap()
             .name(name.as_str()).unwrap().build().unwrap();
         let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: Some("t".into()) };
         let address = bus.address.clone();
@@ -1033,7 +936,7 @@ mod tests {
             let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let log = std::rc::Rc::clone(&got);
             let claim = claim_on(&at(&address), &event_loop.handle(), Some("closing"), sent,
-                move |request, _| log.borrow_mut().push(request), |_| {}, None);
+                move |request, _| log.borrow_mut().push(request), |_| {});
             let instance = match claim {
                 Ok(Claim::First(instance)) => instance,
                 Ok(Claim::Forwarded) => panic!("forwarded to an instance that is closing"),
@@ -1057,7 +960,7 @@ mod tests {
         let log = std::rc::Rc::clone(&taken);
         let own = Request { commands: vec![Command::Select("/first".into())], activation_token: None };
         let Ok(Claim::First(mut first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("leaving"), own,
-            move |request, _| log.borrow_mut().push(request), |_| {}, None) else { panic!("the first launch did not become the first") };
+            move |request, _| log.borrow_mut().push(request), |_| {}) else { panic!("the first launch did not become the first") };
         first.closing();
         first.closing(); // once only: the drop below removes nothing twice
         let (outcome, seen) = std::sync::mpsc::channel();
@@ -1065,7 +968,7 @@ mod tests {
         let second = std::thread::spawn(move || {
             let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let own = Request { commands: vec![Command::Select("/second".into())], activation_token: None };
-            let claim = claim_on(&at(&address), &event_loop.handle(), Some("leaving"), own, |_, _| {}, |_| {}, None);
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("leaving"), own, |_, _| {}, |_| {});
             let first = matches!(claim, Ok(Claim::First(_)));
             outcome.send(if first { "first" } else { "not the first" }).unwrap();
             event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
@@ -1103,7 +1006,7 @@ mod tests {
             std::thread::spawn(move || {
                 let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
                 let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
-                let claimed = claim_on(&at(&address), &event_loop.handle(), Some("frozen"), own, |_, _| {}, |_| {}, None);
+                let claimed = claim_on(&at(&address), &event_loop.handle(), Some("frozen"), own, |_, _| {}, |_| {});
                 let _ = done.send(claimed.err());
             })
         };
@@ -1163,89 +1066,10 @@ mod tests {
         let start = |commands: Vec<Command>, tag: &'static str| against_vanishing(&bus, tag, move |address| {
             let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let own = Request { commands, activation_token: None };
-            claim_on(&at(&address), &event_loop.handle(), Some(tag), own, |_, _| {}, |_| {}, None).map(|claim| matches!(claim, Claim::First(_)))
+            claim_on(&at(&address), &event_loop.handle(), Some(tag), own, |_, _| {}, |_| {}).map(|claim| matches!(claim, Claim::First(_)))
         });
         assert_eq!(start(vec![new], "unans6"), Err(UNANSWERED_COMMAND.to_owned()), "claim --open-new");
         assert_eq!(start(vec![Command::Select("/a".into())], "unans7"), Ok(true), "claim --select takes the name the owner left");
-    }
-
-    /// A window with a `Handover` on the private bus, under the name of `tag`. `arrived` is told of each request the window
-    /// loop took (its own first) once the handover keeps it too. After `expect` of them the window settles (`imported`, or
-    /// not) and is dropped; what the handover kept comes back.
-    /// `pause`: how long the window leaves the calls it holds unanswered before it settles.
-    fn handover_window(address: String, tag: &'static str, imported: bool, expect: usize, pause: std::time::Duration, ready: std::sync::mpsc::Sender<()>, arrived: std::sync::mpsc::Sender<()>) -> std::thread::JoinHandle<Vec<Request>> {
-        std::thread::spawn(move || {
-            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
-            let handover = Handover::new();
-            let (kept, count) = (handover.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
-            let counted = count.clone();
-            let own = Request { commands: Vec::new(), activation_token: None };
-            let claim = claim_on(&at(&address), &event_loop.handle(), Some(tag), own, move |_, _| {
-                let _kept = locked(&kept.0); // the call that sent this request holds the lock until the handover keeps it
-                counted.set(counted.get() + 1);
-                arrived.send(()).unwrap();
-            }, |_| {}, Some(handover.clone()));
-            let Ok(Claim::First(instance)) = claim else { panic!("the window did not become the first") };
-            ready.send(()).unwrap();
-            while count.get() < expect { event_loop.dispatch(None, &mut ()).unwrap(); }
-            std::thread::sleep(pause);
-            if imported { handover.imported(); }
-            drop(instance);
-            handover.requests()
-        })
-    }
-
-    #[test]
-    fn a_handover_keeps_the_commands_in_order_and_answers_when_the_move_is_settled() {
-        let wait = std::time::Duration::from_secs(20);
-        for imported in [true, false] {
-            let tag: &'static str = if imported { "handover_ok" } else { "handover_quit" };
-            let bus = PrivateBus::start(tag);
-            let (ready, up) = std::sync::mpsc::channel();
-            let (arrived, came) = std::sync::mpsc::channel();
-            let window = handover_window(bus.address.clone(), tag, imported, if imported { 3 } else { 4 }, std::time::Duration::ZERO, ready, arrived);
-            up.recv_timeout(wait).expect("the window never came up");
-            came.recv_timeout(wait).expect("the window's own request");
-            let launch = |commands: Vec<Command>| {
-                let address = bus.address.clone();
-                let handle = std::thread::spawn(move || send_on(&at(&address), Some(tag), &Request { commands, activation_token: None }));
-                came.recv_timeout(wait).expect("a launch never reached the window");
-                handle
-            };
-            let first = launch(vec![Command::Select("/a".into())]);
-            let second = launch(vec![Command::OpenNew("/b".into())]);
-            let quit = (!imported).then(|| launch(vec![Command::Quit]));
-            let kept = window.join().expect("the window");
-            let (first, second) = (first.join().unwrap(), second.join().unwrap());
-            if imported {
-                assert_eq!((first, second), (Ok(Sent::Delivered), Ok(Sent::Delivered)));
-                let commands: Vec<_> = kept.into_iter().flat_map(|request| request.commands).collect();
-                assert_eq!(commands, [Command::Select("/a".into()), Command::OpenNew("/b".into())], "in the order they came");
-            } else {
-                for answer in [first, second] {
-                    assert!(answer.as_ref().is_err_and(|error| error.contains(NOT_TAKEN)), "a command that is lost is not answered as taken: {answer:?}");
-                }
-                assert_eq!(quit.unwrap().join().unwrap(), Ok(Sent::Delivered), "a --quit is served by the window's leaving");
-            }
-        }
-    }
-
-    #[test]
-    fn a_call_a_handover_holds_for_longer_than_the_limit_is_waited_for_not_given_up() {
-        let wait = std::time::Duration::from_secs(20);
-        let bus = PrivateBus::start("handover_long");
-        let (ready, up) = std::sync::mpsc::channel();
-        let (arrived, came) = std::sync::mpsc::channel();
-        let window = handover_window(bus.address.clone(), "handover_long", true, 2, CALL_TIMEOUT + std::time::Duration::from_secs(1), ready, arrived);
-        up.recv_timeout(wait).expect("the window never came up");
-        came.recv_timeout(wait).expect("the window's own request");
-        let address = bus.address.clone();
-        let started = std::time::Instant::now();
-        let launch = std::thread::spawn(move || send_on(&at(&address), Some("handover_long"), &Request { commands: vec![Command::Select("/a".into())], activation_token: None }));
-        came.recv_timeout(wait).expect("the launch never reached the window");
-        assert_eq!(launch.join().unwrap(), Ok(Sent::Delivered));
-        assert!(started.elapsed() >= CALL_TIMEOUT, "the call was answered after {:?}: the test did not hold it past the limit", started.elapsed());
-        window.join().expect("the window");
     }
 
     #[test]
@@ -1256,7 +1080,7 @@ mod tests {
         drop(receiver);
         let (told, came) = std::sync::mpsc::channel();
         let owner = Builder::address(bus.address.as_str()).unwrap()
-            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None, outcomes: Outcomes::default() }, told }).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, outcomes: Outcomes::default() }, told }).unwrap()
             .name(name.as_str()).unwrap().build().unwrap();
         let (done, seen) = std::sync::mpsc::channel();
         let address = bus.address.clone();
@@ -1286,7 +1110,7 @@ mod tests {
         let start = std::thread::spawn(move || {
             let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let own = Request { commands: vec![Command::Select("/start".into())], activation_token: None };
-            let Ok(Claim::First(mut instance)) = claim_on(&at(&address), &event_loop.handle(), Some(tag), own, |_, _| {}, |_| {}, None) else { panic!("the start did not get the name") };
+            let Ok(Claim::First(mut instance)) = claim_on(&at(&address), &event_loop.handle(), Some(tag), own, |_, _| {}, |_| {}) else { panic!("the start did not get the name") };
             instance.closing();
             held.send(()).unwrap();
             release.recv().unwrap();
@@ -1408,7 +1232,7 @@ mod tests {
             let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let log = std::rc::Rc::clone(&got);
             let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
-            let claim = claim_on(&at(&address), &event_loop.handle(), Some("quit"), own, move |request, _| log.borrow_mut().push(request), |_| {}, None);
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("quit"), own, move |request, _| log.borrow_mut().push(request), |_| {});
             let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
             ready.send(()).unwrap();
             while !got.borrow().iter().any(|r| r.commands.contains(&Command::Quit)) {
@@ -1442,7 +1266,7 @@ mod tests {
                     answer.give(if id == "nope" { Err(format!("No tab with id {id}")) } else { Ok(()) });
                     count.set(count.get() + 1);
                 }
-            }, |_| {}, None);
+            }, |_| {});
             let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
             ready.send(()).unwrap();
             while served.get() < 2 { event_loop.dispatch(None, &mut ()).unwrap(); }
@@ -1468,7 +1292,7 @@ mod tests {
             // The window takes the close and serves it only later (its queue waits for the first load).
             let claim = claim_on(&at(&address), &event_loop.handle(), Some("later"), own, move |request: Request, answer: Answer| {
                 if !request.commands.is_empty() { keep.borrow_mut().push((std::time::Instant::now(), answer)); }
-            }, |_| {}, None);
+            }, |_| {});
             let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
             ready.send(()).unwrap();
             let mut served = 0;
@@ -1508,7 +1332,7 @@ mod tests {
         let owner = std::thread::spawn(move || {
             let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let own = Request { commands: Vec::new(), activation_token: None };
-            let claim = claim_on(&at(&address), &event_loop.handle(), Some("stands"), own, |_, _| {}, |_| {}, None);
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("stands"), own, |_, _| {}, |_| {});
             let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
             ready.send(()).unwrap();
             // The loop is never dispatched: the window's thread stands while its bus thread is alive.
@@ -1529,7 +1353,7 @@ mod tests {
         let bus = PrivateBus::start("lost");
         let mut event_loop = calloop::EventLoop::<bool>::try_new().unwrap();
         let own = Request { commands: Vec::new(), activation_token: None };
-        let claim = claim_on(&at(&bus.address), &event_loop.handle(), Some("lost"), own, |_, _| {}, |lost: &mut bool| *lost = true, None);
+        let claim = claim_on(&at(&bus.address), &event_loop.handle(), Some("lost"), own, |_, _| {}, |lost: &mut bool| *lost = true);
         let Ok(Claim::First(instance)) = claim else { panic!("the window did not become the first") };
         let mut lost = false;
         event_loop.dispatch(Some(std::time::Duration::ZERO), &mut lost).unwrap();
@@ -1548,7 +1372,7 @@ mod tests {
         let bus = PrivateBus::start("own_end");
         let mut event_loop = calloop::EventLoop::<bool>::try_new().unwrap();
         let own = Request { commands: Vec::new(), activation_token: None };
-        let claim = claim_on(&at(&bus.address), &event_loop.handle(), Some("own_end"), own, |_, _| {}, |lost: &mut bool| *lost = true, None);
+        let claim = claim_on(&at(&bus.address), &event_loop.handle(), Some("own_end"), own, |_, _| {}, |lost: &mut bool| *lost = true);
         let Ok(Claim::First(instance)) = claim else { panic!("the window did not become the first") };
         drop(instance);
         let mut lost = false;
@@ -1584,7 +1408,7 @@ mod tests {
         let bus = PrivateBus::start("hand_over");
         let name = bus_name(Some("hand_over")).unwrap();
         let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
-        let Ok(Claim::First(mut first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("hand_over"), select("/first"), |_, _| {}, |_| {}, None)
+        let Ok(Claim::First(mut first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("hand_over"), select("/first"), |_, _| {}, |_| {})
             else { panic!("the first launch did not become the first") };
         let observer = quick(&at(&bus.address)).unwrap().build().unwrap();
         let mut changes = DBusProxy::new(&observer).and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, name.as_str())])).unwrap();
@@ -1631,7 +1455,7 @@ mod tests {
         drop(receiver);
         let (told, came) = std::sync::mpsc::channel();
         let owner = Builder::address(bus.address.as_str()).unwrap()
-            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None, outcomes: Outcomes::default() }, told }).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, outcomes: Outcomes::default() }, told }).unwrap()
             .name(name.as_str()).unwrap().build().unwrap();
         let (ready, up) = std::sync::mpsc::channel();
         let (acquired_tx, acquired) = std::sync::mpsc::channel();
@@ -1662,7 +1486,7 @@ mod tests {
         drop(receiver);
         let (told, came) = std::sync::mpsc::channel();
         let owner = Builder::address(bus.address.as_str()).unwrap()
-            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None, outcomes: Outcomes::default() }, told }).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, outcomes: Outcomes::default() }, told }).unwrap()
             .name(name.as_str()).unwrap().build().unwrap();
         let (ready, up) = std::sync::mpsc::channel();
         let (acquired_tx, acquired) = std::sync::mpsc::channel();
@@ -1691,7 +1515,7 @@ mod tests {
         let wait = std::time::Duration::from_secs(20);
         let bus = PrivateBus::start("closing_alone");
         let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
-        let Ok(Claim::First(mut first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("closing_alone"), select("/first"), |_, _| {}, |_| {}, None)
+        let Ok(Claim::First(mut first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("closing_alone"), select("/first"), |_, _| {}, |_| {})
             else { panic!("the first launch did not become the first") };
         first.closing();
         let (done, seen) = std::sync::mpsc::channel();
@@ -1725,7 +1549,7 @@ mod tests {
         let wait = std::time::Duration::from_secs(20);
         let bus = PrivateBus::start("queued_death");
         let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
-        let Ok(Claim::First(first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("queued_death"), select("/first"), |_, _| {}, |_| {}, None)
+        let Ok(Claim::First(first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("queued_death"), select("/first"), |_, _| {}, |_| {})
             else { panic!("the first launch did not become the first") };
         let (ready, up) = std::sync::mpsc::channel();
         let (acquired_tx, acquired) = std::sync::mpsc::channel();
@@ -1772,7 +1596,7 @@ mod tests {
                 let own = Request { commands: Vec::new(), activation_token: None };
                 let claim = claim_on(&at(&address), &event_loop.handle(), Some(tag), own, move |request, answer| {
                     if request.commands == [Command::HandOver("x".into())] { *keep.borrow_mut() = Some(answer); arrived.send(()).unwrap(); }
-                }, |_| {}, None);
+                }, |_| {});
                 let Ok(Claim::First(first)) = claim else { panic!("the window did not become the first") };
                 *instance.borrow_mut() = Some(first);
                 up_tx.send(()).unwrap();

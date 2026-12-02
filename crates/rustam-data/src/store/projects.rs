@@ -38,7 +38,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             // No built-in roots: the projects are what `roots` of config.toml names, the registry and the transcripts.
-            // An installation that came from the old hub got its former default once (`import::carry_roots`).
             roots: Vec::new(),
             depth: 1,
             exclude: vec!["google-gen".into(), "claude-hub/app/target".into()],

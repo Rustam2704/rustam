@@ -63,6 +63,9 @@ pub struct ViewState {
     /// are listed. Folded at start, kept when another project is chosen (the old hub's `sessions_expanded`, a field in
     /// memory: not kept in the state file).
     pub sessions_open: bool,
+    /// The header "Open" of the session column is folded: the open rows and the background jobs under it are not listed,
+    /// as a folded "Sessions" hides the saved ones. Open at start, kept when another project is chosen, in memory only.
+    pub open_folded: bool,
     /// The chosen project has two rows (pinned or recent, and under "All projects") and the owner clicked the second one:
     /// that row is the one marked. Cleared whenever another project is chosen (`Ui::reselect`), so a project reached
     /// another way — a tab, a new project, a command line — is marked in its first row, as the old hub's
@@ -136,7 +139,7 @@ impl Room {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, bar_icons: 0.0, bar_ladder: Default::default(), columns_over: false, bar_more: false, column_least: [0.0; 2], kept_open: None, measured: Measured::default(), draft_h: 0 } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, open_folded: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, bar_icons: 0.0, bar_ladder: Default::default(), columns_over: false, bar_more: false, column_least: [0.0; 2], kept_open: None, measured: Measured::default(), draft_h: 0 } }
 }
 impl ViewState {
     /// The height the columns have: the window's less the notice lane over them.
@@ -394,9 +397,11 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     let letters = |s: &SessionRow| tall(super::permission::with_row_mark(super::ask::with_row_badge(rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)), asks_of(state, s)), super::permission::asks(model, s.terminal.as_deref())));
     let (open, saved, delegates) = column_groups(model, state);
     out.push((HEAD_H, open_band()));
-    out.extend(open.into_iter().map(letters));
-    // The background jobs stand under the open rows, as in the list (`session_entries`).
-    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push(tall(rail_letters(background_key(b.id), &b.name, b.status, false))); }
+    if !state.open_folded {
+        out.extend(open.into_iter().map(letters));
+        // The background jobs stand under the open rows, as in the list (`session_entries`).
+        for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push(tall(rail_letters(background_key(b.id), &b.name, b.status, false))); }
+    }
     out.push((HEAD_H, sessions_band()));
     if state.sessions_open { out.extend(saved.into_iter().map(letters)); }
     if state.sessions_open && !delegates.is_empty() {
@@ -405,7 +410,10 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     }
     // The rail row chosen is `#14384a` (`.rail-row.rail-selected`, `style.css:89`), as the list's.
     for (_, n) in &mut out { if let Some(fills) = &mut n.style.fill { fills.selected = Some(SESSION_SELECTED); } }
-    lined(out, RAIL_LINE)
+    let mut out = lined(out, RAIL_LINE);
+    // The words "No sessions" of the list keep their place empty in the rail (no line under either).
+    if no_sessions(model, state) { out.push(place(no_sessions_key(), ROW_H)); }
+    out
 }
 /// The side of the picture of a band of the session column (`sidebar.rs:162`, `SECTION_PX`).
 const BAND_PICTURE: f32 = 44.0;
@@ -424,8 +432,17 @@ fn session_band(key: Key, picture: &str, tip: &str, folds: bool) -> Node {
     n.children.push(icon);
     n
 }
-/// The band of the open sessions: no fold (the old hub's `header:open` has no action).
-fn open_band() -> Node { session_band(Key::from_text("open-header"), super::theme_icons::SECTION_OPEN, "Open sessions", false) }
+/// The band of the open sessions: it folds them and the background jobs under them, as "Sessions" folds the saved ones.
+fn open_band() -> Node { session_band(open_header_key(), super::theme_icons::SECTION_OPEN, "Open sessions", true) }
+/// The key of the header "Open" of the session column (its fold).
+pub fn open_header_key() -> Key { Key::from_text("open-header") }
+/// The key of the words "No sessions" under the bands of a project that has no session of any kind.
+pub fn no_sessions_key() -> Key { Key::from_text("no-sessions") }
+/// The chosen project has no row for the session column at all: no open or saved session, no delegate's run, no
+/// background job. The column then says so under its bands, instead of standing empty as if still loading.
+fn no_sessions(model: &Model, state: &ViewState) -> bool {
+    !model.sessions.iter().any(|s| s.project_id == state.selected_project) && !model.background.iter().any(|b| b.project_id == state.selected_project)
+}
 /// The band of the saved conversations: it folds them (the old hub's `header:sessions`, `Action::ToggleSessions`).
 fn sessions_band() -> Node { session_band(sessions_header_key(), super::theme_icons::SECTION_CLOSED, "Closed sessions", true) }
 /// The sessions of the selected project in the order of the column (open, then saved while "Sessions" is open, then the
@@ -433,6 +450,7 @@ fn sessions_band() -> Node { session_band(sessions_header_key(), super::theme_ic
 /// in neither.
 pub fn session_ring(model: &Model, state: &ViewState) -> Vec<u64> {
     let (open, saved, delegates) = column_groups(model, state);
+    let open = if state.open_folded { Vec::new() } else { open };
     let saved = if state.sessions_open { saved } else { Vec::new() };
     let delegates = if state.sessions_open && state.delegates_open { delegates } else { Vec::new() };
     open.into_iter().chain(saved).chain(delegates).map(|s| s.id).collect()
@@ -529,6 +547,9 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
     // band before it looks at the tabs).
     out.push((HEAD_H,open_band()));
+    // A folded "Open" lists neither the open rows nor the background jobs that follow them.
+    let open = if state.open_folded { Vec::new() } else { open };
+    let background = model.background.iter().filter(|b| !state.open_folded && b.project_id == state.selected_project);
     // The open rows are dragged to a new place (the order of the tabs); the line shows where a drop would put the row.
     out.extend(open.into_iter().map(|s| {
         let (h, mut item) = row(s);
@@ -537,7 +558,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     }));
     // The project's background jobs follow the open rows under "Open", with no header of their own (the old hub's
     // `workspace.rs:440-445`: a running job is one more open row).
-    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) {
+    for b in background {
         let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
         item.behave.tooltip = Some(b.name.clone());
         out.push(with_time(session_shape(item, SESSION_ROW_H), &b.time));
@@ -554,7 +575,10 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         out.push((SESSION_ROW_H, fold));
         if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
     }
-    lined(out, RAIL_LINE)
+    let mut out = lined(out, RAIL_LINE);
+    // A project with no session of any kind says so under the bands (no line under the words: they are no row).
+    if no_sessions(model, state) { out.push((ROW_H, note_row(no_sessions_key(), "No sessions"))); }
+    out
 }
 /// Where the row `key` lies in the list that holds it, as `view` makes the lists: the list's scroller and the row's top
 /// and bottom in its content, device px (the sums `vscroll` lays the rows out by). `None`: no list holds it (its section
@@ -1259,7 +1283,7 @@ pub(super) mod delegate_tests {
         }
     }
     /// The old hub's bands of the session column (`workspace.rs:486-495`, `:528-535`): its pictures alone, no words, the
-    /// tooltips "Open sessions" and "Closed sessions"; the open band has no action and no highlight.
+    /// tooltips "Open sessions" and "Closed sessions"; both bands fold, with a highlight under the pointer.
     #[test]
     fn the_session_bands_are_the_old_pictures_with_their_tooltips() {
         let model = Model::sample();
@@ -1269,7 +1293,7 @@ pub(super) mod delegate_tests {
         assert_eq!(band_picture(&entries, sessions_header_key()).as_deref(), Some(crate::ui::theme_icons::SECTION_CLOSED));
         assert_eq!(label(&entries, key), None, "no words");
         let head = entries.iter().map(|(_, n)| n).find(|n| n.key == key).unwrap();
-        assert!(!head.behave.hover && !head.behave.click && head.style.fill.as_ref().is_some_and(|f| f.hover.is_none()), "no action, no highlight");
+        assert!(head.behave.hover && head.behave.click && head.style.fill.as_ref().is_some_and(|f| f.hover.is_some()), "it folds, with a highlight");
         assert_eq!(head.behave.tooltip.as_deref(), Some("Open sessions"));
         // The folding band keeps its click and its highlight.
         let sessions = entries.iter().map(|(_, n)| n).find(|n| n.key == sessions_header_key()).unwrap();
@@ -1319,11 +1343,11 @@ pub(super) mod delegate_tests {
         let mut model = with_delegates();
         model.background.push(crate::ui::model::BgRow { id: 1, project_id: 0, name: "bg".into(), subtitle: String::new(), time: String::new(), status: Status::Working, job: "job".into() });
         let lane = crate::ui::reorder::Lane::default();
-        for (sessions_open, delegates_open) in [(false, false), (true, false), (true, true)] {
-            let state = ViewState { sessions_open, delegates_open, ..ViewState::default() };
+        for (sessions_open, delegates_open, open_folded, selected_project) in [(false, false, false, 0), (true, false, false, 0), (true, true, false, 0), (true, true, true, 0), (true, true, false, 39)] {
+            let state = ViewState { sessions_open, delegates_open, open_folded, selected_project, ..ViewState::default() };
             let full: Vec<_> = session_entries(&model, &state, &lane).iter().map(|(h, n)| (*h, n.key)).collect();
             let rail: Vec<_> = session_rail_entries(&model, &state).iter().map(|(h, n)| (*h, n.key)).collect();
-            assert_eq!(rail, full, "sessions open {sessions_open}, runs open {delegates_open}");
+            assert_eq!(rail, full, "sessions open {sessions_open}, runs open {delegates_open}, open folded {open_folded}, project {selected_project}");
         }
         let state = ViewState { sessions_open: true, ..ViewState::default() };
         let rail = session_rail_entries(&model, &state);
@@ -1421,6 +1445,36 @@ pub(super) mod delegate_tests {
         assert!(r.ui.state.sessions_open && r.ui.laid.get(session_key(12)).is_some());
         r.ui.run_script(ScriptAction::SelectProject(1), &mut r.cx);
         assert!(r.ui.state.sessions_open, "the fold is the column's, not the project's (the old hub keeps it)");
+    }
+    /// RU-91 (s4lists): "Open" folds like the other headers — its open rows and the background jobs under them go, Ctrl+Tab
+    /// walks none of them, a click or `open-toggle` brings them back, a script's step on an open row opens it first;
+    /// a project with no session at all says "No sessions" under the bands (one with saved ones only does not).
+    #[test]
+    fn open_folds_like_the_other_headers_and_an_empty_project_says_no_sessions() {
+        assert!(matches!(parse_script("open-toggle").unwrap()[..], [ScriptAction::OpenToggle]));
+        let mut model = with_delegates();
+        model.background.push(crate::ui::model::BgRow { id: 1, project_id: 0, name: "bg".into(), subtitle: String::new(), time: String::new(), status: Status::Working, job: "job".into() });
+        let open_row = model.sessions.iter().find(|s| s.project_id == 0 && s.live).unwrap().id;
+        let mut r = rig(model);
+        assert!(r.ui.laid.get(session_key(open_row)).is_some() && r.ui.laid.get(background_key(1)).is_some());
+        assert!(r.ui.laid.get(no_sessions_key()).is_none(), "a project with sessions has no such words");
+        press(&mut r, open_header_key(), 0x110);
+        assert!(r.ui.state.open_folded && r.ui.laid.get(session_key(open_row)).is_none() && r.ui.laid.get(background_key(1)).is_none(), "folded: no open row, no job");
+        assert!(r.ui.laid.get(session_key(12)).is_some(), "the saved rows stay");
+        assert!(!session_ring(&r.ui.model, &r.ui.state).contains(&open_row), "a folded row is not walked");
+        press(&mut r, open_header_key(), 0x110);
+        assert!(!r.ui.state.open_folded && r.ui.laid.get(session_key(open_row)).is_some());
+        r.ui.run_script(ScriptAction::OpenToggle, &mut r.cx);
+        assert!(r.ui.state.open_folded && r.ui.laid.get(session_key(open_row)).is_none());
+        assert!(r.ui.unfold_for(open_row) && !r.ui.state.open_folded, "a step on an open row opens the fold first");
+        r.ui.run_script(ScriptAction::SelectProject(39), &mut r.cx);
+        let words = |entries: Vec<(f32, Node)>| entries.into_iter().find(|(_, n)| n.key == no_sessions_key()).and_then(|(_, n)| match n.kind { Kind::Leaf(Leaf::Text(spec)) => Some(spec.spans.iter().map(|s| s.text.as_str()).collect::<String>()), _ => None });
+        assert_eq!(words(session_entries(&r.ui.model, &r.ui.state, &crate::ui::reorder::Lane::default())).as_deref(), Some("No sessions"));
+        assert!(r.ui.laid.get(no_sessions_key()).is_some(), "the empty project's column says so");
+        // Saved conversations only: no words, the rows are under "Sessions".
+        let saved_only = Model { sessions: r.ui.model.sessions.iter().filter(|s| !s.live).cloned().collect(), background: Vec::new(), ..r.ui.model.clone() };
+        let state = ViewState { sessions_open: false, ..ViewState::default() };
+        assert_eq!(words(session_entries(&saved_only, &state, &crate::ui::reorder::Lane::default())), None);
     }
     /// "N open, M saved sessions" counts as the column groups: the delegates' saved runs are no saved sessions (the old
     /// hub's `workspace.rs:447`), an open run is open. Project 0 of the sample: 15 open rows (one a run), 2 saved.
