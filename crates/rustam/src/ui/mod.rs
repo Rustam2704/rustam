@@ -243,11 +243,12 @@ impl Ui {
             Fixed::RegistryAside => self.ask_set_aside(cx),
         }
     }
-    /// The headers that fold: the four sections of the project column, the delegates, the sessions.
+    /// The headers that fold: the four sections of the project column, the delegates, the sessions, the open ones.
     fn click_toggle(&mut self, key: Key) -> Option<bool> {
         if let Some(i) = (0..4).find(|i| Key::from_text("section").child_number(*i as u64) == key) { self.state.collapsed[i] = !self.state.collapsed[i]; self.persist_collapsed(); }
         else if key == view::delegates_key() { self.state.delegates_open = !self.state.delegates_open; }
         else if key == view::sessions_header_key() { self.state.sessions_open = !self.state.sessions_open; }
+        else if key == view::open_header_key() { self.state.open_folded = !self.state.open_folded; }
         else { return None; }
         Some(true)
     }
