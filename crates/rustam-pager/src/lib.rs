@@ -118,6 +118,13 @@ impl Pager {
         self.heights[index].unwrap_or(self.estimate).max(0)
     }
 
+    /// Where a point `inner` px into the slot of a paragraph `was` px high falls in its slot at the height `height`: inside the
+    /// text at the same fraction of it, inside the gap after the text as far into the gap. A view whose top stood in the gap
+    /// under a short paragraph was clamped to the end of the text, and the text jumped down by what of the gap was above.
+    fn place_in_slot(&self, inner: i64, was: i64, height: i64) -> i64 {
+        if inner < was { inner * height / was } else { height + (inner - was).min(i64::from(self.gap)) }
+    }
+
     /// Remembers a height, returns the change of the slot.
     fn set_height(&mut self, index: usize, height: i32) -> i64 {
         let height = height.max(0);
@@ -290,7 +297,7 @@ impl Pager {
             Some(Keep::End) => self.offset = self.max_offset(self.viewport),
             // Until measured the paragraph has the estimate: the view is put in it at the same fraction of that.
             Some(Keep::At { index, inner, height }) => {
-                self.offset = self.y_of(index) + inner * i64::from(self.estimate) / height;
+                self.offset = self.y_of(index) + self.place_in_slot(inner, height, i64::from(self.estimate));
             }
             Some(Keep::Into { .. }) | None => {}
         }
@@ -408,7 +415,7 @@ impl Pager {
                     self.set_height(index, height);
                 }
                 let height = i64::from(self.height_of(index));
-                self.offset = self.y_of(index) + (inner * height / was).min(height);
+                self.offset = self.y_of(index) + self.place_in_slot(inner, was, height);
                 settling = true;
             }
             Some(Keep::End) => {
@@ -420,7 +427,8 @@ impl Pager {
                     let height = measure(&self.items[index], self.width);
                     self.set_height(index, height);
                 }
-                self.offset = self.y_of(index) + inner.min(i64::from(self.height_of(index)));
+                // The place is kept in px within the paragraph's slot, the gap after its text included.
+                self.offset = self.y_of(index) + inner.min(i64::from(self.height_of(index)) + i64::from(self.gap));
                 settling = true;
             }
             Some(Keep::At { .. } | Keep::Into { .. }) | None => {}

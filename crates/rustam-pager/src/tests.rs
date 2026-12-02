@@ -618,3 +618,24 @@ fn a_height_refined_later_moves_no_text_in_the_view() {
     p.refine(inside, p.heights[inside].unwrap() + 200);
     assert_eq!((screen(&p, top + 1), screen(&p, inside + 1)), (first, below + 200));
 }
+
+/// The top of the view in the gap under a short paragraph: a new list and forgotten heights keep it there. The place was
+/// clamped to the end of the paragraph's text, and the text below jumped down by what of the gap was above the view.
+#[test]
+fn a_view_whose_top_is_in_the_gap_under_a_paragraph_stays_there() {
+    let short = |_: &Item, _: i32| 13;
+    let mut p = Pager::new(48, 14);
+    p.set_width(50);
+    p.set_items((0..40).map(|i| text_item(i, "short")).collect());
+    p.window(100, 20, &mut |it: &Item, w: i32| short(it, w));
+    // Paragraph 10's slot is 13 of text and 14 of gap: the top of the view 20 px into it is 7 px into the gap.
+    p.scroll_by(p.y_of(10) + 20 - p.offset(), 100);
+    let at = p.window(100, 20, &mut |it: &Item, w: i32| short(it, w)).offset;
+    assert_eq!(at, p.y_of(10) + 20);
+    p.set_items((0..50).map(|i| text_item(i, "short")).collect());
+    let w = p.window(100, 20, &mut |it: &Item, w: i32| short(it, w));
+    assert_eq!(w.offset, at, "a new list with more paragraphs at the end keeps the view");
+    p.forget_heights();
+    let w = p.window(100, 20, &mut |it: &Item, w: i32| short(it, w));
+    assert_eq!(w.offset, p.y_of(10) + 20, "the heights measured again keep the view as far into the gap");
+}
