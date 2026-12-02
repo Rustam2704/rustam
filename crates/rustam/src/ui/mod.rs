@@ -1003,6 +1003,8 @@ impl Ui {
         // event as the compositor gave it (`for_pane`) — its encoder needs the real letter of the active layout.
         let for_pane = ev.clone();
         let ev = latin_for_window(ev);
+        // The window's clipboard took a copied picture (`gallery.rs`).
+        if matches!(ev, InputEvent::ImageCopied) { self.gallery_copied(cx); return; }
         // The tooltip sees every input first and takes none (see `tooltip.rs`).
         self.tip_event(&ev, cx);
         // A press elsewhere takes the Reports panel's selection away, before any part takes the press (`report.rs`).

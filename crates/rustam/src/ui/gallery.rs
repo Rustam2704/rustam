@@ -14,7 +14,9 @@
 //!
 //! The right button on a picture (a thumbnail, the viewer's picture) opens its menu, "Copy image" and "Copy path"
 //! (`Target::Image`). "Copy image" reads the file and makes it PNG on a thread of its own (`image_copy`); the copy comes
-//! back through the loop's channel and goes to the window's clipboard (`Cx::copy_image`) with a toast.
+//! back through the loop's channel and goes to the window's clipboard with the ticket of its ask (`Cx::ask_image_copy`,
+//! `Cx::copy_image`); the clipboard takes it only when no copy was asked after it, and says so (`InputEvent::ImageCopied`,
+//! a toast).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -166,11 +168,9 @@ pub struct Gallery {
     /// The raster ids of the last prepare and the picture each names.
     ids: HashMap<u64, Want>,
     made: Rc<RefCell<VecDeque<Made>>>,
-    /// The copies made ready off the loop, each with the number of its ask (`Ui::gallery_wake`).
+    /// The copies made ready off the loop, each with the ticket of its ask (`Cx::ask_image_copy`); the window's clipboard
+    /// decides whether it is still wanted (`clipboard::Order`).
     copied: Rc<RefCell<VecDeque<(u64, Copied)>>>,
-    /// The number of the last "Copy image" asked: only its copy goes to the clipboard, so a slow big picture that is
-    /// ready after a later one does not take its place.
-    asked: u64,
     jobs: Option<std::sync::mpsc::Sender<Want>>,
     /// The loop's channel, for the thread of each copy.
     done: Option<channel::Sender<Done>>,
@@ -204,9 +204,7 @@ impl Gallery {
     }
     /// "Copy image": the file is read and made ready on a thread of its own (a big picture does not hold the thumbnails
     /// back); the copy comes back through `take_copies`. Without a loop (a test) it is made at once.
-    fn copy(&mut self, path: PathBuf) {
-        self.asked += 1;
-        let n = self.asked;
+    fn copy(&mut self, path: PathBuf, n: u64) {
         if let Some(tx) = self.done.clone() {
             let job = path.clone();
             let thread = std::thread::Builder::new().name("rustam-copy".into()).spawn(move || {
@@ -218,11 +216,8 @@ impl Gallery {
         }
         self.copied.borrow_mut().push_back((n, image_copy(&path)));
     }
-    /// The copies made ready since the last take; only the last one asked counts (the earlier asks were replaced by it).
-    fn take_copies(&mut self) -> Vec<Copied> {
-        let asked = self.asked;
-        self.copied.borrow_mut().drain(..).filter(|(n, _)| *n == asked).map(|(_, copied)| copied).collect()
-    }
+    /// The copies made ready since the last take, with the tickets of their asks.
+    fn take_copies(&mut self) -> Vec<(u64, Copied)> { self.copied.borrow_mut().drain(..).collect() }
     /// The files the panels show as thumbnails, at the window's scale, and the viewer's pixel box: what is new is asked of
     /// the worker, what is shown no more goes.
     pub(super) fn prepare(&mut self, thumbs: &[PathBuf], scale120: u32, viewer_px: (u32, u32)) {
@@ -367,15 +362,18 @@ impl Ui {
         if self.gallery.take() { self.rebuild(cx); }
         self.gallery_copies(cx);
     }
-    /// The copies the worker made ready: each becomes the clipboard's, and a toast says so (or why it could not).
+    /// The copies made ready: each goes to the window's clipboard with the ticket of its ask (it takes it when no copy was
+    /// asked after it, and says so: `gallery_copied`); one that could not be made says why.
     fn gallery_copies(&mut self, cx: &mut Cx) {
-        for copied in self.gallery.take_copies() {
+        for (ticket, copied) in self.gallery.take_copies() {
             match copied {
-                Ok(image) => { cx.copy_image(image); self.toast("Image copied!", cx); }
+                Ok(image) => cx.copy_image(ticket, image),
                 Err(why) => self.toast_error(format!("Could not copy the image: {why}"), cx),
             }
         }
     }
+    /// The window's clipboard took a copied picture (`InputEvent::ImageCopied`): a toast says so.
+    pub(super) fn gallery_copied(&mut self, cx: &mut Cx) { self.toast("Image copied!", cx); }
     /// The file of the picture at the device point `p`: the open viewer's picture (where it is drawn in its box), or, with
     /// the viewer closed, a thumbnail of a panel.
     fn picture_at(&self, p: Point) -> Option<PathBuf> {
@@ -407,7 +405,12 @@ impl Ui {
     pub(super) fn image_menu_act(&mut self, act: Act, cx: &mut Cx) {
         let Some(path) = self.gallery.menu.take() else { return };
         match act {
-            Act::CopyImage => { self.gallery.copy(path); self.gallery_copies(cx); }
+            Act::CopyImage => {
+                // The ask takes its place among the copies now; its picture comes when it is made ready.
+                let ticket = cx.ask_image_copy();
+                self.gallery.copy(path, ticket);
+                self.gallery_copies(cx);
+            }
             Act::CopyImagePath => { cx.copy(Board::Clipboard, path.display().to_string()); self.toast("Path copied!", cx); }
             _ => {}
         }
@@ -531,22 +534,6 @@ pub(in crate::ui) mod tests {
         std::fs::write(&text, "not a picture").unwrap();
         assert!(image_copy(&text).is_err_and(|why| why.contains("not a PNG")));
         assert!(image_copy(&dir.path().join("gone.png")).is_err());
-    }
-    /// Two "Copy image" asked one after the other: the copy of the first that is ready after the second's is dropped, so
-    /// the clipboard holds the picture asked last.
-    #[test]
-    fn only_the_last_asked_copy_goes_to_the_clipboard() {
-        let dir = rustam_testdir::TestDir::new("gallery", "last-copy");
-        let (a, b) = (png(dir.path(), "a.png", 4, 4), png(dir.path(), "b.png", 6, 6));
-        let mut g = Gallery::default();
-        g.copy(a.clone());
-        g.copy(b.clone());
-        // The first one's copy comes after the second's.
-        let first = g.copied.borrow_mut().pop_front().expect("a's copy");
-        g.copied.borrow_mut().push_back(first);
-        let paths: Vec<PathBuf> = g.take_copies().into_iter().map(|c| c.expect("copied").path).collect();
-        assert_eq!(paths, [b]);
-        assert!(g.take_copies().is_empty());
     }
 
     #[test]

@@ -323,11 +323,9 @@ impl Win {
         if let Some(ask) = cx.take_hand_over() {
             self.begin_hand_over(ask);
         }
-        for (board, text) in cx.take_copies() {
-            self.clipboard.copy(board, text, &self.qh);
-        }
-        for image in cx.take_image_copies() {
-            self.clipboard.copy_image(image, &self.qh);
+        // Texts and pictures in the order they were asked: the clipboard decides which ask is the latest.
+        for ask in cx.take_copy_asks() {
+            if self.clipboard.ask(ask, &self.qh) { self.events.push(InputEvent::ImageCopied); }
         }
         if let Some(area) = cx.take_ime() {
             self.text_input.want(area.map(|a| a.rect));

@@ -24,7 +24,7 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 
 use super::window::Win;
-use crate::app::{Board, ImageCopy, PasteAsk, Pasted};
+use crate::app::{Board, CopyAsk, ImageCopy, PasteAsk, Pasted};
 
 /// Reading more than this from a pipe is cut off: the paste becomes `Pasted::Empty`.
 pub const READ_LIMIT: usize = 64 * 1024 * 1024;
@@ -209,6 +209,27 @@ struct Own<S> {
     held: Held,
 }
 
+/// The order of the copies asked of the window (`CopyAsk`, in the order they were asked, pass after pass): the one owner of
+/// "which ask is the latest". A picture is made ready off the loop and comes later than its ask; it is taken only when its
+/// ask is still the latest one on the clipboard.
+#[derive(Default)]
+pub struct Order {
+    /// The picture ask that is the latest ask on the clipboard, while its picture is not there yet.
+    awaited: Option<u64>,
+}
+impl Order {
+    /// Whether the ask is to be done now: a text always (one on the clipboard ends the wait for a picture), a picture only
+    /// as the answer to the latest ask; an ask of a picture only starts its wait.
+    pub fn take(&mut self, ask: &CopyAsk) -> bool {
+        match ask {
+            CopyAsk::Text(Board::Clipboard, _) => { self.awaited = None; true }
+            CopyAsk::Text(Board::Primary, _) => true,
+            CopyAsk::ImageAsked(ticket) => { self.awaited = Some(*ticket); false }
+            CopyAsk::Image(ticket, _) => self.awaited.take_if(|awaited| awaited == ticket).is_some(),
+        }
+    }
+}
+
 /// Devices, managers and the sources this window owns. One instance in `Win`.
 pub struct Clipboard {
     data_manager: Option<DataDeviceManagerState>,
@@ -217,6 +238,8 @@ pub struct Clipboard {
     primary_device: Option<PrimarySelectionDevice>,
     own_clipboard: Option<Own<CopyPasteSource>>,
     own_primary: Option<Own<PrimarySelectionSource>>,
+    /// The order of the copies asked: a picture that comes late is not put over a later ask.
+    order: Order,
     /// Serial of the latest key or button event: the compositor accepts a new selection only with it.
     serial: u32,
 }
@@ -230,7 +253,18 @@ impl Clipboard {
             primary_device: None,
             own_clipboard: None,
             own_primary: None,
+            order: Order::default(),
             serial: 0,
+        }
+    }
+    /// One copy asked of the window, in the order asked (`Order`): a text becomes the board's, a picture the clipboard's
+    /// when its ask is still the latest. True when a picture was put on the clipboard.
+    pub fn ask(&mut self, ask: CopyAsk, qh: &QueueHandle<Win>) -> bool {
+        if !self.order.take(&ask) { return false; }
+        match ask {
+            CopyAsk::Text(board, text) => { self.copy(board, text, qh); false }
+            CopyAsk::Image(_, image) => self.copy_image(image, qh),
+            CopyAsk::ImageAsked(_) => false,
         }
     }
     /// The first seat gets the devices; they live as long as the window.
@@ -288,15 +322,16 @@ impl Clipboard {
     }
     /// Become the owner of the clipboard with this picture: the source offers `image_types` and holds their bytes until
     /// the compositor cancels it.
-    pub fn copy_image(&mut self, image: ImageCopy, qh: &QueueHandle<Win>) {
+    fn copy_image(&mut self, image: ImageCopy, qh: &QueueHandle<Win>) -> bool {
         let (Some(m), Some(d)) = (&self.data_manager, &self.data_device) else {
             eprintln!("rustam: no data device manager, image copy dropped");
-            return;
+            return false;
         };
         let types = image_types(image);
         let source = m.create_copy_paste_source(qh, types.iter().map(|(mime, _)| *mime));
         source.set_selection(d, self.serial);
         self.own_clipboard = Some(Own { source, held: Held::Image(types) });
+        true
     }
     /// The text of the selection if this window is its owner with a text.
     pub fn own_text(&self, board: Board) -> Option<Rc<str>> {
@@ -584,6 +619,36 @@ mod tests {
             Pasted::Picture { mime: "image/png".into(), bytes: b"\x89PNG".to_vec() }
         );
         assert_eq!(finish(&Kind::Picture("image/png".into()), b""), Pasted::Picture { mime: "image/png".into(), bytes: Vec::new() }, "its receiver tells it could not be read");
+    }
+
+    /// The asks `asks` in order through `Order`: which of them are done.
+    fn done(asks: &[CopyAsk]) -> Vec<CopyAsk> {
+        let mut order = Order::default();
+        asks.iter().filter(|a| order.take(a)).cloned().collect()
+    }
+    fn picture(name: &str) -> ImageCopy { ImageCopy { mime: "image/png", bytes: b"\x89PNG".to_vec(), png: None, path: name.into() } }
+    #[test]
+    fn a_text_copied_while_a_picture_is_made_ready_stays_on_the_clipboard() {
+        let text = CopyAsk::Text(Board::Clipboard, "typed".into());
+        let asks = [CopyAsk::ImageAsked(7), text.clone(), CopyAsk::Image(7, picture("/p/a.png"))];
+        assert_eq!(done(&asks), [text], "the picture that comes after the text is dropped");
+        // A primary selection made meanwhile is another board: the picture still goes to the clipboard.
+        let primary = CopyAsk::Text(Board::Primary, "selected".into());
+        let asks = [CopyAsk::ImageAsked(8), primary.clone(), CopyAsk::Image(8, picture("/p/a.png"))];
+        assert_eq!(done(&asks), [primary, CopyAsk::Image(8, picture("/p/a.png"))]);
+    }
+    #[test]
+    fn of_two_pictures_asked_the_second_is_on_the_clipboard_whichever_is_ready_first() {
+        let (a, b) = (CopyAsk::Image(1, picture("/p/a.png")), CopyAsk::Image(2, picture("/p/b.png")));
+        assert_eq!(done(&[CopyAsk::ImageAsked(1), CopyAsk::ImageAsked(2), a.clone(), b.clone()]), std::slice::from_ref(&b));
+        assert_eq!(done(&[CopyAsk::ImageAsked(1), CopyAsk::ImageAsked(2), b.clone(), a.clone()]), std::slice::from_ref(&b), "the first, late, does not replace it");
+        assert_eq!(done(&[CopyAsk::ImageAsked(2), b.clone(), b.clone()]), [b], "taken once");
+    }
+    #[test]
+    fn a_picture_asked_after_a_text_is_on_the_clipboard() {
+        let text = CopyAsk::Text(Board::Clipboard, "typed".into());
+        let image = CopyAsk::Image(3, picture("/p/a.png"));
+        assert_eq!(done(&[text.clone(), CopyAsk::ImageAsked(3), image.clone()]), [text, image]);
     }
 
     fn offered(types: &[(&'static str, Rc<[u8]>)]) -> Vec<&'static str> {

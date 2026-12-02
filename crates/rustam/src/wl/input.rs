@@ -65,6 +65,8 @@ pub enum InputEvent {
         board: crate::app::Board,
         content: crate::app::Pasted,
     },
+    /// The picture of a `Cx::copy_image` became the clipboard's (no other copy was asked after its ask).
+    ImageCopied,
     /// Text being composed by the input method, drawn at the cursor and not yet sent to the program; `cursor` is the
     /// input method's own caret or marked range, in bytes of `text`. An empty text: there is no preview.
     Preedit { text: String, cursor: Option<(usize, usize)> },

@@ -294,6 +294,21 @@ pub struct ImageCopy {
     pub path: PathBuf,
 }
 
+/// One ask of a copy, in the order the content made them: the window's clipboard decides by this order alone
+/// (`clipboard::Order`), so a picture made ready late never replaces what was asked after it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CopyAsk {
+    /// `Cx::copy`: this text on this board.
+    Text(Board, String),
+    /// `Cx::ask_image_copy`: "Copy image" was asked and its picture (this ticket) is being made ready off the loop.
+    ImageAsked(u64),
+    /// `Cx::copy_image`: the picture of that ask is ready; it goes on the clipboard only when no other ask on the clipboard
+    /// came after its own.
+    Image(u64, ImageCopy),
+}
+/// The tickets of the asks of a picture copy: unique in the process (they name an ask, the clipboard orders them).
+static IMAGE_TICKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Where the input method is wanted: the cell of the text cursor, in points of the window. The candidate
 /// popup of the input method stands next to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,8 +341,8 @@ pub struct HandOverAsk {
 pub struct Cx {
     now: Instant,
     ime: Option<Option<ImeArea>>,
-    copies: Vec<(Board, String)>,
-    image_copies: Vec<ImageCopy>,
+    /// The copies asked in this pass, texts and pictures in one row, in the order they were asked.
+    copies: Vec<CopyAsk>,
     /// The pastes asked in this pass, each with the ticket of whoever asked (`PasteAsk`).
     pastes: Vec<PasteAsk>,
     picture_pastes: Vec<PasteAsk>,
@@ -356,7 +371,7 @@ impl Default for Cx {
 impl Cx {
     /// A pass at `now`, without the text engine.
     pub fn new(now: Instant) -> Self {
-        Self { now, ime: None, copies: Vec::new(), image_copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), shift: Shift::None, marked: (0, 0), deadline: None, timer: None, quit: false, hand_over: None, hide_pointer: None, cursor: None, text: None, scale120: 0, resize: None }
+        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), shift: Shift::None, marked: (0, 0), deadline: None, timer: None, quit: false, hand_over: None, hide_pointer: None, cursor: None, text: None, scale120: 0, resize: None }
     }
     pub fn with_text(text: Rc<RefCell<Fonts>>, scale120: u32, now: Instant) -> Self {
         Self { text: Some(text), scale120, ..Self::new(now) }
@@ -403,14 +418,30 @@ impl Cx {
     }
     /// Become the owner of the selection with this text (call it while handling a key or button event).
     pub fn copy(&mut self, board: Board, text: String) {
-        self.copies.push((board, text));
+        self.copies.push(CopyAsk::Text(board, text));
     }
-    /// Become the owner of the clipboard with this picture (its bytes were read and encoded on a worker).
-    pub fn copy_image(&mut self, image: ImageCopy) {
-        self.image_copies.push(image);
+    /// "Copy image" is asked: it takes its place in the order of the copies now, before its picture is made ready; the
+    /// ticket names it when the picture comes (`copy_image`).
+    pub fn ask_image_copy(&mut self) -> u64 {
+        let ticket = IMAGE_TICKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.copies.push(CopyAsk::ImageAsked(ticket));
+        ticket
     }
+    /// The picture of the ask `ticket` is ready (read and encoded off the loop): the clipboard takes it unless another
+    /// copy was asked after it. The window says `InputEvent::ImageCopied` when it took it.
+    pub fn copy_image(&mut self, ticket: u64, image: ImageCopy) {
+        self.copies.push(CopyAsk::Image(ticket, image));
+    }
+    /// The copies asked, texts and pictures in the order they were asked.
+    pub fn take_copy_asks(&mut self) -> Vec<CopyAsk> {
+        std::mem::take(&mut self.copies)
+    }
+    /// The pictures made ready (the other asks stay).
+    #[cfg(test)]
     pub fn take_image_copies(&mut self) -> Vec<ImageCopy> {
-        std::mem::take(&mut self.image_copies)
+        let (images, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.copies).into_iter().partition(|a| matches!(a, CopyAsk::Image(..)));
+        self.copies = rest;
+        images.into_iter().filter_map(|a| match a { CopyAsk::Image(_, image) => Some(image), _ => None }).collect()
     }
     /// Ask for what lies in the selection; the answer comes as `InputEvent::Pasted`.
     pub fn paste(&mut self, board: Board) {
@@ -444,8 +475,12 @@ impl Cx {
     pub fn take_ime(&mut self) -> Option<Option<ImeArea>> {
         self.ime.take()
     }
+    /// The texts copied (the other asks stay).
+    #[cfg(test)]
     pub fn take_copies(&mut self) -> Vec<(Board, String)> {
-        std::mem::take(&mut self.copies)
+        let (texts, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.copies).into_iter().partition(|a| matches!(a, CopyAsk::Text(..)));
+        self.copies = rest;
+        texts.into_iter().filter_map(|a| match a { CopyAsk::Text(board, text) => Some((board, text)), _ => None }).collect()
     }
     #[cfg(test)]
     pub fn take_pastes(&mut self) -> Vec<Board> {

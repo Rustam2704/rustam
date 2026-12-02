@@ -1077,14 +1077,18 @@ mod tests {
         r.ui.run_script(ScriptAction::Report(Step::ImageMenu(0, 0, 1)), &mut r.cx);
         assert_eq!(menu(&r), image_menu, "the picture's menu, not the text's");
         r.ui.run_script(ScriptAction::MenuItem(0), &mut r.cx);
-        let copies = r.cx.take_image_copies();
-        assert_eq!(copies.len(), 1, "Copy image puts one picture on the clipboard");
-        let copy = &copies[0];
+        // The ask takes its place among the copies first, then its picture comes with its ticket (here at once: the rig
+        // has no loop).
+        let asks = r.cx.take_copy_asks();
+        let (crate::app::CopyAsk::ImageAsked(asked), crate::app::CopyAsk::Image(ticket, copy)) = (&asks[0], &asks[1]) else { panic!("an ask, then its picture: {asks:?}") };
+        assert_eq!((asks.len(), asked), (2, ticket), "Copy image asks one picture, named by its ticket");
         assert_eq!((copy.mime, copy.path.clone()), ("image/jpeg", jpeg.clone()), "in the file's own type, with its path");
         assert_eq!(copy.bytes, std::fs::read(&jpeg).unwrap(), "the file's own bytes");
         let made = tiny_skia::Pixmap::decode_png(copy.png.as_deref().expect("a JPEG is made PNG too")).expect("a PNG");
         assert_eq!((made.width(), made.height()), (4, 3));
-        assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()).as_deref(), Some("Image copied!"));
+        assert!(r.ui.toasts.current().is_none(), "no toast before the clipboard took it");
+        r.ui.event(InputEvent::ImageCopied, &mut r.cx);
+        assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()).as_deref(), Some("Image copied!"), "the toast when the window's clipboard took it");
         assert!(r.ui.menu.is_none(), "the choice closes the menu");
 
         r.ui.run_script(ScriptAction::Report(Step::ImageMenu(0, 0, 0)), &mut r.cx);
