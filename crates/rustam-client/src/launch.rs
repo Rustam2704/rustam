@@ -184,7 +184,7 @@ fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest,
     Err(StartError::NameTaken)
 }
 pub fn start_session_nowait(request: SessionRequest) -> Result<PendingSession, StartError> {
-    if let Some((daemon, program)) = Daemon::of(&request) { ensure_daemon_on(&units::connection()?, daemon, program)?; }
+    daemon_for(&request, units::connection);
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
@@ -195,13 +195,13 @@ pub fn start_ids() -> Result<[String; 3], String> { Ok([random_id()?, random_id(
 /// `start_session_nowait` over a connection that already hears the units (the window's one, `Sessions`): no new
 /// connection and no `Subscribe` of its own; the ids of its tries are `ids` (`start_ids`). Blocking: a worker thread's.
 pub(crate) fn start_on(connection: &zbus::blocking::Connection, request: &SessionRequest, ids: &[String]) -> Result<PendingSession, StartError> {
-    if let Some((daemon, program)) = Daemon::of(request) { ensure_daemon_on(connection, daemon, program)?; }
+    daemon_for(request, || Ok(connection.clone()));
     let proxy = units::proxy(connection)?;
     let mut ids = ids.iter();
     start_with_proxy(&proxy, request, || ids.next().cloned().ok_or_else(|| "no session id left".to_owned())).map(|(pending, _)| pending)
 }
 pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
-    if let Some((daemon, program)) = Daemon::of(&request) { ensure_daemon_on(&units::connection()?, daemon, program)?; }
+    daemon_for(&request, units::connection);
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
@@ -249,6 +249,9 @@ impl Daemon {
             ("ExecStart".into(), PropValue::Strings(command)),
             ("Environment".into(), PropValue::Strings(environment)),
             ("Restart".into(), PropValue::String("no".into())),
+            // A start that hangs (Codex's `daemon start` never ending) is ended by systemd after these seconds, not after its
+            // default of 90: the session waits for the start job (`start_and_wait`), and then starts without the daemon.
+            ("TimeoutStartUSec".into(), PropValue::Micros(DAEMON_START_TIMEOUT_MICROS)),
             // A dead daemon leaves no unit behind, so the next launch starts it again.
             ("CollectMode".into(), PropValue::String("inactive-or-failed".into())),
         ];
@@ -260,6 +263,16 @@ impl Daemon {
 /// Starts the daemon's unit unless it is active, and waits for the start job: a Codex session started before that job
 /// ended would find no server and raise one in its own unit. A job that ended otherwise than `done` is told, and the
 /// session starts all the same: its program then raises the daemon itself, as it does without rustam.
+/// How long systemd lets a daemon's start run: the starts measured take 0.04–0.5 s.
+const DAEMON_START_TIMEOUT_MICROS: u64 = 5_000_000;
+/// The daemon of a launch, when it needs one, before its session: a daemon that cannot be started is told and the session
+/// starts all the same (its program then raises the daemon itself, as it does without rustam).
+fn daemon_for(request: &SessionRequest, connection: impl FnOnce() -> Result<zbus::blocking::Connection, String>) {
+    let Some((daemon, program)) = Daemon::of(request) else { return };
+    if let Err(e) = connection().map_err(StartError::Message).and_then(|connection| ensure_daemon_on(&connection, daemon, program)) {
+        eprintln!("rustam: {} could not be started ({e}): the session starts without it", daemon.unit());
+    }
+}
 fn ensure_daemon_on(connection: &zbus::blocking::Connection, daemon: Daemon, program: &str) -> Result<(), StartError> {
     let proxy = units::proxy(connection)?;
     // The daemon's unit takes the UTF-8 variables only: it is not a session and has no `--env-hex`.
@@ -661,6 +674,8 @@ mod tests {
         assert_eq!(property(&properties, "RemainAfterExit"), None);
         assert_eq!(property(&properties, "CollectMode"), Some(PropValue::String("inactive-or-failed".into())));
         assert_eq!(property(&properties, "Slice"), Some(PropValue::String(names::WORK_SLICE.into())), "the server runs Codex's commands");
+        // a `daemon start` that hangs is ended by systemd within seconds (critic 5, B1: its default of 90 s held the session)
+        assert_eq!(property(&properties, "TimeoutStartUSec"), Some(PropValue::Micros(5_000_000)));
         assert_eq!(environment(&properties), vec!["PATH=/bin".to_owned()]);
         ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, Vec::new(), || Ok(true), |_| panic!("started twice")).unwrap();
     }
