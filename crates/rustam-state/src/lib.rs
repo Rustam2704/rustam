@@ -19,8 +19,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub mod old_hub;
-
 /// The known version of the file format.
 pub const VERSION: u32 = 1;
 

@@ -57,8 +57,6 @@ pub enum DialogAct {
     Choose,
     /// "Update now" of the question before an update: the download starts (`update.rs`).
     UpdateNow,
-    /// "Retry" of the import-error window (`import_gate.rs` runs it; the dialog is not closed by it).
-    ImportRetry,
 }
 /// The focus of "Choose…" in the forms of a new session and a new project (after their other places).
 pub const FOCUS_CHOOSE: usize = 5;
@@ -620,8 +618,6 @@ impl Ui {
     }
     /// What a key or a click did: the dialog stays, or it closes and its act runs.
     fn dialog_reacted(&mut self, reaction: Reaction, cx: &mut Cx) {
-        // The import-error window's alert is not dismissed: Esc and "Quit" leave, "Retry" runs the move again.
-        if self.import.is_some() && self.import_reacted(&reaction, cx) { return; }
         match reaction {
             Reaction::Stay(false) => {}
             // An edit: the rebuild runs the checks of the new session's form (`recheck_new_session`, their one path).
@@ -642,7 +638,7 @@ impl Ui {
     }
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
         match act {
-            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose | DialogAct::ImportRetry => {}
+            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose => {}
             DialogAct::UpdateNow => self.update_download_now(cx),
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
