@@ -1283,7 +1283,7 @@ pub(super) mod delegate_tests {
         }
     }
     /// The old hub's bands of the session column (`workspace.rs:486-495`, `:528-535`): its pictures alone, no words, the
-    /// tooltips "Open sessions" and "Closed sessions"; the open band has no action and no highlight.
+    /// tooltips "Open sessions" and "Closed sessions"; both bands fold, with a highlight under the pointer.
     #[test]
     fn the_session_bands_are_the_old_pictures_with_their_tooltips() {
         let model = Model::sample();
@@ -1293,7 +1293,7 @@ pub(super) mod delegate_tests {
         assert_eq!(band_picture(&entries, sessions_header_key()).as_deref(), Some(crate::ui::theme_icons::SECTION_CLOSED));
         assert_eq!(label(&entries, key), None, "no words");
         let head = entries.iter().map(|(_, n)| n).find(|n| n.key == key).unwrap();
-        assert!(!head.behave.hover && !head.behave.click && head.style.fill.as_ref().is_some_and(|f| f.hover.is_none()), "no action, no highlight");
+        assert!(head.behave.hover && head.behave.click && head.style.fill.as_ref().is_some_and(|f| f.hover.is_some()), "it folds, with a highlight");
         assert_eq!(head.behave.tooltip.as_deref(), Some("Open sessions"));
         // The folding band keeps its click and its highlight.
         let sessions = entries.iter().map(|(_, n)| n).find(|n| n.key == sessions_header_key()).unwrap();
@@ -1468,13 +1468,13 @@ pub(super) mod delegate_tests {
         assert!(r.ui.state.open_folded && r.ui.laid.get(session_key(open_row)).is_none());
         assert!(r.ui.unfold_for(open_row) && !r.ui.state.open_folded, "a step on an open row opens the fold first");
         r.ui.run_script(ScriptAction::SelectProject(39), &mut r.cx);
-        let note = label(&session_entries(&r.ui.model, &r.ui.state, &crate::ui::reorder::Lane::default()), no_sessions_key());
-        assert_eq!(note.as_deref(), Some("No sessions"));
+        let words = |entries: Vec<(f32, Node)>| entries.into_iter().find(|(_, n)| n.key == no_sessions_key()).and_then(|(_, n)| match n.kind { Kind::Leaf(Leaf::Text(spec)) => Some(spec.spans.iter().map(|s| s.text.as_str()).collect::<String>()), _ => None });
+        assert_eq!(words(session_entries(&r.ui.model, &r.ui.state, &crate::ui::reorder::Lane::default())).as_deref(), Some("No sessions"));
         assert!(r.ui.laid.get(no_sessions_key()).is_some(), "the empty project's column says so");
         // Saved conversations only: no words, the rows are under "Sessions".
         let saved_only = Model { sessions: r.ui.model.sessions.iter().filter(|s| !s.live).cloned().collect(), background: Vec::new(), ..r.ui.model.clone() };
         let state = ViewState { sessions_open: false, ..ViewState::default() };
-        assert!(label(&session_entries(&saved_only, &state, &crate::ui::reorder::Lane::default()), no_sessions_key()).is_none());
+        assert_eq!(words(session_entries(&saved_only, &state, &crate::ui::reorder::Lane::default())), None);
     }
     /// "N open, M saved sessions" counts as the column groups: the delegates' saved runs are no saved sessions (the old
     /// hub's `workspace.rs:447`), an open run is open. Project 0 of the sample: 15 open rows (one a run), 2 saved.
