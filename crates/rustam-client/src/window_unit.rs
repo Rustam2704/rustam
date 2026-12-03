@@ -65,6 +65,81 @@ pub fn stop(connection: &zbus::blocking::Connection, name: &str) -> Result<(), S
     units::stop_unit_on(connection, name)
 }
 
+/// The interface of a service unit that holds how its main process ended.
+const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
+const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+
+/// How the main process of a unit ended, as its manager tells it: `code` is `ExecMainCode` (the `si_code` of the end:
+/// 1 exited, 2 killed by a signal, 3 killed and dumped core), `status` is `ExecMainStatus` (the exit code, or the signal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainEnd { pub code: i32, pub status: i32 }
+
+/// `ExecMainCode` of a process killed by a signal (`CLD_KILLED`).
+pub const KILLED: i32 = 2;
+
+/// The watch over the end of a unit's main process, set up while the unit is loaded: the manager's word on the end comes
+/// as a signal and is not missed, though the unit is collected right after it ends (`CollectMode=inactive-or-failed`
+/// leaves nothing to ask then).
+pub struct EndWatch { signals: zbus::blocking::MessageIterator, ended: Option<MainEnd> }
+
+/// The object path systemd gives unit `name`: every byte that is not a letter or a digit (and a leading digit) is
+/// `_` and two hex digits.
+pub fn unit_path(name: &str) -> String {
+    let mut path = String::from("/org/freedesktop/systemd1/unit/");
+    for (at, byte) in name.bytes().enumerate() {
+        if byte.is_ascii_alphabetic() || (byte.is_ascii_digit() && at > 0) { path.push(byte as char) } else { path.push_str(&format!("_{byte:02x}")) }
+    }
+    path
+}
+
+/// Starts to watch `unit`: the signal of its changes is subscribed first, then what it says now is read. A unit that is
+/// not loaded is an error (its end, if it came, can no longer be told); one whose main process has ended already carries
+/// that end.
+pub fn watch_end(connection: &Bus, unit: &str) -> Result<EndWatch, String> {
+    let manager = units::proxy(connection)?;
+    units::subscribed(&manager)?;
+    let path = unit_path(unit);
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(units::BUS)
+        .and_then(|b| b.path(path.as_str()))
+        .and_then(|b| b.interface(PROPERTIES_IFACE))
+        .and_then(|b| b.member("PropertiesChanged"))
+        .map_err(|e| e.to_string())?
+        .build();
+    let signals = zbus::blocking::MessageIterator::for_match_rule(rule, connection, None).map_err(|e| e.to_string())?;
+    let get = |name: &str| -> Result<i32, String> {
+        let reply = connection.call_method(Some(units::BUS), path.as_str(), Some(PROPERTIES_IFACE), "Get", &(SERVICE_IFACE, name)).map_err(|e| format!("{unit}: {e}"))?;
+        let value: OwnedValue = reply.body().deserialize().map_err(|e| e.to_string())?;
+        i32::try_from(value).map_err(|e| e.to_string())
+    };
+    let code = get("ExecMainCode")?;
+    let ended = if code == 0 { None } else { Some(MainEnd { code, status: get("ExecMainStatus")? }) };
+    Ok(EndWatch { signals, ended })
+}
+
+impl EndWatch {
+    /// The end of the main process: what the watch found at its start, or the manager's next word on it. `Err`: the bus
+    /// closed first.
+    pub fn wait(mut self) -> Result<MainEnd, String> {
+        if let Some(end) = self.ended { return Ok(end) }
+        for message in &mut self.signals {
+            let message = message.map_err(|e| e.to_string())?;
+            let Ok((interface, changed, _)) = message.body().deserialize::<(String, std::collections::HashMap<String, OwnedValue>, Vec<String>)>() else { continue };
+            if interface != SERVICE_IFACE { continue }
+            if let Some(end) = main_end(&changed) { return Ok(end) }
+        }
+        Err("the session bus closed before the unit ended".into())
+    }
+}
+
+/// The end a change of a service's properties tells: none while `ExecMainCode` is 0 (still running) or not among them.
+fn main_end(changed: &std::collections::HashMap<String, OwnedValue>) -> Option<MainEnd> {
+    let int = |name: &str| changed.get(name).and_then(|value| i32::try_from(value).ok());
+    let code = int("ExecMainCode").filter(|code| *code != 0)?;
+    Some(MainEnd { code, status: int("ExecMainStatus").unwrap_or(0) })
+}
+
 /// `app-rustam@<unix seconds>-<pid>.service`: the form desktops read as application `rustam` (the instance after the `@`);
 /// `app-rustam-<…>.service` would parse as launcher `rustam`.
 pub fn fresh_name() -> String {
@@ -121,6 +196,22 @@ mod tests {
         let fd: OwnedFd = ours.into();
         let value = OwnedValue::try_from(Value::from(Fd::from(&fd))).unwrap();
         assert_eq!(value.value_signature().to_string(), "h");
+    }
+
+    #[test]
+    fn a_unit_path_is_escaped_as_systemd_does() {
+        assert_eq!(unit_path("updprobe1.service"), "/org/freedesktop/systemd1/unit/updprobe1_2eservice");
+        assert_eq!(unit_path("app-rustam@17-42.service"), "/org/freedesktop/systemd1/unit/app_2drustam_4017_2d42_2eservice");
+        assert_eq!(unit_path("1a.service"), "/org/freedesktop/systemd1/unit/_31a_2eservice", "a leading digit is escaped");
+    }
+
+    #[test]
+    fn the_end_of_a_main_process_is_read_from_a_change_that_names_it() {
+        let change = |pairs: &[(&str, i32)]| pairs.iter().map(|(name, value)| ((*name).to_owned(), OwnedValue::from(*value))).collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(main_end(&change(&[("ExecMainCode", 2), ("ExecMainStatus", 9)])), Some(MainEnd { code: KILLED, status: 9 }));
+        assert_eq!(main_end(&change(&[("ExecMainCode", 1), ("ExecMainStatus", 101)])), Some(MainEnd { code: 1, status: 101 }));
+        assert_eq!(main_end(&change(&[("ExecMainCode", 0), ("ExecMainStatus", 0)])), None, "still running");
+        assert_eq!(main_end(&change(&[("MainPID", 7)])), None, "a change that does not name the end");
     }
 
     #[test]

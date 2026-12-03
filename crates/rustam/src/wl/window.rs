@@ -232,6 +232,8 @@ impl Win {
         let Some(child) = &mut self.take_over else { return };
         if self.stats.commits > 0 { child.frame_drawn(); }
         if child.waits_for_content() && self.content.ready() { child.content_ready(); }
+        // Every session answered and none could be attached: "ready" can never come (`Child::never_ready`).
+        if child.waits_for_content() && self.content.settled() && !self.content.ready() { child.never_ready(); }
         if acted { child.acted(); }
         if self.content.settled() { child.settled(); }
     }

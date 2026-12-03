@@ -551,6 +551,14 @@ pub fn takes_over(dirs: &Dirs, id: &str) -> bool {
     valid_id(id) && Package::read_manifest(&dirs.version(id).join(MANIFEST)).is_ok_and(|manifest| manifest.hand_over == HAND_OVER)
 }
 
+/// Whether the window of build `id` can be started on a way back (`--take-over` with the failed build named, by the guard
+/// of a build on trial): every build that takes the window over, and the release 0.2.0. That release speaks the hand-over
+/// (its way back says `R` at its first frame and makes itself current once it has the name, as 0.2.1 and 0.3.0 do), but
+/// it was sealed before `BUILD.json` said so; without this a build installed over 0.2.0 had no guard at all.
+pub fn comes_back(dirs: &Dirs, id: &str) -> bool {
+    takes_over(dirs, id) || build_of(dirs, id).is_some_and(|build| build.release && build.version == "0.2.0")
+}
+
 /// The id `previous` names, when its directory exists and it is not the current one.
 pub fn previous(dirs: &Dirs) -> Option<String> { link_id(dirs, "previous").filter(|id| current(dirs).as_ref() != Some(id)) }
 

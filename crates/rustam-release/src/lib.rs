@@ -236,6 +236,16 @@ fn workspace_version(manifest: &str) -> Option<String> {
     Some(table.get("workspace")?.get("package")?.get("version")?.as_str()?.to_string())
 }
 
+/// The table of the root `Cargo.toml` that `tree_version` reads the version from: `[workspace.package]`, else `[package]`.
+fn version_table(manifest: &str) -> &'static str {
+    if workspace_version(manifest).is_some() { "[workspace.package]" } else { "[package]" }
+}
+
+/// The last line of a publish: where the version is raised after it.
+fn raise_hint(table: &str, version: &str) -> String {
+    format!("raise the version in Cargo.toml ({table}) to the next one, so developer builds sort above {version}")
+}
+
 fn tree_version(manifest: &str) -> Option<String> {
     if let Some(version) = workspace_version(manifest) { return Some(version) }
     let table: toml::Table = manifest.parse().ok()?;
@@ -688,6 +698,8 @@ struct Publish {
     /// The text of `keys.txt`.
     keys: String,
     date: String,
+    /// The table of the tree's `Cargo.toml` that holds the version (`version_table`), for the last line's hint.
+    version_at: &'static str,
 }
 
 /// A file this command writes into its folder: what `gh release download` brings, and `update.json`.
@@ -808,7 +820,7 @@ fn publish_release(product: &Product<'_>, request: &Publish, gh: Gh, gate: Gate)
     })?;
     // 6.
     println!("https://github.com/{repo}/releases/tag/{tag}");
-    println!("raise the version in Cargo.toml ([workspace.package]) to the next one, so developer builds sort above {version}");
+    println!("{}", raise_hint(request.version_at, version));
     Ok(())
 }
 
@@ -840,6 +852,7 @@ fn publish(product: &Product<'_>, tree: &Tree<'_>, args: &[String]) -> Result<()
         password: release_password()?,
         keys: fs::read_to_string(root.join(product.keys_file)).map_err(|e| format!("{}: {e}", product.keys_file))?,
         date: date_of(unix_now()?),
+        version_at: version_table(&fs::read_to_string(root.join("Cargo.toml")).map_err(|e| format!("Cargo.toml: {e}"))?),
         version,
         repo,
         dir,
@@ -1061,6 +1074,15 @@ mod tests {
     #[test]
     fn a_single_package_version_is_read_from_the_root_manifest() {
         assert_eq!(tree_version("[package]\nname = \"other\"\nversion = \"4.5.6\"\n").as_deref(), Some("4.5.6"));
+    }
+
+    #[test]
+    fn the_hint_after_a_publish_names_the_table_the_version_is_in() {
+        let workspace = "[workspace]\nmembers = [\"a\"]\n\n[workspace.package]\nversion = \"1.2.3\"\n";
+        let single = "[package]\nname = \"other\"\nversion = \"4.5.6\"\n";
+        assert_eq!(raise_hint(version_table(workspace), "1.2.3"), "raise the version in Cargo.toml ([workspace.package]) to the next one, so developer builds sort above 1.2.3");
+        assert_eq!(raise_hint(version_table(single), "4.5.6"), "raise the version in Cargo.toml ([package]) to the next one, so developer builds sort above 4.5.6");
+        assert_eq!(version_table(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml")).unwrap()), "[workspace.package]", "this tree's own version is in [workspace.package]");
     }
 
     #[test]
@@ -1490,6 +1512,7 @@ mod tests {
             password: PASSWORD.into(),
             keys: public,
             date: "2026-12-01".into(),
+            version_at: "[workspace.package]",
         };
         Stand { tmp, request }
     }
