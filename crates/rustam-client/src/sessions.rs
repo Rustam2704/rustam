@@ -1,5 +1,5 @@
 use std::fs;
-use crate::{budget::{Budget, BudgetWatch, Consumer, Hold, Rule}, conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
+use crate::{budget::{Budget, BudgetWatch, Consumer, Hold, Rule}, conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{DaemonFailure, PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
 use calloop::{channel, LoopHandle, RegistrationToken};
 use rustam_proto::{unit::MemoryLimits, frame::Message, osc7501::StreamStatus, Agents, Alive, Pasted, ProgramState, Welcome};
 use std::{cell::RefCell, collections::{HashMap, HashSet}, path::PathBuf, rc::Rc};
@@ -75,6 +75,10 @@ pub enum SessionEvent { Added(String, Welcome), Changed(String, SessionInfo), Be
     /// systemd's answer to a start asked with `Sessions::start` (its ticket). What its unit did before the answer came
     /// (`StartFailed` of its job, `Removed`, `ConnectFailed`, the attach) is told after it, never before.
     Started(Ticket, Result<PendingSession, StartError>),
+    /// The daemon a start needed (Codex's app server, Claude Code's daemon) could not be started; the session was started
+    /// all the same (its program raises the daemon itself). Told just before that start's `Started`, once per failed start
+    /// of the daemon: the launches that follow with the same program wait for no start of it.
+    DaemonFailed(DaemonFailure),
     /// The answer to `Sessions::stop` of this session, or to `Sessions::stop_unit_named` (the unit's name).
     Stopped(String, Result<(), String>),
     /// What the journal holds of this session (`Sessions::journal`).
@@ -242,14 +246,20 @@ pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), J
 /// What a call answers on the worker: an event of the window, or where the work slice's cgroup is (the loop starts following
 /// it; only the bus knows the path).
 #[derive(Debug, Clone)]
-enum Reply { Event(Box<SessionEvent>), Slice { asked: bool, cgroup: Result<PathBuf, String> }, Held(Result<(), String>),
+enum Reply { Event(Box<SessionEvent>),
+    /// A start's answer (`SessionEvent::Started`) and the daemon it needed that could not be started, told first.
+    Start(Option<DaemonFailure>, Box<SessionEvent>),
+    Slice { asked: bool, cgroup: Result<PathBuf, String> }, Held(Result<(), String>),
     /// The list of units asked with `Call::Units` under this number.
     Units(u64, Result<Vec<UnitInfo>, String>) }
 impl Call {
     /// The call itself, on the window's bus connection; its answer is what the window gets.
     fn run(self, connection: &Connection) -> Reply {
         Reply::Event(Box::new(match self {
-            Call::Start(ticket, ids, request) => SessionEvent::Started(ticket, crate::launch::start_on(connection, &request, &ids)),
+            Call::Start(ticket, ids, request) => {
+                let (daemon, started) = crate::launch::start_on(connection, &request, &ids);
+                return Reply::Start(daemon, Box::new(SessionEvent::Started(ticket, started)));
+            }
             Call::Stop(id) => { let result = crate::units::stop_on(connection, &id); SessionEvent::Stopped(id, result) }
             Call::StopUnit(unit) => { let result = crate::units::stop_unit_on(connection, &unit); SessionEvent::Stopped(unit, result) }
             Call::StopChild(cgroup, unit) => { let result = crate::memory::stop_child_on(connection, &cgroup, &unit); SessionEvent::Stopped(unit, result) }
@@ -631,6 +641,10 @@ impl<'l, D: 'l> Hub<'l, D> {
     fn reply(&self, reply: Reply) {
         match reply {
             Reply::Event(event) => self.answer(*event),
+            Reply::Start(daemon, event) => {
+                if let Some(failure) = daemon { self.emit(SessionEvent::DaemonFailed(failure)); }
+                self.answer(*event);
+            }
             // The list a reload's end asked for. Only the answer to the last asking is taken: an earlier one may have
             // been read before a later reload ended. `unit_event` compares it and tells the news kept meanwhile.
             Reply::Units(asked, result) => {
@@ -1268,6 +1282,23 @@ mod tests {
         // Nothing is kept any more: the next news of that id is told at once.
         hub.unit_event(UnitEvent::Gone(id.clone()));
         assert!(matches!(events.borrow().last(), Some(SessionEvent::Removed(gone, None)) if *gone == id));
+    }
+    #[test]
+    fn a_daemon_that_could_not_be_started_is_told_before_its_start_and_its_session_still_comes() {
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        let calls = keep_calls(&hub);
+        let ticket = hub.start(request()).unwrap();
+        let id = first_id(&calls);
+        hub.unit_event(UnitEvent::Appeared(id.clone()));
+        let failure = DaemonFailure { unit: rustam_proto::names::CODEX_DAEMON_UNIT.into(), why: "systemd ended its start: timeout".into() };
+        hub.reply(Reply::Start(Some(failure.clone()), Box::new(SessionEvent::Started(ticket, Ok(PendingSession { id: id.clone(), job: 7 })))));
+        let seen = events.borrow().clone();
+        assert!(matches!(&seen[..], [SessionEvent::DaemonFailed(f), SessionEvent::Started(t, Ok(p)), ..] if *f == failure && *t == ticket && p.id == id), "{seen:?}");
+        // A start whose daemon was there tells nothing of it.
+        let ticket = hub.start(request()).unwrap();
+        hub.reply(Reply::Start(None, Box::new(SessionEvent::Started(ticket, Err("no bus".into())))));
+        assert!(matches!(&events.borrow()[seen.len()..], [SessionEvent::Started(t, Err(_))] if *t == ticket), "{:?}", events.borrow());
     }
     /// A runner that keeps the calls it is given (the bus connection the bus reader opened, in a test).
     fn kept_run<'l>() -> (Run<'l>, Calls) {
