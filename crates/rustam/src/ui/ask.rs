@@ -1002,17 +1002,12 @@ impl Ui {
         self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
         self.rebuild(cx);
     }
-    /// Tab moved the keyboard: the panel scrolls so that the place which has it is in view (the least scroll that shows it).
+    /// Tab or a click moved the keyboard: the panel scrolls so that the place which has it is in view, by the window's one
+    /// way of following the focus in a scrolled page (`rustam_tree::reveal`, as Settings does in `dialog_reveal`).
     fn ask_scroll_to_focus(&mut self, cx: &mut Cx) {
         let (Some(session), Some(spot)) = (self.questions.shown.clone(), self.ask_spot()) else { return };
         let Some(key) = self.questions.spot_key(&session, spot) else { return };
-        let (Some(view), Some(item)) = (self.laid.get(scroll_key()), self.laid.get(key)) else { return };
-        let offset = self.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
-        let top = item.rect.y - view.inner.y + offset;
-        let wanted = super::view::in_view(offset, view.inner.h, top, top + item.rect.h);
-        if wanted == offset { return; }
-        self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
-        self.rebuild(cx);
+        if rustam_tree::reveal(&self.laid, &mut self.state.tree.scroll, key) { self.rebuild(cx); }
     }
     /// «×»: card `n` goes with a hold speaking into it. The keyboard stays where it is, unless it was on that card: then
     /// it goes to the card that took its place, the one before, or «+».
@@ -1241,12 +1236,15 @@ impl Ui {
                 }
                 // Only a field of the panel takes the keyboard (`ask_focus`); a button of it leaves it where it was.
                 let Some(spot) = self.questions.field_in(&session, &hits) else { return false };
+                let before = self.ask_spot();
                 self.ask_focus(Some(spot));
                 let (now, shift, scale) = (cx.now(), self.fields.shift(), self.state.scale120);
                 if let InputEvent::PointerButton { button: 0x110, .. } = ev && let Some(key) = self.questions.field_key_of(&session, spot) && let Some(field) = self.questions.field_mut(&session, spot) {
                     field.press(&self.root, &self.laid, key, p, (*x, *y), now, shift, scale, cx);
                 }
                 self.rebuild(cx);
+                // A field cut by the panel's edge comes whole into view when a click gives it the keyboard, as with Tab.
+                if before != Some(spot) { self.ask_scroll_to_focus(cx); }
                 false
             }
             InputEvent::PointerMove { x, y } if held.is_some() => {
@@ -1680,6 +1678,27 @@ mod tests {
         assert_eq!(sent.borrow().len(), 1, "Ctrl+Enter sends");
     }
 
+    /// RU-106 (2), the click: a field whose top edge only shows at the panel's bottom takes the keyboard by a click there,
+    /// and the panel scrolls so the field stands whole in view, as Tab brings it (it stayed cut by the edge).
+    #[test]
+    fn a_field_clicked_at_the_panels_edge_comes_into_view() {
+        let (mut r, root, _) = window("ask-click-reveal");
+        let many = Input { title: None, questions: (0..14).map(|i| q(&format!("Question {i}?"), &["Yes", "No"], false)).collect() };
+        let id = ask(&mut r, &root, "s1", &many);
+        let view = r.ui.laid.get(scroll_key()).unwrap().inner;
+        let below = (0..14).map(|n| field_key(&id, n)).find(|k| r.ui.laid.get(*k).is_some_and(|i| i.rect.y > view.y + view.h)).expect("a field below the view");
+        let field = r.ui.laid.get(below).unwrap().rect;
+        r.ui.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: field.y - (view.y + view.h - 12) });
+        r.ui.rebuild(&mut r.cx);
+        let field = r.ui.laid.get(below).unwrap().rect;
+        assert!(field.y < view.y + view.h && field.y + field.h > view.y + view.h, "the field is cut by the view's bottom: {field:?} in {view:?}");
+        let at = (f64::from(field.x + 30), f64::from(view.y + view.h - 6));
+        r.ui.event(InputEvent::PointerMove { x: at.0, y: at.1 }, &mut r.cx);
+        for pressed in [true, false] { r.ui.event(InputEvent::PointerButton { x: at.0, y: at.1, button: 0x110, pressed }, &mut r.cx); }
+        assert_eq!(r.ui.questions.spot_key("s1", r.ui.ask_spot().expect("the click gave a field the keyboard")), Some(below));
+        let field = r.ui.laid.get(below).unwrap().rect;
+        assert!(field.y >= view.y && field.y + field.h <= view.y + view.h, "the clicked field stands whole in view: {field:?} in {view:?}");
+    }
     #[test]
     fn tab_scrolls_the_panel_to_the_place_that_takes_the_keyboard() {
         let (mut r, root, _) = window("ask-tab-scroll");
