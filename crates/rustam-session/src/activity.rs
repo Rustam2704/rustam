@@ -165,7 +165,7 @@ impl Activity {
             Kind::Output => if keys { Reader::Keys } else { Reader::Lines },
             Kind::Shell => {
                 let group = foreground(master);
-                let reader = reader_of(group, keys, shell, self.working, comm, waits_for_a_command);
+                let reader = reader_of(group, keys, shell, self.working, comm, |pid| !job_control(pid) || waits_for_a_command(pid));
                 // Only a group read key by key: a command by lines that just took the terminal writes its first output
                 // as work, and the work's start looks (a frame at rest before it would split the spell).
                 if self.seen_group.replace(group) != Some(group) && !self.working && keys { self.look_due = true; }
@@ -314,16 +314,19 @@ fn canonical(master: &impl std::os::fd::AsRawFd) -> bool {
     read != 0 || termios.c_lflag & libc::ICANON != 0
 }
 /// `Reader` over the terminal's foreground group (`None`: there is none, read as the shell's), whether it is read key by
-/// key, the session's `shell`, whether the work goes on, a lookup of a process's name and whether a process waits for a
-/// child. A shell reads its terminal itself when it leads the foreground group (the session's shell, or a group led by
-/// a process named as a shell: a shell run inside the shell) and does not wait for a command it runs in that group (a
-/// shell without job control runs its commands in its own group and waits for them: then they read it, hc-07 B1).
+/// key, the session's `shell`, whether the work goes on, a lookup of a process's name and whether a shell is away from
+/// its terminal (`away`: it has no job control, or it waits for a child). A shell reads its terminal itself, in a line
+/// editor or between its command lines, when it leads the foreground group (the session's shell, or a group led by a
+/// process named as a shell: a shell run inside the shell), has job control (it ignores SIGTTOU, as every shell that
+/// hands its terminal to its jobs must: an interactive one) and does not wait for a command. A shell without job control
+/// (`sh -c …`, `bash script.sh`) has no line editor: its commands run in its own group, and what it writes itself, even
+/// out of canonical mode (`stty -icanon` in a script), is a command's output (hc-07 B1, as in 0e5eae4).
 /// At work by lines a shell and a command read the same (more output is more work): nothing more is looked at.
-fn reader_of(group: Option<u32>, keys: bool, shell: u32, working: bool, name: impl Fn(u32) -> Option<String>, waits: impl Fn(u32) -> bool) -> Reader {
+fn reader_of(group: Option<u32>, keys: bool, shell: u32, working: bool, name: impl Fn(u32) -> Option<String>, away: impl Fn(u32) -> bool) -> Reader {
     let leader = group.unwrap_or(shell);
     let shell_reads = (keys || !working)
         && (leader == shell || name(leader).is_some_and(|n| rustam_proto::is_shell(n.strip_prefix('-').unwrap_or(&n))))
-        && !waits(leader);
+        && !away(leader);
     match (shell_reads, keys) {
         (true, true) => Reader::LineEditor,
         (true, false) => Reader::Shell(leader),
@@ -361,6 +364,13 @@ fn comm(pid: u32) -> Option<String> {
 /// that runs a command and waits for it does not read its terminal.
 fn waits_for_a_command(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/wchan")).is_ok_and(|w| w.trim() == "do_wait")
+}
+/// Whether process `pid` has job control: it ignores SIGTTOU (`/proc/<pid>/status`, `SigIgn`), as a shell that gives its
+/// terminal to its jobs must (bash, zsh and fish do when interactive; `sh -c` and a script do not).
+fn job_control(pid: u32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let ignored = status.lines().find_map(|l| l.strip_prefix("SigIgn:")).and_then(|m| u64::from_str_radix(m.trim(), 16).ok());
+    ignored.is_some_and(|mask| mask & (1 << (libc::SIGTTOU - 1)) != 0)
 }
 /// Process `pid` with its group and start time (`/proc/<pid>/stat`); `None` once it is gone.
 fn member(pid: u32) -> Option<Member> {
@@ -850,7 +860,14 @@ mod tests {
     #[test]
     fn the_line_editor_is_the_shell_holding_a_terminal_out_of_canonical_mode() {
         let pty = crate::pty::Pty::open(rustam_proto::Resize { cols: 20, rows: 5, cell_w: 8, cell_h: 16 }).unwrap();
-        let line_editor = |master: &std::fs::File| Activity::new(Kind::Shell).reader(master, std::process::id()) == Reader::LineEditor;
+        // A shell with job control ignores SIGTTOU: a stand-in that ignores it from before its `exec`.
+        let mut stand_in = std::process::Command::new("sleep");
+        stand_in.arg("30");
+        // SAFETY: only signal(2) runs between fork and exec.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut stand_in, || { libc::signal(libc::SIGTTOU, libc::SIG_IGN); Ok(()) }); }
+        let mut shell = stand_in.spawn().unwrap();
+        assert!(job_control(shell.id()) && !job_control(std::process::id()), "only the stand-in shell has job control");
+        let line_editor = |master: &std::fs::File| Activity::new(Kind::Shell).reader(master, shell.id()) == Reader::LineEditor;
         assert!(!line_editor(&pty.master), "a fresh terminal is canonical: a shell running a command line");
         assert_eq!(Activity::new(Kind::Output).reader(&pty.master, std::process::id()), Reader::Lines);
         // SAFETY: tcgetattr and tcsetattr on the test's own terminal.
@@ -861,6 +878,10 @@ mod tests {
             assert_eq!(libc::tcsetattr(pty.master.as_raw_fd(), libc::TCSANOW, &raw const termios), 0);
         }
         assert!(line_editor(&pty.master), "key by key, the shell's own group: its line editor");
+        assert_eq!(Activity::new(Kind::Shell).reader(&pty.master, std::process::id()), Reader::Keys,
+            "a shell without job control (this process) has no line editor: what it writes is a command's");
         assert_eq!(Activity::new(Kind::Output).reader(&pty.master, std::process::id()), Reader::Keys, "any other program: key by key");
+        drop(shell.kill());
+        drop(shell.wait());
     }
 }

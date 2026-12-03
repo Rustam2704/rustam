@@ -1252,6 +1252,14 @@ fn the_commands_of_a_shell_without_job_control_work_and_are_named() {
         drop(session.0.kill());
         session.wait();
     }
+    // hc-07's own measure: the shell itself writes, out of canonical mode, between its commands.
+    let dir = TempDir::new("s312-sh-c");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let script = when_told(&dir, "stty -icanon; for i in 1 2 3 4 5 6 7 8 9 10; do echo line $i; sleep 0.2; done; sleep 3");
+    let (mut session, mut watch) = session_told_to_go(&dir, "s312000000a3", &["sh", "-c", &script]);
+    assert!(watch.next().working, "the lines a shell without job control writes itself are work");
+    drop(session.0.kill());
+    session.wait();
 }
 
 /// hc-07 B1: `bash script.sh` with output — its builtins' lines and an external command's — is work.
