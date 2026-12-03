@@ -500,6 +500,261 @@ mod tests {
         drop(_stop);
         assert!(!credentials.exists(), "the credential outlived its unit: {}", credentials.display());
     }
+    /// Stops each unit by its exact name, the last named first, when a live test ends, also by a panic.
+    struct StopUnits(Vec<String>);
+    impl Drop for StopUnits {
+        fn drop(&mut self) {
+            for unit in self.0.iter().rev() { let _ = std::process::Command::new("systemctl").args(["--user", "stop", unit]).output(); }
+        }
+    }
+    /// The unit state `systemctl --user is-active` says (`active`, `inactive`, `failed`, …).
+    fn is_active(unit: &str) -> String {
+        let out = std::process::Command::new("systemctl").args(["--user", "is-active", unit]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+    /// The cgroup directory of a running unit of the user's manager.
+    fn cgroup_dir(unit: &str) -> PathBuf {
+        let out = std::process::Command::new("systemctl").args(["--user", "show", "-p", "ControlGroup", "--value", unit]).output().unwrap();
+        let path = String::from_utf8(out.stdout).unwrap();
+        assert!(!path.trim().is_empty(), "{unit} has no cgroup");
+        Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'))
+    }
+    /// The scope of session `id` (`rustam-w-<id>-<pid>.scope`) that lies in the slice's cgroup directory now.
+    fn work_scope_in(slice: &Path, id: &str) -> Option<String> {
+        let prefix = format!("{}{id}-", names::WORK_SCOPE_PREFIX);
+        std::fs::read_dir(slice).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok())
+            .find(|name| name.starts_with(&prefix) && name.ends_with(".scope"))
+    }
+    /// The program states a session told its journal so far (`RUSTAM_STATE=` of each "Program state changed" record).
+    fn states_told(journal: &std::os::unix::net::UnixDatagram, text: &mut String) -> Vec<String> {
+        told(journal, text).lines().filter_map(|line| line.strip_prefix("RUSTAM_STATE=")).map(str::to_owned).collect()
+    }
+    /// A whole session (the real `rustam-session`, with the window's own properties from `prepared`) as unit `unit` in
+    /// `slice`, told that `slice` is the work slice it follows. Its program is `script` under `sh -c`; its journal records
+    /// go to `journal_path`. The session takes the unit's name and slice of the test (a window lists `rustam-s-*` only).
+    fn start_session_in(proxy: &zbus::blocking::Proxy<'_>, session_bin: &Path, id: &str, unit: &str, slice: &str, journal_path: &Path, script: String) {
+        let mut request = request(false);
+        request.program = vec!["sh".into(), "-c".into(), script];
+        // The session works in the folder of its journal socket: the test's own.
+        request.project_dir = journal_path.parent().unwrap().to_owned();
+        let (mut properties, _) = prepared(&request, id, &unit_env(env::vars_os()), true).unwrap();
+        for (name, value) in &mut properties {
+            match (name.as_str(), value) {
+                ("Slice", PropValue::String(set)) => *set = slice.to_owned(),
+                ("Environment", PropValue::Strings(env)) => {
+                    let var = format!("{}=", names::WORK_SLICE_ENV);
+                    for entry in env.iter_mut().filter(|entry| entry.starts_with(&var)) { *entry = format!("{var}{slice}"); }
+                }
+                ("ExecStart", PropValue::Strings(exec)) => {
+                    exec[0] = session_bin.to_str().unwrap().to_owned();
+                    exec.splice(1..1, ["--journal".to_owned(), journal_path.to_str().unwrap().to_owned()]);
+                }
+                _ => (),
+            }
+        }
+        let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+        let _: OwnedObjectPath = proxy.call("StartTransientUnit", &(unit, "fail", units::dbus_properties(properties).unwrap(), aux)).expect("systemd did not start the session");
+    }
+    /// Live, on the user's systemd: a whole session follows the work slice it was told (`RUSTAM_WORK_SLICE`) and no other.
+    /// The program of each of two sessions starts a command under the real `rustam-work` (which puts it into a scope
+    /// `rustam-w-<id>-<pid>.scope` of the slice it is told) and ends with the command still running. The session `a`
+    /// follows the slice its command's scope is in: it says "Leftover" (the program is gone, the command is alive), stays
+    /// up, and says "Exited" once the scope is stopped. The session `b` has a scope of its own id too, but in the slice of
+    /// `a`, which is not `b`'s: it says "Exited" at once with that scope alive. The slices, the two sessions and the
+    /// scopes have names of the test's own and are stopped by name at its end. What systemd is not needed for is covered
+    /// by `rustam-session`'s tests of `cgroup.rs` (`own_scope_cases`, `union_of_job_and_own_scopes`,
+    /// `follows_a_scope_through_the_slice_appearing`: the names, the union, the events, over plain directories) and
+    /// `rules.rs` (a populated job holds the program in "Leftover"); `slice_dir_cases` is the name of the slice's directory.
+    #[test]
+    #[ignore = "starts two sessions, two slices and two scopes (qf7slice*, qf7-follow-*, rustam-w-<id>-*) in the user's systemd \
+        session; run on purpose after `cargo build --workspace`: cargo test -p rustam-client a_live_session_follows -- --ignored"]
+    fn a_live_session_follows_the_slice_it_is_told_and_no_other() {
+        let work = rustam_testdir::TestDir::new("launch", "live-follow");
+        let work: &Path = &work;
+        let session_bin = env::current_exe().unwrap().ancestors().skip(1).map(|dir| dir.join("rustam-session")).find(|p| p.is_file())
+            .expect("rustam-session is not built: run `cargo build --workspace` first");
+        let work_bin = session_bin.with_file_name("rustam-work");
+        assert!(work_bin.is_file(), "rustam-work is not built: run `cargo build --workspace` first");
+        let (id_a, id_b) = (random_id().unwrap(), random_id().unwrap());
+        let (slice_a, slice_b) = (format!("qf7slicea{id_a}.slice"), format!("qf7sliceb{id_b}.slice"));
+        let (unit_a, unit_b) = (format!("qf7-follow-{id_a}.service"), format!("qf7-follow-{id_b}.service"));
+        // Stopped last first: the scopes, then the sessions, then the slices.
+        let mut stop = StopUnits(vec![slice_a.clone(), slice_b.clone(), unit_a.clone(), unit_b.clone()]);
+        let connection = units::connection().unwrap();
+        let proxy = units::proxy(&connection).unwrap();
+        for slice in [&slice_a, &slice_b] {
+            let started = std::process::Command::new("systemctl").args(["--user", "start", slice]).output().unwrap();
+            assert!(started.status.success(), "start {slice}: {}", String::from_utf8_lossy(&started.stderr));
+        }
+        let (cgroup_a, cgroup_b) = (cgroup_dir(&slice_a), cgroup_dir(&slice_b));
+        let (flag_a, flag_b) = (work.join("end-a"), work.join("end-b"));
+        // `trap '' HUP`: the pty's hangup at the program's end does not reach the command (Codex's own tools do the same).
+        let script = |bind: &str, scope_slice: &str, flag: &Path| format!(
+            "trap '' HUP; RUSTAM_WORK_BIND='{bind}' RUSTAM_WORK_SLICE='{scope_slice}' '{work}' 'exec sleep 300' >/dev/null 2>&1 & \
+             while [ ! -e '{flag}' ]; do sleep 0.1; done", work = work_bin.display(), flag = flag.display());
+        let journal = |name: &str| {
+            let path = work.join(format!("journal-{name}"));
+            let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+            (path, socket)
+        };
+        let ((path_a, journal_a), (path_b, journal_b)) = (journal("a"), journal("b"));
+        // `a`: its command's scope is in `a`'s slice. `b`: the session follows its own slice, its command's scope is in `a`'s.
+        start_session_in(&proxy, &session_bin, &id_a, &unit_a, &slice_a, &path_a, script(&unit_a, &slice_a, &flag_a));
+        start_session_in(&proxy, &session_bin, &id_b, &unit_b, &slice_b, &path_b, script(&unit_b, &slice_a, &flag_b));
+        assert!(until(15, || work_scope_in(&cgroup_a, &id_a).is_some() && work_scope_in(&cgroup_a, &id_b).is_some()), "the commands got no scope in {slice_a}");
+        let (scope_a, scope_b) = (work_scope_in(&cgroup_a, &id_a).unwrap(), work_scope_in(&cgroup_a, &id_b).unwrap());
+        stop.0.push(scope_b.clone());
+        stop.0.push(scope_a.clone());
+        assert!(work_scope_in(&cgroup_b, &id_a).is_none() && work_scope_in(&cgroup_b, &id_b).is_none(), "a scope is in the slice of `b`");
+        // Both programs end now, each with its command alive in a scope.
+        std::fs::write(&flag_a, "").unwrap();
+        std::fs::write(&flag_b, "").unwrap();
+        let (mut text_a, mut text_b) = (String::new(), String::new());
+        let said_b = until(15, || states_told(&journal_b, &mut text_b).iter().any(|state| state.contains("Exited") || state.contains("Leftover")));
+        let (states_a, states_b) = (states_told(&journal_a, &mut text_a), states_told(&journal_b, &mut text_b));
+        eprintln!("a: {states_a:?}\nb: {states_b:?}");
+        assert!(said_b, "b said nothing about its program ending: {states_b:?}");
+        // `b`: its own id's scope is alive, in another slice than the one it follows: the program's end is the session's.
+        assert_eq!(is_active(&scope_b), "active", "the scope of b is gone");
+        assert!(states_b.iter().any(|state| state.contains("Exited")) && !states_b.iter().any(|state| state.contains("Leftover")), "b saw a scope of another slice: {states_b:?}");
+        // `a`: the scope of its slice keeps it at "Leftover", and the session stays up.
+        assert!(until(15, || states_told(&journal_a, &mut text_a).iter().any(|state| state.contains("Leftover"))), "a did not see the scope of its slice: {text_a:?}");
+        assert!(!states_told(&journal_a, &mut text_a).iter().any(|state| state.contains("Exited")), "a ended with a scope alive: {text_a:?}");
+        assert_eq!(is_active(&scope_a), "active");
+        assert_eq!(is_active(&unit_a), "active", "the session ended while its command was alive");
+        // The command's scope goes: the session hears it (an event of the scope's `cgroup.events`) and says "Exited".
+        let stopped = std::process::Command::new("systemctl").args(["--user", "stop", &scope_a]).output().unwrap();
+        assert!(stopped.status.success(), "stop {scope_a}: {}", String::from_utf8_lossy(&stopped.stderr));
+        assert!(until(15, || states_told(&journal_a, &mut text_a).iter().any(|state| state.contains("Exited"))), "a did not hear its scope end: {text_a:?}");
+        drop(stop);
+        for unit in [&unit_a, &unit_b, &slice_a, &slice_b] { assert_ne!(is_active(unit), "active", "{unit} outlived the test"); }
+    }
+    /// Median and maximum of ten timings, in seconds with milliseconds.
+    fn median_max(times: &mut [std::time::Duration]) -> String {
+        times.sort();
+        format!("median {:.3} s, max {:.3} s", times[times.len() / 2].as_secs_f64(), times[times.len() - 1].as_secs_f64())
+    }
+    /// A load of `n` busy loops at the normal priority in a unit of its own (`systemd-run`), stopped by name when it drops.
+    struct Load(String);
+    impl Load {
+        fn start(unit: String, n: usize) -> Load {
+            let script = format!("{}wait", "(while :; do :; done) & ".repeat(n));
+            let run = std::process::Command::new("systemd-run").args(["--user", "--collect", &format!("--unit={unit}"), "sh", "-c", &script]).output().unwrap();
+            assert!(run.status.success(), "systemd-run {unit}: {}", String::from_utf8_lossy(&run.stderr));
+            Load(unit)
+        }
+    }
+    impl Drop for Load {
+        fn drop(&mut self) { let _ = std::process::Command::new("systemctl").args(["--user", "stop", &self.0]).status(); }
+    }
+    /// A measurement, not a check: how long three waits of the session's design take in a slice with `CPUWeight=idle` (as the
+    /// work slice has) with the cores free and with every core busy with normal-priority loops of another unit. (1) the first
+    /// answer of a session to an observer (`blocking::observe_once`, the window waits 1 s for it); (2) the time from "end
+    /// all" to the program's death by SIGKILL when the program ignores SIGTERM (`GRACE`, 3 s in `rustam-session`);
+    /// (3) the stop of a command's scope whose command ignores SIGTERM (`TimeoutStopUSec` 5 s of `rustam-work`'s scope).
+    /// Ten runs of each, each way; the load runs for one measurement at a time and for under three minutes.
+    #[test]
+    #[ignore = "measurement: busies every core for up to two minutes in all, in units of its own (qf7load-*, qf7idle*, qf7-meas-*); \
+        run on purpose after `cargo build --workspace`: cargo test -p rustam-client the_waits_of_a_session -- --ignored --nocapture"]
+    fn the_waits_of_a_session_in_an_idle_slice_with_and_without_busy_cores() {
+        use rustam_proto::{End, EndMode, frame::Message};
+        use std::time::{Duration, Instant};
+        let work = rustam_testdir::TestDir::new("launch", "live-measure");
+        let work: &Path = &work;
+        let session_bin = env::current_exe().unwrap().ancestors().skip(1).map(|dir| dir.join("rustam-session")).find(|p| p.is_file())
+            .expect("rustam-session is not built: run `cargo build --workspace` first");
+        let work_bin = session_bin.with_file_name("rustam-work");
+        assert!(work_bin.is_file(), "rustam-work is not built: run `cargo build --workspace` first");
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let tag = random_id().unwrap();
+        let slice = format!("qf7idle{tag}.slice");
+        let mut stop = StopUnits(vec![slice.clone()]);
+        let started = std::process::Command::new("systemctl").args(["--user", "start", &slice]).output().unwrap();
+        assert!(started.status.success(), "start {slice}: {}", String::from_utf8_lossy(&started.stderr));
+        let set = std::process::Command::new("systemctl").args(["--user", "set-property", "--runtime", &slice, "CPUWeight=idle"]).output().unwrap();
+        assert!(set.status.success(), "set-property: {}", String::from_utf8_lossy(&set.stderr));
+        let shown = std::process::Command::new("systemctl").args(["--user", "show", "-p", "CPUWeight", &slice]).output().unwrap();
+        eprintln!("{slice}: {}", String::from_utf8_lossy(&shown.stdout).trim());
+        assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), "CPUWeight=idle");
+        let connection = units::connection().unwrap();
+        let proxy = units::proxy(&connection).unwrap();
+        let journal_of = |name: &str| {
+            let path = work.join(format!("journal-{name}"));
+            let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+            socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            (path, socket)
+        };
+        // A session in the slice, ready when an observer is answered (the wait for that is not measured).
+        let mut start = |kind: &str, script: String| -> (String, String, std::os::unix::net::UnixDatagram) {
+            let id = random_id().unwrap();
+            let unit = format!("qf7-meas-{kind}-{id}.service");
+            stop.0.push(unit.clone());
+            let (path, socket) = journal_of(&format!("{kind}-{id}"));
+            start_session_in(&proxy, &session_bin, &id, &unit, &slice, &path, script);
+            assert!(until(30, || crate::blocking::observe_once(&id, Duration::from_secs(5)).is_ok()), "{unit} did not answer");
+            (id, unit, socket)
+        };
+        let loaded_for = |what: &str, run: &mut dyn FnMut() -> Vec<Duration>| {
+            let free = run();
+            let load = Load::start(format!("qf7load-{what}-{tag}.service"), cores);
+            let busy = run();
+            drop(load);
+            (free, busy)
+        };
+        let mut table = Vec::new();
+
+        // (1) The first answer of a settled session, ten connections each way.
+        let (id, _unit, _journal) = start("observe", "exec sleep 600".to_owned());
+        let (mut free, mut busy) = loaded_for("observe", &mut || (0..10).map(|_| { let at = Instant::now(); crate::blocking::observe_once(&id, Duration::from_secs(5)).expect("no answer"); at.elapsed() }).collect());
+        table.push(("first answer to an observer (expected < 1 s)", median_max(&mut free), median_max(&mut busy)));
+
+        // (2) "End all" to the program's death, a program that ignores SIGTERM; a new session for each run.
+        let mut end_all = || -> Vec<Duration> {
+            (0..10).map(|_| {
+                let (id, _unit, socket) = start("end", "trap '' TERM; while :; do sleep 0.2; done".to_owned());
+                let mut text = String::new();
+                let at = Instant::now();
+                crate::blocking::request(&id, Message::End(End { mode: EndMode::All }), Duration::from_secs(10)).expect("End all was not taken");
+                loop {
+                    let said = states_told(&socket, &mut text);
+                    if said.iter().any(|state| state.contains("Exited")) { break at.elapsed(); }
+                    assert!(at.elapsed() < Duration::from_secs(20), "the program did not end: {text:?}");
+                }
+            }).collect()
+        };
+        let (mut free, mut busy) = loaded_for("end", &mut end_all);
+        table.push(("end all to SIGKILL (GRACE 3 s)", median_max(&mut free), median_max(&mut busy)));
+
+        // (3) The stop of a scope whose command ignores SIGTERM: the scopes of `rustam-work`, bound to a unit of the test.
+        let id = random_id().unwrap();
+        let bind = format!("qf7-meas-bind-{id}.service");
+        stop.0.push(bind.clone());
+        let run = std::process::Command::new("systemd-run").args(["--user", "--collect", &format!("--unit={bind}"), "sleep", "900"]).output().unwrap();
+        assert!(run.status.success(), "systemd-run: {}", String::from_utf8_lossy(&run.stderr));
+        let slice_cgroup = cgroup_dir(&slice);
+        let mut stop_scope = || -> Vec<Duration> {
+            (0..10).map(|_| {
+                let mut child = std::process::Command::new(&work_bin).arg("trap '' TERM; while :; do sleep 0.2; done")
+                    .env("RUSTAM_SESSION", &id).env(names::WORK_SLICE_ENV, &slice).env("RUSTAM_WORK_BIND", &bind)
+                    .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                let scope = names::work_scope(&id, child.id()).unwrap();
+                // The loop runs once `cgroup.procs` of the scope holds the shell and a `sleep` (the trap is set before the first).
+                assert!(until(30, || std::fs::read_to_string(slice_cgroup.join(&scope).join("cgroup.procs")).is_ok_and(|procs| procs.lines().count() >= 2)), "{scope} did not run its loop");
+                let at = Instant::now();
+                let stopped = std::process::Command::new("systemctl").args(["--user", "stop", &scope]).output().unwrap();
+                let took = at.elapsed();
+                assert!(stopped.status.success(), "stop {scope}: {}", String::from_utf8_lossy(&stopped.stderr));
+                let _ = child.wait();
+                took
+            }).collect()
+        };
+        let (mut free, mut busy) = loaded_for("scope", &mut stop_scope);
+        table.push(("stop of a scope that ignores SIGTERM (TimeoutStopUSec 5 s)", median_max(&mut free), median_max(&mut busy)));
+
+        for (what, free, busy) in &table { eprintln!("{what}\n    cores free: {free}\n    {cores} cores busy: {busy}"); }
+        drop(stop);
+    }
     /// The `codex app-server --listen` processes of the machine and the cgroup each one lives in.
     fn app_servers() -> Vec<(u32, String)> {
         let pids = std::fs::read_dir("/proc").unwrap().filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok());
