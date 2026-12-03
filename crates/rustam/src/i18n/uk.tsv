@@ -11,12 +11,13 @@
 1 older report ↓	1 старіший звіт ↓
 1 question from {0}	1 питання від {0}
 1 running session was started by an older rustam and will not be shown by {0} until it is ended and resumed. It keeps running.	1 працююча сесія запущена старішим rustam і не буде показана в {0}, доки її не завершать і не відновлять. Вона продовжує працювати.
+5h	5 год
 A developer build installed by xtask ({0}).	Збірка для розробника, встановлена через xtask ({0}).
 A project is working	Проєкт працює
 A session needs your input	Сесії потрібна ваша відповідь
 A session with this name is already running in this folder	Сесія з такою назвою вже запущена в цій теці
 About	Про програму
-Above the fence: it is taken as {0} GB.	Вище огородження: буде прийнято {0} ГБ.
+Above the fence: it is taken as {0} GB.	Вище межі: буде прийнято {0} ГБ.
 Account	Обліковий запис
 Actions	Дії
 Add a card	Додати картку
@@ -24,10 +25,13 @@ All projects	Усі проєкти
 An earlier session is still starting	Попередня сесія ще запускається
 Antigravity · main	Antigravity · основний
 Antigravity · second	Antigravity · другий
+Apr {0}	{0} квіт.
 Archive	Архівувати
 Archived	В архіві
+Argon Week	Argon, тиждень
 Asked of claude -p in the project's folder. An empty field is the default.	Запитується в claude -p у теці проєкту. Порожнє поле означає значення за замовчуванням.
 Attach	Під’єднатися
+Aug {0}	{0} серп.
 Can't check for updates	Не вдається перевірити оновлення
 Can't check for updates: {0}	Не вдається перевірити оновлення: {0}
 Can't restart now: {0}	Зараз не можна перезапустити: {0}
@@ -52,6 +56,8 @@ Claude week: loading…	Тиждень Claude: завантаження…
 Claude week: not read — {0}	Тиждень Claude: не прочитано — {0}
 Claude's answers	відповіді Claude
 Claude's thinking (when the transcript keeps it)	роздуми Claude (якщо запис розмови їх зберігає)
+Claude+GPT 5h	Claude+GPT 5 год
+Claude+GPT Week	Claude+GPT, тиждень
 Clear	Очистити
 Click: show in the terminal. Shift+drag: select the text	Клік: показати в терміналі. Shift+перетягування: позначити текст
 Close	Закрити
@@ -61,7 +67,7 @@ Close the session first	Спершу закрийте сесію
 Closed sessions	Закриті сесії
 Codex daemon	Демон Codex
 Codex starts its own server	Codex сам запускає свій сервер
-Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({0} GB). The fence at 90% of the RAM ({1} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.	Він спільний для команд сесій Claude Code і цілих сесій Codex та оболонки. Понад нього найважчі команди сповільнюються, а не вбиваються; дрібні команди й агенти не сповільнюються. За замовчуванням: 80 % ОЗП ({0} ГБ). Огородження на 90 % ОЗП ({1} ГБ) лишається, і бюджет не може бути вищим за нього: там ядро зупиняє найважчий процес. Значення вище огородження приймається рівним огородженню.
+Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({0} GB). The fence at 90% of the RAM ({1} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.	Він спільний для команд сесій Claude Code і цілих сесій Codex та оболонки. Понад нього найважчі команди сповільнюються, а не вбиваються; дрібні команди й агенти не сповільнюються. За замовчуванням: 80 % ОЗП ({0} ГБ). Межа на 90 % ОЗП ({1} ГБ) лишається, і бюджет не може бути вищим за неї: там ядро зупиняє найважчий процес. Значення вище межі приймається рівним межі.
 Connecting…	Підключення…
 Continue in new session	Продовжити в новій сесії
 Continue in new session…	Продовжити в новій сесії…
@@ -119,7 +125,7 @@ Could not save the {0}	Не вдалося зберегти: {0}
 Could not send to session {0}: {1}	Не вдалося надіслати до сесії {0}: {1}
 Could not set icon	Не вдалося встановити значок
 Could not set the memory budget: {0}	Не вдалося задати бюджет пам’яті: {0}
-Could not set the registry aside	Не вдалося відкласти реєстр убік
+Could not set the registry aside	Не вдалося відкласти реєстр
 Could not start the session: it ended before it came up	Не вдалося запустити сесію: вона завершилася, не встигнувши запуститися
 Could not start the session: {0}	Не вдалося запустити сесію: {0}
 Could not stop {0}: {1}	Не вдалося зупинити {0}: {1}
@@ -129,6 +135,7 @@ Create	Створити
 Create folder and start	Створити теку й почати
 Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide	Ctrl+Enter: надіслати в «{0}» · Ctrl+Shift+Enter: вставити · Esc: сховати
 Cut	Вирізати
+Dec {0}	{0} груд.
 Delegate runs ({0})	Запуски делегатів ({0})
 Delete	Видалити
 Delete project {0}?	Видалити проєкт {0}?
@@ -161,6 +168,7 @@ Emptying…	Очищення…
 Empty…	Очистити…
 Enter a folder name	Введіть назву теки
 Every kind of message here is hidden: choose one above.	Усі види повідомлень приховано: оберіть потрібний вище.
+Feb {0}	{0} лют.
 Find	Знайти
 Flow · main	Flow · основний
 Flow · second	Flow · другий
@@ -172,9 +180,12 @@ Folder already exists	Тека вже існує
 Folder does not exist	Теки не існує
 Folder must be a full path (it may start with ~)	Тека має бути повним шляхом (може починатися з ~)
 Folder name	Назва теки
-Fork	Відгалузити
+Fork	Створити відгалуження
+Fri	Пт
+Gemini 5h	Gemini 5 год
+Gemini Week	Gemini, тиждень
 Generate missing summaries	Створити відсутні підсумки
-Generate summary	Створити зведення
+Generate summary	Створити підсумок
 Generating summaries is off: this window may not change the project list	Створення підсумків вимкнено: це вікно не може змінювати список проєктів
 Go back	Повернутися
 Go back to rustam {0}	Повернутися до rustam {0}
@@ -204,6 +215,9 @@ Installing…	Встановлення…
 It is closed (the running claude stops), moved to {0} and disappears from /resume.	Її буде закрито (запущений claude зупиниться), переміщено до {0}, і вона зникне з /resume.
 It is moved to {0} and disappears from /resume.	Її буде переміщено до {0}, і вона зникне з /resume.
 Its output: journalctl --user -u {0}	Його вивід: journalctl --user -u {0}
+Jan {0}	{0} січ.
+Jul {0}	{0} лип.
+Jun {0}	{0} черв.
 Keep the questions	Залишити питання
 Key files	Ключові файли
 Kill all	Завершити все
@@ -211,12 +225,15 @@ Language	Мова
 Last screen	Останній екран
 Later	Пізніше
 Loading…	Завантаження…
+Mar {0}	{0} бер.
+May {0}	{0} трав.
 Memory	Пам’ять
 Memory budget reached: {0} GB	Бюджет пам’яті вичерпано: {0} ГБ
 Memory budget reached: {0} of {1} GB	Бюджет пам’яті вичерпано: {0} з {1} ГБ
 Memory for heavy work of all sessions, GB	Пам’ять для важкої роботи всіх сесій, ГБ
 Message — goes to the running session's input	Повідомлення — потрапить у поле введення працюючої сесії
 Message — sending resumes this session	Повідомлення — надсилання відновить цю сесію
+Mon	Пн
 Move the project folder to the Trash and its session history to the hub trash	Перемістити теку проєкту до кошика, а історію сесій — до кошика хаба
 Move to project…	Перенести до проєкту…
 Moved to {0}	Переміщено до {0}
@@ -238,7 +255,7 @@ No reference: {0}	Немає посилання: {0}
 No reports from this session yet.	У цій сесії ще немає звітів.
 No session is selected: choose a session in the list to write a draft for it.	Сесію не вибрано: оберіть сесію в списку, щоб написати для неї чернетку.
 No sessions	Немає сесій
-No summary yet	Зведення ще немає
+No summary yet	Підсумку ще немає
 No summary yet — Regenerate with Claude	Підсумку ще немає — створіть його знову через Claude
 No tab with id {0}	Немає вкладки з id {0}
 No transcript was found for this tab	Для цієї вкладки не знайдено запису розмови
@@ -258,7 +275,9 @@ Nothing heavy is running right now.	Зараз важких команд нем�
 Nothing new in this conversation	Нічого нового в цій розмові
 Nothing running	Нічого не запущено
 Nothing to send to	Нікому надсилати
+Nov {0}	{0} лист.
 OK	OK
+Oct {0}	{0} жовт.
 Open	Відкрити
 Open folder	Відкрити теку
 Open sessions	Відкриті сесії
@@ -328,18 +347,19 @@ Restored: {0}	Відновлено: {0}
 Restored: {0}, but {1}	Відновлено: {0}, але {1}
 Restore…	Відновити…
 Resume	Відновити
-Resume lets it grow until the kernel kills it at {0} GB; Stop ends it	«Продовжити» дасть їй рости, поки ядро не завершить її на {0} ГБ; «Зупинити» завершить її зараз
-Resume lets it grow until the kernel kills it; Stop ends it	«Продовжити» дасть їй рости, поки ядро її не завершить; «Зупинити» завершить її зараз
-Resume or Stop under What uses it	«Продовжити» і «Зупинити» — у списку «Що використовує»
+Resume lets it grow until the kernel kills it at {0} GB; Stop ends it	«Відновити» дасть їй рости, поки ядро не завершить її на {0} ГБ; «Зупинити» завершить її зараз
+Resume lets it grow until the kernel kills it; Stop ends it	«Відновити» дасть їй рости, поки ядро її не завершить; «Зупинити» завершить її зараз
+Resume or Stop under What uses it	«Відновити» і «Зупинити» — у списку «Що використовує»
 Resume session	Відновити сесію
 Running in another terminal · pid {0}	Працює в іншому терміналі · pid {0}
+Sat	Сб
 Scroll to the beginning	На початок
 Search icons or emoji	Пошук значків і емодзі
 Search projects	Пошук проєктів
 Search projects and sessions	Пошук проєктів і сесій
-Select All	Вибрати все
+Select All	Виділити все
 Select a live session first	Спершу виберіть працюючу сесію
-Select all	Позначити все
+Select all	Виділити все
 Send	Надіслати
 Send all	Надіслати всі
 Send pastes the draft into «{0}» and presses Enter; Insert only pastes it	«Надіслати» вставить чернетку в «{0}» і натисне Enter; «Вставити» лише вставить її
@@ -352,6 +372,7 @@ Send your cards to the session as one message (Ctrl+Enter)	Надіслати к
 Sending to «{0}»…	Надсилання в «{0}»…
 Sending…	Надсилання…
 Sent to {0}	Надіслано до {0}
+Sep {0}	{0} вер.
 Session actions	Дії сесії
 Session closed, not deleted: {0}	Сесію закрито, але не видалено: {0}
 Session ended	Сесію завершено
@@ -361,7 +382,7 @@ Session killed by signal {0}	Сесію вбито сигналом {0}
 Sessions	Сесії
 Sessions open, work finished	Сесії відкриті, роботу завершено
 Set aside and start empty	Відкласти й почати з порожнього
-Set the project registry aside?	Відкласти реєстр проєктів убік?
+Set the project registry aside?	Відкласти реєстр проєктів?
 Settings	Налаштування
 Settings…	Налаштування…
 Show	Показати
@@ -387,13 +408,14 @@ Stop background job	Зупинити фонову задачу
 Stop the whole session?	Зупинити всю сесію?
 Stop unit	Зупинити юніт
 Summary	Підсумок
-Summary added above your text	Зведення додано над вашим текстом
+Summary added above your text	Підсумок додано над вашим текстом
 Summary generation cancelled	Створення підсумків скасовано
 Summary generation complete	Створення підсумків завершено
-Summary of {0}: {1}	Зведення «{0}»: {1}
-Summary updated	Зведення оновлено
-Summary worker stopped	Генератор зведення зупинено
-Summary worker stopped: {0}	Генератор зведення зупинено: {0}
+Summary of {0}: {1}	Підсумок «{0}»: {1}
+Summary updated	Підсумок оновлено
+Summary worker stopped	Генератор підсумку зупинено
+Summary worker stopped: {0}	Генератор підсумку зупинено: {0}
+Sun	Нд
 System	Система
 The conversation with Claude Code without the work between. Click a message to see it in the terminal.	Розмова з Claude Code без роботи між репліками. Натисніть на повідомлення, щоб побачити його в терміналі.
 The draft is in the session's input but was not sent: its tab is no longer shown	Чернетку вставлено в поле введення сесії, але не надіслано: її вкладку більше не показано
@@ -433,11 +455,13 @@ This conversation is running in another terminal (pid {0})	Ця розмова �
 This message is not in the terminal's history: {0}. {1}	Цього повідомлення немає в історії термінала: {0}. {1}
 This session runs as a background agent; stop it first	Ця сесія працює як фоновий агент; спершу зупиніть його
 This window has no state file: sessions cannot be started here	У цього вікна немає файлу стану: сесії тут запускати не можна
+Thu	Чт
 Tool calls	Виклики інструментів
 Tool output	Вивід інструментів
 Transcript is not available yet	Запис розмови поки недоступний
 Trash	Кошик
 Trash emptied: {0} freed	Кошик очищено: звільнено {0}
+Tue	Вт
 Unarchive	Повернути з архіву
 Unfold	Розгорнути
 Unpin	Відкріпити
@@ -449,6 +473,8 @@ Update to {0}?	Оновити до {0}?
 Updated to rustam {0}	Оновлено до rustam {0}
 Updated {0}	Оновлено {0}
 Usage: click to read	Витрата: натисніть, щоб прочитати
+Wed	Ср
+Week	Тиждень
 Week {0}%	Тиждень {0}%
 Went back to rustam {0}	Повернення до rustam {0}
 What uses it	Що використовує
@@ -493,24 +519,24 @@ no records in the journal (could not read the journal: {0})	у журналі н
 now	зараз
 off	вимк.
 paused	призупинено
-paused before the fence	призупинено до огородження
+paused before the fence	призупинено до межі
 paused: rustam memory almost full · {0}	призупинено: пам’ять rustam майже заповнена · {0}
 processes left	лишилися процеси
 program: {0}	програма: {0}
-projects.json cannot be read: nothing is saved until it is set aside (Set aside… under the projects)	projects.json не читається: нічого не зберігається, доки файл не відкладено вбік (Відкласти… під списком проєктів)
+projects.json cannot be read: nothing is saved until it is set aside (Set aside… under the projects)	projects.json не читається: нічого не зберігається, доки файл не відкладено (Відкласти… під списком проєктів)
 reading the earlier messages…	читаються раніші повідомлення…
 reading the journal…	читання журналу…
 running	працює
 running {0}	працює {0}
-runs on to the fence	працює до огородження
-rustam memory is almost full. Resume lets it grow until the kernel kills it at the memory limit; Stop ends it now.	Пам’ять rustam майже заповнена. «Продовжити» дасть їй рости, поки ядро не завершить її на межі пам’яті; «Зупинити» завершить її зараз.
+runs on to the fence	працює до межі
+rustam memory is almost full. Resume lets it grow until the kernel kills it at the memory limit; Stop ends it now.	Пам’ять rustam майже заповнена. «Відновити» дасть їй рости, поки ядро не завершить її на межі пам’яті; «Зупинити» завершить її зараз.
 rustam memory: {0}	пам’ять rustam: {0}
 rustam memory: {0} GB	пам’ять rustam: {0} ГБ
 rustam memory: {0} of {1} GB	пам’ять rustam: {0} з {1} ГБ
 rustam paused in {0}: {1}	rustam призупинив у {0}: {1}
 rustam paused: {0}	rustam призупинив: {0}
 rustam sessions are unavailable: {0}	сесії rustam недоступні: {0}
-rustam {0} closed unexpectedly after the last update, and rustam went back to {1}. This tries it again.	rustam {0} несподівано закрився після останнього оновлення, і rustam повернувся на {1}. Це пробує ще раз.
+rustam {0} closed unexpectedly after the last update, and rustam went back to {1}. This tries it again.	rustam {0} несподівано закрився після останнього оновлення, і rustam повернувся на {1}. Повторити спробу.
 rustam {0} did not start	rustam {0} не запустився
 rustam {0} did not start — still on {1}	rustam {0} не запустився — досі {1}
 rustam {0} is installed — restart to use it	rustam {0} встановлено — перезапустіть, щоб ним користуватися
@@ -522,7 +548,7 @@ sessions are unavailable	сесії недоступні
 slowed {0}%	уповільнено на {0}%
 starting	запускається
 state unknown	стан невідомий
-summaries are being generated	створюються зведення
+summaries are being generated	створюються підсумки
 swap {0} GB	підкачка {0} ГБ
 swap {0} of {1} GB	підкачка {0} з {1} ГБ
 task {0} · {1}	завдання {0} · {1}
@@ -544,7 +570,7 @@ the program starts its own	програма запускає свій сама
 the program was killed by signal {0}	програму вбито сигналом {0}
 the project has no folder	у проєкту немає теки
 the project is not in the list	проєкту немає в списку
-the question who is alive is already on its way	запит, хто ще живий, уже надіслано
+the question who is alive is already on its way	перевірка, які сесії живі, вже триває
 the session ended	сесія завершилася
 the session has no conversation yet	у сесії ще немає розмови
 the session is closing	сесія закривається
@@ -557,7 +583,7 @@ the window has no folders to read from	у вікна немає тек для ч
 the window has no reference	у вікна немає посилання
 the window is not attached to its loop	вікно не підключене до свого циклу
 the window's folders are not known	теки вікна невідомі
-the worker stopped	виконавець зупинився
+the worker stopped	фоновий потік зупинився
 this window is cut off from the session ({0})	це вікно відрізане від сесії ({0})
 unknown	невідомо
 waiting for a prompt	чекає на запит
@@ -580,14 +606,18 @@ your messages	ваші повідомлення
 {0} questions from {1}	Питань від {1}: {0}
 {0} reports from {1}	Звітів від {1}: {0}
 {0} running sessions were started by an older rustam and will not be shown by {1} until they are ended and resumed. They keep running.	Працюючих сесій, запущених старішим rustam: {0}. {1} не покаже їх, доки їх не завершать і не відновлять. Вони продовжують працювати.
-{0} runs on to the fence ({1} GB): there the kernel stops it	{0} працює до огородження ({1} ГБ): там ядро його зупинить
-{0} runs on to the fence: there the kernel stops it	{0} працює до огородження: там ядро його зупинить
+{0} runs on to the fence ({1} GB): there the kernel stops it	{0} працює до межі ({1} ГБ): там ядро його зупинить
+{0} runs on to the fence: there the kernel stops it	{0} працює до межі: там ядро його зупинить
 {0} unreadable copies	нечитабельних копій: {0}
 {0} {1}% of its limit ({2}% of the week)	{0} {1}% свого ліміту ({2}% тижня)
 {0}% remaining	залишилось {0}%
 {0}d	{0} д
+{0}d {1}h	{0} д {1} год
 {0}h	{0} год
+{0}h {1}m	{0} год {1} хв
 {0}m	{0} хв
+{0}m {1}s	{0} хв {1} с
+{0}s	{0} с
 {0}{1} · pid {2}{3}	{0}{1} · pid {2}{3}
 «{0}» has ended: the draft stays here	«{0}» завершена: чернетка залишається тут
 «{0}» in {1}	«{0}» у {1}

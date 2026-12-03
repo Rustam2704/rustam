@@ -11,12 +11,13 @@
 1 older report ↓	1 старый отчёт ↓
 1 question from {0}	1 вопрос от {0}
 1 running session was started by an older rustam and will not be shown by {0} until it is ended and resumed. It keeps running.	1 работающая сессия запущена более старым rustam и не будет показана в {0}, пока её не завершат и не возобновят. Она продолжает работать.
+5h	5 ч
 A developer build installed by xtask ({0}).	Сборка для разработчика, установленная через xtask ({0}).
 A project is working	Проект работает
 A session needs your input	Сессии нужен ваш ответ
 A session with this name is already running in this folder	Сессия с таким именем уже запущена в этой папке
 About	О программе
-Above the fence: it is taken as {0} GB.	Выше ограждения: будет принято {0} ГБ.
+Above the fence: it is taken as {0} GB.	Выше предела: будет принято {0} ГБ.
 Account	Аккаунт
 Actions	Действия
 Add a card	Добавить карточку
@@ -24,10 +25,13 @@ All projects	Все проекты
 An earlier session is still starting	Предыдущая сессия ещё запускается
 Antigravity · main	Antigravity · основной
 Antigravity · second	Antigravity · второй
+Apr {0}	{0} апр.
 Archive	Архивировать
 Archived	В архиве
+Argon Week	Argon, неделя
 Asked of claude -p in the project's folder. An empty field is the default.	Запрашивается у claude -p в папке проекта. Пустое поле означает значение по умолчанию.
 Attach	Подключиться
+Aug {0}	{0} авг.
 Can't check for updates	Не удаётся проверить обновления
 Can't check for updates: {0}	Не удаётся проверить обновления: {0}
 Can't restart now: {0}	Сейчас нельзя перезапустить: {0}
@@ -52,6 +56,8 @@ Claude week: loading…	Неделя Claude: загрузка…
 Claude week: not read — {0}	Неделя Claude: не прочитана — {0}
 Claude's answers	ответы Claude
 Claude's thinking (when the transcript keeps it)	размышления Claude (если запись разговора их хранит)
+Claude+GPT 5h	Claude+GPT 5 ч
+Claude+GPT Week	Claude+GPT, неделя
 Clear	Очистить
 Click: show in the terminal. Shift+drag: select the text	Щелчок: показать в терминале. Shift+перетаскивание: выделить текст
 Close	Закрыть
@@ -61,7 +67,7 @@ Close the session first	Сначала закройте сессию
 Closed sessions	Закрытые сессии
 Codex daemon	Демон Codex
 Codex starts its own server	Codex сам запускает свой сервер
-Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({0} GB). The fence at 90% of the RAM ({1} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.	Он общий для команд сессий Claude Code и целых сессий Codex и оболочки. Сверх него самые тяжёлые команды замедляются, а не убиваются; мелкие команды и агенты не замедляются. По умолчанию: 80 % ОЗУ ({0} ГБ). Ограждение на 90 % ОЗУ ({1} ГБ) остаётся, и бюджет не может быть выше него: там ядро останавливает самый тяжёлый процесс. Значение выше ограждения принимается равным ограждению.
+Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({0} GB). The fence at 90% of the RAM ({1} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.	Он общий для команд сессий Claude Code и целых сессий Codex и оболочки. Сверх него самые тяжёлые команды замедляются, а не убиваются; мелкие команды и агенты не замедляются. По умолчанию: 80 % ОЗУ ({0} ГБ). Предел на 90 % ОЗУ ({1} ГБ) остаётся, и бюджет не может быть выше него: там ядро останавливает самый тяжёлый процесс. Значение выше предела принимается равным пределу.
 Connecting…	Подключение…
 Continue in new session	Продолжить в новой сессии
 Continue in new session…	Продолжить в новой сессии…
@@ -119,7 +125,7 @@ Could not save the {0}	Не удалось сохранить: {0}
 Could not send to session {0}: {1}	Не удалось отправить в сессию {0}: {1}
 Could not set icon	Не удалось задать значок
 Could not set the memory budget: {0}	Не удалось задать бюджет памяти: {0}
-Could not set the registry aside	Не удалось отложить реестр в сторону
+Could not set the registry aside	Не удалось отложить реестр
 Could not start the session: it ended before it came up	Не удалось запустить сессию: она завершилась, не успев запуститься
 Could not start the session: {0}	Не удалось запустить сессию: {0}
 Could not stop {0}: {1}	Не удалось остановить {0}: {1}
@@ -129,6 +135,7 @@ Create	Создать
 Create folder and start	Создать папку и начать
 Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide	Ctrl+Enter: отправить в «{0}» · Ctrl+Shift+Enter: вставить · Esc: скрыть
 Cut	Вырезать
+Dec {0}	{0} дек.
 Delegate runs ({0})	Запуски делегатов ({0})
 Delete	Удалить
 Delete project {0}?	Удалить проект {0}?
@@ -161,6 +168,7 @@ Emptying…	Очистка…
 Empty…	Очистить…
 Enter a folder name	Введите имя папки
 Every kind of message here is hidden: choose one above.	Все виды сообщений скрыты: выберите нужный выше.
+Feb {0}	{0} февр.
 Find	Найти
 Flow · main	Flow · основной
 Flow · second	Flow · второй
@@ -172,7 +180,10 @@ Folder already exists	Папка уже существует
 Folder does not exist	Папки не существует
 Folder must be a full path (it may start with ~)	Папка должна быть полным путём (может начинаться с ~)
 Folder name	Имя папки
-Fork	Ответвить
+Fork	Создать ответвление
+Fri	Пт
+Gemini 5h	Gemini 5 ч
+Gemini Week	Gemini, неделя
 Generate missing summaries	Создать недостающие сводки
 Generate summary	Составить сводку
 Generating summaries is off: this window may not change the project list	Создание сводок отключено: это окно не может менять список проектов
@@ -204,6 +215,9 @@ Installing…	Установка…
 It is closed (the running claude stops), moved to {0} and disappears from /resume.	Она будет закрыта (работающий claude остановится), перемещена в {0} и пропадёт из /resume.
 It is moved to {0} and disappears from /resume.	Она будет перемещена в {0} и пропадёт из /resume.
 Its output: journalctl --user -u {0}	Его вывод: journalctl --user -u {0}
+Jan {0}	{0} янв.
+Jul {0}	{0} июл.
+Jun {0}	{0} июн.
 Keep the questions	Оставить вопросы
 Key files	Ключевые файлы
 Kill all	Завершить всё
@@ -211,12 +225,15 @@ Language	Язык
 Last screen	Последний экран
 Later	Позже
 Loading…	Загрузка…
+Mar {0}	{0} мар.
+May {0}	{0} мая
 Memory	Память
 Memory budget reached: {0} GB	Бюджет памяти исчерпан: {0} ГБ
 Memory budget reached: {0} of {1} GB	Бюджет памяти исчерпан: {0} из {1} ГБ
 Memory for heavy work of all sessions, GB	Память для тяжёлой работы всех сессий, ГБ
 Message — goes to the running session's input	Сообщение — попадёт в поле ввода работающей сессии
 Message — sending resumes this session	Сообщение — отправка возобновит эту сессию
+Mon	Пн
 Move the project folder to the Trash and its session history to the hub trash	Переместить папку проекта в корзину, а историю сессий — в корзину хаба
 Move to project…	Перенести в проект…
 Moved to {0}	Перемещено в {0}
@@ -258,7 +275,9 @@ Nothing heavy is running right now.	Сейчас тяжёлых команд н�
 Nothing new in this conversation	Ничего нового в этом разговоре
 Nothing running	Ничего не запущено
 Nothing to send to	Некому отправлять
+Nov {0}	{0} нояб.
 OK	OK
+Oct {0}	{0} окт.
 Open	Открыть
 Open folder	Открыть папку
 Open sessions	Открытые сессии
@@ -328,11 +347,12 @@ Restored: {0}	Восстановлено: {0}
 Restored: {0}, but {1}	Восстановлено: {0}, но {1}
 Restore…	Восстановить…
 Resume	Возобновить
-Resume lets it grow until the kernel kills it at {0} GB; Stop ends it	«Продолжить» даст ей расти, пока ядро не завершит её на {0} ГБ; «Остановить» завершит её сейчас
-Resume lets it grow until the kernel kills it; Stop ends it	«Продолжить» даст ей расти, пока ядро её не завершит; «Остановить» завершит её сейчас
-Resume or Stop under What uses it	«Продолжить» и «Остановить» — в списке «Что использует»
+Resume lets it grow until the kernel kills it at {0} GB; Stop ends it	«Возобновить» даст ей расти, пока ядро не завершит её на {0} ГБ; «Остановить» завершит её сейчас
+Resume lets it grow until the kernel kills it; Stop ends it	«Возобновить» даст ей расти, пока ядро её не завершит; «Остановить» завершит её сейчас
+Resume or Stop under What uses it	«Возобновить» и «Остановить» — в списке «Что использует»
 Resume session	Возобновить сессию
 Running in another terminal · pid {0}	Работает в другом терминале · pid {0}
+Sat	Сб
 Scroll to the beginning	К началу
 Search icons or emoji	Поиск значков и эмодзи
 Search projects	Поиск проектов
@@ -352,6 +372,7 @@ Send your cards to the session as one message (Ctrl+Enter)	Отправить к
 Sending to «{0}»…	Отправка в «{0}»…
 Sending…	Отправка…
 Sent to {0}	Отправлено в {0}
+Sep {0}	{0} сент.
 Session actions	Действия сессии
 Session closed, not deleted: {0}	Сессия закрыта, но не удалена: {0}
 Session ended	Сессия завершена
@@ -361,7 +382,7 @@ Session killed by signal {0}	Сессия убита сигналом {0}
 Sessions	Сессии
 Sessions open, work finished	Сессии открыты, работа закончена
 Set aside and start empty	Отложить и начать с пустого
-Set the project registry aside?	Отложить реестр проектов в сторону?
+Set the project registry aside?	Отложить реестр проектов?
 Settings	Настройки
 Settings…	Настройки…
 Show	Показать
@@ -394,6 +415,7 @@ Summary of {0}: {1}	Сводка «{0}»: {1}
 Summary updated	Сводка обновлена
 Summary worker stopped	Генератор сводки остановлен
 Summary worker stopped: {0}	Генератор сводки остановлен: {0}
+Sun	Вс
 System	Система
 The conversation with Claude Code without the work between. Click a message to see it in the terminal.	Разговор с Claude Code без работы между репликами. Нажмите на сообщение, чтобы увидеть его в терминале.
 The draft is in the session's input but was not sent: its tab is no longer shown	Черновик вставлен в поле ввода сессии, но не отправлен: её вкладка больше не показана
@@ -433,11 +455,13 @@ This conversation is running in another terminal (pid {0})	Этот разгов
 This message is not in the terminal's history: {0}. {1}	Этого сообщения нет в истории терминала: {0}. {1}
 This session runs as a background agent; stop it first	Эта сессия работает как фоновый агент; сначала остановите его
 This window has no state file: sessions cannot be started here	У этого окна нет файла состояния: сессии здесь запускать нельзя
+Thu	Чт
 Tool calls	Вызовы инструментов
 Tool output	Вывод инструментов
 Transcript is not available yet	Запись разговора пока недоступна
 Trash	Корзина
 Trash emptied: {0} freed	Корзина очищена: освобождено {0}
+Tue	Вт
 Unarchive	Вернуть из архива
 Unfold	Развернуть
 Unpin	Открепить
@@ -449,6 +473,8 @@ Update to {0}?	Обновить до {0}?
 Updated to rustam {0}	Обновлено до rustam {0}
 Updated {0}	Обновлено {0}
 Usage: click to read	Расход: нажмите, чтобы прочитать
+Wed	Ср
+Week	Неделя
 Week {0}%	Неделя {0}%
 Went back to rustam {0}	Возврат к rustam {0}
 What uses it	Что использует
@@ -493,24 +519,24 @@ no records in the journal (could not read the journal: {0})	в журнале н
 now	сейчас
 off	выкл.
 paused	приостановлено
-paused before the fence	приостановлено до ограждения
+paused before the fence	приостановлено до предела
 paused: rustam memory almost full · {0}	приостановлено: память rustam почти заполнена · {0}
 processes left	остались процессы
 program: {0}	программа: {0}
-projects.json cannot be read: nothing is saved until it is set aside (Set aside… under the projects)	projects.json не читается: ничего не сохраняется, пока файл не отложен в сторону (Отложить… под списком проектов)
+projects.json cannot be read: nothing is saved until it is set aside (Set aside… under the projects)	projects.json не читается: ничего не сохраняется, пока файл не отложен (Отложить… под списком проектов)
 reading the earlier messages…	читаются более ранние сообщения…
 reading the journal…	чтение журнала…
 running	работает
 running {0}	работает {0}
-runs on to the fence	работает до ограждения
-rustam memory is almost full. Resume lets it grow until the kernel kills it at the memory limit; Stop ends it now.	Память rustam почти заполнена. «Продолжить» даст ей расти, пока ядро не завершит её на пределе памяти; «Остановить» завершит её сейчас.
+runs on to the fence	работает до предела
+rustam memory is almost full. Resume lets it grow until the kernel kills it at the memory limit; Stop ends it now.	Память rustam почти заполнена. «Возобновить» даст ей расти, пока ядро не завершит её на пределе памяти; «Остановить» завершит её сейчас.
 rustam memory: {0}	память rustam: {0}
 rustam memory: {0} GB	память rustam: {0} ГБ
 rustam memory: {0} of {1} GB	память rustam: {0} из {1} ГБ
 rustam paused in {0}: {1}	rustam приостановил в {0}: {1}
 rustam paused: {0}	rustam приостановил: {0}
 rustam sessions are unavailable: {0}	сессии rustam недоступны: {0}
-rustam {0} closed unexpectedly after the last update, and rustam went back to {1}. This tries it again.	rustam {0} неожиданно закрылся после последнего обновления, и rustam вернулся на {1}. Это пробует ещё раз.
+rustam {0} closed unexpectedly after the last update, and rustam went back to {1}. This tries it again.	rustam {0} неожиданно закрылся после последнего обновления, и rustam вернулся на {1}. Повторить попытку.
 rustam {0} did not start	rustam {0} не запустился
 rustam {0} did not start — still on {1}	rustam {0} не запустился — по-прежнему {1}
 rustam {0} is installed — restart to use it	rustam {0} установлен — перезапустите, чтобы им пользоваться
@@ -544,7 +570,7 @@ the program starts its own	программа запускает свой сам
 the program was killed by signal {0}	программа убита сигналом {0}
 the project has no folder	у проекта нет папки
 the project is not in the list	проекта нет в списке
-the question who is alive is already on its way	вопрос, кто ещё жив, уже отправлен
+the question who is alive is already on its way	проверка, какие сессии живы, уже идёт
 the session ended	сессия завершилась
 the session has no conversation yet	у сессии ещё нет разговора
 the session is closing	сессия закрывается
@@ -557,7 +583,7 @@ the window has no folders to read from	у окна нет папок для чт
 the window has no reference	у окна нет ссылки
 the window is not attached to its loop	окно не подключено к своему циклу
 the window's folders are not known	папки окна неизвестны
-the worker stopped	исполнитель остановился
+the worker stopped	фоновый поток остановился
 this window is cut off from the session ({0})	это окно отрезано от сессии ({0})
 unknown	неизвестно
 waiting for a prompt	ждёт запроса
@@ -580,14 +606,18 @@ your messages	ваши сообщения
 {0} questions from {1}	Вопросов от {1}: {0}
 {0} reports from {1}	Отчётов от {1}: {0}
 {0} running sessions were started by an older rustam and will not be shown by {1} until they are ended and resumed. They keep running.	Работающих сессий, запущенных более старым rustam: {0}. {1} не покажет их, пока их не завершат и не возобновят. Они продолжают работать.
-{0} runs on to the fence ({1} GB): there the kernel stops it	{0} работает до ограждения ({1} ГБ): там ядро его остановит
-{0} runs on to the fence: there the kernel stops it	{0} работает до ограждения: там ядро его остановит
+{0} runs on to the fence ({1} GB): there the kernel stops it	{0} работает до предела ({1} ГБ): там ядро его остановит
+{0} runs on to the fence: there the kernel stops it	{0} работает до предела: там ядро его остановит
 {0} unreadable copies	нечитаемых копий: {0}
 {0} {1}% of its limit ({2}% of the week)	{0} {1}% своего лимита ({2}% недели)
 {0}% remaining	осталось {0}%
 {0}d	{0} д
+{0}d {1}h	{0} д {1} ч
 {0}h	{0} ч
+{0}h {1}m	{0} ч {1} мин
 {0}m	{0} мин
+{0}m {1}s	{0} мин {1} с
+{0}s	{0} с
 {0}{1} · pid {2}{3}	{0}{1} · pid {2}{3}
 «{0}» has ended: the draft stays here	«{0}» завершена: черновик остаётся здесь
 «{0}» in {1}	«{0}» в {1}

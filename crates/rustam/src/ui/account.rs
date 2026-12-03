@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use calloop::{LoopHandle, channel};
 use rustam_data::store::account;
-use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Node, Overlay, Side, Stroke};
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Measure, Node, Overlay, Side, Stroke};
 use crate::wl::Win;
 use super::menu::{Item, Target};
 use super::text::rgba;
@@ -25,7 +25,7 @@ use crate::i18n::tr;
 /// The height of the bar (the rail's plate sits in a row of the same height).
 pub const BAR: f32 = 48.0;
 /// The menu is a drop-up account menu as in Codex and Claude Desktop: a panel standing on the bar, as wide as the bar
-/// (never narrower than `MENU_W`, so that the longest item is not cut; from the rail it is `MENU_W` wide, over the
+/// (never narrower than `MENU_W`, and as wide as its widest line needs, `Strip::fit`, so that no item is cut; from the rail it is `MENU_W` wide, over the
 /// column beside it), with the account's head
 /// at the top and lines with an icon each under it.
 const MENU_W: f32 = 248.0;
@@ -35,6 +35,8 @@ const GAP: f32 = 4.0;
 const ROW: f32 = 32.0;
 const HEAD: f32 = 52.0;
 const PAD: f32 = 6.0;
+/// What a line of the menu takes besides its label: the left padding, the icon, the gap after it and the right padding.
+const ROW_PAD: f32 = 10.0 + super::theme_icons::SIZE + 10.0 + 8.0;
 const MENU_BG: Color = Color { r: 22, g: 26, b: 30, a: 255 };
 /// The bar while its menu is open (its hover colour, kept).
 const BAR_OPEN: Color = Color { r: 28, g: 43, b: 50, a: 255 };
@@ -135,6 +137,8 @@ pub struct Strip {
     /// The one reading was asked for (it is never asked twice).
     pub(super) asked: bool,
     pub open: bool,
+    /// The panel's width, logical points, as `fit` measured it while the menu was open; `MENU_W` at least.
+    menu_w: f32,
     inbox: Rc<RefCell<VecDeque<Option<Info>>>>,
     tx: Option<channel::Sender<Option<Info>>>,
     /// The test plays a window whose channel did not come up (see `ask`).
@@ -144,6 +148,17 @@ pub struct Strip {
 impl Strip {
     /// The account of the `--sample` window.
     pub fn sample() -> Self { Self { info: Some(Info { name: "Sample User".into(), email: String::new(), plan: "Max".into() }), asked: true, ..Self::default() } }
+    /// The panel is as wide as its widest line needs (the lines in another language are longer), never narrower than `MENU_W`.
+    /// Called before every layout while the menu is open, as `menu::Menu::fit` is.
+    pub fn fit(&mut self, rows: &[Row], window: &[Item], measure: &impl Measure, scale120: u32) {
+        let labels = rows.iter().map(|own| own.label.clone()).chain(window.iter().map(|item| tr(item.label).into_owned()));
+        let widest = labels.filter_map(|label| match &menu_row(Key::from_text("fit"), &label, "").children.get(1)?.kind {
+            Kind::Leaf(Leaf::Text(spec)) => Some(measure.text(spec, None, scale120).w),
+            _ => None,
+        }).max().unwrap_or(0);
+        let label = widest as f32 * 120.0 / scale120.max(1) as f32;
+        self.menu_w = MENU_W.max((label + ROW_PAD + 2.0 * PAD).ceil());
+    }
     pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.tx = pipe(handle, self.inbox.clone(), "account"); }
     /// Read the account, once, on a worker; it counts as asked only once the worker is on its way. Without the channel
     /// no answer could ever come: the reason is given back at once for the window to say (`Ui::attach`).
@@ -309,7 +324,7 @@ impl Strip {
         // The branch: the panel with the margins at the bar's sides and the gap above it; as wide as the bar it opens from
         // (the rail's row is narrower than `MENU_W`, so from the rail it is `MENU_W` wide).
         let mut branch = Node::new(menu_key(), Kind::Col);
-        branch.size.w = fixed(MENU_W + 2.0 * MARGIN); branch.size.h = fixed(height + GAP);
+        branch.size.w = fixed(self.menu_w.max(MENU_W) + 2.0 * MARGIN); branch.size.h = fixed(height + GAP);
         branch.style.padding = Edges { left: MARGIN, top: 0.0, right: MARGIN, bottom: GAP };
         let anchor = if rail { rail_key() } else { bar_key() };
         branch.overlay = Some(Overlay { anchor: Anchor::NodeRect(anchor), min_width_of_anchor: true, prefer: Side::Above, modal: true });

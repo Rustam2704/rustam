@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use calloop::{LoopHandle, channel};
 use chrono::{DateTime, Local};
 use rustam_data::store::usage::{self as store, CLAUDE_WEEK, Pool};
-use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Side, Stroke, logical_px};
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Measure, Node, Overlay, Side, Stroke, logical_px};
 use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Transform};
 use crate::i18n::{tr, tr_key, tr_known, trf};
 use crate::wl::Win;
@@ -63,6 +63,7 @@ const SHORT: f32 = 116.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Columns { name: f32, bar: f32 }
 impl Columns {
+    #[cfg(test)]
     const FULL: Columns = Columns { name: SHORT, bar: BAR };
     /// What the reset text keeps before the name and the bar give way, and the least of those two together.
     const RESET_LEAST: f32 = 36.0;
@@ -70,13 +71,19 @@ impl Columns {
     /// The row's width taken by what does not give way: the popup's padding, the row's, the percent, and the gaps.
     const FIXED: f32 = 2.0 * PAD + 20.0 + 40.0 + 3.0 * 8.0;
     /// The popup's width in a window `window` points wide.
-    fn popup(window: f32) -> f32 { WIDTH.min(window.max(0.0)) }
+    #[cfg(test)]
+    fn popup(window: f32) -> f32 { Self::popup_for(window, SHORT) }
+    /// The same when the name's column is `short` wide (a longer name in another language widens the popup by the difference).
+    fn popup_for(window: f32, short: f32) -> f32 { (WIDTH + short - SHORT).min(window.max(0.0)) }
     /// The parts of a row of a popup `width` points wide.
-    fn of(width: f32) -> Columns {
+    #[cfg(test)]
+    fn of(width: f32) -> Columns { Self::of_for(width, SHORT) }
+    /// The same when the name's column is `short` wide at its fullest.
+    fn of_for(width: f32, short: f32) -> Columns {
         let free = width - Self::FIXED;
-        if free >= SHORT + BAR + Self::RESET_LEAST { return Self::FULL; }
+        if free >= short + BAR + Self::RESET_LEAST { return Columns { name: short, bar: BAR }; }
         let both = (free - Self::RESET_LEAST).max(Self::PARTS_LEAST);
-        Columns { name: both * SHORT / (SHORT + BAR), bar: both * BAR / (SHORT + BAR) }
+        Columns { name: both * short / (short + BAR), bar: both * BAR / (short + BAR) }
     }
 }
 /// The footer under the list ("Updated HH:MM" and "Refresh") and the space over it.
@@ -243,6 +250,9 @@ pub struct Usage {
     /// The folders the readings take their places from, given with `go_live`; `None` on the sample window.
     places: Option<std::sync::Arc<rustam_data::load::Places>>,
     pub open: bool,
+    /// The widest short name of a shown limit as the tree measures it, logical points (`fit`, before every layout); the
+    /// name's column is that wide when it is more than `SHORT`.
+    name_w: f32,
     pub picture: Picture,
     inbox: Rc<RefCell<VecDeque<Done>>>,
     tx: Option<channel::Sender<Done>>,
@@ -267,6 +277,12 @@ pub struct Usage {
     pub no_loop: bool,
 }
 /// Why a worker's job could not start: the channel into the window's loop did not come up (`account::pipe`).
+/// The texts the limits' rows take from the data (`rustam_data::store::usage`: a row's short name, the weekday of a reset),
+/// translated where they are drawn with `tr_known`.
+const _FROM_DATA: [&str; 14] = [
+    tr_key("5h"), tr_key("Week"), tr_key("Gemini 5h"), tr_key("Gemini Week"), tr_key("Claude+GPT 5h"), tr_key("Claude+GPT Week"), tr_key("Argon Week"),
+    tr_key("Mon"), tr_key("Tue"), tr_key("Wed"), tr_key("Thu"), tr_key("Fri"), tr_key("Sat"), tr_key("Sun"),
+];
 pub(super) const NO_LOOP: &str = tr_key("the window is not attached to its loop");
 impl Usage {
     /// The `--sample` window: made-up limits in the shapes the sources give since 25.11.2026, nothing is read. Claude:
@@ -495,7 +511,7 @@ impl Usage {
             tip = match tip.split_once('\n') { Some((name, tail)) => format!("{name}\n{line}\n{tail}"), None => format!("{tip}\n{line}") };
         }
         row.behave.tooltip = Some(tip);
-        let mut short = text(key.child_text("short"), pool.short.as_str(), TEXT, 12.0, true);
+        let mut short = text(key.child_text("short"), tr_known(&pool.short), TEXT, 12.0, true);
         short.size.w = fixed(columns.name);
         row.children.push(short);
         if pool.used_percent.is_none() {
@@ -531,6 +547,7 @@ impl Usage {
         row.children.push(percent);
         // The reset column is the time of the reset (`HH:MM` within a day, else the day), as the old hub's `pool_row`.
         let reset = pool.resets_at.map(|at| store::reset_label(at, wall)).unwrap_or_default();
+        let reset = tr_known(&reset).into_owned();
         row.children.push(text(key.child_text("detail"), reset, MUTED, 11.0, true));
         (24.0, row)
     }
@@ -569,12 +586,21 @@ impl Usage {
         }
         out
     }
+    /// The name's column is as wide as the widest name needs (a name in another language is longer), `SHORT` at least.
+    pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
+        let widest = self.slots.iter().flat_map(|slot| slot.pools.iter()).filter_map(|pool| match &text(Key::from_text("fit"), tr_known(&pool.short), TEXT, 12.0, true).kind {
+            Kind::Leaf(Leaf::Text(spec)) => Some(measure.text(spec, None, scale120).w),
+            _ => None,
+        }).max().unwrap_or(0);
+        self.name_w = (widest as f32 * 120.0 / scale120.max(1) as f32).ceil();
+    }
     /// The window of limits as a branch over the root, under the ring; `None` when it is closed. `window`: the window's
     /// logical width, which the popup is never wider than (its name and reset text are cut with "…" in a narrow one).
     pub fn popup(&self, offset_px: i32, scale120: u32, window: f32) -> Option<Node> {
         if !self.open { return None; }
-        let width = Columns::popup(window);
-        let entries = self.entries(Columns::of(width));
+        let short = SHORT.max(self.name_w);
+        let width = Columns::popup_for(window, short);
+        let entries = self.entries(Columns::of_for(width, short));
         // the list scrolls up to 600; the footer stays under it
         let list = entries.iter().map(|e| e.0).sum::<f32>().min(MAX_HEIGHT);
         let height = list + FOOTER_GAP + FOOTER + 2.0 * PAD;

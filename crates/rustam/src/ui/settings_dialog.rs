@@ -538,11 +538,13 @@ impl super::Ui {
     /// A load that does not parse names no budget (RU-141 (4): it gave the slice the machine's 80 % until the file was
     /// fixed): the budget in force stays, owned by the last good load, and before any good load the budget still waits.
     pub(super) fn config_taken(&mut self, config: &rustam_data::store::projects::Config) {
-        let before = self.settings.memory;
+        let (before, language) = (self.settings.memory, self.settings.language);
         let good = config.load_error.is_none();
         let first = good && std::mem::take(&mut self.budget_inputs.config_due);
         self.settings = Settings::from_config_on(config, self.settings.machine);
-        if !good { self.settings.memory = before; }
+        // A file that does not parse names no language either: the window keeps the one of the last good load (a typo in
+        // config.toml turned a Russian window English until the file was fixed).
+        if !good { self.settings.memory = before; self.settings.language = language; }
         i18n::set(self.settings.language);
         self.memory_sync();
         if self.budget_inputs.bus_up && good && (first || self.settings.memory != before) { self.apply_budget(false); }
@@ -1259,6 +1261,22 @@ mod tests {
         assert_eq!(ui.limits_asked, vec![], "no budget is known: nothing is given");
         ui.config_taken(&with(5.0));
         assert_eq!(ui.limits_asked, vec![Some(limits_over(machine, 5.0))], "the first good load gives its budget");
+    }
+    /// The critic of the translation (3.12): a `config.toml` that does not parse names no language either; the window
+    /// keeps the last good one instead of falling back to English until the file is fixed.
+    #[test]
+    fn a_config_that_does_not_parse_leaves_the_language_as_it_was() {
+        use rustam_data::store::projects::Config;
+        let (mut ui, _cx) = memory_rig();
+        ui.config_taken(&Config { language: "ru".into(), ..Config::default() });
+        assert_eq!((ui.settings.language, crate::i18n::current()), (Lang::Ru, Lang::Ru));
+        ui.config_taken(&Config { load_error: Some("config.toml is not used: line 3".into()), ..Config::default() });
+        let kept = (ui.settings.language, crate::i18n::current());
+        ui.config_taken(&Config { language: "uk".into(), ..Config::default() });
+        let fixed = crate::i18n::current();
+        crate::i18n::set(Lang::En);
+        assert_eq!(kept, (Lang::Ru, Lang::Ru), "a mistake in the file keeps Russian");
+        assert_eq!(fixed, Lang::Uk, "a good file names the language again");
     }
     /// Shift+Tab on the question and the restore chooser walks their buttons back, as GTK does; it went forward.
     #[test]

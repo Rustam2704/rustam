@@ -276,10 +276,10 @@ const COMMAND_MAX: usize = 90;
 /// How long a process has lived, in the two largest units.
 fn age_words(secs: u64) -> String {
     match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
-        3600..86400 => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
-        _ => format!("{}d {}h", secs / 86400, secs % 86400 / 3600),
+        0..60 => trf("{0}s", &[&secs]),
+        60..3600 => trf("{0}m {1}s", &[&(secs / 60), &format!("{:02}", secs % 60)]),
+        3600..86400 => trf("{0}h {1}m", &[&(secs / 3600), &format!("{:02}", secs % 3600 / 60)]),
+        _ => trf("{0}d {1}h", &[&(secs / 86400), &(secs % 86400 / 3600)]),
     }
 }
 /// What a process is in words: its command line (its name from an older session, which sends none), how long it has

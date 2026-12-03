@@ -20,7 +20,7 @@ use super::text::rgba;
 use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, text};
 use crate::app::Cx;
 use crate::wl::input::Modifiers;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_known};
 
 pub const WIDTH: f32 = 420.0;
 /// The form of a new session holds paths: it is wider.
@@ -528,7 +528,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { super::widgets::DANGER } else { TEXT }));
             }
             if let Some(why) = &form.denied {
-                col.children.push(wrapped(dialog_key().child_text("denied"), why, rgba(240, 138, 60)));
+                col.children.push(wrapped(dialog_key().child_text("denied"), &tr_known(why), rgba(240, 138, 60)));
             }
             buttons.push(button(0, &tr("Cancel"), false, form.focus == 3));
             let create = suggested(button(1, &tr(form.create_label()), false, form.focus == 4));
