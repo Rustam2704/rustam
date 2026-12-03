@@ -84,7 +84,7 @@ type Folders = (std::sync::Arc<rustam_data::load::Places>, bool);
 /// last gives the slice the budget (`apply_budget`, `config_taken`).
 #[derive(Default, Debug, Clone, Copy)]
 pub struct BudgetInputs {
-    /// The window reads `config.toml` and has not taken its first load yet.
+    /// The window reads `config.toml` and has not taken its first load that parses yet.
     pub config_due: bool,
     /// The sessions' bus is up (`SessionEvent::UnitsReady` answered with the list).
     pub bus_up: bool,
@@ -487,12 +487,16 @@ impl super::Ui {
     /// A load of `config.toml` the window took: the settings are its. The main window gives the slice the budget it names
     /// when it is the first load (the budget waited for it, `BudgetInputs`) or names another budget than the one in force,
     /// once the sessions' bus is up (before it, `SessionEvent::UnitsReady` gives it).
+    /// A load that does not parse names no budget (RU-141 (4): it gave the slice the machine's 80 % until the file was
+    /// fixed): the budget in force stays, owned by the last good load, and before any good load the budget still waits.
     pub(super) fn config_taken(&mut self, config: &rustam_data::store::projects::Config) {
         let before = self.settings.memory;
-        let first = std::mem::take(&mut self.budget_inputs.config_due);
+        let good = config.load_error.is_none();
+        let first = good && std::mem::take(&mut self.budget_inputs.config_due);
         self.settings = Settings::from_config_on(config, self.settings.machine);
+        if !good { self.settings.memory = before; }
         self.memory_sync();
-        if self.budget_inputs.bus_up && (first || self.settings.memory != before) { self.apply_budget(false); }
+        if self.budget_inputs.bus_up && good && (first || self.settings.memory != before) { self.apply_budget(false); }
     }
     /// Give the work slice the settings' budget. Only the main window on the real folders does (`limits_live`), and only
     /// once its settings are those of `config.toml` (`config_taken`): the sessions' bus can be up before the first load is
@@ -1179,6 +1183,33 @@ mod tests {
         ui.session_event(SessionEvent::UnitsReady(Ok(vec![])), &mut cx);
         ui.config_taken(&Config::default());
         assert_eq!(ui.limits_asked, vec![Some(machine)], "the first load is given even when it names the default");
+    }
+    /// RU-141 (4): a `config.toml` that does not parse names no budget. The budget in force stays (the last good load owns
+    /// it), and a first load that fails gives the slice nothing until a good one comes; it fell to the machine's 80 %.
+    #[test]
+    fn a_config_that_does_not_parse_leaves_the_budget_as_it_was() {
+        use rustam_client::sessions::SessionEvent;
+        use rustam_data::store::projects::Config;
+        let with = |gb: f64| Config { sessions_memory_gb: gb, ..Config::default() };
+        let broken = || Config { load_error: Some("config.toml is not used: line 3".into()), ..Config::default() };
+        let (mut ui, mut cx) = memory_rig();
+        let machine = ui.settings.machine;
+        (ui.limits_live, ui.budget_inputs.config_due) = (true, true);
+        ui.session_event(SessionEvent::UnitsReady(Ok(vec![])), &mut cx);
+        ui.config_taken(&with(3.0));
+        ui.config_taken(&broken());
+        assert_eq!(ui.limits_asked, vec![Some(limits_over(machine, 3.0))], "a mistake in the file gives the default nothing");
+        assert_eq!(ui.settings.memory, limits_over(machine, 3.0), "the settings keep the last good budget");
+        ui.config_taken(&with(3.0));
+        assert_eq!(ui.limits_asked.len(), 1, "the file fixed with the same budget: nothing new");
+        // The window starts on a broken file: the slice is left as it is, whichever comes first, until the file is fixed.
+        let (mut ui, mut cx) = memory_rig();
+        (ui.limits_live, ui.budget_inputs.config_due) = (true, true);
+        ui.config_taken(&broken());
+        ui.session_event(SessionEvent::UnitsReady(Ok(vec![])), &mut cx);
+        assert_eq!(ui.limits_asked, vec![], "no budget is known: nothing is given");
+        ui.config_taken(&with(5.0));
+        assert_eq!(ui.limits_asked, vec![Some(limits_over(machine, 5.0))], "the first good load gives its budget");
     }
     /// Shift+Tab on the question and the restore chooser walks their buttons back, as GTK does; it went forward.
     #[test]
