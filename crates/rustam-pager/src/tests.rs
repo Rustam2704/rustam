@@ -337,7 +337,7 @@ fn next_and_prev_hit_wrap_and_start_from_offset() {
 fn reveal_hit_makes_item_visible() {
     let mut p = pager(1000);
     let mut items = mk(1000);
-    items[700].text.push_str(" needle");
+    items[700].text = format!("{} needle", items[700].text).into();
     p.set_items(items);
     assert_eq!(p.search("needle", false), 1);
     let mut calls = 0;
