@@ -28,6 +28,8 @@ pub(super) struct Composer {
     pub(super) box_h: f32,
     /// The font zoom of the window, as the host told it before the last `fit`.
     pub(super) zoom: f32,
+    /// The width of Send, logical points with the zoom in: `SEND_W` at least, otherwise its label's (from the last `fit`).
+    send_w: f32,
     /// The caret's line inside the visible text, device pixels from its top, and the height of a line.
     caret_y: i32,
     line_h: i32,
@@ -40,7 +42,7 @@ pub(super) struct Composer {
 }
 impl Composer {
     pub(super) fn new() -> Self {
-        Self { editor: Editor::new(), sending: false, top: 0, seen: (u64::MAX, Pos::START), box_h: FIELD_MIN, zoom: 1.0, caret_y: 0, line_h: 0, thumbs: Vec::new(), pictures: Thumbs::new(), pointer: ViewPointer::default() }
+        Self { editor: Editor::new(), sending: false, top: 0, seen: (u64::MAX, Pos::START), box_h: FIELD_MIN, zoom: 1.0, send_w: SEND_W, caret_y: 0, line_h: 0, thumbs: Vec::new(), pictures: Thumbs::new(), pointer: ViewPointer::default() }
     }
     /// The place of the editor's joined text under the point (`x`, `y`), device pixels inside the field's text laid out
     /// `width` wide, as the painter lays it out (the thumbnails in it); with the lines on screen, as bytes of the same text.
@@ -160,12 +162,21 @@ impl Composer {
     fn spans(&self, size: f32, caret: Color) -> (Vec<Span>, Option<Caret>) { let (spans, at) = edit_spans_with(&self.editor, size, caret); self.with_thumbs(spans, Some(at)) }
     fn wrapped((spans, caret): (Vec<Span>, Option<Caret>)) -> TextSpec { TextSpec { spans, wrap: true, ellipsis: false, selectable: false, caret } }
     pub(super) fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: TEXT, size, weight: 400, italic: false, image: None, family: None }] }
+    /// Send's width: its label (in the window's language) with the button's padding on either side, `SEND_W` at least.
+    fn measure_send(&self, m: &dyn Measure, scale: u32) -> f32 {
+        let k = |v: f32| v * self.zoom;
+        let mut button = text_button(compose_send_key(), &tr("Send"));
+        let Some(label) = button.children.iter_mut().find_map(|c| match &mut c.kind { Kind::Leaf(Leaf::Text(spec)) => Some(spec), _ => None }) else { return k(SEND_W) };
+        for s in &mut label.spans { s.size *= self.zoom; }
+        k(SEND_W).max((logical(m.text(label, None, scale).w, scale) + 2.0 * k(super::super::widgets::LABEL_PAD_X)).ceil())
+    }
     /// Measure the field for this window: the height of the box, the scroll that keeps the caret in view and the caret's line.
     /// Returns the height of the whole composer, device pixels.
     pub(super) fn fit(&mut self, state: &mut ViewState, m: &dyn Measure) -> i32 {
         let scale = state.scale120.max(1);
         let k = |v: f32| v * self.zoom;
-        let width = (state.work_width_px() - px(2.0 * PAD + k(SEND_W) + k(COMPOSE_GAP) + k(2.0 * FIELD_PAD_X), scale)).max(1);
+        self.send_w = self.measure_send(m, scale);
+        let width = (state.work_width_px() - px(2.0 * PAD + self.send_w + k(COMPOSE_GAP) + k(2.0 * FIELD_PAD_X), scale)).max(1);
         let size = TEXT_SIZE * self.zoom;
         let total = m.text(&Self::wrapped(self.spans(size, CLEAR)), Some(width), scale).h;
         self.box_h = (logical(total, scale) + k(2.0 * FIELD_PAD_Y)).clamp(k(FIELD_MIN), k(FIELD_MAX));
@@ -258,8 +269,8 @@ pub(super) fn composer(c: &Composer, focused: bool, waiting: bool, running: bool
     row.children.push(field);
     // The old hub's Send is a `suggested-action` button (`transcript_page.rs:197`).
     let mut send = super::super::dialog::suggested(text_button(compose_send_key(), &tr("Send")));
-    send.size.w = fixed(k(SEND_W)); send.size.h = fixed(k(SEND_H));
-    send.style.padding.left = k(send.style.padding.left);
+    send.size.w = fixed(c.send_w); send.size.h = fixed(k(SEND_H));
+    send.style.padding.left = k(super::super::widgets::LABEL_PAD_X); send.style.padding.right = k(super::super::widgets::LABEL_PAD_X);
     for label in &mut send.children { if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size *= c.zoom; } } }
     row.children.push(if waiting { dimmed(send) } else { send });
     row

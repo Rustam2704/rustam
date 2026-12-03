@@ -11,6 +11,7 @@
 1 older report ↓	1 старіший звіт ↓
 1 question from {0}	1 питання від {0}
 1 running session was started by an older rustam and will not be shown by {0} until it is ended and resumed. It keeps running.	1 працююча сесія запущена старішим rustam і не буде показана в {0}, доки її не завершать і не відновлять. Вона продовжує працювати.
+5h	5 год
 A developer build installed by xtask ({0}).	Збірка для розробника, встановлена через xtask ({0}).
 A project is working	Проєкт працює
 A session needs your input	Сесії потрібна ваша відповідь
@@ -26,6 +27,7 @@ Antigravity · main	Antigravity · основний
 Antigravity · second	Antigravity · другий
 Archive	Архівувати
 Archived	В архіві
+Argon Week	Argon, тиждень
 Asked of claude -p in the project's folder. An empty field is the default.	Запитується в claude -p у теці проєкту. Порожнє поле означає значення за замовчуванням.
 Attach	Під’єднатися
 Can't check for updates	Не вдається перевірити оновлення
@@ -52,6 +54,8 @@ Claude week: loading…	Тиждень Claude: завантаження…
 Claude week: not read — {0}	Тиждень Claude: не прочитано — {0}
 Claude's answers	відповіді Claude
 Claude's thinking (when the transcript keeps it)	роздуми Claude (якщо запис розмови їх зберігає)
+Claude+GPT 5h	Claude+GPT 5 год
+Claude+GPT Week	Claude+GPT, тиждень
 Clear	Очистити
 Click: show in the terminal. Shift+drag: select the text	Клік: показати в терміналі. Shift+перетягування: позначити текст
 Close	Закрити
@@ -173,6 +177,9 @@ Folder does not exist	Теки не існує
 Folder must be a full path (it may start with ~)	Тека має бути повним шляхом (може починатися з ~)
 Folder name	Назва теки
 Fork	Відгалузити
+Fri	Пт
+Gemini 5h	Gemini 5 год
+Gemini Week	Gemini, тиждень
 Generate missing summaries	Створити відсутні підсумки
 Generate summary	Створити зведення
 Generating summaries is off: this window may not change the project list	Створення підсумків вимкнено: це вікно не може змінювати список проєктів
@@ -217,6 +224,7 @@ Memory budget reached: {0} of {1} GB	Бюджет пам’яті вичерпа
 Memory for heavy work of all sessions, GB	Пам’ять для важкої роботи всіх сесій, ГБ
 Message — goes to the running session's input	Повідомлення — потрапить у поле введення працюючої сесії
 Message — sending resumes this session	Повідомлення — надсилання відновить цю сесію
+Mon	Пн
 Move the project folder to the Trash and its session history to the hub trash	Перемістити теку проєкту до кошика, а історію сесій — до кошика хаба
 Move to project…	Перенести до проєкту…
 Moved to {0}	Переміщено до {0}
@@ -333,6 +341,7 @@ Resume lets it grow until the kernel kills it; Stop ends it	«Продовжит
 Resume or Stop under What uses it	«Продовжити» і «Зупинити» — у списку «Що використовує»
 Resume session	Відновити сесію
 Running in another terminal · pid {0}	Працює в іншому терміналі · pid {0}
+Sat	Сб
 Scroll to the beginning	На початок
 Search icons or emoji	Пошук значків і емодзі
 Search projects	Пошук проєктів
@@ -394,6 +403,7 @@ Summary of {0}: {1}	Зведення «{0}»: {1}
 Summary updated	Зведення оновлено
 Summary worker stopped	Генератор зведення зупинено
 Summary worker stopped: {0}	Генератор зведення зупинено: {0}
+Sun	Нд
 System	Система
 The conversation with Claude Code without the work between. Click a message to see it in the terminal.	Розмова з Claude Code без роботи між репліками. Натисніть на повідомлення, щоб побачити його в терміналі.
 The draft is in the session's input but was not sent: its tab is no longer shown	Чернетку вставлено в поле введення сесії, але не надіслано: її вкладку більше не показано
@@ -433,11 +443,13 @@ This conversation is running in another terminal (pid {0})	Ця розмова �
 This message is not in the terminal's history: {0}. {1}	Цього повідомлення немає в історії термінала: {0}. {1}
 This session runs as a background agent; stop it first	Ця сесія працює як фоновий агент; спершу зупиніть його
 This window has no state file: sessions cannot be started here	У цього вікна немає файлу стану: сесії тут запускати не можна
+Thu	Чт
 Tool calls	Виклики інструментів
 Tool output	Вивід інструментів
 Transcript is not available yet	Запис розмови поки недоступний
 Trash	Кошик
 Trash emptied: {0} freed	Кошик очищено: звільнено {0}
+Tue	Вт
 Unarchive	Повернути з архіву
 Unfold	Розгорнути
 Unpin	Відкріпити
@@ -449,6 +461,8 @@ Update to {0}?	Оновити до {0}?
 Updated to rustam {0}	Оновлено до rustam {0}
 Updated {0}	Оновлено {0}
 Usage: click to read	Витрата: натисніть, щоб прочитати
+Wed	Ср
+Week	Тиждень
 Week {0}%	Тиждень {0}%
 Went back to rustam {0}	Повернення до rustam {0}
 What uses it	Що використовує
