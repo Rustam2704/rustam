@@ -269,6 +269,9 @@ pub struct PasteAsk {
     pub board: Board,
     pub ticket: u64,
 }
+/// The count of pastes asked at a moment of a pass (`Cx::paste_mark`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteMark { plain: usize, pictures: usize }
 
 /// What `Cx::paste` found: the answer arrives as `InputEvent::Pasted`.
 #[derive(Clone, Debug, PartialEq)]
@@ -452,11 +455,19 @@ impl Cx {
     pub fn paste_picture(&mut self, board: Board) {
         self.picture_pastes.push(PasteAsk { board, ticket: 0 });
     }
-    /// The content names who asked the pastes of this pass that have no ticket yet: each gets the next ticket from
-    /// `next`, and its answer comes as `InputEvent::PasteAnswer` with that ticket (an asked paste without a ticket is
-    /// answered as `InputEvent::Pasted`). The tickets given, in the order the pastes were asked.
-    pub fn claim_pastes(&mut self, mut next: impl FnMut() -> u64) -> Vec<u64> {
-        self.pastes.iter_mut().chain(self.picture_pastes.iter_mut()).filter(|a| a.ticket == 0).map(|a| { a.ticket = next(); a.ticket }).collect()
+    /// Where the asks stand now: the pastes asked after it are told apart from the ones asked before (`claim_pastes`).
+    pub fn paste_mark(&self) -> PasteMark {
+        PasteMark { plain: self.pastes.len(), pictures: self.picture_pastes.len() }
+    }
+    /// The content names who asked the pastes of this pass asked after `mark` that have no ticket yet: each gets the next
+    /// ticket from `next`, and its answer comes as `InputEvent::PasteAnswer` with that ticket (an asked paste without a
+    /// ticket is answered as `InputEvent::Pasted`). A node's call names the asks made during it (the mark taken before the
+    /// call), so an ask made before the call by someone else is not taken for the node's; `PasteMark::default()`: all of
+    /// the pass. The tickets given, in the order the pastes were asked.
+    pub fn claim_pastes(&mut self, mark: PasteMark, mut next: impl FnMut() -> u64) -> Vec<u64> {
+        let plain = self.pastes.iter_mut().skip(mark.plain);
+        let pictures = self.picture_pastes.iter_mut().skip(mark.pictures);
+        plain.chain(pictures).filter(|a| a.ticket == 0).map(|a| { a.ticket = next(); a.ticket }).collect()
     }
     #[cfg(test)]
     pub fn take_picture_pastes(&mut self) -> Vec<Board> {

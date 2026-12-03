@@ -1224,3 +1224,101 @@ fn the_status_of_a_command_ends_when_its_shell_has_the_terminal_back() {
     type_line(&mut view, "exit");
     session.wait();
 }
+
+/// A session whose program is `program`, told to go on by a file once its observer is in: the observer and the welcome.
+fn session_told_to_go(dir: &TempDir, id: &str, program: &[&str]) -> (Session, Watch) {
+    let session = spawn_session(dir, id, "80", "100", program);
+    let (welcome, watch) = Watch::open(dir);
+    assert_eq!(welcome, Some(rustam_proto::Activity { working: false, command: None }), "nothing written yet");
+    fs::write(dir.path().join("go"), "").unwrap();
+    (session, watch)
+}
+/// The script that waits for the file `go` of `dir`, then runs `then`.
+fn when_told(dir: &TempDir, then: &str) -> String { format!("while [ ! -e {} ]; do sleep 0.05; done; {then}", dir.path().join("go").display()) }
+
+/// hc-07 B1 (RU-114 (8)): a shell without job control (`sh -c …`) runs its commands in its own group and waits for them;
+/// their output is work and they are named, also when the terminal is out of canonical mode (it read as the shell's own
+/// line editor: never work, "at the prompt").
+#[test]
+fn the_commands_of_a_shell_without_job_control_work_and_are_named() {
+    for (id, raw) in [("s312000000a1", ""), ("s312000000a2", "stty -icanon; ")] {
+        let dir = TempDir::new("s312-sh-c");
+        let _journal = journal_receiver(&dir.path().join("journal"));
+        let script = when_told(&dir, &format!("{raw}yes | head -c 1000000; sleep 3"));
+        let (mut session, mut watch) = session_told_to_go(&dir, id, &["sh", "-c", &script]);
+        let first = watch.next();
+        assert!(first.working, "{raw}yes | head: its output is work: {first:?}");
+        assert!(matches!(first.command.as_deref(), Some("yes" | "head")), "named by its command: {first:?}");
+        drop(session.0.kill());
+        session.wait();
+    }
+    // hc-07's own measure: the shell itself writes, out of canonical mode, between its commands.
+    let dir = TempDir::new("s312-sh-c");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let script = when_told(&dir, "stty -icanon; for i in 1 2 3 4 5 6 7 8 9 10; do echo line $i; sleep 0.2; done; sleep 3");
+    let (mut session, mut watch) = session_told_to_go(&dir, "s312000000a3", &["sh", "-c", &script]);
+    assert!(watch.next().working, "the lines a shell without job control writes itself are work");
+    drop(session.0.kill());
+    session.wait();
+}
+
+/// hc-07 B1: `bash script.sh` with output — its builtins' lines and an external command's — is work.
+#[test]
+fn a_script_run_by_bash_that_writes_is_work() {
+    let dir = TempDir::new("s312-script");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let script = dir.path().join("script.sh");
+    fs::write(&script, when_told(&dir, "for i in $(seq 300); do echo line $i; done; ls -la /; sleep 3\n")).unwrap();
+    let (mut session, mut watch) = session_told_to_go(&dir, "s312000000b1", &["bash", script.to_str().unwrap()]);
+    assert!(watch.next().working, "the script's output is work");
+    drop(session.0.kill());
+    session.wait();
+}
+
+/// hc-07 B2 (RU-114 (9)): `seq … | less` once `seq` has ended: the terminal is held by `less`, named so, not "at the
+/// prompt"; the page less draws on the owner's Enter is its answer, not work.
+#[test]
+fn a_pipeline_whose_first_command_ended_is_named_by_the_one_left() {
+    let dir = TempDir::new("s312-less");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let (mut session, mut view, mut watch) = shell_session(&dir, "s312000000c1");
+    type_line(&mut view, "seq 1 50 | TERM=xterm LESS= less");
+    let before = watch.until(|a| a.command.as_deref() == Some("less"));
+    // While `seq` lives the group bears its name (the leader names a pipeline, `cat f | less` reads "cat").
+    assert!(before.iter().all(|a| !a.working && matches!(a.command.as_deref(), None | Some("seq"))), "{before:?}");
+    view.write_all(&encode_frame(&Message::Input(b"q".to_vec())).unwrap()).unwrap();
+    assert_eq!(watch.next(), rustam_proto::Activity { working: false, command: None }, "less ends: the prompt, no work");
+    type_line(&mut view, "exit");
+    session.wait();
+}
+
+/// hc-07 B3, B4 (RU-114 (10)): keys in a shell run inside the shell, and `PROMPT_COMMAND` in both: no frame of work.
+#[test]
+fn keys_in_a_shell_inside_the_shell_and_its_prompt_command_are_not_work() {
+    let dir = TempDir::new("s312-nested");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let (mut session, mut view, mut watch) = shell_session(&dir, "s312000000d1");
+    let key = |view: &mut UnixStream, bytes: &[u8]| {
+        // Paced as the owner types (see `the_prompt_after_a_command_is_not_work`); nothing is asserted on time.
+        std::thread::sleep(Duration::from_millis(300));
+        view.write_all(&encode_frame(&Message::Input(bytes.to_vec())).unwrap()).unwrap();
+    };
+    // The owner's bash sets its title by lines before readline takes the terminal (`/etc/bash.bashrc`).
+    const TITLE: &[u8] = b"PROMPT_COMMAND='printf \"\\033]0;%s@%s:%s\\007\" \"$USER\" \"${HOSTNAME%%.*}\" \"${PWD/#$HOME/\\~}\"'\r";
+    key(&mut view, TITLE);
+    // Each line at the prompt, not typed ahead while a command runs (see `the_prompt_after_a_command_is_not_work`).
+    for bytes in [b"/bin/true\r".as_slice(), b"true\r", b"cd /\r", b"/bin/sleep 0.1\r"] { key(&mut view, bytes); }
+    key(&mut view, b"bash --norc --noprofile -i\r");
+    let outer = watch.until(|a| a.command.as_deref() == Some("bash"));
+    assert!(outer.iter().all(|a| !a.working), "PROMPT_COMMAND after each command of the outer bash: {outer:?}");
+    key(&mut view, TITLE);
+    for bytes in [b"\r".as_slice(), b"ab\x7f\x7f", b"true\r", b"/bin/true\r", b"cd /tmp\r", b"cat\r"] { key(&mut view, bytes); }
+    let inner = watch.until(|a| a.command.as_deref() == Some("cat"));
+    assert!(inner.iter().all(|a| !a.working), "keys and PROMPT_COMMAND of the inner bash: {inner:?}");
+    key(&mut view, b"\x04");
+    assert_eq!(watch.next(), rustam_proto::Activity { working: false, command: Some("bash".into()) }, "cat ends: the inner bash, no work");
+    key(&mut view, b"exit\r");
+    assert_eq!(watch.next(), rustam_proto::Activity { working: false, command: None }, "the inner bash ends: no work");
+    type_line(&mut view, "exit");
+    session.wait();
+}

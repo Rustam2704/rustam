@@ -426,10 +426,19 @@ impl App {
     fn activity_news(&mut self) -> io::Result<()> {
         let held = self.session.activity.holds();
         let (master, shell) = (&self.pty.master, self.program.child.id());
-        let change = self.session.activity.news(std::time::Instant::now(), || activity::holder(master, shell));
+        let job = &self.job;
+        // The processes a command of the shell may be: the job's, or the machine's when the session follows no job.
+        let procs = || if job.path.is_some() { job.procs().unwrap_or_default() } else { activity::all_pids() };
+        let change = self.session.activity.news(std::time::Instant::now(), || activity::holder(master, shell, procs));
         if held && !self.session.activity.holds() && let Some(action) = self.core.clear_status() { self.core_actions(vec![action])?; }
         self.tell_activity(change);
         Ok(())
+    }
+    /// The owner's input (or a paste asked of the session) goes to the program now: the activity hears it, with who reads
+    /// the terminal as it goes (a command read key by key answers it).
+    fn activity_input(&mut self, bytes: &[u8]) {
+        let reader = self.session.activity.reader(&self.pty.master, self.program.child.id());
+        self.session.activity.input(bytes, std::time::Instant::now(), reader);
     }
     /// A change of the program's activity goes to every observer.
     fn tell_activity(&mut self, change: Option<rustam_proto::Activity>) {
@@ -484,7 +493,7 @@ impl App {
     fn paste_step(&mut self, step: paste::Step) -> io::Result<()> {
         let tell_view = step.tells_view(self.session.view);
         // A paste asked of the session (`rustam-ctl paste`) is input as the owner's typing is: its echo is not work.
-        self.session.activity.input(&step.bytes, std::time::Instant::now());
+        self.activity_input(&step.bytes);
         self.pty.queue(step.bytes)?;
         if let Some(view) = self.session.view.filter(|_| tell_view) { self.send(view, Message::TextPasted); }
         for (id, answer) in step.answers {
@@ -652,7 +661,7 @@ impl App {
         }
         match message {
             Message::Input(bytes) if self.session.view == Some(id) => {
-                self.session.activity.input(&bytes, std::time::Instant::now());
+                self.activity_input(&bytes);
                 self.pty.queue(bytes)?;
             }
             Message::Resize(size) if self.session.view == Some(id) => {
@@ -709,7 +718,7 @@ impl App {
             Message::ClipboardData(data) if self.session.view == Some(id) => {
                 if let Some(formatter) = self.clipboard_loads.pop_front() {
                     let bytes = formatter(&String::from_utf8_lossy(&data)).into_bytes();
-                    self.session.activity.input(&bytes, std::time::Instant::now());
+                    self.activity_input(&bytes);
                     self.pty.queue(bytes)?;
                 }
             }
@@ -792,11 +801,11 @@ impl App {
                     .pty
                     .read_available(|bytes| chunks.push(bytes.to_vec()))?;
                 let wrote = !chunks.is_empty();
-                // Whether a shell holds its terminal in its line editor, once per read: the shell's own output there (its
-                // prompt, line editing) is not work, a command's is.
-                let shell_edits = wrote && self.session.activity.is_shell() && activity::line_editor(&self.pty.master, self.program.child.id());
+                // Who reads the terminal, once per read: a shell's own output in its line editor (its prompt, line
+                // editing) is not work, a command's is (`activity::Reader`).
+                let reader = if wrote { self.session.activity.reader(&self.pty.master, self.program.child.id()) } else { activity::Reader::Lines };
                 for chunk in chunks {
-                    self.session.activity.output(&chunk, std::time::Instant::now(), shell_edits);
+                    self.session.activity.output(&chunk, std::time::Instant::now(), reader);
                     let (actions, output) = self.session.on_pty_bytes(&mut self.core, &chunk);
                     self.core_actions(actions)?;
                     if let Some((id, msg)) = output {
