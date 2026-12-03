@@ -14,7 +14,7 @@
 //!
 //! The window reads the store on a worker thread ([`Worker`]): its loop gets each session's reports as an event, never
 //! reads a file itself. The worker keeps what it read ([`Scanner`]): a change reads only the files that changed.
-use std::{collections::{BTreeMap, HashMap}, ffi::OsString, fs, io, path::{Path, PathBuf}, sync::mpsc, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, HashMap}, ffi::OsString, fs, io, os::unix::fs::MetadataExt, path::{Path, PathBuf}, sync::mpsc, time::{SystemTime, UNIX_EPOCH}};
 
 use calloop::{channel, LoopHandle};
 use serde::{Deserialize, Serialize};
@@ -176,18 +176,27 @@ pub const KEEP: usize = 200;
 const IMAGES: &str = "images";
 /// A picture bigger than this is not copied: the report keeps its path (the window's reader takes no bigger one).
 const IMAGE_LIMIT: u64 = 64 << 20;
+/// The most bytes the picture copies of the whole store hold (all sessions together). A window shot at 1500×1000 is
+/// 0.1–0.25 MB and a 4K screen shot 1–5 MB, so 256 MiB holds the newest ~1000 window shots or ~50–250 4K ones, and one
+/// picture at [`IMAGE_LIMIT`] still fits. Without it [`KEEP`] reports of pictures at [`IMAGE_LIMIT`] would be ~12.8 GB.
+pub const IMAGES_KEEP: u64 = 256 << 20;
 
 /// Writes a new report and returns its id, `<milliseconds of now, 13 digits>-<nnn>`: ids sort by time as strings. A
 /// report of the same millisecond already there (or being written) takes the next `nnn`.
 ///
 /// The report's pictures are copied into the store first (`copy_images`), so it shows them after the files it named are
 /// gone (a shot in `/tmp`, a work folder cleaned). The new report in place, the store keeps the newest [`KEEP`]: the
-/// oldest go with their marks and pictures (`prune`) — when a report comes, not on a timer.
+/// oldest go with their marks and pictures (`prune`), and the picture copies of the whole store stay within
+/// [`IMAGES_KEEP`] bytes, the oldest copies going first (`prune_images`) — when a report comes, not on a timer.
 pub fn write_report(root: &Path, session: &str, input: &Input, now: SystemTime) -> io::Result<String> {
     write_report_keeping(root, session, input, now, KEEP)
 }
 
 fn write_report_keeping(root: &Path, session: &str, input: &Input, now: SystemTime, keep: usize) -> io::Result<String> {
+    write_report_limited(root, session, input, now, keep, IMAGES_KEEP)
+}
+
+fn write_report_limited(root: &Path, session: &str, input: &Input, now: SystemTime, keep: usize, images_keep: u64) -> io::Result<String> {
     let dir = session_dir(root, session)?;
     let mut input = input.clone();
     let copies = copy_images(&dir, &mut input, now);
@@ -202,26 +211,31 @@ fn write_report_keeping(root: &Path, session: &str, input: &Input, now: SystemTi
         }
     };
     if let Err(e) = prune(root, keep, &id) { eprintln!("rustam: reports: keeping the newest {keep}: {e}"); }
+    if let Err(e) = prune_images(root, images_keep, &copies) { eprintln!("rustam: reports: keeping the newest {images_keep} bytes of pictures: {e}"); }
     Ok(id)
 }
 
 /// Copies each picture the report names into `<session>/images/` and names the copy in its place. A picture that cannot
 /// be read, is not a file or is over [`IMAGE_LIMIT`] keeps its own path (the window shows its name on a plate when it is
-/// gone). The copies made.
+/// gone). One file named twice in the report (by its device and inode) is copied once: the second mention gets the first
+/// copy's path. The copies made.
 fn copy_images(dir: &Path, input: &mut Input, now: SystemTime) -> Vec<PathBuf> {
     let millis = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let images = dir.join(IMAGES);
     let mut copies = Vec::new();
+    let mut made: HashMap<(u64, u64), String> = HashMap::new();
     let mut n = 0u32;
     for path in input.sections.iter_mut().flat_map(|s| s.images.iter_mut()) {
         let from = Path::new(path.as_str());
         if from.parent() == Some(images.as_path()) { continue; }
-        let fits = fs::metadata(from).is_ok_and(|m| m.is_file() && m.len() <= IMAGE_LIMIT);
-        let Some(name) = from.file_name().and_then(|n| n.to_str()).filter(|_| fits) else { continue };
+        let meta = fs::metadata(from).ok().filter(|m| m.is_file() && m.len() <= IMAGE_LIMIT);
+        let Some((name, meta)) = from.file_name().and_then(|n| n.to_str()).zip(meta) else { continue };
+        let file = (meta.dev(), meta.ino());
+        if let Some(copy) = made.get(&file) { path.clone_from(copy); continue; }
         n += 1;
         let to = images.join(format!("{millis:013}-{}-{n:03}-{name}", std::process::id()));
         match copy_new(from, &to) {
-            Ok(()) => { *path = to.to_string_lossy().into_owned(); copies.push(to); }
+            Ok(()) => { *path = to.to_string_lossy().into_owned(); made.insert(file, path.clone()); copies.push(to); }
             Err(e) => eprintln!("rustam: reports: picture {}: kept by its path: {e}", from.display()),
         }
     }
@@ -252,6 +266,39 @@ fn prune(root: &Path, keep: usize, newest: &str) -> io::Result<()> {
     let over = all.len() - keep;
     for (id, session) in all.into_iter().filter(|(id, _)| id != newest).take(over) {
         remove_report(root, &session, &id)?;
+    }
+    Ok(())
+}
+
+/// The picture copies of all sessions together stay within `limit` bytes: they are taken newest first (a copy's name
+/// begins with the milliseconds of its write, so the name order is the time order) and the ones from the point where the
+/// sum passes the limit on are removed. `own`, the copies of the report just written, always stay and count first, even
+/// when they alone are over the limit. Only the copies go: an older report stays and shows the missing picture by its
+/// name. An `images` folder left empty goes.
+fn prune_images(root: &Path, limit: u64, own: &[PathBuf]) -> io::Result<()> {
+    let mut folders = Vec::new();
+    let mut copies: Vec<(OsString, PathBuf, u64)> = Vec::new();
+    for session in sessions(root) {
+        let images = session_dir(root, &session)?.join(IMAGES);
+        let Ok(entries) = fs::read_dir(&images) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_file() { copies.push((entry.file_name(), entry.path(), meta.len())); }
+        }
+        folders.push(images);
+    }
+    copies.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut sum: u64 = copies.iter().filter(|(_, path, _)| own.contains(path)).map(|(_, _, size)| size).sum();
+    let mut over = false;
+    for (_, path, size) in &copies {
+        if own.contains(path) { continue; }
+        over = over || sum.saturating_add(*size) > limit;
+        if over { ignore_missing(fs::remove_file(path))?; } else { sum += size; }
+    }
+    for images in folders {
+        if let Err(e) = fs::remove_dir(&images) {
+            if !matches!(e.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound) { return Err(e); }
+        }
     }
     Ok(())
 }
@@ -680,6 +727,65 @@ mod tests {
         assert_eq!(names(&root.join("s1")), [format!("{id}.json"), "images".to_owned()], "the folder of copies is not a report");
         remove_report(&root, "s1", &id).unwrap();
         assert!(!copy.exists() && !root.join("s1").exists(), "the copies and the folders went with the report");
+    }
+
+    fn with_pictures(paths: &[&Path]) -> Input {
+        let mut with = input();
+        with.sections[0].images = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        with
+    }
+    fn copies_of(root: &Path, session: &str) -> Vec<String> {
+        let dir = root.join(session).join("images");
+        if dir.exists() { names(&dir) } else { Vec::new() }
+    }
+
+    /// The picture copies of the whole store stay within the byte limit: the oldest go first, whichever session they are
+    /// in, their reports stay, and the copies of the report just written stay even when they alone are over the limit.
+    #[test]
+    fn the_picture_copies_of_the_store_stay_within_the_byte_limit() {
+        let root = TestDir::new("report", "images-keep");
+        let outside = TestDir::new("report", "images-keep-shots");
+        let (a, b, c, big) = (outside.join("a.png"), outside.join("b.png"), outside.join("c.png"), outside.join("big.png"));
+        for shot in [&a, &b, &c] { fs::write(shot, [7u8; 40]).unwrap(); }
+        fs::write(&big, [9u8; 150]).unwrap();
+        let first = write_report_limited(&root, "s1", &with_pictures(&[&a]), at(1_000), KEEP, 100).unwrap();
+        let second = write_report_limited(&root, "s2", &with_pictures(&[&b]), at(2_000), KEEP, 100).unwrap();
+        assert_eq!((copies_of(&root, "s1").len(), copies_of(&root, "s2").len()), (1, 1), "80 bytes: both stay");
+        write_report_limited(&root, "s3", &with_pictures(&[&c]), at(3_000), KEEP, 100).unwrap();
+        assert_eq!(copies_of(&root, "s1"), Vec::<String>::new(), "120 bytes: the oldest copy went, with its empty folder");
+        assert!(!root.join("s1").join("images").exists());
+        assert_eq!((copies_of(&root, "s2").len(), copies_of(&root, "s3").len()), (1, 1), "the newer ones stay");
+        assert_eq!(ids(&read_reports(&root, "s1").0), [first.as_str()], "the older report itself stays");
+        let kept = &read_reports(&root, "s2").0[0].input.sections[0].images[0];
+        assert!(Path::new(kept).exists(), "a report whose copy stayed shows it: {kept}");
+        let bigger = write_report_limited(&root, "s4", &with_pictures(&[&big]), at(4_000), KEEP, 100).unwrap();
+        assert_eq!(copies_of(&root, "s4").len(), 1, "the new report's own copy stays though it alone is over the limit");
+        assert_eq!((copies_of(&root, "s2"), copies_of(&root, "s3")), (Vec::new(), Vec::new()), "and everything older goes");
+        assert_eq!(ids(&read_reports(&root, "s2").0), [second.as_str()]);
+        assert_eq!(ids(&read_reports(&root, "s4").0), [bigger.as_str()]);
+    }
+
+    /// One picture named twice in a report is copied once; both mentions name the copy. Another file with the same
+    /// bytes is another file.
+    #[test]
+    fn one_picture_named_twice_in_a_report_is_copied_once() {
+        let root = TestDir::new("report", "images-twice");
+        let outside = TestDir::new("report", "images-twice-shots");
+        let (shot, link, twin) = (outside.join("shot.png"), outside.join("link.png"), outside.join("twin.png"));
+        fs::write(&shot, b"same").unwrap();
+        fs::write(&twin, b"same").unwrap();
+        fs::hard_link(&shot, &link).unwrap();
+        let mut with = with_pictures(&[&shot, &shot, &twin]);
+        with.sections.push(text("More", "again"));
+        with.sections[1].images = vec![shot.to_string_lossy().into_owned(), link.to_string_lossy().into_owned()];
+        write_report(&root, "s1", &with, at(5)).unwrap();
+        let (reports, bad) = read_reports(&root, "s1");
+        assert!(bad.is_empty(), "{bad:?}");
+        let (one, two) = (&reports[0].input.sections[0].images, &reports[0].input.sections[1].images);
+        assert_eq!((&one[0], &one[1]), (&one[1], &one[0]), "both mentions in a section name one copy");
+        assert_eq!((&one[0], &one[0]), (&two[0], &two[1]), "so do the ones in another section, the hard link too");
+        assert_ne!(one[0], one[2], "a file of the same bytes is another file");
+        assert_eq!(copies_of(&root, "s1").len(), 2, "two files, two copies");
     }
 
     type Seen = Rc<RefCell<Vec<ReportChange>>>;
