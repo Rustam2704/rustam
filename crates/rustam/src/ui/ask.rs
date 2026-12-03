@@ -41,6 +41,8 @@ pub const WIDTH: f32 = 380.0;
 pub const MIN_WIDTH: f32 = 240.0;
 const PAD: f32 = 10.0;
 const CARD_PAD: f32 = 10.0;
+/// The room under a set's foot, over the gap between sets: the next set's heading stands apart from this set's pair.
+const SET_GAP: f32 = 16.0;
 const SIZE: f32 = 13.0;
 const HINT: &str = "Your answer or comment";
 const OWN_HINT: &str = "Your point or question";
@@ -594,8 +596,10 @@ impl Questions {
                     ring(&mut dismiss, focus == Some(Spot::DismissOne(k, q)));
                     let mut buttons = Node::new(question_key(id, q).child_text("buttons"), Kind::Row);
                     buttons.size.w = fill(); buttons.flex.gap = 8.0;
-                    buttons.children.push(if shown.sending.is_some() { super::view::dimmed(send) } else { send });
-                    buttons.children.push(dismiss);
+                    // While a paste of the set waits for the session, nothing of the set is sent or dropped.
+                    let busy = shown.sending.is_some();
+                    buttons.children.push(if busy { super::view::dimmed(send) } else { send });
+                    buttons.children.push(if busy { super::view::dimmed(dismiss) } else { dismiss });
                     node.children.push(buttons);
                 }
                 block.children.push(node);
@@ -617,7 +621,8 @@ impl Questions {
         let left = shown.left_count();
         let mut foot = Node::new(set_key(id).child_text("foot"), Kind::Col);
         foot.size.w = fill(); foot.flex.gap = 10.0;
-        foot.style.padding.top = 6.0;
+        // The room under the pair is wider than the room over it, so the pair reads as its set's and not the next one's.
+        foot.style.padding.top = 6.0; foot.style.padding.bottom = SET_GAP;
         let mut line = Node::new(set_key(id).child_text("line"), Kind::Row);
         line.size.w = fill(); line.size.h = fixed(1.0);
         line.style.fill = Some(Fills { normal: super::widgets::EDGE, hover: None, pressed: None, disabled: None, selected: None });
@@ -649,8 +654,9 @@ impl Questions {
         let mut dismiss = big_button(dismiss_key(id), if all { "Dismiss all" } else { "Dismiss" }, plain_fill());
         dismiss.behave.tooltip = Some(if all { format!("Drop all {left} questions of this set without an answer") } else { "Drop this question without an answer".into() });
         ring(&mut dismiss, focus == Some(Spot::Dismiss(k)));
-        buttons.children.push(if shown.sending.is_some() { super::view::dimmed(send) } else { send });
-        buttons.children.push(dismiss);
+        let busy = shown.sending.is_some();
+        buttons.children.push(if busy { super::view::dimmed(send) } else { send });
+        buttons.children.push(if busy { super::view::dimmed(dismiss) } else { dismiss });
         foot.children.push(buttons);
         foot
     }
@@ -1062,6 +1068,9 @@ impl Ui {
         // Any press but the asking line's own two (and «Dismiss all» pressed again) ends the asking: «Dismiss all» is pressed
         // anew when it is meant.
         if !matches!(spot, Spot::Dismiss(_) | Spot::DismissYes(_) | Spot::DismissNo(_)) { self.questions.confirm = None; }
+        // While a paste of the set waits for the session, none of its questions is dropped: the answer may be going in.
+        if let Spot::DismissOne(k, _) | Spot::Dismiss(k) | Spot::DismissYes(k) = spot
+            && self.questions.list(&session).get(k).is_some_and(|s| s.sending.is_some()) { return false; }
         match spot {
             Spot::Choice(k, q, o) => {
                 self.ask_focus(Some(spot));
@@ -1742,6 +1751,40 @@ mod tests {
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted(session.into(), rustam_proto::Pasted { id, refused: None }), &mut r.cx);
     }
 
+    /// Critic 5 (C12): while a paste of a set waits for the session, its «Dismiss» buttons are dimmed and pressing them, or
+    /// their script steps, drops nothing; the answer refused, they work again.
+    #[test]
+    fn nothing_of_a_set_is_dismissed_while_its_paste_waits_for_the_session() {
+        let (mut r, root, _sent) = window("ask-dismiss-busy");
+        let id = ask(&mut r, &root, "s1", &input());
+        click(&mut r, send_key(&id));
+        assert!(r.ui.questions.list("s1")[0].sending.is_some());
+        let disabled = |r: &Rig, key: Key| node(r, key).is_some_and(|n| n.behave.disabled);
+        assert!(disabled(&r, dismiss_key(&id)) && disabled(&r, dismiss_one_key(&id, 0)), "the dismiss buttons are dimmed");
+        for step in [Step::DismissOne(0, 0), Step::Dismiss(0), Step::Dismiss(0), Step::DismissYes(0)] {
+            r.ui.run_script(super::super::ScriptAction::Ask(step), &mut r.cx);
+        }
+        assert_eq!(r.ui.questions.count("s1"), 3, "no question went while the paste waits");
+        let ask_id = r.ui.questions.list("s1")[0].sending.unwrap().0;
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: ask_id, refused: Some("busy".into()) }), &mut r.cx);
+        assert!(!disabled(&r, dismiss_key(&id)), "refused, the set can be dismissed again");
+        click(&mut r, dismiss_one_key(&id, 0));
+        assert_eq!(r.ui.questions.count("s1"), 2);
+    }
+    /// Critic 5 (C11): the pair under a set stands nearer to its own set than to the heading of the next one.
+    #[test]
+    fn the_pair_under_a_set_stands_apart_from_the_next_sets_heading() {
+        let (mut r, root, _sent) = window("ask-set-gap");
+        let first = ask(&mut r, &root, "s1", &input());
+        let second = ask(&mut r, &root, "s1", &input());
+        let rect = |r: &Rig, key: Key| r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+        let line = rect(&r, set_key(&first).child_text("line"));
+        let send = rect(&r, send_key(&first));
+        let next = rect(&r, set_key(&second).child_text("title"));
+        let over = send.y - (line.y + line.h);
+        let under = next.y - (send.y + send.h);
+        assert!(under >= over + 12, "the room under the pair ({under}) is clearly wider than over it ({over})");
+    }
     /// The owner's word (3.12): «Send» of one question sends the answer to it alone, under the set's heading and its own
     /// number; taken, that question goes and the others stay, with their numbers. «Send all» then sends the rest.
     #[test]
