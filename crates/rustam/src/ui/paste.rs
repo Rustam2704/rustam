@@ -4,13 +4,14 @@
 //! (`InputEvent::PasteAnswer`): the board is read from a pipe, which for a large picture takes tens of milliseconds, and
 //! the owner may have changed tabs meanwhile. So the asker is written down when the paste is asked, with a ticket the
 //! answer carries back (`Cx::claim_pastes`), and the answer goes to it:
-//! - a terminal node (`with_pane` claims what its call asked): its session, shown or not;
+//! - a terminal node (`with_pane` claims what was asked during its call, after the mark it took before): its session,
+//!   shown or not; the session gone, the record goes with it (`Askers::session_gone`);
 //! - a field of the window (`Content::event` claims the rest): only while that same field still has the keyboard;
-//!   a field that is gone (a dialog closed, the tab left) loses the answer quietly.
+//!   a field that is gone (a dialog closed, the tab left) loses the answer quietly, and its record goes then.
 
 use std::collections::HashMap;
 
-use crate::app::{Board, Content, Cx, Pasted};
+use crate::app::{Board, Content, Cx, PasteMark, Pasted};
 use crate::wl::input::InputEvent;
 
 use super::Ui;
@@ -41,13 +42,20 @@ pub(super) enum Asker {
 pub(super) struct Askers { last: u64, waiting: HashMap<u64, Asker> }
 
 impl Askers {
-    /// The pastes asked in this pass that nobody named yet are `asker`'s.
-    pub(super) fn claim(&mut self, cx: &mut Cx, asker: impl Fn() -> Asker) {
+    /// The pastes asked after `mark` in this pass that nobody named yet are `asker`'s.
+    pub(super) fn claim(&mut self, cx: &mut Cx, mark: PasteMark, asker: impl Fn() -> Asker) {
         let last = &mut self.last;
-        for ticket in cx.claim_pastes(|| { *last += 1; *last }) { self.waiting.insert(ticket, asker()); }
+        for ticket in cx.claim_pastes(mark, || { *last += 1; *last }) { self.waiting.insert(ticket, asker()); }
     }
     /// Who asked the paste of this answer; the record goes with its answer.
     pub(super) fn answered(&mut self, ticket: u64) -> Option<Asker> { self.waiting.remove(&ticket) }
+    /// The session went: the pastes its terminal asked go with it, whether or not their answer ever comes (a board owner
+    /// that keeps its pipe open never answers). True when one was waiting.
+    pub(super) fn session_gone(&mut self, session: &str) -> bool {
+        let before = self.waiting.len();
+        self.waiting.retain(|_, asker| !matches!(asker, Asker::Term(s) if s == session));
+        self.waiting.len() != before
+    }
 }
 
 impl Ui {
@@ -61,18 +69,20 @@ impl Ui {
             pane: self.pane.as_ref().map(|open| open.session.clone()),
         }
     }
-    /// The pastes the terminal node asked during a call on it (`with_pane`) are its session's.
-    pub(super) fn claim_pane_pastes(&mut self, cx: &mut Cx) {
+    /// The pastes the terminal node asked during a call on it (`with_pane`: the asks after `mark`, taken before the call)
+    /// are its session's; an ask made before the call is not.
+    pub(super) fn claim_pane_pastes(&mut self, mark: PasteMark, cx: &mut Cx) {
         let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) else { return };
-        self.pastes.claim(cx, || Asker::Term(session.clone()));
+        self.pastes.claim(cx, mark, || Asker::Term(session.clone()));
     }
-    /// The pastes asked during an event and not claimed by the node are the field's that has the keyboard.
+    /// The pastes asked during an event outside the node's calls (those it named at once) are the field's that has the
+    /// keyboard.
     pub(super) fn claim_field_pastes(&mut self, cx: &mut Cx) {
         let holder = self.paste_holder();
         // a field that no longer has the keyboard takes no answer: its record goes now, not with an answer that may
         // never come (a board owner that leaves its pipe open)
         self.pastes.waiting.retain(|_, asker| !matches!(asker, Asker::Field(h) if *h != holder));
-        self.pastes.claim(cx, || Asker::Field(holder.clone()));
+        self.pastes.claim(cx, PasteMark::default(), || Asker::Field(holder.clone()));
     }
     /// The answer to a paste goes to whoever asked it (`Askers`):
     /// - the node of a session still shown takes it as its own paste;
@@ -227,6 +237,36 @@ mod tests {
         ui.paste_answered("sample-tab", rustam_proto::Pasted { id, refused: Some("the program has exited".into()) }, &mut cx);
         let name = ui.paste_tab_name("sample-tab");
         assert_eq!(ui.toasts.current().map(|(t, _)| t.to_owned()), Some(format!("The paste did not reach {name}: the program has exited")));
+    }
+    /// RU-111 (1): who asked a paste is told by where it was asked, not by which claim runs first. A field's paste asked
+    /// before a call on the terminal node in the same pass stays the field's; the node's own ask during the call is its
+    /// session's.
+    #[test]
+    fn a_paste_asked_before_a_call_on_the_node_is_not_taken_for_the_nodes() {
+        let (mut ui, mut cx, _sent) = with_term();
+        cx.paste(Board::Clipboard);
+        ui.with_pane(&mut cx, |_, _| ());
+        ui.with_pane(&mut cx, |_, cx| cx.paste(Board::Primary));
+        ui.claim_field_pastes(&mut cx);
+        let (plain, _) = cx.take_paste_asks();
+        assert_eq!(plain.len(), 2);
+        assert!(matches!(ui.pastes.answered(plain[0].ticket), Some(Asker::Field(_))), "the field's ask stays the field's");
+        assert_eq!(ui.pastes.answered(plain[1].ticket), Some(Asker::Term("sample-tab".into())), "the node's ask is its session's");
+    }
+    /// RU-111 (2): a paste the terminal asked waits no longer than its session: a board owner that keeps its pipe open
+    /// never answers, and the record went only with the window. The session gone, its record goes, and it is told.
+    #[test]
+    fn a_paste_of_a_session_that_ended_waits_no_more() {
+        let (mut ui, mut cx, _sent) = with_term();
+        ctrl_shift_v(&mut ui, &mut cx);
+        let ask = asked(&mut cx);
+        assert_eq!(ui.pastes.waiting.get(&ask.ticket), Some(&Asker::Term("sample-tab".into())));
+        ui.session_event(rustam_client::sessions::SessionEvent::Removed("sample-tab".into(), None), &mut cx);
+        assert!(ui.pastes.waiting.is_empty(), "the record went with the session");
+        let told = ui.toasts.current().map(|(t, _)| t.to_owned());
+        assert!(told.as_deref().is_some_and(|t| t.starts_with("The paste did not reach") && t.ends_with("the session ended")), "{told:?}");
+        ui.event(InputEvent::PasteAnswer { ticket: ask.ticket, board: ask.board, content: Pasted::Text("late".into()) }, &mut cx);
+        assert!(ui.pastes.waiting.is_empty());
     }
     /// The tab that asked is shown again when its paste is read: its node takes it (not the session's input box); the
     /// session of a tab that is gone by then is told in a toast.

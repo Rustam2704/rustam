@@ -561,13 +561,15 @@ impl Ui {
     /// (`Pane::due`): a term the node dropped (a released trough) is not asked for again.
     fn with_pane<R>(&mut self, cx: &mut Cx, f: impl FnOnce(&mut Pane, &mut Cx) -> R) -> Option<R> {
         let open = self.pane.as_mut()?;
+        let mark = cx.paste_mark();
         let out = f(&mut open.pane, cx);
         // The node's times are read from it (`Pane::due`), not from what it asked: a term it dropped leaves `pane_due`,
         // and with it the window's slot (`Ui::due`). What the node asked of the window meanwhile (its toast, its context
         // menu: `term::Ask`) is shown.
         let asks = node_host::after_call(&mut open.pane, &mut self.pane_due);
-        // A paste the node asked is its session's, whichever tab is shown when the board is read (`paste.rs`).
-        self.claim_pane_pastes(cx);
+        // A paste the node asked during this call is its session's, whichever tab is shown when the board is read
+        // (`paste.rs`); one a field asked before the call stays the field's.
+        self.claim_pane_pastes(mark, cx);
         for ask in asks { self.pane_asked(ask, cx); }
         Some(out)
     }

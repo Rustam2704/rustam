@@ -1380,6 +1380,10 @@ impl Ui {
                     self.launch_failed(&waiting, "Could not start the session: it ended before it came up".to_owned(), &mut out);
                 }
                 self.answers_lost(id, "the session ended", &mut out);
+                // A paste its terminal asked and the board has not answered goes with the session (`Askers::session_gone`).
+                if self.pastes.session_gone(id) && out.toast.is_none() {
+                    out.toast = Some(super::conversation::paste_not_reached(&self.paste_tab_name(id), "the session ended"));
+                }
                 let by_owner = self.state.bars.closed_by_owner(id);
                 self.state.bars.forget(id);
                 self.state.memory.forget_session(id);
