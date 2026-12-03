@@ -266,6 +266,11 @@ impl Fonts {
         let slanted: Vec<_> = [styled("italic", false, true), styled("bold:italic", true, true)].into_iter().flatten().collect();
         // The engine with the files added, asked which faces it would draw; kept only when they are fontconfig's. An engine
         // that would draw the italic faces otherwise is no reason to refuse the family: it goes without them (and slants).
+        // The engine draws a style with a face of the family the style names, so a family none of its faces has is judged
+        // on an engine of the family's own files, and the window's engine takes those files: it keeps the files it read, the
+        // faces it made and the runs and pieces it drew. An engine made anew of all the files read every one again, and every
+        // face of the interface was made again at its next use (1.5–2 ms each, in the frames after; 10 ms the family, 3.12).
+        let alone = !self.engine.families().contains(&name);
         for with_slanted in [true, false] {
             if with_slanted && slanted.is_empty() { continue; }
             let found: Vec<_> = upright.iter().chain(slanted.iter().filter(|_| with_slanted)).collect();
@@ -273,19 +278,33 @@ impl Fonts {
             for file in std::iter::once(&regular.file).chain(found.iter().map(|(_, _, m)| &m.file)) {
                 if !files.contains(file) { files.push(file.clone()); }
             }
-            let candidate = if files == self.files { None } else {
-                let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+            let added = &files[self.files.len()..];
+            let candidate = if added.is_empty() { None } else {
+                let paths: Vec<&Path> = if alone { added.iter() } else { files.iter() }.map(PathBuf::as_path).collect();
                 Some(TextEngine::new(&paths).ok()?)
             };
             let engine = candidate.as_ref().unwrap_or(&self.engine);
             let regular_ok = engine_choice(engine, &name, false, false) == Some((regular.file.clone(), regular.index));
             let bold_ok = !upright.is_empty() || engine_choice(engine, &name, true, false) == engine_choice(engine, &name, false, false);
             if !(regular_ok && bold_ok && found.iter().all(|(bold, italic, m)| engine_choice(engine, &name, *bold, *italic) == Some((m.file.clone(), m.index)))) { continue; }
-            if let Some(engine) = candidate {
-                // Another engine may draw a style with another face: what the old one drew and measured goes.
-                self.forget_pieces(); self.runs.clear();
-                self.engine = engine;
-                self.files = files;
+            match candidate {
+                None => {}
+                Some(_) if alone => {
+                    // Files of a family no loaded face has: no other style draws with them, so what was drawn and measured stays.
+                    for file in added {
+                        if let Err(e) = self.engine.load_face(file, 0) {
+                            eprintln!("rustam: the font \"{family}\" ({name}) is not used: {}: {e}", file.display());
+                            return None;
+                        }
+                    }
+                    self.files = files;
+                }
+                Some(engine) => {
+                    // Another engine may draw a style with another face: what the old one drew and measured goes.
+                    self.forget_pieces(); self.runs.clear();
+                    self.engine = engine;
+                    self.files = files;
+                }
             }
             return Some(name);
         }
@@ -454,11 +473,11 @@ mod tests {
         let narrow = fonts.drawn("conversation", &style).unwrap().width;
         assert!(wide > narrow + 10, "{wide} at scale 2, {narrow} at 1");
         assert_eq!(fonts.pictures.len(), 1, "and back");
-        // an engine made again for a family it lacked
+        // a family the engine lacked is added to it: no other style draws with its faces, so the pieces stay
         if fonts_present() {
             fonts.drawn("conversation", &style).unwrap();
             assert!(fonts.find("DejaVu Sans Mono").is_some());
-            assert!(fonts.pictures.len() == 0 && fonts.pictures.weight() == 0, "a new engine draws anew");
+            assert_eq!(fonts.pictures.len(), 1, "the engine keeps its pieces");
         }
         // the count: two generations of pieces at most
         let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
@@ -541,6 +560,30 @@ mod tests {
         let weight = |face: &Option<(PathBuf, i32)>| { let (path, index) = face.clone().unwrap(); let mut db = cosmic_text::fontdb::Database::new(); db.load_font_file(&path).unwrap(); db.faces().find(|f| f.index as i32 == index).map(|f| (f.weight.0, f.style == cosmic_text::fontdb::Style::Normal)) };
         assert_eq!((weight(&drawn), weight(&drawn_bold)), (Some((400, true)), Some((700, true))));
         assert_eq!(used.ui(), "Inter", "fontconfig gives Inter's Regular and Bold faces, and the engine draws them");
+    }
+
+    /// A second family is added to the window's engine, not drawn by an engine made anew of all the files: the runs shaped
+    /// and the pieces drawn in the interface font stay, and the interface's files are not read again (an engine made anew
+    /// made every face of the interface again at its next use, 1.5–2 ms each on the loop, 3.12).
+    #[test]
+    fn a_new_family_keeps_what_the_engine_made() {
+        if !fonts_present() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
+        let ui = style_of(UI, false);
+        fonts.shape("Mg", &ui);
+        assert!(fonts.drawn("Mg", &ui).is_some());
+        let families = fonts.engine.families().len();
+        let mono = TextStyle { family: "DejaVu Sans Mono".into(), ..style_of(UI, false) };
+        fonts.shape("Mg", &mono);
+        assert_eq!(fonts.find("DejaVu Sans Mono").as_deref(), Some("DejaVu Sans Mono"));
+        assert!(fonts.engine.families().len() > families, "the family's faces are added to the engine");
+        assert!(fonts.shaped("Mg", &ui), "the interface's run stays");
+        fonts.take_made();
+        assert!(fonts.drawn("Mg", &ui).is_some());
+        assert_eq!(fonts.take_made().drawn, 0, "the interface's piece stays");
+        let mut resolved = mono.clone();
+        fonts.resolve(&mut resolved);
+        assert!(fonts.engine.face_for(&resolved).is_some_and(|(path, _)| path.ends_with("DejaVuSansMono.ttf")), "drawn with the family's own face");
     }
 
     /// Without a desktop font the window draws in DejaVu Sans with the faces it had: its regular file for regular text and
@@ -678,6 +721,27 @@ mod tests {
         assert_eq!(fonts.shape("a\n", &mono).width, fonts.shape("a", &mono).width, "a line feed draws nothing");
         assert_eq!(fonts.signs_of(&resolved).unwrap().shown("a\tb"), None, "a tab is left to the shaper");
         assert_eq!(fonts.signs_of(&resolved).unwrap().shown("plain text"), None);
+    }
+
+    /// What the first use of a face costs the thread that measures (`cargo test --release -p rustam first_use_of_faces --
+    /// --ignored --nocapture`): the family, a style of it, a size of it, and the signs of its control characters.
+    #[test]
+    #[ignore]
+    fn first_use_of_faces_time() {
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let mut fonts = Fonts::new(Some("Inter")).unwrap();
+        let mono = |size_px: f32, bold: bool| TextStyle { family: "monospace".into(), size_px, bold, ..style_of(UI, false) };
+        let t = std::time::Instant::now(); fonts.shape("Mg", &mono(13.2, false)); eprintln!("family monospace, 13.2: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("Mg", &mono(13.2, true)); eprintln!("13.2 bold: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("Mg", &mono(14.666667, false)); eprintln!("14.67: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("Mg", &mono(14.666667, false)); eprintln!("14.67 again: {:.3} ms", ms(t));
+        let mut style = mono(13.2, false);
+        fonts.resolve(&mut style);
+        let face = fonts.engine.face_for(&style).unwrap();
+        let t = std::time::Instant::now(); let data = std::fs::read(&face.0).unwrap(); eprintln!("read {} ({} B): {:.2} ms", face.0.display(), data.len(), ms(t));
+        let t = std::time::Instant::now(); let _ = Signs::of_face(&face.0, face.1); eprintln!("Signs::of_face: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("real\t0m1s", &mono(13.2, false)); eprintln!("first text with a control, 13.2: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("a\u{c}b", &mono(12.0, false)); eprintln!("a control at a new size 12: {:.2} ms", ms(t));
     }
 
     /// The look of the signs (`RUSTAM_SHOT=<png>`): a line of tool output with ten controls in the reader's monospace.

@@ -150,7 +150,7 @@ const TEXT_SIZE: f32 = 13.0;
 pub(in crate::ui) const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
 
 /// The result of one reading: the number of its request (`Reading::ask`), and the conversation or the error text.
-pub type Done = (u64, Result<Transcript, String>);
+pub type Done = (u64, Result<Read, String>);
 
 /// The path the sample model (`--sample`) gives its conversation: it is made in memory, no file is read.
 pub fn sample_path() -> PathBuf { PathBuf::from("/rustam-sample/transcript.jsonl") }
