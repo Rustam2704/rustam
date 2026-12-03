@@ -1446,7 +1446,7 @@ mod tests {
     #[test]
     fn many_reports_of_a_session_in_another_project_are_one_notice_and_show_goes_there() {
         use crate::app::Content;
-        use super::super::notices::show_key;
+        
         use super::super::model::ProjectRow;
         let (mut r, root, _) = window("report-show-other");
         let mut model = r.ui.model.clone();
@@ -1460,10 +1460,11 @@ mod tests {
         report(&mut r, &root, "s5", &input("Second"));
         let third = report(&mut r, &root, "s5", &input("Third"));
         assert_eq!(r.ui.notices.words(), ["3 reports from «far» in other"], "one notice counts them");
+        let show = super::super::notices::show_key(r.ui.notices.newest().expect("a notice").order);
         r.ui.rebuild(&mut r.cx);
-        let button = r.ui.laid.get(show_key()).expect("the button is laid out").rect;
+        let button = r.ui.laid.get(show).expect("the button is laid out").rect;
         r.ui.event(InputEvent::PointerMove { x: f64::from(button.x + button.w / 2), y: f64::from(button.y + button.h / 2) }, &mut r.cx);
-        click(&mut r, show_key());
+        click(&mut r, show);
         assert_eq!(r.ui.notices.len(), 0, "the notice went");
         assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (1, Some(5)), "its project and its tab are shown");
         assert!(laid(&r, panel_key()) && laid(&r, report_key("s5", &third)), "the panel stands with its newest report");

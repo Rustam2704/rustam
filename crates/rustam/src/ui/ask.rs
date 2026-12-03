@@ -1486,7 +1486,8 @@ mod tests {
         assert_eq!(r.ui.notices.words(), ["2 questions from «shell» in p"]);
         assert!(r.ui.laid.get(session_key(4).child_text("ask")).is_some(), "the other row is marked too");
         // The notice's «Show» shows that session, with its panel open, and the notice goes.
-        click(&mut r, super::super::notices::show_key());
+        let show = super::super::notices::show_key(r.ui.notices.newest().unwrap().order);
+        click(&mut r, show);
         assert_eq!(r.ui.state.selected_session, Some(4));
         assert!(r.ui.laid.get(panel_key()).is_some());
         assert!(r.ui.laid.get(super::super::notices::strip_key()).is_none() && r.ui.notices.len() == 0);
@@ -1496,7 +1497,7 @@ mod tests {
     /// that tab, and the panel stands with the set.
     #[test]
     fn show_on_the_notice_of_a_session_in_another_project_goes_to_its_project_and_tab_with_the_panel_open() {
-        use super::super::notices::{show_key, strip_key};
+        use super::super::notices::strip_key;
         use super::super::model::ProjectRow;
         let (mut r, root, _) = window("ask-show-other");
         let mut model = r.ui.model.clone();
@@ -1506,16 +1507,17 @@ mod tests {
         assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (0, Some(1)));
         let id = ask(&mut r, &root, "s5", &Input { title: None, questions: vec![q("Go?", &[], false)] });
         assert_eq!(r.ui.notices.words(), ["1 question from «far» in other"]);
+        let show = super::super::notices::show_key(r.ui.notices.newest().expect("a notice").order);
         r.ui.rebuild(&mut r.cx);
         // The notice is the lane's strip, the window's head, above the terminal: it covers nothing.
         let (strip, lane) = (r.ui.laid.get(strip_key()).expect("the grey strip").rect, r.ui.laid.get(super::super::permission::lane_key()).unwrap().rect);
         assert_eq!(strip, lane, "the strip fills the lane");
         let term = r.ui.laid.get(super::super::TERM_VIEW).expect("the tab's terminal is shown").rect;
         assert!(strip.bottom() <= term.y, "{strip:?} above {term:?}");
-        let button = r.ui.laid.get(show_key()).expect("the button is laid out").rect;
+        let button = r.ui.laid.get(show).expect("the button is laid out").rect;
         r.ui.event(InputEvent::PointerMove { x: f64::from(button.x + button.w / 2), y: f64::from(button.y + button.h / 2) }, &mut r.cx);
-        assert_eq!(r.ui.state.tree.hover, Some(show_key()), "the button lights up under the pointer");
-        click(&mut r, show_key());
+        assert_eq!(r.ui.state.tree.hover, Some(show), "the button lights up under the pointer");
+        click(&mut r, show);
         assert_eq!(r.ui.notices.len(), 0, "the notice went");
         assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (1, Some(5)), "its project and its tab are shown");
         assert!(r.ui.laid.get(session_key(5)).is_some(), "its row is in the column");
@@ -2088,14 +2090,15 @@ mod tests {
     /// so the rig's own least widths stand: its 560 is the squeeze the live window has at 640.
     #[test]
     fn show_on_a_notice_in_a_narrow_window_makes_the_panel_stand_with_the_set() {
-        use super::super::notices::show_key;
+        
         let (mut r, root, _) = window("ask-insist-show");
         r.ui.state.viewport.w = 560;
         r.ui.rebuild(&mut r.cx);
         let id = ask(&mut r, &root, "s4", &Input { title: None, questions: vec![q("Go?", &[], false)] });
         assert_eq!(r.ui.notices.words(), ["1 question from «shell» in p"]);
         r.ui.rebuild(&mut r.cx);
-        click(&mut r, show_key());
+        let show = super::super::notices::show_key(r.ui.notices.newest().expect("a notice").order);
+        click(&mut r, show);
         assert_eq!(r.ui.state.selected_session, Some(4), "its tab is shown");
         assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "the panel stands with the set");
         // Two rails leave it no room beside the work area here: it lies over the work area (`fold.rs`).
@@ -2519,7 +2522,14 @@ mod tests {
         r.ui.close_menu();
         step(&mut r, "perm-clear s4");
         assert!(r.ui.laid.get(notices::strip_key()).is_some(), "the ask gone, the notice is back");
-        click(&mut r, notices::close_key());
+        // «×» is keyed by the notice drawn: a newer one that came before the click is not the one let go.
+        let close = notices::close_key(r.ui.notices.newest().unwrap().order);
+        r.ui.notice(notices::News::Questions, "s4", "2 questions from «shell» in p".into());
+        assert_eq!(r.ui.notices_click(close, &mut r.cx), None, "the drawn notice is gone: its «×» matches nothing");
+        assert_eq!(r.ui.notices.words(), ["2 questions from «shell» in p"], "the newer word stays");
+        r.ui.rebuild(&mut r.cx);
+        let close = notices::close_key(r.ui.notices.newest().unwrap().order);
+        click(&mut r, close);
         assert!(r.ui.notices.len() == 0 && r.ui.laid.get(notices::strip_key()).is_none(), "«×» lets it go");
         r.ui.notice(notices::News::Reports, "s4", "Report from «shell» in p: old".into());
         r.ui.rebuild(&mut r.cx);

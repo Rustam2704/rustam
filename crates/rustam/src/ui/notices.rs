@@ -9,7 +9,8 @@
 //! - going away: a line goes when its reason is gone — the session's reports are all read, its questions all answered
 //!   or dismissed, its row gone — or when the owner is at that session (its tab shown); this is checked before every
 //!   layout against the owners of those facts (`Reports::unread`, `Questions::count`, the model), never on a timer; and
-//!   by the owner: «Show» (the session's tab with its panel, as the toast's button did), «×», a line of the list;
+//!   by the owner: «Show» (the session's tab with its panel, as the toast's button did), «×», a line of the list — the
+//!   buttons are keyed by the notice they were drawn for, so a newer notice that came before the click is not touched;
 //! - on screen: the lane (`permission.rs`) shows the red strip while any session asks for permission, else the newest
 //!   notice here, grey; either strip counts the rest ("+N more waiting") and a click on it opens the list of all of them
 //!   (`Target::Notices`: the asks first, then the notices, newest first).
@@ -47,8 +48,10 @@ impl Notices {
 }
 
 pub fn strip_key() -> Key { Key::from_text("notice-strip") }
-pub fn show_key() -> Key { strip_key().child_text("show") }
-pub fn close_key() -> Key { strip_key().child_text("close") }
+/// «Show» and «×» of the strip of the notice `order`: keyed by the notice shown, so a click that lands after a newer one
+/// came acts on the one the owner saw (that one, gone meanwhile, takes no click).
+pub fn show_key(order: u64) -> Key { strip_key().child_text("show").child_number(order) }
+pub fn close_key(order: u64) -> Key { strip_key().child_text("close").child_number(order) }
 
 /// The grey of the strip and its darker shade under the pointer: the red strip's look in grey.
 pub const GREY: Color = Color { r: 84, g: 90, b: 98, a: 255 };
@@ -73,7 +76,7 @@ impl Ui {
         let newest = self.notices.newest()?;
         let more = self.notices.len() - 1;
         let look = super::permission::LaneLook::grey();
-        Some(super::permission::lane_strip(strip_key(), &look, "✉", newest.words.clone(), (more > 0).then(|| format!("+{more} more waiting")), "Go to the session and show what it sent", true))
+        Some(super::permission::lane_strip(strip_key(), &look, "✉", newest.words.clone(), (more > 0).then(|| format!("+{more} more waiting")), "Go to the session and show what it sent", Some(newest.order)))
     }
     /// The lines of the lane's list: every ask that waits, the longest first, then every notice, the newest first.
     pub(super) fn lane_items(&self) -> Vec<Item> {
@@ -83,9 +86,10 @@ impl Ui {
     }
     pub(super) fn notices_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         if key == strip_key() { return Some(self.open_notices()); }
-        let newest = self.notices.newest().map(|n| n.order);
-        if key == show_key() { return Some(newest.is_some_and(|order| self.show_news(order, cx))); }
-        if key == close_key() { return Some(newest.and_then(|order| self.notices.take(order)).is_some()); }
+        let orders: Vec<u64> = self.notices.list.iter().map(|n| n.order).collect();
+        if let Some(order) = orders.iter().copied().find(|o| key == show_key(*o)) { return Some(self.show_news(order, cx)); }
+        if let Some(order) = orders.iter().copied().find(|o| key == close_key(*o)) { return Some(self.notices.take(order).is_some()); }
+        // A button of a notice that went meanwhile matches none: its click does nothing.
         None
     }
     /// The notice `order` goes, and the window shows its session with the panel of what it sent, as the toast's «Show» did.

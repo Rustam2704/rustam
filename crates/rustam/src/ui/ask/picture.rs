@@ -73,6 +73,8 @@ impl Ui {
     /// The path at the caret, parted by a space from what stands before it and followed by one, as a path pasted into the
     /// terminal is.
     fn ask_put_path(&mut self, session: &str, target: &Target, path: &str) {
+        // A picture saved after its draft's tab or session went has no draft to go into (none is made for it).
+        if *target == Target::Draft && !self.draft_editing(session) { return; }
         let Some(field) = self.voice_field(session, target) else { return };
         let lead = field.editor.beside_caret().0.is_some_and(|c| !c.is_whitespace());
         field.paste(&format!("{}{path} ", if lead { " " } else { "" }));

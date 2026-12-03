@@ -794,6 +794,13 @@ fn fold_button(key: &str, glyph: &str, tip: &str) -> Node {
     n.children = vec![picture];
     n
 }
+/// `HEAD_SPACING` in the session head between the toggle, the "+" and the label "Sessions". The ring after the label
+/// needs none (its button has its own margin round the ring), so the label keeps the width it had before the gap.
+fn head_gap(key: &str) -> Node {
+    let mut n = Node::new(Key::from_text(key), Kind::Row);
+    n.size.w = fixed(HEAD_SPACING); n.size.h = fixed(1.0);
+    n
+}
 /// The "+" of a column head, the same square as the toggle beside it.
 fn plus_button(key: &str, tip: &str) -> Node {
     super::theme_icons::with_symbol(head_button(key, "+", tip), "list-add-symbolic")
@@ -888,13 +895,15 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     }
 
     let mut session_top = Node::new(Key::from_text("session-top"), Kind::Row);
-    session_top.size.w = fill(); session_top.size.h = fixed(TOP_H); session_top.flex.align = Align::Center; session_top.flex.gap = HEAD_SPACING;
+    session_top.size.w = fill(); session_top.size.h = fixed(TOP_H); session_top.flex.align = Align::Center;
     session_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
     let session_tip = if sessions_folded { unfold_tip(super::Side::Sessions, "Show session list", "The window is too narrow to show the session list") } else { "Hide session list" };
     session_top.children.push(fold_button("fold-sessions", if sessions_folded { "›" } else { "‹" }, session_tip));
     if !sessions_folded {
+        session_top.children.push(head_gap("session-top-gap"));
         let plus = plus_button("new-session", NEW_SESSION_TIP);
         session_top.children.push(if state.launching { dimmed(plus) } else { plus });
+        session_top.children.push(head_gap("session-label-gap"));
         session_top.children.push(text(Key::from_text("sessions-label"), "Sessions", MUTED, 11.0, true));
         session_top.children.extend(chrome.ring);
     }
@@ -1722,6 +1731,7 @@ pub(super) mod delegate_tests {
         }
         assert_eq!(gap(Key::from_text("new-project"), crate::ui::search::field_key()), 6, "the + to the search field");
         assert_eq!(gap(Key::from_text("new-session"), Key::from_text("sessions-label")), 6, "the + to the label");
+        assert_eq!(rect(Key::from_text("sessions-label")).w, 53, "the label keeps its width: nothing between it and the ring");
     }
 }
 

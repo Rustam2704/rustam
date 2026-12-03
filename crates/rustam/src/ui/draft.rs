@@ -189,6 +189,9 @@ impl Ui {
         }
         self.drafts.fields.get_mut(session).expect("made above")
     }
+    /// The draft of `session` is being written in this run: its editor is there (made when the draft was shown, dropped
+    /// with the session or its tab).
+    pub(super) fn draft_editing(&self, session: &str) -> bool { self.drafts.fields.contains_key(session) }
     /// The editor's text goes to the state file (the save time writes it).
     pub(super) fn draft_save(&mut self, session: &str) {
         let Some(text) = self.drafts.fields.get(session).map(LinesField::text) else { return };

@@ -84,11 +84,12 @@ impl LaneLook {
 /// The strip over the whole window while any session asks. `None` while none does. `extra`: the notices behind the asks.
 pub fn strip(model: &Model, extra: usize) -> Option<Node> {
     let (line, more) = words(model, extra)?;
-    Some(lane_strip(strip_key(), &LaneLook::red(), "⚠", line, more, "Go to the session that waits longest", false))
+    Some(lane_strip(strip_key(), &LaneLook::red(), "⚠", line, more, "Go to the session that waits longest", None))
 }
 /// A strip of the lane: the sign, the one line of words, the count of the rest with its "▾" (the strip is then the button
 /// of their list), «Show» and, for a notice the owner may let go, «×».
-pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Option<String>, show_tip: &str, close: bool) -> Node {
+/// `notice`: the strip of that notice (`notices.rs`): its buttons are keyed by it and it has «×»; `None`: an ask's strip.
+pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Option<String>, show_tip: &str, notice: Option<u64>) -> Node {
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fill(); n.size.h = fixed(STRIP_H);
     n.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
@@ -122,7 +123,8 @@ pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Opt
         count.style.padding = Edges { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 };
         n.children.push(count);
     }
-    let mut show = super::widgets::text_button(key.child_text("show"), "Show");
+    let button_key = |name: &str| { let k = key.child_text(name); notice.map_or(k, |n| k.child_number(n)) };
+    let mut show = super::widgets::text_button(button_key("show"), "Show");
     show.size.w = AxisRule::new(SizeRule::Content); show.size.h = fixed(22.0);
     show.flex.justify = Justify::Center;
     show.style.padding = Edges { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 };
@@ -132,8 +134,8 @@ pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Opt
     }
     show.behave.tooltip = Some(show_tip.into());
     n.children.push(show);
-    if close {
-        let mut x = super::widgets::icon_button(key.child_text("close"), "×");
+    if notice.is_some() {
+        let mut x = super::widgets::icon_button(button_key("close"), "×");
         x.size.w = fixed(22.0); x.size.h = fixed(22.0);
         x.flex.justify = Justify::Center;
         x.style.radius = 4.0;

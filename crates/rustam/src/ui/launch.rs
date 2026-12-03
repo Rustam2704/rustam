@@ -599,10 +599,17 @@ impl Ui {
     pub(super) fn saved_draft(&self, session: &str) -> Option<String> { self.link.store.as_ref()?.state().drafts.get(session).cloned() }
     pub(super) fn write(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
         let Some(store) = self.link.store.as_mut() else { return false };
+        let before: Vec<String> = store.state().tabs.iter().map(|t| t.session.clone()).collect();
         let changed = store.change(change);
+        if !changed { return false; }
         // The save time goes from this change: the earlier one is dropped, the new one is set at the end of the pass.
-        if changed { self.link.save_due = None; self.link.save_changed = true; }
-        changed
+        self.link.save_due = None; self.link.save_changed = true;
+        // A tab that left the file takes its draft with it (`WindowState::remove_tab`), and so the draft's open editor,
+        // which is made from that text: a reader tab's session id comes back when its conversation is opened again.
+        let tabs = &store.state().tabs;
+        let gone: Vec<String> = before.into_iter().filter(|s| !tabs.iter().any(|t| t.session == *s)).collect();
+        for session in &gone { self.drafts.session_gone(session); }
+        true
     }
     /// The save time came, or the window closes: what the memory has and the file has not is written now. True when the
     /// file was written. A failed write keeps the change in memory and says so in the note; the next change tries again.
@@ -1754,6 +1761,10 @@ mod tests {
         assert!(ui.draft_send(true, &mut cx));
         assert_eq!(ui.saved_draft("t-read").as_deref(), Some("later"), "refused, the draft stays");
         assert!(ui.toasts.current().is_some_and(|(t, _)| t.contains("read-only")), "{:?}", ui.toasts.current());
+        // Closed, the tab takes its draft with it, the open editor too (critic 3.12: the editor outlived the tab, and the
+        // same conversation opened again showed the old draft).
+        assert!(ui.close_reader(stable_id("c-a"), &mut cx));
+        assert!(!ui.draft_editing("t-read") && ui.saved_draft("t-read").is_none(), "the draft went with its tab");
     }
     #[test]
     fn the_overview_comes_back_and_is_written_with_the_tab_kept() {
