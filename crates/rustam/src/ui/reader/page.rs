@@ -83,7 +83,7 @@ fn estimate(spec: &TextSpec, width: i32, cx: &Cx) -> i32 {
 /// family lacks (a fontconfig sort: 2-5 ms for the tool call's "⚙"). Loaded by the first paragraph of each style that came
 /// into the view, they were a step of 7 ms when a tool call scrolled in (26.11). Here each role's label and text style asks
 /// for them once, with the signs the reader's own lines carry (`label_of`, the transcript's "⚙ name — " of a tool call).
-fn load_faces(size: f32, family: Option<&Arc<str>>, cx: &Cx) {
+pub(super) fn load_faces(size: f32, family: Option<&Arc<str>>, cx: &Cx) {
     for role in [Role::User, Role::Assistant, Role::Tool, Role::ToolResult, Role::System, Role::Summary, Role::Output] {
         let block = Block { role, time: None, text: "⚙ Mg · — 0123456789".into() };
         for span in &spec_of(&block, size, family).0.spans { cx.measure_text(&span.text, &text::style(span, 1.0)); }
@@ -154,6 +154,9 @@ fn query_of(find: &Editor) -> String { find.text().split(['\r', '\n']).next().un
 
 pub(super) struct Ready {
     pub(super) blocks: Vec<Block>,
+    /// What the search finds in each block: its Markdown rendered, made with the reading (`Read`). Parsed on the loop at
+    /// every new search list, 6420 blocks were a frame of 11.5 ms when "Tool output" was switched (3.12).
+    searched: Vec<Arc<str>>,
     truncated: bool,
     total_lines: usize,
     /// "Tool output" is shown. Off at the opening, as in the old hub.
@@ -201,19 +204,32 @@ pub(super) struct Ready {
     pub(super) pending: HashMap<u64, u64>,
     /// The layouts the last `prepare` asked for, for the host to give to the worker.
     pub(super) asks: Vec<Ask>,
-    /// The size, family and scale whose faces are loaded (`load_faces`).
-    faces: Option<(u32, Option<Arc<str>>, u32)>,
+}
+/// A conversation read, with the text the search finds in each of its blocks (`Ready::searched`): made on the thread that
+/// read the file (the reader's worker), not on the window's loop.
+pub struct Read { t: Transcript, searched: Vec<Arc<str>> }
+impl From<Transcript> for Read {
+    fn from(t: Transcript) -> Self {
+        let searched = t.blocks.iter().map(|b| Arc::from(markdown::parse(&b.text).into_text())).collect();
+        Self { t, searched }
+    }
+}
+impl Read {
+    /// The file read before this one (`Transcript::previous`).
+    pub(super) fn previous_mut(&mut self) -> &mut Option<PathBuf> { &mut self.t.previous }
 }
 impl Ready {
-    pub(super) fn new(t: Transcript, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
-        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0, texts: 1, specs_made: 0, pending: HashMap::new(), asks: Vec::new(), faces: None };
+    pub(super) fn new(read: impl Into<Read>, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
+        let Read { t, searched } = read.into();
+        let mut ready = Self { blocks: t.blocks, searched, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0, texts: 1, specs_made: 0, pending: HashMap::new(), asks: Vec::new() };
         ready.reshow();
         ready
     }
     /// The same file, read again: the paragraphs are the new ones, the switch and the search stay, the first visible paragraph stays
     /// where it is on the screen, and a reader that was at the end stays at the end. The selection stays when the paragraphs it
     /// covers are the same; else it goes.
-    pub(super) fn update(&mut self, t: Transcript) {
+    pub(super) fn update(&mut self, read: impl Into<Read>) {
+        let Read { t, searched } = read.into();
         let at_end = self.viewport > 0 && self.pager.at_end(self.viewport);
         if let Some((a, b)) = self.chosen {
             let (from, to) = (a.block.min(b.block), a.block.max(b.block));
@@ -223,7 +239,7 @@ impl Ready {
         // A layout on its way stays wanted only for a block that is the same.
         let blocks = &self.blocks;
         self.pending.retain(|&id, _| { let i = id as usize; i < t.blocks.len() && { let (old, new) = (&blocks[i], &t.blocks[i]); old.role == new.role && old.time == new.time && old.text == new.text } });
-        self.blocks = t.blocks; self.truncated = t.truncated; self.total_lines = t.total_lines; self.previous = t.previous;
+        self.blocks = t.blocks; self.searched = searched; self.truncated = t.truncated; self.total_lines = t.total_lines; self.previous = t.previous;
         self.texts += 1;
         self.reshow();
         if at_end { self.pager.scroll_to_end(self.viewport); }
@@ -260,7 +276,7 @@ impl Ready {
         self.shown = (0..self.blocks.len()).filter(|&i| self.shown_block(i)).collect();
         // The search finds in the text shown (its Markdown rendered): its hits are on the words seen.
         let began = crate::timing::on().then(std::time::Instant::now);
-        let items: Vec<Item> = self.shown.iter().map(|&i| Item { id: i as u64, kind: self.blocks[i].role as u8, text: markdown::parse(&self.blocks[i].text).into_text() }).collect();
+        let items: Vec<Item> = self.shown.iter().map(|&i| Item { id: i as u64, kind: self.blocks[i].role as u8, text: self.searched[i].clone() }).collect();
         if let Some(at) = began { crate::timing::mark(format_args!("reader search list: {} paragraphs in {:.1} ms", items.len(), at.elapsed().as_secs_f64() * 1000.0)); }
         self.pager.set_items(items);
         if !self.query.is_empty() { self.pager.search(&self.query, false); }
@@ -330,12 +346,8 @@ impl Ready {
             self.pager.forget_heights();
             self.pending.clear();
         }
-        let size = self.size();
-        // The faces of the reader's styles are loaded when they are set (the reader opened, another size, font or scale), not
-        // by the first paragraph of each style that comes into the view while it scrolls.
-        let faces = Some((size.to_bits(), self.family.clone(), scale));
-        if cx.can_measure() && self.faces != faces { load_faces(size, self.family.as_ref(), cx); self.faces = faces; }
         let width = (state.work_width_px() - 2 * px(PAD, scale)).max(1);
+        let size = self.size();
         // The heights are forgotten at another scale, size, family or width: a layout on its way is for the heights that went.
         if width != self.width || self.frame.scale != scale { self.pending.clear(); }
         if width != self.width { self.width = width; self.pager.set_width(width); }
@@ -1233,6 +1245,27 @@ mod tests {
             }
         }
     }
+    /// The faces are loaded in the frame that asks for the file, while the worker reads it: the frame the paragraphs come in
+    /// does not load them as well (22 ms on a conversation of 6420 records, 3.12).
+    #[test]
+    fn the_faces_of_the_readers_styles_are_loaded_while_its_file_is_read() {
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let fonts = Rc::new(RefCell::new(fonts));
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(fonts.clone(), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        click_row(&mut ui, &mut cx, 1);
+        ui.rebuild(&mut cx);
+        assert!(!ui.reader.is_ready(), "the file is still being read");
+        let size = text_px(ui.reader.pt, 1.0);
+        for role in [Role::Tool, Role::Assistant] {
+            for span in &spec_of(&Block { role, time: None, text: "⚙ Mg · — 0123456789".into() }, size, ui.reader.family.as_ref()).0.spans {
+                let mut style = text::style(span, 1.0);
+                style.dpr = 1.0;
+                assert!(fonts.borrow_mut().shaped(&span.text, &style), "{role:?} {:?} {}", span.text, span.weight);
+            }
+        }
+    }
     /// The first layout of the longest paragraphs of a real conversation, as the reader's first measure of a paragraph coming
     /// into the view makes it on the loop thread (each word shaped once): `RUSTAM_SCROLL_BENCH=<transcript.jsonl> cargo test
     /// --release long_paragraph_bench -- --ignored --nocapture`.
@@ -1506,11 +1539,27 @@ mod tests {
         }).collect();
         let t = Transcript { blocks, previous: None, truncated: false, total_lines: 6200 };
         let began = std::time::Instant::now();
-        let mut r = Ready::new(t, 1.0, (11.0, None));
+        let read = Read::from(t);
+        let parsed = began.elapsed();
+        let began = std::time::Instant::now();
+        let mut r = Ready::new(read, 1.0, (11.0, None));
         let new = began.elapsed();
         let began = std::time::Instant::now();
         r.reshow();
-        eprintln!("{} blocks: Ready::new {:.1} ms (it shows once), reshow {:.1} ms", r.blocks.len(), new.as_secs_f64() * 1000.0, began.elapsed().as_secs_f64() * 1000.0);
+        eprintln!("{} blocks: Read::from {:.1} ms (on the worker), Ready::new {:.1} ms (it shows once), reshow {:.1} ms", r.blocks.len(), parsed.as_secs_f64() * 1000.0, new.as_secs_f64() * 1000.0, began.elapsed().as_secs_f64() * 1000.0);
+    }
+    /// The search list is made from the texts the reading made on the worker (`Read`), not parsed again on the loop: at
+    /// "Tool output" (a new list) the search still finds what the reading gave, not a parse of the block made then.
+    #[test]
+    fn the_search_list_takes_the_texts_the_reading_made() {
+        let mut read = Read::from(transcript());
+        assert_eq!(&*read.searched[1], markdown::parse(&read.t.blocks[1].text).into_text(), "the reading renders each block's Markdown");
+        read.searched[1] = "made with the reading".into();
+        let mut r = Ready::new(read, 1.0, (11.0, None));
+        r.tools = !r.tools;
+        r.reshow();
+        r.pager.search("with the reading", false);
+        assert_eq!(r.pager.hits().iter().map(|h| r.pager.item(h.item).id).collect::<Vec<_>>(), [1], "found in the reading's text of block 1");
     }
     /// A paragraph's Markdown is shown rendered; the search finds the words shown (a word inside `**…**` included, its hit
     /// where the rendered text has it), and a copy gives the text as written.

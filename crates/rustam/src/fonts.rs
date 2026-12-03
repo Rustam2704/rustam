@@ -680,6 +680,27 @@ mod tests {
         assert_eq!(fonts.signs_of(&resolved).unwrap().shown("plain text"), None);
     }
 
+    /// What the first use of a face costs the thread that measures (`cargo test --release -p rustam first_use_of_faces --
+    /// --ignored --nocapture`): the family, a style of it, a size of it, and the signs of its control characters.
+    #[test]
+    #[ignore]
+    fn first_use_of_faces_time() {
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let mut fonts = Fonts::new(Some("Inter")).unwrap();
+        let mono = |size_px: f32, bold: bool| TextStyle { family: "monospace".into(), size_px, bold, ..style_of(UI, false) };
+        let t = std::time::Instant::now(); fonts.shape("Mg", &mono(13.2, false)); eprintln!("family monospace, 13.2: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("Mg", &mono(13.2, true)); eprintln!("13.2 bold: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("Mg", &mono(14.666667, false)); eprintln!("14.67: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("Mg", &mono(14.666667, false)); eprintln!("14.67 again: {:.3} ms", ms(t));
+        let mut style = mono(13.2, false);
+        fonts.resolve(&mut style);
+        let face = fonts.engine.face_for(&style).unwrap();
+        let t = std::time::Instant::now(); let data = std::fs::read(&face.0).unwrap(); eprintln!("read {} ({} B): {:.2} ms", face.0.display(), data.len(), ms(t));
+        let t = std::time::Instant::now(); let _ = Signs::of_face(&face.0, face.1); eprintln!("Signs::of_face: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("real\t0m1s", &mono(13.2, false)); eprintln!("first text with a control, 13.2: {:.2} ms", ms(t));
+        let t = std::time::Instant::now(); fonts.shape("a\u{c}b", &mono(12.0, false)); eprintln!("a control at a new size 12: {:.2} ms", ms(t));
+    }
+
     /// The look of the signs (`RUSTAM_SHOT=<png>`): a line of tool output with ten controls in the reader's monospace.
     #[test]
     #[ignore]

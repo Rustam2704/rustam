@@ -11,16 +11,18 @@ mod search;
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use fenwick::Fenwick;
 use search::{Needle, Scratch};
 
-/// A paragraph. `id` is stable between reloads of the list.
+/// A paragraph. `id` is stable between reloads of the list. `text` is shared: a list made again (another filter of the
+/// same paragraphs) takes the texts it had, not copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub id: u64,
     pub kind: u8,
-    pub text: String,
+    pub text: Arc<str>,
 }
 
 /// The place of a paragraph: `y` is from the start of the whole text, in points.

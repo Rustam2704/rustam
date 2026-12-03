@@ -93,6 +93,10 @@ pub struct Head { pub(super) title: String, /// Claude Code's title of a convers
 #[derive(Default)]
 pub struct Host {
     pub(super) open: Option<Reader>,
+    /// The size, family and scale whose faces the window's text engine has loaded for the reader's styles (`load_faces`):
+    /// loaded in the frame that opens a reader, while its file is read on the worker, not in the frame its paragraphs come in.
+    /// The engine keeps a face it loaded for the window's life, so this is the window's, not one reader's.
+    faces: Option<(u32, Option<Arc<str>>, u32)>,
     /// The way to the worker that resolves and opens a path the reader's Ctrl+Shift+O names (`term::open`), made at
     /// its first job.
     pub(in crate::ui) opener: Option<crate::term::open::Opener>,
@@ -113,9 +117,9 @@ pub struct Host {
     /// The font zoom, one for every reader of the window.
     zoom: Zoom,
     /// The size of the config's font (pt), as the last layout was told it (`Settings`, the one owner of it, gives it every layout).
-    pt: f64,
+    pub(super) pt: f64,
     /// The family of the config's font, as the last layout was told it (the same owner); the text of the conversation is in it.
-    family: Option<Arc<str>>,
+    pub(super) family: Option<Arc<str>>,
     /// The composer's work done on workers (pictures saved, thumbnails made) for a row, as the readings come.
     work: Rc<RefCell<VecDeque<(u64, Work)>>>,
     work_tx: Option<channel::Sender<(u64, Work)>>,
@@ -279,7 +283,7 @@ impl Host {
         self.asks += 1;
         let ask = self.asks;
         reader.reading = Some(Reading { ask, path: path.clone(), stamp });
-        if path == sample_path() { self.accept(ask, Ok(sample_transcript())); return; }
+        if path == sample_path() { self.accept(ask, Ok(sample_transcript().into())); return; }
         self.reads.waiting = Some((ask, path));
         self.next_read();
     }
@@ -293,14 +297,15 @@ impl Host {
         self.asked.push((ask, path.clone()));
         if let (Some(jobs), Some(tx)) = (self.jobs.as_ref(), self.tx.clone()) {
             let _ = jobs.send(Box::new(move || {
-                let result = std::panic::catch_unwind(|| transcript::read(&path, LIMIT).map_err(|e| e.to_string())).unwrap_or_else(|_| Err("worker panicked".into()));
+                // The search's texts are made here too (`Read`): not on the loop when the reading lands.
+                let result = std::panic::catch_unwind(|| transcript::read(&path, LIMIT).map(Read::from).map_err(|e| e.to_string())).unwrap_or_else(|_| Err("worker panicked".into()));
                 let _ = tx.send((ask, result));
             }));
         }
     }
     /// The worker's answer to the reading `ask`: the next one waiting goes to the worker, the answer is shown when it is the open
     /// reader's own request.
-    fn landed(&mut self, ask: u64, result: Result<Transcript, String>) -> bool {
+    fn landed(&mut self, ask: u64, result: Result<Read, String>) -> bool {
         self.reads.running = false;
         let shown = self.accept(ask, result);
         self.next_read();
@@ -312,14 +317,14 @@ impl Host {
         let Some(ask) = self.open.as_ref().filter(|r| r.row == row).and_then(|r| r.reading.as_ref()).map(|g| g.ask) else { return false };
         // Answered before it went to the (absent) worker: it waits no more.
         if self.reads.waiting.as_ref().is_some_and(|w| w.0 == ask) { self.reads.waiting = None; }
-        self.landed(ask, result)
+        self.landed(ask, result.map(Read::from))
     }
     /// A reading is done: it is shown only when it answers the open reader's request in flight (an answer to an older request of
     /// the row, or of another row, is thrown away). The same file read again keeps the place of the reader; another file (the
     /// previous transcript) opens as a reader of its own, at its end; a row given back gets what it kept.
-    fn accept(&mut self, ask: u64, result: Result<Transcript, String>) -> bool {
+    fn accept(&mut self, ask: u64, result: Result<Read, String>) -> bool {
         let Some(path) = self.open.as_ref().and_then(|r| r.reading.as_ref()).filter(|g| g.ask == ask).map(|g| g.path.clone()) else { return false };
-        let result = result.map(|mut t| { t.previous = t.previous.take().filter(|p| *p != path && self.stamp_of(p).is_some()); t });
+        let result = result.map(|mut t| { let previous = t.previous_mut(); *previous = previous.take().filter(|p| *p != path && self.stamp_of(p).is_some()); t });
         let zoom = self.zoom.0;
         let Some(reader) = self.open.as_mut() else { return false };
         if let Some(reading) = reader.reading.take() { reader.stamp = reading.stamp; }
@@ -409,6 +414,10 @@ impl Host {
         self.pt = look.pt;
         self.family = look.family.split(':').next().filter(|f| !f.is_empty()).map(Arc::<str>::from);
         let Some(reader) = self.open.as_mut() else { return };
+        // The faces of the reader's styles are loaded when they are set (a reader opened, another size, font or scale): in the
+        // frame that asks for the file, so the frame its paragraphs come in does not load them too (that one was 22 ms, 3.12).
+        let faces = (text_px(self.pt, zoom).to_bits(), self.family.clone(), state.scale120.max(1));
+        if cx.can_measure() && self.faces.as_ref() != Some(&faces) { load_faces(text_px(self.pt, zoom), self.family.as_ref(), cx); self.faces = Some(faces); }
         reader.compose.zoom = zoom;
         let composer = reader.compose.fit(state, &TextMeasure::new(cx, cache));
         let Body::Ready(ready) = &mut reader.body else { return };
@@ -813,12 +822,12 @@ mod tests {
         assert_eq!(asked(&ui).len(), 2, "one runs: the others wait, and only the newest of them");
         let mut old = transcript();
         old.blocks[0].text = "the old file".into();
-        assert!(!ui.reader.landed(older, Ok(old)), "the older answer is not shown");
+        assert!(!ui.reader.landed(older, Ok(old.into())), "the older answer is not shown");
         assert!(!ui.reader.is_ready());
         assert_eq!(asked(&ui), ["/nowhere/a.jsonl", "/nowhere/old.jsonl", "/nowhere/a.jsonl"], "the newest one went to the worker");
         assert_eq!(ui.reader.asked.last().map(|a| a.0), Some(newest));
-        assert!(!ui.reader.landed(newest - 1, Ok(transcript())), "a number not in flight");
-        assert!(ui.reader.landed(newest, Ok(transcript())));
+        assert!(!ui.reader.landed(newest - 1, Ok(transcript().into())), "a number not in flight");
+        assert!(ui.reader.landed(newest, Ok(transcript().into())));
         assert_eq!(shown_file(&ui), "/nowhere/a.jsonl");
         assert_eq!(ready_of(&ui).blocks[0].text, "message 0");
     }

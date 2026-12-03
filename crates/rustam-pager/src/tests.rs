@@ -13,7 +13,7 @@ fn mk(n: usize) -> Vec<Item> {
         .map(|i| Item {
             id: i as u64,
             kind: 0,
-            text: "x".repeat(10 + (i % 5) * 30),
+            text: "x".repeat(10 + (i % 5) * 30).into(),
         })
         .collect()
 }
@@ -38,7 +38,7 @@ fn text_item(id: u64, text: &str) -> Item {
     Item {
         id,
         kind: 0,
-        text: text.to_owned(),
+        text: text.into(),
     }
 }
 
@@ -402,7 +402,7 @@ fn measure_100k() {
         items.push(Item {
             id: i as u64,
             kind: 0,
-            text,
+            text: text.into(),
         });
     }
     let mut p = Pager::new(60, 8);
