@@ -649,7 +649,8 @@ impl Win {
     }
     fn push_key(&mut self, event: KeyEvent, pressed: bool, repeat: bool) {
         let keysym = event.keysym.raw();
-        if !self.composing.passes(event.raw_code, keysym, event.utf8.as_deref(), pressed) {
+        let mut text = event.utf8;
+        if !self.composing.passes(event.raw_code, keysym, &mut text, pressed, repeat) {
             return;
         }
         let (unshifted, base) = self.layouts.levels(event.raw_code);
@@ -659,7 +660,7 @@ impl Win {
             unshifted,
             base,
             keypad: super::keys::keypad_keysym(keysym),
-            text: event.utf8,
+            text,
             mods: self.mods,
             pressed,
             repeat,
