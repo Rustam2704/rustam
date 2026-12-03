@@ -734,6 +734,8 @@ impl Ui {
             self.toasts.fit(&measure, self.state.scale120, self.toast_work_rect(&self.laid).w);
             self.tip.fit(&measure, self.state.scale120);
             if let Some(menu) = self.menu.as_mut() { menu.fit(&measure, self.state.scale120); }
+            if self.usage.open { self.usage.fit(&measure, self.state.scale120); }
+            if self.account.open { let (rows, window) = (self.account_rows(), self.header_items()); self.account.fit(&rows, &window, &measure, self.state.scale120); }
         }
         let work = self.toast_work_rect(&self.laid);
         laps.lap("fit");
