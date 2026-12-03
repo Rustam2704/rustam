@@ -69,7 +69,12 @@ impl Shown {
 pub const WAITING: usize = 5;
 
 #[derive(Default)]
-pub struct Toasts { queue: VecDeque<Entry>, shown: Option<Shown> }
+pub struct Toasts {
+    queue: VecDeque<Entry>, shown: Option<Shown>,
+    /// The line of a window that takes over from another build ("Updated to rustam …"), until the hand-over comes to it
+    /// (`Content::took_over`).
+    arrival: Option<String>,
+}
 
 impl Toasts {
     /// A new toast without a button (the window's own toasts go through `push_with`).
@@ -268,6 +273,14 @@ impl super::Ui {
     pub fn toast_long(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) {
         if self.toasts.push_long(text, cx.now()) { self.rebuild(cx); }
     }
+    /// The line a window that takes over shows once the hand-over has come to it: kept, not shown. A window that is shown
+    /// and then refused never says it (critic 6, C1).
+    pub fn arrival_waits(&mut self, line: String) { self.toasts.arrival = Some(line); }
+    /// The hand-over came to this window (`R` written, the name is its own: `takeover::Child::take_arrived`): the line that
+    /// waited is shown now.
+    pub(super) fn arrived(&mut self, cx: &mut crate::app::Cx) {
+        if let Some(line) = self.toasts.arrival.take() { self.toast_long(line, cx); }
+    }
     /// A step of the download of an update (`Toasts::push_step`).
     pub(super) fn toast_step(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) {
         if self.toasts.push_step(text, cx.now()) { self.rebuild(cx); }
@@ -318,6 +331,18 @@ mod tests {
         (ui, cx)
     }
     fn secs(n: u64) -> Duration { Duration::from_secs(n) }
+
+    #[test]
+    fn the_line_of_a_window_that_takes_over_waits_until_the_hand_over_has_come_to_it() {
+        let (mut ui, mut cx) = ui();
+        ui.arrival_waits("Updated to rustam 0.4.0".into());
+        assert!(ui.toasts.current().is_none(), "shown, not yet the window: nothing is said");
+        ui.took_over(&mut cx);
+        assert_eq!(ui.toasts.current(), Some(("Updated to rustam 0.4.0", false)));
+        ui.toasts.dismiss(cx.now());
+        ui.took_over(&mut cx);
+        assert!(ui.toasts.current().is_none(), "said once");
+    }
 
     #[test]
     fn two_toasts_are_shown_one_after_the_other_and_then_nothing_asks_for_time() {

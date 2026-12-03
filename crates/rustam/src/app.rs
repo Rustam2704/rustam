@@ -237,6 +237,9 @@ pub trait Content {
     /// Whether everything the content found at its start is settled (each session of the list attached or failed): one
     /// half of "a build on trial is confirmed" (`takeover::Child`). A plain read, as `ready`.
     fn settled(&self) -> bool { true }
+    /// The hand-over came to this window that took over from another build (`takeover::Child::take_arrived`: it said it is
+    /// ready and the bus gave it the name). Told once.
+    fn took_over(&mut self, _cx: &mut Cx) {}
     /// The window is closing (its loop has ended): the last chance to write what the content keeps.
     fn close(&mut self) {}
 }

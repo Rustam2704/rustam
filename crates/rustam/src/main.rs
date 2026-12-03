@@ -326,8 +326,8 @@ fn start() -> Result<(), Box<dyn Error>> {
             eprintln!("rustam: {line}");
             ui.toast_start_failed(id, line, r.why.as_deref(), r.unit.as_deref(), &mut cx);
         } else if let Some(from) = received.as_ref().and_then(|r| r.from.as_ref()) {
-            // A window that took over says which build it is now.
-            ui.toast_long(takeover::arrival_line(from, &rustam_proto::build::Build::own()), &mut cx);
+            // A window that takes over says which build it is now, once the hand-over has come to it (`Content::took_over`).
+            ui.arrival_waits(takeover::arrival_line(from, &rustam_proto::build::Build::own()));
         }
         Box::new(ui)
     };

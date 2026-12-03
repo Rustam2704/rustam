@@ -406,6 +406,8 @@ impl Win {
         self.rebuild_if_needed(now)?;
         let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
         self.content.wake(&mut cx);
+        // The hand-over came to this window (the bus gave it the name after its `R`, or `R` after the name): told once.
+        if self.take_over.as_mut().is_some_and(crate::takeover::Child::take_arrived) { self.content.took_over(&mut cx); }
         // Whether the window is in front, once per change of the compositor's word (`configure`). Nothing is told before
         // the window was first activated: the first configure of a new window says "not activated" before the activation
         // comes (critic p-perm-crit B2: a notification flashed at every start while a session waited).
@@ -1494,6 +1496,11 @@ pub fn run(
             }
             conn.flush()?;
             win.take_over_progress(acted);
+            // The progress just made gave the hand-over to the window (the name had come before `R`): one more pass tells it.
+            if win.take_over.as_ref().is_some_and(crate::takeover::Child::arrival_untold) {
+                win.process()?;
+                conn.flush()?;
+            }
         }
         Ok(())
     })();

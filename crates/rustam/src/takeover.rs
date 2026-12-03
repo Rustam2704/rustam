@@ -460,6 +460,9 @@ pub struct Child {
     acted: bool,
     settled: bool,
     confirmed: bool,
+    /// The hand-over came to this window (`R` is written and the bus gave it the name: the old window has let go, and the
+    /// commit has started) and the content has not been told yet (`take_arrived`).
+    arrived: bool,
 }
 
 /// What `R` waits for besides the first frame.
@@ -498,9 +501,16 @@ impl Child {
             stream: Some(Arc::new(stream)), commit: Some(Box::new(commit)), arm: Some(arm), install: None,
             guard: Arc::new(Mutex::new(Guarding::Unknown)), frame: false, content: false, name: false, ready_sent: false,
             tells: false, shown_sent: false, unready_sent: false, ready_on,
-            acted: false, settled: false, confirmed: false,
+            acted: false, settled: false, confirmed: false, arrived: false,
         }
     }
+
+    /// Whether the hand-over has come to this window since the last call: true once, at the start of the commit. The line
+    /// "Updated to rustam …" belongs to this moment, not to the first frame: a window that is shown and waits for its
+    /// sessions may still be refused (critic 6, C1).
+    pub fn take_arrived(&mut self) -> bool { std::mem::take(&mut self.arrived) }
+    /// Whether the hand-over has come and `take_arrived` has not said it yet.
+    pub fn arrival_untold(&self) -> bool { self.arrived }
 
     /// The user did something and its pass is drawn.
     pub fn acted(&mut self) { self.acted = true; self.check_confirmed(); }
@@ -557,7 +567,10 @@ impl Child {
             self.ready_sent = true;
             if let Some(stream) = &self.stream { write_mark(stream, READY); }
         }
-        if self.ready_sent && self.name && let Some(commit) = self.commit.take() { self.commit(commit); }
+        if self.ready_sent && self.name && let Some(commit) = self.commit.take() {
+            self.arrived = true;
+            self.commit(commit);
+        }
     }
 
     fn commit(&mut self, commit: Commit) {
@@ -756,6 +769,23 @@ mod tests {
     fn next(heard: &mpsc::Receiver<u8>) -> u8 { heard.recv_timeout(std::time::Duration::from_secs(20)).expect("the guard heard a byte") }
 
     fn up(child: &mut Child) { child.frame_drawn(); child.content_ready(); child.name_acquired(); }
+
+    /// Critic 6, C1: "Restarted on rustam …" showed at the first frame, and stayed on a window that was shown, waited for
+    /// its sessions and was then refused. The arrival is told once, when `R` is written and the name is this window's.
+    #[test]
+    fn the_arrival_is_told_once_when_the_window_is_ready_and_has_the_name_not_at_its_first_frame() {
+        let (child, _peer, _ran) = pair(Ok(()));
+        let mut child = child.telling();
+        child.frame_drawn();
+        assert!(!child.take_arrived(), "shown (W), not ready: the old window may still refuse it");
+        child.content_ready();
+        assert!(!child.take_arrived(), "ready (R), the old window still has the name");
+        child.name_acquired();
+        assert!(child.take_arrived());
+        child.frame_drawn();
+        assert!(!child.take_arrived(), "told once");
+        child.left();
+    }
 
     #[test]
     fn the_guard_is_armed_and_writes_c_itself_and_is_told_when_the_build_is_confirmed() {
