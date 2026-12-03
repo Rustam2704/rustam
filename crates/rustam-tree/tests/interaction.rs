@@ -234,7 +234,32 @@ impl Painter for CountPaint {
     fn anim(&mut self, _: RectPx, _: &AnimSpec, _: Key, o: f32) {
         self.events.push(format!("anim:{o}"));
     }
-    fn term(&mut self, _: RectPx, _: &TermSpec, _: RectPx) {}
+    fn term(&mut self, _: RectPx, _: &TermSpec, d: RectPx) {
+        self.events.push(format!("term:{},{} {}x{}", d.x, d.y, d.w, d.h));
+    }
+}
+/// A damage the terminal covers whole is drawn by the terminal alone: the window's ground under it is not filled first (a
+/// terminal's every frame was drawn twice, 3.12). A damage that reaches out of it still gets the ground, and what lies over
+/// the terminal (a toast) is still drawn over it.
+#[test]
+fn a_damage_inside_a_terminal_is_not_filled_under_it() {
+    let ground = Fills { normal: Color { a: 255, ..Color::default() }, hover: None, pressed: None, disabled: None, selected: None };
+    let mut root = Node::new(Key::from_number(1), Kind::Col);
+    root.style.fill = Some(ground.clone());
+    fixed(&mut root, 100.0, 100.0);
+    let mut term = Node::new(Key::from_number(2), Kind::Leaf(Leaf::Term(TermSpec { id: 7 })));
+    fixed(&mut term, 100.0, 60.0);
+    let mut toast = Node::new(Key::from_number(3), Kind::Row);
+    toast.style.fill = Some(ground);
+    fixed(&mut toast, 100.0, 40.0);
+    root.children = vec![term, toast];
+    let laid = laid(&root);
+    let mut painter = CountPaint::default();
+    paint(&laid, &root, &[RectPx { x: 0, y: 10, w: 100, h: 20 }], &mut painter);
+    assert_eq!(painter.events, vec!["term:0,10 100x20"], "inside the terminal: the terminal only");
+    let mut painter = CountPaint::default();
+    paint(&laid, &root, &[RectPx { x: 0, y: 50, w: 100, h: 20 }], &mut painter);
+    assert_eq!(painter.events, vec!["fill:0", "term:0,50 100x10", "fill:60"], "out of it: the ground, the terminal, what follows");
 }
 /// A film is drawn at its own opacity times its ancestors', as a picture is: a dimmed button dims its spinner.
 #[test]
