@@ -313,3 +313,26 @@ fn a_new_grid_is_painted_at_once_while_the_frame_is_armed() {
     assert!(p.painted, "the new grid's picture holds the cells, not only the background");
     assert_eq!(p.core.row_text(0), "hello");
 }
+
+/// A held Ctrl+Backspace (or Ctrl+Delete) removes a word at every repeat, as in other editors: a press and two repeats
+/// are three word deletions, each its own write for the program.
+#[test]
+fn a_held_ctrl_backspace_and_ctrl_delete_repeat() {
+    for (keysym, text, one) in [(0xff08_u32, "\u{8}", b"\x17".to_vec()), (0xffff, "\u{7f}", b"\x1b[3;5~".to_vec())] {
+        let (mut p, mut cx) = live(20, 5);
+        p.set_claude(true);
+        let mut key = named(keysym, 14);
+        if let InputEvent::Key { mods, text: text_of, .. } = &mut key {
+            mods.ctrl = true;
+            *text_of = Some(text.into());
+        }
+        p.event(key.clone(), &mut cx);
+        for _ in 0..2 {
+            if let InputEvent::Key { repeat, .. } = &mut key {
+                *repeat = true;
+            }
+            p.event(key.clone(), &mut cx);
+        }
+        assert_eq!(inputs(&mut p), vec![one.clone(), one.clone(), one], "keysym {keysym:#x}");
+    }
+}

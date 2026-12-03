@@ -79,18 +79,36 @@ impl Layouts {
 pub struct Composing {
     /// The raw codes whose press the compose state took and whose release has not come.
     taken: Vec<u32>,
+    /// The keys that went on to the window and are held, each with the text of its press.
+    held: Vec<(u32, Option<String>)>,
 }
 
 impl Composing {
     /// Whether the key event goes on to the window: `false` for a press, a repeat or a release of a key the compose state
-    /// took. `text` is smithay's `KeyEvent::utf8` (a release has none).
-    pub fn passes(&mut self, raw: u32, keysym: u32, text: Option<&str>, pressed: bool) -> bool {
+    /// took. `text` is smithay's `KeyEvent::utf8` (a release has none). A repeat the compositor sends (`wl_keyboard`'s
+    /// `repeated` key state, KWin's) comes without text, as smithay gives text to presses only: such a repeat of a held
+    /// key that went on takes the text of its press, so the held key is no compose key and repeats whole (Ctrl+Backspace,
+    /// Backspace, a letter). Smithay's own timer repeat (a compositor that sends none) works the text out again with the
+    /// modifiers of the moment; the two differ only when a modifier is changed in the middle of a hold.
+    pub fn passes(&mut self, raw: u32, keysym: u32, text: &mut Option<String>, pressed: bool, repeat: bool) -> bool {
         if !pressed {
+            self.held.retain(|(r, _)| *r != raw);
             let Some(at) = self.taken.iter().position(|r| *r == raw) else { return true };
             self.taken.remove(at);
             return false;
         }
+        if repeat
+            && text.is_none()
+            && let Some((_, own)) = self.held.iter().find(|(r, _)| *r == raw)
+        {
+            text.clone_from(own);
+            return true;
+        }
         if text.is_some() || xkb_modifier(keysym) {
+            if !repeat {
+                self.held.retain(|(r, _)| *r != raw);
+                self.held.push((raw, text.clone()));
+            }
             return true;
         }
         if !self.taken.contains(&raw) {
@@ -101,6 +119,7 @@ impl Composing {
     /// The keyboard left: no release comes for what is held.
     pub fn clear(&mut self) {
         self.taken.clear();
+        self.held.clear();
     }
 }
 
@@ -276,17 +295,47 @@ mod tests {
                     _ => None,
                 },
             }).flatten();
-            let passed = composing.passes(raw, keysym, text.as_deref(), pressed).then_some(text.as_deref());
+            let mut text = text;
+            let passed = composing.passes(raw, keysym, &mut text, pressed, false).then_some(text.as_deref());
             assert_eq!(passed, wanted, "step {k}");
         }
         // a held dead key: smithay repeats its press as it came (no text), and the repeats and the release are dropped
-        assert!(!composing.passes(48, dead_acute, None, true));
-        assert!(!composing.passes(48, dead_acute, None, true));
-        assert!(!composing.passes(48, dead_acute, None, false));
+        assert!(!composing.passes(48, dead_acute, &mut None, true, true));
+        assert!(!composing.passes(48, dead_acute, &mut None, true, true));
+        assert!(!composing.passes(48, dead_acute, &mut None, false, false));
         // the keyboard left with a key of a sequence held: its release, if one came, is a key of its own again
-        assert!(!composing.passes(32, o, None, true));
+        assert!(!composing.passes(32, o, &mut None, true, false));
         composing.clear();
-        assert!(composing.passes(32, o, None, false));
+        assert!(composing.passes(32, o, &mut None, false, false));
+    }
+
+    /// A held Ctrl+Backspace repeated at 3.12 only once: KWin sends the repeats itself (the `repeated` key state), smithay
+    /// gives such an event no text, and the filter took a press without text for a key of the compose state. The repeat
+    /// of a held key that went on carries the press's text; a dead key's repeats stay dropped.
+    #[test]
+    fn a_compositors_repeat_of_a_held_key_carries_the_text_of_its_press() {
+        let mut composing = Composing::default();
+        let backspace = 0xff08;
+        let mut press = Some("\u{8}".to_string());
+        assert!(composing.passes(14, backspace, &mut press, true, false));
+        for _ in 0..3 {
+            let mut repeat = None;
+            assert!(composing.passes(14, backspace, &mut repeat, true, true));
+            assert_eq!(repeat.as_deref(), Some("\u{8}"));
+        }
+        assert!(composing.passes(14, backspace, &mut None, false, false));
+        // after the release a text-less repeat of it is nothing the window holds (the key was let go)
+        assert!(!composing.passes(14, backspace, &mut None, true, true));
+        // a modifier held repeats nothing, and its own repeat would stay as it is
+        let mut ctrl = None;
+        assert!(composing.passes(29, 0xffe3, &mut ctrl, true, false));
+        assert!(composing.passes(29, 0xffe3, &mut ctrl, true, true));
+        assert_eq!(ctrl, None);
+        // the keyboard left: nothing is held any more
+        let mut press = Some("a".to_string());
+        assert!(composing.passes(30, u32::from('a'), &mut press, true, false));
+        composing.clear();
+        assert!(!composing.passes(30, u32::from('a'), &mut None, true, true));
     }
 
     #[test]
