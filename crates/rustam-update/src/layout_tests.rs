@@ -510,6 +510,29 @@ fn a_sealed_build_says_it_takes_the_window_over_and_an_older_one_does_not() {
 }
 
 #[test]
+fn the_release_0_2_0_comes_back_on_a_guards_way_back_though_its_build_json_does_not_say_so() {
+    let td = TestDir::new("layout", "comes-back");
+    let dirs = Dirs::under(&RUSTAM, &td.path().join("prefix"));
+    let pkg = package(td.path(), "a", "x", true);
+    let lock = Lock::take(&dirs).unwrap();
+    add(&dirs, &lock, &pkg).unwrap();
+    assert!(comes_back(&dirs, &pkg.id), "a build that takes the window over comes back too");
+    let as_of = |version: &str, release: bool| edit_manifest(&dirs.version(&pkg.id), |value| {
+        let object = value.as_object_mut().unwrap();
+        object.remove("hand_over");
+        object["build"]["version"] = version.into();
+        object["build"]["release"] = release.into();
+    });
+    as_of("0.2.0", true);
+    assert!(!takes_over(&dirs, &pkg.id) && comes_back(&dirs, &pkg.id), "the release 0.2.0");
+    as_of("0.2.0", false);
+    assert!(!comes_back(&dirs, &pkg.id), "a developer build of 0.2.0 may be older than the hand-over");
+    as_of("0.1.9", true);
+    assert!(!comes_back(&dirs, &pkg.id));
+    assert!(!comes_back(&dirs, "no-such-build"));
+}
+
+#[test]
 fn the_failure_record_of_a_developer_build_goes_with_its_folder_and_a_releases_stays() {
     let td = TestDir::new("update", "failed-collect");
     let dirs = Dirs::under(&RUSTAM, &td.join("prefix"));

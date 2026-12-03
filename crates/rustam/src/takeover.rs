@@ -375,8 +375,8 @@ pub fn start_guard() -> Option<UnixStream> {
     let Origin::Managed { id, .. } = layout::origin(&dirs, &exe) else { return None };
     if layout::current(&dirs).as_deref() != Some(id.as_str()) { return None }
     let previous = layout::previous(&dirs)?;
-    if !layout::takes_over(&dirs, &previous) {
-        eprintln!("rustam: guard: the previous build {previous} cannot take the window over: this build is not guarded");
+    if !layout::comes_back(&dirs, &previous) {
+        eprintln!("rustam: guard: the previous build {previous} cannot be started on a way back: this build is not guarded");
         return None;
     }
     let unit = own_unit().unwrap_or_default();
@@ -527,12 +527,19 @@ impl Child {
                 Ok(()) => true,
                 Err(error) => { eprintln!("rustam: install: {error}"); false }
             };
-            // The guard runs before `C` and is armed by a byte after it: a window that dies before `C` is the old
-            // window's to bring back, one that dies after it the guard's; never both.
+            // A guard, when there is one, is handed this end of the old window's stream and writes `C` itself
+            // (`guard::hand`): the act that lets the old window go is the act that makes the guard the owner of a
+            // failure. A window that dies before the hand is the old window's to bring back (no `C`), one that dies after
+            // it the guard's; never both, and never neither.
             let guard = if installed { arm.and_then(|arm| arm()) } else { None };
-            write_mark(&theirs, if installed { COMMITTED } else { NOT_INSTALLED_MARK });
+            let guard = guard.and_then(|guard| match crate::guard::hand(&guard, &theirs) {
+                Ok(()) => Some(guard),
+                Err(error) => { eprintln!("rustam: guard: {error}: this build is not guarded"); None }
+            });
+            // With no guard the window lets the old one go itself (a second `C` after a guard's that died before it
+            // answered is read by nobody: the old window leaves at the first).
+            if guard.is_none() { write_mark(&theirs, if installed { COMMITTED } else { NOT_INSTALLED_MARK }); }
             let Some(guard) = guard else { return };
-            tell_guard(&guard, crate::guard::ARM);
             #[cfg(debug_assertions)]
             if std::env::var_os("RUSTAM_TEST_CRASH_ON_TRIAL").is_some() {
                 eprintln!("rustam: RUSTAM_TEST_CRASH_ON_TRIAL: this build ends itself now");
@@ -667,63 +674,75 @@ mod tests {
         (child, peer, ran)
     }
 
-    /// A child whose commit succeeds and whose guard is the returned stream's other end.
-    fn guarded() -> (Child, UnixStream, UnixStream, mpsc::Receiver<()>) {
+    /// A child whose commit succeeds and whose guard is a stand-in (`guard::play`): what it hears comes on the receiver.
+    fn guarded() -> (Child, UnixStream, mpsc::Receiver<u8>, mpsc::Receiver<()>) {
         let (ours, peer) = UnixStream::pair().unwrap();
         let (window_end, guard_end) = UnixStream::pair().unwrap();
         let (told, ran) = mpsc::channel();
         let child = Child::with_commit(ours, ReadyOn::Content, move || { told.send(()).unwrap(); Ok(()) }, Box::new(move || Some(window_end)));
-        (child, peer, guard_end, ran)
+        (child, peer, crate::guard::play(guard_end), ran)
     }
+
+    /// The next byte the stand-in guard hears; a byte that never comes fails the test instead of hanging it.
+    fn next(heard: &mpsc::Receiver<u8>) -> u8 { heard.recv_timeout(std::time::Duration::from_secs(20)).expect("the guard heard a byte") }
 
     fn up(child: &mut Child) { child.frame_drawn(); child.content_ready(); child.name_acquired(); }
 
     #[test]
-    fn the_guard_is_armed_after_c_and_told_when_the_build_is_confirmed() {
-        let (mut child, mut peer, mut guard, ran) = guarded();
+    fn the_guard_is_armed_and_writes_c_itself_and_is_told_when_the_build_is_confirmed() {
+        let (mut child, mut peer, heard, ran) = guarded();
         up(&mut child);
         ran.recv().unwrap();
         let mut mark = [0u8; 2];
         peer.read_exact(&mut mark).unwrap();
-        assert_eq!(&mark, b"RC");
-        let mut byte = [0u8];
-        guard.read_exact(&mut byte).unwrap();
-        assert_eq!(byte[0], crate::guard::ARM, "armed after C");
+        assert_eq!(&mark, b"RC", "C, written by the guard once it has the stream");
+        assert_eq!(next(&heard), crate::guard::ARM);
         // The install thread hands the guard over; then the two halves of "confirmed" come, in either order.
         while matches!(*child.guard.lock().unwrap(), Guarding::Unknown) { std::thread::yield_now(); }
         child.acted();
-        assert!(available(&mut guard).is_empty(), "used, but the sessions are not all settled yet");
+        assert!(heard.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "used, but the sessions are not all settled yet");
         child.settled();
-        assert_eq!(available(&mut guard), [crate::guard::CONFIRMED]);
+        assert_eq!(next(&heard), crate::guard::CONFIRMED);
         child.acted();
         child.left();
         drop(child);
-        let mut rest = Vec::new();
-        guard.read_to_end(&mut rest).unwrap();
-        assert!(rest.is_empty(), "told once: {rest:?}");
+        assert_eq!(heard.iter().collect::<Vec<u8>>(), Vec::<u8>::new(), "told once");
+        assert!(available(&mut peer).is_empty(), "the old window heard one C");
     }
 
     #[test]
     fn a_window_that_dies_unconfirmed_leaves_the_guard_armed_with_no_word() {
-        let (mut child, _peer, mut guard, ran) = guarded();
+        let (mut child, _peer, heard, ran) = guarded();
         up(&mut child);
         ran.recv().unwrap();
         while matches!(*child.guard.lock().unwrap(), Guarding::Unknown) { std::thread::yield_now(); }
         drop(child);
-        let mut heard = Vec::new();
-        guard.read_to_end(&mut heard).unwrap();
-        assert_eq!(heard, [crate::guard::ARM], "the end of the stream after A: the guard takes the build back");
+        assert_eq!(heard.iter().collect::<Vec<_>>(), [crate::guard::ARM], "the end of the stream after A: the guard takes the build back");
+    }
+
+    #[test]
+    fn a_window_whose_guard_is_gone_lets_the_old_window_go_itself() {
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let (window_end, guard_end) = UnixStream::pair().unwrap();
+        drop(guard_end);
+        let (told, ran) = mpsc::channel();
+        let mut child = Child::with_commit(ours, ReadyOn::Content, move || { told.send(()).unwrap(); Ok(()) }, Box::new(move || Some(window_end)));
+        up(&mut child);
+        ran.recv().unwrap();
+        child.left();
+        drop(child);
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"RC", "the old window still hears C: from the window, with no guard behind it");
     }
 
     #[test]
     fn confirmed_before_the_guard_runs_is_told_to_it_at_once() {
-        let (mut child, _peer, mut guard, _ran) = guarded();
+        let (mut child, _peer, heard, _ran) = guarded();
         child.settled();
         child.acted();
         up(&mut child);
-        let mut heard = [0u8; 2];
-        guard.read_exact(&mut heard).unwrap();
-        assert_eq!(heard, [crate::guard::ARM, crate::guard::CONFIRMED]);
+        assert_eq!([next(&heard), next(&heard)], [crate::guard::ARM, crate::guard::CONFIRMED]);
     }
 
     #[test]
@@ -753,27 +772,26 @@ mod tests {
         // guard or written C yet. Whatever it had done, the old window hears C and nothing else (a Q there would undo
         // a completed install), and the guard hears A then K.
         for _ in 0..20 {
-            let (mut child, mut peer, mut guard, ran) = guarded();
+            let (mut child, mut peer, heard, ran) = guarded();
             up(&mut child);
             child.left();
             assert!(ran.try_recv().is_ok(), "the commit has run when `left` returns");
             drop(child);
-            let (mut marks, mut heard) = (Vec::new(), Vec::new());
+            let mut marks = Vec::new();
             peer.read_to_end(&mut marks).unwrap();
-            guard.read_to_end(&mut heard).unwrap();
             assert_eq!(marks, b"RC");
-            assert_eq!(heard, [crate::guard::ARM, crate::guard::CONFIRMED]);
+            assert_eq!(heard.iter().collect::<Vec<_>>(), [crate::guard::ARM, crate::guard::CONFIRMED]);
         }
     }
 
     #[test]
     fn a_window_that_leaves_confirms_its_build_before_any_clean_up() {
-        let (mut child, _peer, mut guard, ran) = guarded();
+        let (mut child, _peer, heard, ran) = guarded();
         up(&mut child);
         ran.recv().unwrap();
         // What the clean-up hears at its start: the guard already has its K (a clean-up killed by the unit's stop
         // timeout is no crash of the build).
-        let heard = leaving(Some(&mut child), || available(&mut guard));
+        let heard = leaving(Some(&mut child), || [next(&heard), next(&heard)]);
         assert_eq!(heard, [crate::guard::ARM, crate::guard::CONFIRMED]);
         assert_eq!(leaving(None, || 7), 7, "a window that did not take over just cleans up");
     }
@@ -897,16 +915,18 @@ mod tests {
         // "Ready" needs one session; the build is confirmed only when every session of its list is settled and the user
         // acted. One that dies on its second session (after C, used or not) leaves the guard armed with no word: the
         // guard's `listen` reads that as a failure on trial and takes the build back (`crate::guard`, `handover::restore`).
-        let (mut child, _peer, mut guard, ran) = guarded();
+        let (mut child, _peer, heard, ran) = guarded();
         up(&mut child);
         ran.recv().unwrap();
         while matches!(*child.guard.lock().unwrap(), Guarding::Unknown) { std::thread::yield_now(); }
         child.acted();
         drop(child);
-        let mut heard = Vec::new();
-        guard.read_to_end(&mut heard).unwrap();
+        let heard: Vec<u8> = heard.iter().collect();
         assert_eq!(heard, [crate::guard::ARM]);
-        assert_eq!(crate::guard::listen(&mut &heard[..]), crate::guard::Heard::Failed, "the guard takes it back");
+        let (mut window, guard) = UnixStream::pair().unwrap();
+        window.write_all(&heard).unwrap();
+        drop(window);
+        assert_eq!(crate::guard::listen(&guard), crate::guard::Heard::Failed, "the guard takes it back");
     }
 
     #[test]
