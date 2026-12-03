@@ -252,7 +252,9 @@ const COPY: &str = "RUSTAM_TEST_DELETE_COPY";
 /// project in a temporary folder.
 fn in_copy(name: &str) {
     let exe = std::env::current_exe().unwrap();
-    let root = exe.parent().unwrap().join(format!("u-m5-copy-{}-{name}", std::process::id()));
+    // Cleared first (a process number comes again where every run starts from the same few: a container) and removed with
+    // the test, so no run sees the Trash an earlier one filled.
+    let root = super::super::test_dir::TestDir::new_in(exe.parent().unwrap(), "m5", name);
     let home = root.join("home");
     for dir in ["cfg/rustam", "cache", "data", "claude/projects", "work"] { fs::create_dir_all(home.join(dir)).unwrap(); }
     fs::write(home.join("cfg/rustam/config.toml"), "roots = []\n").unwrap();

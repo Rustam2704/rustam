@@ -9,8 +9,12 @@ use std::path::{Path, PathBuf};
 pub struct TestDir { root: PathBuf, path: PathBuf }
 impl TestDir {
     /// Clears a leftover of the same name and creates the folder.
-    pub fn new(tag: &str, name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("rustam-{tag}-{}-{name}", std::process::id()));
+    pub fn new(tag: &str, name: &str) -> Self { Self::new_in(&std::env::temp_dir(), tag, name) }
+    /// `new`, under `base` instead of the temporary folder (for a test that needs a folder the store does not take for a
+    /// temporary one). The process number is in the name, and a process number comes again — in a fresh pid namespace
+    /// (a container) every run starts from the same few numbers — so a leftover of the same name is cleared first.
+    pub fn new_in(base: &Path, tag: &str, name: &str) -> Self {
+        let root = base.join(format!("rustam-{tag}-{}-{name}", std::process::id()));
         remove(&root);
         std::fs::create_dir_all(&root).unwrap();
         Self { path: root.clone(), root }
@@ -68,6 +72,18 @@ mod tests {
         let outcome = std::panic::catch_unwind(move || { let _held = dir; panic!("an assertion of the test fails") });
         assert!(outcome.is_err());
         assert!(!root.exists(), "the folder and its locked folders went with the unwinding");
+    }
+    #[test]
+    fn a_folder_of_a_process_number_that_came_before_starts_empty_and_goes_with_its_test() {
+        let base = TestDir::new("testdir", "base");
+        // What an earlier run in a fresh pid namespace left under the same process number.
+        let stale = base.join(format!("rustam-m5-{}-again", std::process::id()));
+        std::fs::create_dir_all(stale.join("home/data/rustam/trash/old-entry")).unwrap();
+        let dir = TestDir::new_in(&base, "m5", "again");
+        assert_eq!(*dir, stale);
+        assert_eq!(std::fs::read_dir(&stale).unwrap().count(), 0, "nothing of the earlier run is left in it");
+        drop(dir);
+        assert!(!stale.exists(), "it goes with the test");
     }
     #[test]
     fn a_file_reading_still_removes_the_whole_folder() {

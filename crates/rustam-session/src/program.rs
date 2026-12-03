@@ -8,6 +8,21 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
+/// The default handling of `signal`, by the kernel's own call. glibc's `signal` refuses its two internal signals (32 and
+/// 33) and leaves them as they were; and `posix_spawn` of glibc (what `cargo`, or any launcher written in Rust that spawns
+/// without a hook, uses) leaves signal 32 ignored in the process it starts, and an ignored signal survives exec. Only the
+/// kernel's call takes every signal back, so the program starts as a fresh process does. Async-signal-safe: one syscall.
+///
+/// # Safety
+/// For the forked child before exec, as every use of libc in `pre_exec`.
+unsafe fn default_signal(signal: libc::c_int) {
+    // The kernel's `struct sigaction` is four words or fewer on every architecture; all zero is the handler SIG_DFL, no
+    // flags, an empty mask. 8 is the size of the kernel's signal set.
+    let action = [0u64; 4];
+    // SAFETY: `action` is valid for the call; the old action is not asked for.
+    unsafe { libc::syscall(libc::SYS_rt_sigaction, signal, action.as_ptr(), std::ptr::null::<u8>(), 8usize) };
+}
+
 pub struct Program {
     pub child: Child,
     pub pidfd: OwnedFd,
@@ -64,7 +79,7 @@ impl Program {
                 // SIGHUP under nohup survives fork and exec and would make the hangup of "End" do nothing).
                 for signal in 1..=libc::SIGRTMAX() {
                     if signal != libc::SIGKILL && signal != libc::SIGSTOP {
-                        libc::signal(signal, libc::SIG_DFL);
+                        default_signal(signal);
                     }
                 }
                 let mut set = std::mem::zeroed::<libc::sigset_t>();

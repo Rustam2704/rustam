@@ -722,7 +722,7 @@ fn session_command_in(dir: &TempDir, id: &str, program: &[&str]) -> std::process
     command
 }
 
-/// A launcher that ignores SIGHUP and SIGINT and blocks SIGUSR1 (as under `nohup`) does not pass that on: the program
+/// A launcher that ignores SIGHUP, SIGINT and glibc's own signals 32 and 33 and blocks SIGUSR1 (as under `nohup`) does not pass that on: the program
 /// starts with default handlers and an empty mask, so the hangup of "End" still ends it.
 #[test]
 fn the_program_gets_default_signal_handling_whatever_the_launcher_had() {
@@ -741,6 +741,13 @@ fn the_program_gets_default_signal_handling_whatever_the_launcher_had() {
         command.pre_exec(|| {
             libc::signal(libc::SIGHUP, libc::SIG_IGN);
             libc::signal(libc::SIGINT, libc::SIG_IGN);
+            // Signals 32 and 33 are glibc's own, so `signal` refuses them; the kernel's call ignores them, as the glibc
+            // `posix_spawn` of the launcher (`cargo test` on Debian 12) does with 32. The test makes this itself, so it
+            // does not depend on what the launcher it runs from does.
+            for signal in [32, 33] {
+                let ignore = [1u64, 0, 0, 0];
+                libc::syscall(libc::SYS_rt_sigaction, signal, ignore.as_ptr(), std::ptr::null::<u8>(), 8usize);
+            }
             let mut set = std::mem::zeroed::<libc::sigset_t>();
             libc::sigemptyset(&mut set);
             libc::sigaddset(&mut set, libc::SIGUSR1);
