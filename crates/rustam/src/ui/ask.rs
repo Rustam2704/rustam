@@ -41,6 +41,8 @@ pub const WIDTH: f32 = 380.0;
 pub const MIN_WIDTH: f32 = 240.0;
 const PAD: f32 = 10.0;
 const CARD_PAD: f32 = 10.0;
+/// The room under a set's foot, over the gap between sets: the next set's heading stands apart from this set's pair.
+const SET_GAP: f32 = 16.0;
 const SIZE: f32 = 13.0;
 const HINT: &str = "Your answer or comment";
 const OWN_HINT: &str = "Your point or question";
@@ -594,8 +596,10 @@ impl Questions {
                     ring(&mut dismiss, focus == Some(Spot::DismissOne(k, q)));
                     let mut buttons = Node::new(question_key(id, q).child_text("buttons"), Kind::Row);
                     buttons.size.w = fill(); buttons.flex.gap = 8.0;
-                    buttons.children.push(if shown.sending.is_some() { super::view::dimmed(send) } else { send });
-                    buttons.children.push(dismiss);
+                    // While a paste of the set waits for the session, nothing of the set is sent or dropped.
+                    let busy = shown.sending.is_some();
+                    buttons.children.push(if busy { super::view::dimmed(send) } else { send });
+                    buttons.children.push(if busy { super::view::dimmed(dismiss) } else { dismiss });
                     node.children.push(buttons);
                 }
                 block.children.push(node);
@@ -617,7 +621,8 @@ impl Questions {
         let left = shown.left_count();
         let mut foot = Node::new(set_key(id).child_text("foot"), Kind::Col);
         foot.size.w = fill(); foot.flex.gap = 10.0;
-        foot.style.padding.top = 6.0;
+        // The room under the pair is wider than the room over it, so the pair reads as its set's and not the next one's.
+        foot.style.padding.top = 6.0; foot.style.padding.bottom = SET_GAP;
         let mut line = Node::new(set_key(id).child_text("line"), Kind::Row);
         line.size.w = fill(); line.size.h = fixed(1.0);
         line.style.fill = Some(Fills { normal: super::widgets::EDGE, hover: None, pressed: None, disabled: None, selected: None });
@@ -649,8 +654,9 @@ impl Questions {
         let mut dismiss = big_button(dismiss_key(id), if all { "Dismiss all" } else { "Dismiss" }, plain_fill());
         dismiss.behave.tooltip = Some(if all { format!("Drop all {left} questions of this set without an answer") } else { "Drop this question without an answer".into() });
         ring(&mut dismiss, focus == Some(Spot::Dismiss(k)));
-        buttons.children.push(if shown.sending.is_some() { super::view::dimmed(send) } else { send });
-        buttons.children.push(dismiss);
+        let busy = shown.sending.is_some();
+        buttons.children.push(if busy { super::view::dimmed(send) } else { send });
+        buttons.children.push(if busy { super::view::dimmed(dismiss) } else { dismiss });
         foot.children.push(buttons);
         foot
     }
@@ -996,17 +1002,12 @@ impl Ui {
         self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
         self.rebuild(cx);
     }
-    /// Tab moved the keyboard: the panel scrolls so that the place which has it is in view (the least scroll that shows it).
+    /// Tab or a click moved the keyboard: the panel scrolls so that the place which has it is in view, by the window's one
+    /// way of following the focus in a scrolled page (`rustam_tree::reveal`, as Settings does in `dialog_reveal`).
     fn ask_scroll_to_focus(&mut self, cx: &mut Cx) {
         let (Some(session), Some(spot)) = (self.questions.shown.clone(), self.ask_spot()) else { return };
         let Some(key) = self.questions.spot_key(&session, spot) else { return };
-        let (Some(view), Some(item)) = (self.laid.get(scroll_key()), self.laid.get(key)) else { return };
-        let offset = self.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
-        let top = item.rect.y - view.inner.y + offset;
-        let wanted = super::view::in_view(offset, view.inner.h, top, top + item.rect.h);
-        if wanted == offset { return; }
-        self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
-        self.rebuild(cx);
+        if rustam_tree::reveal(&self.laid, &mut self.state.tree.scroll, key) { self.rebuild(cx); }
     }
     /// «×»: card `n` goes with a hold speaking into it. The keyboard stays where it is, unless it was on that card: then
     /// it goes to the card that took its place, the one before, or «+».
@@ -1062,6 +1063,9 @@ impl Ui {
         // Any press but the asking line's own two (and «Dismiss all» pressed again) ends the asking: «Dismiss all» is pressed
         // anew when it is meant.
         if !matches!(spot, Spot::Dismiss(_) | Spot::DismissYes(_) | Spot::DismissNo(_)) { self.questions.confirm = None; }
+        // While a paste of the set waits for the session, none of its questions is dropped: the answer may be going in.
+        if let Spot::DismissOne(k, _) | Spot::Dismiss(k) | Spot::DismissYes(k) = spot
+            && self.questions.list(&session).get(k).is_some_and(|s| s.sending.is_some()) { return false; }
         match spot {
             Spot::Choice(k, q, o) => {
                 self.ask_focus(Some(spot));
@@ -1232,12 +1236,15 @@ impl Ui {
                 }
                 // Only a field of the panel takes the keyboard (`ask_focus`); a button of it leaves it where it was.
                 let Some(spot) = self.questions.field_in(&session, &hits) else { return false };
+                let before = self.ask_spot();
                 self.ask_focus(Some(spot));
                 let (now, shift, scale) = (cx.now(), self.fields.shift(), self.state.scale120);
                 if let InputEvent::PointerButton { button: 0x110, .. } = ev && let Some(key) = self.questions.field_key_of(&session, spot) && let Some(field) = self.questions.field_mut(&session, spot) {
                     field.press(&self.root, &self.laid, key, p, (*x, *y), now, shift, scale, cx);
                 }
                 self.rebuild(cx);
+                // A field cut by the panel's edge comes whole into view when a click gives it the keyboard, as with Tab.
+                if before != Some(spot) { self.ask_scroll_to_focus(cx); }
                 false
             }
             InputEvent::PointerMove { x, y } if held.is_some() => {
@@ -1671,6 +1678,27 @@ mod tests {
         assert_eq!(sent.borrow().len(), 1, "Ctrl+Enter sends");
     }
 
+    /// RU-106 (2), the click: a field whose top edge only shows at the panel's bottom takes the keyboard by a click there,
+    /// and the panel scrolls so the field stands whole in view, as Tab brings it (it stayed cut by the edge).
+    #[test]
+    fn a_field_clicked_at_the_panels_edge_comes_into_view() {
+        let (mut r, root, _) = window("ask-click-reveal");
+        let many = Input { title: None, questions: (0..14).map(|i| q(&format!("Question {i}?"), &["Yes", "No"], false)).collect() };
+        let id = ask(&mut r, &root, "s1", &many);
+        let view = r.ui.laid.get(scroll_key()).unwrap().inner;
+        let below = (0..14).map(|n| field_key(&id, n)).find(|k| r.ui.laid.get(*k).is_some_and(|i| i.rect.y > view.y + view.h)).expect("a field below the view");
+        let field = r.ui.laid.get(below).unwrap().rect;
+        r.ui.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: field.y - (view.y + view.h - 12) });
+        r.ui.rebuild(&mut r.cx);
+        let field = r.ui.laid.get(below).unwrap().rect;
+        assert!(field.y < view.y + view.h && field.y + field.h > view.y + view.h, "the field is cut by the view's bottom: {field:?} in {view:?}");
+        let at = (f64::from(field.x + 30), f64::from(view.y + view.h - 6));
+        r.ui.event(InputEvent::PointerMove { x: at.0, y: at.1 }, &mut r.cx);
+        for pressed in [true, false] { r.ui.event(InputEvent::PointerButton { x: at.0, y: at.1, button: 0x110, pressed }, &mut r.cx); }
+        assert_eq!(r.ui.questions.spot_key("s1", r.ui.ask_spot().expect("the click gave a field the keyboard")), Some(below));
+        let field = r.ui.laid.get(below).unwrap().rect;
+        assert!(field.y >= view.y && field.y + field.h <= view.y + view.h, "the clicked field stands whole in view: {field:?} in {view:?}");
+    }
     #[test]
     fn tab_scrolls_the_panel_to_the_place_that_takes_the_keyboard() {
         let (mut r, root, _) = window("ask-tab-scroll");
@@ -1742,6 +1770,40 @@ mod tests {
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted(session.into(), rustam_proto::Pasted { id, refused: None }), &mut r.cx);
     }
 
+    /// Critic 5 (C12): while a paste of a set waits for the session, its «Dismiss» buttons are dimmed and pressing them, or
+    /// their script steps, drops nothing; the answer refused, they work again.
+    #[test]
+    fn nothing_of_a_set_is_dismissed_while_its_paste_waits_for_the_session() {
+        let (mut r, root, _sent) = window("ask-dismiss-busy");
+        let id = ask(&mut r, &root, "s1", &input());
+        click(&mut r, send_key(&id));
+        assert!(r.ui.questions.list("s1")[0].sending.is_some());
+        let disabled = |r: &Rig, key: Key| node(r, key).is_some_and(|n| n.behave.disabled);
+        assert!(disabled(&r, dismiss_key(&id)) && disabled(&r, dismiss_one_key(&id, 0)), "the dismiss buttons are dimmed");
+        for step in [Step::DismissOne(0, 0), Step::Dismiss(0), Step::Dismiss(0), Step::DismissYes(0)] {
+            r.ui.run_script(super::super::ScriptAction::Ask(step), &mut r.cx);
+        }
+        assert_eq!(r.ui.questions.count("s1"), 3, "no question went while the paste waits");
+        let ask_id = r.ui.questions.list("s1")[0].sending.unwrap().0;
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: ask_id, refused: Some("busy".into()) }), &mut r.cx);
+        assert!(!disabled(&r, dismiss_key(&id)), "refused, the set can be dismissed again");
+        click(&mut r, dismiss_one_key(&id, 0));
+        assert_eq!(r.ui.questions.count("s1"), 2);
+    }
+    /// Critic 5 (C11): the pair under a set stands nearer to its own set than to the heading of the next one.
+    #[test]
+    fn the_pair_under_a_set_stands_apart_from_the_next_sets_heading() {
+        let (mut r, root, _sent) = window("ask-set-gap");
+        let first = ask(&mut r, &root, "s1", &input());
+        let second = ask(&mut r, &root, "s1", &input());
+        let rect = |r: &Rig, key: Key| r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+        let line = rect(&r, set_key(&first).child_text("line"));
+        let send = rect(&r, send_key(&first));
+        let next = rect(&r, set_key(&second).child_text("title"));
+        let over = send.y - (line.y + line.h);
+        let under = next.y - (send.y + send.h);
+        assert!(under >= over + 12, "the room under the pair ({under}) is clearly wider than over it ({over})");
+    }
     /// The owner's word (3.12): «Send» of one question sends the answer to it alone, under the set's heading and its own
     /// number; taken, that question goes and the others stay, with their numbers. «Send all» then sends the rest.
     #[test]

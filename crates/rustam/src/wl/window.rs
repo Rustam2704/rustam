@@ -2038,8 +2038,11 @@ impl DataDeviceHandler for Win {
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64) {
         self.answer_drag(x, y);
     }
-    /// The new offer stays inside the device; `Clipboard::paste` reads it when the content asks.
-    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    /// The new offer stays inside the device; `Clipboard::paste` reads it when the content asks. Another program's
+    /// offer ends the wait for a picture being made ready (`Clipboard::clipboard_offered`).
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.clipboard.clipboard_offered();
+    }
     fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
         self.drag_answer = None;
         let Some(offer) = self.clipboard.drag_offer() else { return };

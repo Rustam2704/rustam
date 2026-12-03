@@ -228,6 +228,16 @@ impl Order {
             CopyAsk::Image(ticket, _) => self.awaited.take_if(|awaited| awaited == ticket).is_some(),
         }
     }
+    /// The compositor showed a new clipboard selection. While the window owns a clipboard source, it is the echo of the
+    /// window's own copy: another program's copy cancels that source first (`taken_away`). Owning none, it is another
+    /// program's copy, the latest one on the clipboard: the picture waited for is not put over it.
+    pub fn offered(&mut self, owning: bool) {
+        if !owning { self.awaited = None; }
+    }
+    /// The window's clipboard source was cancelled: another program copied after the window's last ask.
+    pub fn taken_away(&mut self) {
+        self.awaited = None;
+    }
 }
 
 /// Devices, managers and the sources this window owns. One instance in `Win`.
@@ -344,10 +354,17 @@ impl Clipboard {
             Held::Image(_) => None,
         }
     }
+    /// A source of the window was cancelled. The window replaces its own source before the old one is cancelled, so the
+    /// current one cancelled means another program took the clipboard.
     pub fn clipboard_cancelled(&mut self, source: &WlDataSource) {
         if self.own_clipboard.as_ref().is_some_and(|o| o.source.inner() == source) {
             self.own_clipboard = None;
+            self.order.taken_away();
         }
+    }
+    /// The compositor showed a new clipboard selection (`Order::offered`).
+    pub fn clipboard_offered(&mut self) {
+        self.order.offered(self.own_clipboard.is_some());
     }
     pub fn primary_cancelled(&mut self, source: &ZwpPrimarySelectionSourceV1) {
         if self.own_primary.as_ref().is_some_and(|o| o.source.inner() == source) {
@@ -643,6 +660,25 @@ mod tests {
         assert_eq!(done(&[CopyAsk::ImageAsked(1), CopyAsk::ImageAsked(2), a.clone(), b.clone()]), std::slice::from_ref(&b));
         assert_eq!(done(&[CopyAsk::ImageAsked(1), CopyAsk::ImageAsked(2), b.clone(), a.clone()]), std::slice::from_ref(&b), "the first, late, does not replace it");
         assert_eq!(done(&[CopyAsk::ImageAsked(2), b.clone(), b.clone()]), [b], "taken once");
+    }
+    #[test]
+    fn another_programs_copy_made_while_a_picture_is_made_ready_stays_on_the_clipboard() {
+        let image = || CopyAsk::Image(9, picture("/p/a.png"));
+        // The window owns no clipboard source: a selection shown meanwhile is another program's.
+        let mut order = Order::default();
+        assert!(!order.take(&CopyAsk::ImageAsked(9)));
+        order.offered(false);
+        assert!(!order.take(&image()), "the picture does not replace the other program's copy");
+        // The window owns a source: another program's copy cancels it.
+        let mut order = Order::default();
+        assert!(!order.take(&CopyAsk::ImageAsked(9)));
+        order.taken_away();
+        assert!(!order.take(&image()), "nor after the window's own source was taken away");
+        // The echo of the window's own copy, shown while it owns the source, is not another program's.
+        let mut order = Order::default();
+        assert!(!order.take(&CopyAsk::ImageAsked(9)));
+        order.offered(true);
+        assert!(order.take(&image()), "the window's own selection does not end the wait");
     }
     #[test]
     fn a_picture_asked_after_a_text_is_on_the_clipboard() {

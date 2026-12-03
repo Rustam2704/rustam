@@ -1070,6 +1070,10 @@ mod tests {
         let mut with_images = input("Pictures");
         with_images.sections[0].images = vec![png.display().to_string(), jpeg.display().to_string()];
         let id = report(&mut r, &root, "s1", &with_images);
+        // The report shows the copies the store made of its pictures (`store::write_report`): their paths are copied.
+        let stored = store::read_reports(&root, "s1").0[0].input.sections[0].images.clone();
+        let (png, jpeg) = (std::path::PathBuf::from(&stored[0]), std::path::PathBuf::from(&stored[1]));
+        assert!([&png, &jpeg].iter().all(|p| p.starts_with(root.join("s1").join("images"))), "{stored:?}");
         let menu = |r: &Rig| r.ui.menu.as_ref().map(|m| (m.target, m.items.iter().map(|i| (i.label, i.act.is_some())).collect::<Vec<_>>()));
         let image_menu = Some((super::super::menu::Target::Image, vec![("Copy image", true), ("Copy path", true)]));
         assert!(laid(&r, images_key("s1", &id, 0).child_number(1)), "the thumbnail is laid");

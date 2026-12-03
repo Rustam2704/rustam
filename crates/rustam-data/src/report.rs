@@ -4,7 +4,8 @@
 //! Layout under the root (`$XDG_STATE_HOME/rustam/report`): `<session>/<id>.json` is a report (pretty JSON of
 //! [`Input`]), `<session>/<id>.read` the empty mark of a report the owner has read. Files are written to a dotfile in
 //! the same folder and renamed into place, so a reader sees a whole file or none, and dotfiles are never reports.
-//! The same title sent again is a new report: the folder is the history.
+//! `<session>/images/` holds the copies of the reports' pictures, made when a report is written and named in it.
+//! The same title sent again is a new report: the folder is the history, the newest [`KEEP`] of all sessions.
 //!
 //! A report carries where it came from ([`Origin`]): the rustam session and the Claude Code conversation that wrote it,
 //! and the project the session ran in. `rustam-ctl report` writes what its caller knows; the window completes the rest
@@ -168,12 +169,91 @@ fn report_id(name: &str) -> Option<&str> {
 
 fn is_report(name: &str) -> bool { report_id(name).is_some() }
 
+/// The most reports the store keeps, all sessions together (the window's one store): a new one beyond it takes the place
+/// of the oldest.
+pub const KEEP: usize = 200;
+/// The folder in a session's folder that holds the copies of its reports' pictures.
+const IMAGES: &str = "images";
+/// A picture bigger than this is not copied: the report keeps its path (the window's reader takes no bigger one).
+const IMAGE_LIMIT: u64 = 64 << 20;
+
 /// Writes a new report and returns its id, `<milliseconds of now, 13 digits>-<nnn>`: ids sort by time as strings. A
 /// report of the same millisecond already there (or being written) takes the next `nnn`.
+///
+/// The report's pictures are copied into the store first (`copy_images`), so it shows them after the files it named are
+/// gone (a shot in `/tmp`, a work folder cleaned). The new report in place, the store keeps the newest [`KEEP`]: the
+/// oldest go with their marks and pictures (`prune`) — when a report comes, not on a timer.
 pub fn write_report(root: &Path, session: &str, input: &Input, now: SystemTime) -> io::Result<String> {
-    let mut bytes = serde_json::to_vec_pretty(input).map_err(io::Error::other)?;
+    write_report_keeping(root, session, input, now, KEEP)
+}
+
+fn write_report_keeping(root: &Path, session: &str, input: &Input, now: SystemTime, keep: usize) -> io::Result<String> {
+    let dir = session_dir(root, session)?;
+    let mut input = input.clone();
+    let copies = copy_images(&dir, &mut input, now);
+    let mut bytes = serde_json::to_vec_pretty(&input).map_err(io::Error::other)?;
     bytes.push(b'\n');
-    write_new(root, session, &bytes, now)
+    let id = match write_new(root, session, &bytes, now) {
+        Ok(id) => id,
+        Err(e) => {
+            for copy in &copies { let _ = fs::remove_file(copy); }
+            let _ = fs::remove_dir(dir.join(IMAGES));
+            return Err(e);
+        }
+    };
+    if let Err(e) = prune(root, keep, &id) { eprintln!("rustam: reports: keeping the newest {keep}: {e}"); }
+    Ok(id)
+}
+
+/// Copies each picture the report names into `<session>/images/` and names the copy in its place. A picture that cannot
+/// be read, is not a file or is over [`IMAGE_LIMIT`] keeps its own path (the window shows its name on a plate when it is
+/// gone). The copies made.
+fn copy_images(dir: &Path, input: &mut Input, now: SystemTime) -> Vec<PathBuf> {
+    let millis = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let images = dir.join(IMAGES);
+    let mut copies = Vec::new();
+    let mut n = 0u32;
+    for path in input.sections.iter_mut().flat_map(|s| s.images.iter_mut()) {
+        let from = Path::new(path.as_str());
+        if from.parent() == Some(images.as_path()) { continue; }
+        let fits = fs::metadata(from).is_ok_and(|m| m.is_file() && m.len() <= IMAGE_LIMIT);
+        let Some(name) = from.file_name().and_then(|n| n.to_str()).filter(|_| fits) else { continue };
+        n += 1;
+        let to = images.join(format!("{millis:013}-{}-{n:03}-{name}", std::process::id()));
+        match copy_new(from, &to) {
+            Ok(()) => { *path = to.to_string_lossy().into_owned(); copies.push(to); }
+            Err(e) => eprintln!("rustam: reports: picture {}: kept by its path: {e}", from.display()),
+        }
+    }
+    copies
+}
+
+/// Copies a file to a path that must not exist yet; a copy cut short is removed.
+fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    if let Some(parent) = to.parent() { fs::create_dir_all(parent)?; }
+    let mut source = fs::File::open(from)?;
+    let mut target = fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    if let Err(e) = io::copy(&mut source, &mut target) { let _ = fs::remove_file(to); return Err(e); }
+    Ok(())
+}
+
+/// The store keeps the newest `keep` reports of all sessions; the older ones go (`remove_report`). `newest` stays
+/// whatever the clocks say.
+fn prune(root: &Path, keep: usize, newest: &str) -> io::Result<()> {
+    let mut all: Vec<(String, String)> = Vec::new();
+    for session in sessions(root) {
+        let Ok(entries) = fs::read_dir(session_dir(root, &session)?) else { continue };
+        for entry in entries.flatten() {
+            if let Some(id) = entry.file_name().to_str().and_then(report_id) { all.push((id.to_owned(), session.clone())); }
+        }
+    }
+    if all.len() <= keep { return Ok(()); }
+    all.sort();
+    let over = all.len() - keep;
+    for (id, session) in all.into_iter().filter(|(id, _)| id != newest).take(over) {
+        remove_report(root, &session, &id)?;
+    }
+    Ok(())
 }
 
 /// The reports of a session sorted by id, and a line `"<path>: <reason>"` for each file that is not a valid report.
@@ -338,13 +418,23 @@ pub fn mark_read(root: &Path, session: &str, id: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes a report and its read mark (the mark first: no mark is left without its report). Missing files are not an
-/// error.
+/// Removes a report, its read mark and the copies of its pictures (the mark first: no mark is left without its report;
+/// the pictures last, read from the report). Missing files are not an error.
 pub fn remove_report(root: &Path, session: &str, id: &str) -> io::Result<()> {
     let dir = session_dir(root, session)?;
     let id = checked_id(id)?;
+    let path = dir.join(format!("{id}.json"));
+    // Only the copies in the store's own picture folder are the report's; a path it kept points at the owner's file.
+    let images = dir.join(IMAGES);
+    let copies: Vec<PathBuf> = fs::read(&path).ok().and_then(|bytes| parse_input(&bytes).ok()).map_or_else(Vec::new, |input| {
+        input.sections.into_iter().flat_map(|s| s.images).map(PathBuf::from).filter(|p| p.parent() == Some(images.as_path())).collect()
+    });
     ignore_missing(fs::remove_file(dir.join(format!("{id}{READ}"))))?;
-    ignore_missing(fs::remove_file(dir.join(format!("{id}.json"))))?;
+    ignore_missing(fs::remove_file(&path))?;
+    for copy in copies { ignore_missing(fs::remove_file(copy))?; }
+    if let Err(e) = fs::remove_dir(&images) {
+        if !matches!(e.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound) { return Err(e); }
+    }
     // The session's last report gone, its folder goes too (a closed tab left it on disk with nothing to show it); one that
     // still holds anything (another report, a report being written) stays.
     match fs::remove_dir(&dir) {
@@ -544,6 +634,52 @@ mod tests {
         remove_session(&root, "s1").unwrap();
         assert!(!root.join("s1").exists() && root.join("x").exists());
         remove_session(&root, "s1").unwrap();
+    }
+
+    /// RU-114 (5): the store keeps the newest reports of all sessions; a new one beyond the limit takes the oldest away,
+    /// with its mark, whichever session it was in.
+    #[test]
+    fn a_new_report_beyond_the_limit_takes_the_place_of_the_oldest() {
+        let root = TestDir::new("report", "keep");
+        let first = write_report_keeping(&root, "s1", &input(), at(1), 3).unwrap();
+        mark_read(&root, "s1", &first).unwrap();
+        let second = write_report_keeping(&root, "s2", &input(), at(2), 3).unwrap();
+        let third = write_report_keeping(&root, "s1", &input(), at(3), 3).unwrap();
+        assert_eq!(read_reports(&root, "s1").0.len() + read_reports(&root, "s2").0.len(), 3, "up to the limit all stay");
+        let fourth = write_report_keeping(&root, "s2", &input(), at(4), 3).unwrap();
+        assert_eq!(ids(&read_reports(&root, "s1").0), [third.as_str()], "the oldest went, with its mark");
+        assert_eq!(names(&root.join("s1")), [format!("{third}.json")]);
+        assert_eq!(ids(&read_reports(&root, "s2").0), [second.as_str(), fourth.as_str()]);
+        // A report written with a clock behind the others stays: it is the one that came.
+        let late = write_report_keeping(&root, "s3", &input(), at(0), 3).unwrap();
+        assert_eq!(ids(&read_reports(&root, "s3").0), [late.as_str()]);
+        assert_eq!(ids(&read_reports(&root, "s2").0), [fourth.as_str()], "the oldest of the others went");
+        assert_eq!(ids(&read_reports(&root, "s1").0), [third.as_str()]);
+    }
+    /// RU-114 (5): a report's pictures are copied into the store when it is written, so it shows them after the files it
+    /// named are gone; removing the report removes the copies. A picture missing at the time keeps its path.
+    #[test]
+    fn a_reports_pictures_are_kept_in_the_store_and_go_with_it() {
+        let root = TestDir::new("report", "images");
+        let outside = TestDir::new("report", "shots");
+        let shot = outside.join("shot one.png");
+        fs::write(&shot, b"\x89PNG-bytes").unwrap();
+        let missing = outside.join("gone.png").to_string_lossy().into_owned();
+        let mut with = input();
+        with.sections[0].images = vec![shot.to_string_lossy().into_owned(), missing.clone()];
+        let id = write_report(&root, "s1", &with, at(5)).unwrap();
+        fs::remove_file(&shot).unwrap();
+        let (reports, bad) = read_reports(&root, "s1");
+        assert!(bad.is_empty(), "{bad:?}");
+        let images = &reports[0].input.sections[0].images;
+        let copy = PathBuf::from(&images[0]);
+        assert_eq!(copy.parent(), Some(root.join("s1").join("images").as_path()), "the copy is in the store");
+        assert!(copy.file_name().unwrap().to_str().unwrap().ends_with("shot one.png"), "and keeps the file's name");
+        assert_eq!(fs::read(&copy).unwrap(), b"\x89PNG-bytes", "the original gone, the copy shows");
+        assert_eq!(images[1], missing, "a picture missing when written keeps its path");
+        assert_eq!(names(&root.join("s1")), [format!("{id}.json"), "images".to_owned()], "the folder of copies is not a report");
+        remove_report(&root, "s1", &id).unwrap();
+        assert!(!copy.exists() && !root.join("s1").exists(), "the copies and the folders went with the report");
     }
 
     type Seen = Rc<RefCell<Vec<ReportChange>>>;
