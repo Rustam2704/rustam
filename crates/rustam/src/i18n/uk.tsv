@@ -25,11 +25,13 @@ All projects	Усі проєкти
 An earlier session is still starting	Попередня сесія ще запускається
 Antigravity · main	Antigravity · основний
 Antigravity · second	Antigravity · другий
+Apr {0}	{0} кві
 Archive	Архівувати
 Archived	В архіві
 Argon Week	Argon, тиждень
 Asked of claude -p in the project's folder. An empty field is the default.	Запитується в claude -p у теці проєкту. Порожнє поле означає значення за замовчуванням.
 Attach	Під’єднатися
+Aug {0}	{0} сер
 Can't check for updates	Не вдається перевірити оновлення
 Can't check for updates: {0}	Не вдається перевірити оновлення: {0}
 Can't restart now: {0}	Зараз не можна перезапустити: {0}
@@ -133,6 +135,7 @@ Create	Створити
 Create folder and start	Створити теку й почати
 Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide	Ctrl+Enter: надіслати в «{0}» · Ctrl+Shift+Enter: вставити · Esc: сховати
 Cut	Вирізати
+Dec {0}	{0} гру
 Delegate runs ({0})	Запуски делегатів ({0})
 Delete	Видалити
 Delete project {0}?	Видалити проєкт {0}?
@@ -165,6 +168,7 @@ Emptying…	Очищення…
 Empty…	Очистити…
 Enter a folder name	Введіть назву теки
 Every kind of message here is hidden: choose one above.	Усі види повідомлень приховано: оберіть потрібний вище.
+Feb {0}	{0} лют
 Find	Знайти
 Flow · main	Flow · основний
 Flow · second	Flow · другий
@@ -211,6 +215,9 @@ Installing…	Встановлення…
 It is closed (the running claude stops), moved to {0} and disappears from /resume.	Її буде закрито (запущений claude зупиниться), переміщено до {0}, і вона зникне з /resume.
 It is moved to {0} and disappears from /resume.	Її буде переміщено до {0}, і вона зникне з /resume.
 Its output: journalctl --user -u {0}	Його вивід: journalctl --user -u {0}
+Jan {0}	{0} січ
+Jul {0}	{0} лип
+Jun {0}	{0} чер
 Keep the questions	Залишити питання
 Key files	Ключові файли
 Kill all	Завершити все
@@ -218,6 +225,8 @@ Language	Мова
 Last screen	Останній екран
 Later	Пізніше
 Loading…	Завантаження…
+Mar {0}	{0} бер
+May {0}	{0} тра
 Memory	Пам’ять
 Memory budget reached: {0} GB	Бюджет пам’яті вичерпано: {0} ГБ
 Memory budget reached: {0} of {1} GB	Бюджет пам’яті вичерпано: {0} з {1} ГБ
@@ -266,7 +275,9 @@ Nothing heavy is running right now.	Зараз важких команд нем�
 Nothing new in this conversation	Нічого нового в цій розмові
 Nothing running	Нічого не запущено
 Nothing to send to	Нікому надсилати
+Nov {0}	{0} лис
 OK	OK
+Oct {0}	{0} жов
 Open	Відкрити
 Open folder	Відкрити теку
 Open sessions	Відкриті сесії
@@ -361,6 +372,7 @@ Send your cards to the session as one message (Ctrl+Enter)	Надіслати к
 Sending to «{0}»…	Надсилання в «{0}»…
 Sending…	Надсилання…
 Sent to {0}	Надіслано до {0}
+Sep {0}	{0} вер
 Session actions	Дії сесії
 Session closed, not deleted: {0}	Сесію закрито, але не видалено: {0}
 Session ended	Сесію завершено
@@ -600,8 +612,12 @@ your messages	ваші повідомлення
 {0} {1}% of its limit ({2}% of the week)	{0} {1}% свого ліміту ({2}% тижня)
 {0}% remaining	залишилось {0}%
 {0}d	{0} д
+{0}d {1}h	{0} д {1} год
 {0}h	{0} год
+{0}h {1}m	{0} год {1} хв
 {0}m	{0} хв
+{0}m {1}s	{0} хв {1} с
+{0}s	{0} с
 {0}{1} · pid {2}{3}	{0}{1} · pid {2}{3}
 «{0}» has ended: the draft stays here	«{0}» завершена: чернетка залишається тут
 «{0}» in {1}	«{0}» у {1}

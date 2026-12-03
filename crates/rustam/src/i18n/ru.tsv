@@ -25,11 +25,13 @@ All projects	Все проекты
 An earlier session is still starting	Предыдущая сессия ещё запускается
 Antigravity · main	Antigravity · основной
 Antigravity · second	Antigravity · второй
+Apr {0}	{0} апр
 Archive	Архивировать
 Archived	В архиве
 Argon Week	Argon, неделя
 Asked of claude -p in the project's folder. An empty field is the default.	Запрашивается у claude -p в папке проекта. Пустое поле означает значение по умолчанию.
 Attach	Подключиться
+Aug {0}	{0} авг
 Can't check for updates	Не удаётся проверить обновления
 Can't check for updates: {0}	Не удаётся проверить обновления: {0}
 Can't restart now: {0}	Сейчас нельзя перезапустить: {0}
@@ -133,6 +135,7 @@ Create	Создать
 Create folder and start	Создать папку и начать
 Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide	Ctrl+Enter: отправить в «{0}» · Ctrl+Shift+Enter: вставить · Esc: скрыть
 Cut	Вырезать
+Dec {0}	{0} дек
 Delegate runs ({0})	Запуски делегатов ({0})
 Delete	Удалить
 Delete project {0}?	Удалить проект {0}?
@@ -165,6 +168,7 @@ Emptying…	Очистка…
 Empty…	Очистить…
 Enter a folder name	Введите имя папки
 Every kind of message here is hidden: choose one above.	Все виды сообщений скрыты: выберите нужный выше.
+Feb {0}	{0} фев
 Find	Найти
 Flow · main	Flow · основной
 Flow · second	Flow · второй
@@ -211,6 +215,9 @@ Installing…	Установка…
 It is closed (the running claude stops), moved to {0} and disappears from /resume.	Она будет закрыта (работающий claude остановится), перемещена в {0} и пропадёт из /resume.
 It is moved to {0} and disappears from /resume.	Она будет перемещена в {0} и пропадёт из /resume.
 Its output: journalctl --user -u {0}	Его вывод: journalctl --user -u {0}
+Jan {0}	{0} янв
+Jul {0}	{0} июл
+Jun {0}	{0} июн
 Keep the questions	Оставить вопросы
 Key files	Ключевые файлы
 Kill all	Завершить всё
@@ -218,6 +225,8 @@ Language	Язык
 Last screen	Последний экран
 Later	Позже
 Loading…	Загрузка…
+Mar {0}	{0} мар
+May {0}	{0} мая
 Memory	Память
 Memory budget reached: {0} GB	Бюджет памяти исчерпан: {0} ГБ
 Memory budget reached: {0} of {1} GB	Бюджет памяти исчерпан: {0} из {1} ГБ
@@ -266,7 +275,9 @@ Nothing heavy is running right now.	Сейчас тяжёлых команд н�
 Nothing new in this conversation	Ничего нового в этом разговоре
 Nothing running	Ничего не запущено
 Nothing to send to	Некому отправлять
+Nov {0}	{0} ноя
 OK	OK
+Oct {0}	{0} окт
 Open	Открыть
 Open folder	Открыть папку
 Open sessions	Открытые сессии
@@ -361,6 +372,7 @@ Send your cards to the session as one message (Ctrl+Enter)	Отправить к
 Sending to «{0}»…	Отправка в «{0}»…
 Sending…	Отправка…
 Sent to {0}	Отправлено в {0}
+Sep {0}	{0} сен
 Session actions	Действия сессии
 Session closed, not deleted: {0}	Сессия закрыта, но не удалена: {0}
 Session ended	Сессия завершена
@@ -600,8 +612,12 @@ your messages	ваши сообщения
 {0} {1}% of its limit ({2}% of the week)	{0} {1}% своего лимита ({2}% недели)
 {0}% remaining	осталось {0}%
 {0}d	{0} д
+{0}d {1}h	{0} д {1} ч
 {0}h	{0} ч
+{0}h {1}m	{0} ч {1} мин
 {0}m	{0} мин
+{0}m {1}s	{0} мин {1} с
+{0}s	{0} с
 {0}{1} · pid {2}{3}	{0}{1} · pid {2}{3}
 «{0}» has ended: the draft stays here	«{0}» завершена: черновик остаётся здесь
 «{0}» in {1}	«{0}» в {1}

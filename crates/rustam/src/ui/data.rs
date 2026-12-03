@@ -10,7 +10,7 @@ use calloop::{LoopHandle, channel};
 use rustam_client::sessions::{SessionEvent, SessionInfo, Sessions};
 use rustam_proto::ProgramState;
 use rustam_proto::osc7501::{StreamState, StreamStatus};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 #[cfg(test)]
 use rustam_data::load::Paths;
 use rustam_data::load::{Loaded, load_with};
@@ -36,9 +36,12 @@ pub fn ago(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
         60..=3599 => trf("{0}m", &[&(s / 60)]),
         3600..=86_399 => trf("{0}h", &[&(s / 3600)]),
         86_400..=604_799 => trf("{0}d", &[&(s / 86_400)]),
-        _ => then.format("%b %-d").to_string(),
+        // The month's short name in the window's language (chrono says it in English only).
+        _ => trf(MONTHS[then.month0() as usize], &[&then.day()]),
     }
 }
+/// A day of each month as `ago` says it ("Nov 3"; "3 ноя" in Russian).
+const MONTHS: [&str; 12] = [tr_key("Jan {0}"), tr_key("Feb {0}"), tr_key("Mar {0}"), tr_key("Apr {0}"), tr_key("May {0}"), tr_key("Jun {0}"), tr_key("Jul {0}"), tr_key("Aug {0}"), tr_key("Sep {0}"), tr_key("Oct {0}"), tr_key("Nov {0}"), tr_key("Dec {0}")];
 fn clip(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     line.chars().take(max).collect()
