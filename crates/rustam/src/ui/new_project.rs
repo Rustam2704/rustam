@@ -21,6 +21,7 @@ use super::Ui;
 use super::dialog::Dialog;
 use super::new_session::Field;
 use crate::app::Cx;
+use crate::i18n::{tr, tr_key, trf};
 
 /// `focus` of the form: the parent folder, the name, "Start a session", Cancel, Create.
 pub const FOCUS_CHECK: usize = 2;
@@ -29,10 +30,10 @@ pub const FOCUS_CANCEL: usize = 3;
 pub fn validate_name(name: &str) -> Result<(), &'static str> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("Enter a folder name");
+        return Err(tr_key("Enter a folder name"));
     }
     if name == "." || name == ".." || name.contains(['/', '\0']) {
-        return Err("Name must be a single folder name");
+        return Err(tr_key("Name must be a single folder name"));
     }
     Ok(())
 }
@@ -87,17 +88,17 @@ fn field(label: &'static str, placeholder: &'static str, text: &str) -> Field { 
 impl Form {
     pub fn new(parent: &Path, denied: Option<String>) -> Self {
         let parent = parent.display().to_string();
-        let mut form = Form { fields: [field("Parent folder", "/path/to/parent", &parent), field("Folder name", "project-folder", "")], start_session: true, focus: 1, preview: String::new(), note: None, exists: false, denied, choosing: None, seen: [parent, String::new()], parent_there: None };
+        let mut form = Form { fields: [field(tr_key("Parent folder"), "/path/to/parent", &parent), field(tr_key("Folder name"), "project-folder", "")], start_session: true, focus: 1, preview: String::new(), note: None, exists: false, denied, choosing: None, seen: [parent, String::new()], parent_there: None };
         form.check();
         form
     }
     pub fn text(&self, k: usize) -> String { self.fields[k].editor.text() }
-    pub fn create_label(&self) -> &'static str { if self.exists { "Register existing folder" } else { "Create" } }
+    pub fn create_label(&self) -> &'static str { if self.exists { tr_key("Register existing folder") } else { tr_key("Create") } }
     /// The live checks of the original, in its order (an untouched name is not an error yet: Create reports it).
     fn check(&mut self) {
         let (parent, name) = (self.text(0), self.text(1));
         let target = target_path(&parent, &name);
-        self.preview = format!("Will create {}", target.display());
+        self.preview = trf("Will create {0}", &[&target.display()]);
         self.exists = false;
         let note = |text: &str, error: bool| Some(Note { text: text.to_owned(), error });
         // The file system: the parent once per text of the parent field, the target (it changes with every letter of
@@ -109,13 +110,13 @@ impl Form {
         self.note = if name.trim().is_empty() {
             None
         } else if let Err(message) = validate_name(&name) {
-            note(message, true)
+            note(&tr(message), true)
         } else if !parent_there {
-            note("Parent folder does not exist", true)
+            note(&tr("Parent folder does not exist"), true)
         } else {
             match std::fs::metadata(&target) {
-                Ok(meta) if meta.is_dir() => { self.exists = true; note("Folder already exists", false) }
-                Ok(_) => note("Folder already exists", true),
+                Ok(meta) if meta.is_dir() => { self.exists = true; note(&tr("Folder already exists"), false) }
+                Ok(_) => note(&tr("Folder already exists"), true),
                 Err(_) => None,
             }
         };
@@ -160,15 +161,15 @@ impl Ui {
     }
     /// The checks of Create, then the folder and the registration; the made folder (canonical) or the line to show.
     fn create_project(&mut self, parent: &str, name: &str) -> Result<PathBuf, String> {
-        validate_name(name)?;
+        validate_name(name).map_err(|message| tr(message).into_owned())?;
         let target = target_path(parent, name);
-        if !target.parent().is_some_and(Path::is_dir) { return Err("Parent folder does not exist".into()); }
-        let registry = self.registry.sink().map_err(|e| format!("Could not register project: {e}"))?;
-        if let Some(reason) = registry.registration_blocker(&target) { return Err(format!("Cannot be a project: {reason}")); }
-        if target.exists() && !target.is_dir() { return Err("Folder already exists".into()); }
-        std::fs::create_dir_all(&target).map_err(|e| format!("Could not create folder: {e}"))?;
+        if !target.parent().is_some_and(Path::is_dir) { return Err(tr("Parent folder does not exist").into_owned()); }
+        let registry = self.registry.sink().map_err(|e| trf("Could not register project: {0}", &[&e]))?;
+        if let Some(reason) = registry.registration_blocker(&target) { return Err(trf("Cannot be a project: {0}", &[&reason])); }
+        if target.exists() && !target.is_dir() { return Err(tr("Folder already exists").into_owned()); }
+        std::fs::create_dir_all(&target).map_err(|e| trf("Could not create folder: {0}", &[&e]))?;
         let path = std::fs::canonicalize(&target).unwrap_or(target);
-        registry.register_project(&path).map_err(|e| format!("Could not register project: {e}"))?;
+        registry.register_project(&path).map_err(|e| trf("Could not register project: {0}", &[&e]))?;
         Ok(path)
     }
     /// Create (the button, Enter in a field): a failed step stays in the dialog, a passed one closes it, the project is

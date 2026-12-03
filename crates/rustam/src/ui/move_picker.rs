@@ -23,10 +23,11 @@ use super::overview::edit_key;
 use super::view::session_key;
 use super::widgets::{MUTED, fill, fixed};
 use crate::app::{Cx, Pasted};
+use crate::i18n::{tr, tr_key, tr_known, trf};
 use crate::wl::input::InputEvent;
 
 /// The text of the old hub.
-const SEARCH_PLACEHOLDER: &str = "Search projects";
+const SEARCH_PLACEHOLDER: &str = tr_key("Search projects");
 /// The old hub's popover: a body of 340 x 280, 5 between the field and the list.
 const WIDTH: f32 = 340.0;
 const HEIGHT: f32 = 280.0;
@@ -115,12 +116,12 @@ pub(super) fn popup_frame(key: Key, width: f32, height: f32, at: Point) -> Node 
 /// What a chooser's list shows when the typed text matches nothing: the side search's muted "Nothing found" line
 /// (`search::rows`), so an empty box is not taken for a list still coming. `key` is the list's key.
 pub(super) fn nothing_found(key: Key, width: f32) -> Node {
-    let mut n = super::widgets::text(key.child_text("none"), NOTHING_FOUND, MUTED, 11.0, true);
+    let mut n = super::widgets::text(key.child_text("none"), tr(NOTHING_FOUND), MUTED, 11.0, true);
     n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(width) }; n.size.h = fixed(30.0);
     n.style.padding = Edges { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 };
     n
 }
-pub(super) const NOTHING_FOUND: &str = "Nothing found";
+pub(super) const NOTHING_FOUND: &str = tr_key("Nothing found");
 /// The editing of a chooser's search field by the keyboard, a paste and the input method (Esc and Enter are the
 /// chooser's own). `None`: not such an event; `Some(true)`: the field may have changed; `Some(false)`: taken, nothing to do.
 pub(super) fn field_input(editor: &mut Editor, ev: &InputEvent, cx: &mut Cx) -> Option<bool> {
@@ -138,7 +139,7 @@ pub(super) fn field_input(editor: &mut Editor, ev: &InputEvent, cx: &mut Cx) -> 
 /// The popup over the window, beside the conversation's row (the old hub's popover to the right of the row).
 fn branch(p: &Popup, model: &Model) -> Node {
     let mut col = popup_frame(popup_key(), WIDTH, HEIGHT, p.at);
-    col.children.push(search_field(search_key(), INNER, &p.search, true, SEARCH_PLACEHOLDER));
+    col.children.push(search_field(search_key(), INNER, &p.search, true, &tr(SEARCH_PLACEHOLDER)));
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
     content.size.w = super::widgets::fill();
     content.flex.gap = 2.0;
@@ -215,10 +216,10 @@ impl Ui {
     fn move_choose(&mut self, project: u64, cx: &mut Cx) -> bool {
         let Some(p) = self.move_picker.open.take() else { return false };
         cx.ime(None);
-        let off = self.registry.why_off().map(str::to_owned).or_else(|| self.registry.why_delete_off().map(|_| NO_MOVE.to_owned()));
+        let off = self.registry.why_off().map(str::to_owned).or_else(|| self.registry.why_delete_off().map(|_| NO_MOVE.to_owned())).map(|why| tr_known(&why).into_owned());
         if let Some(why) = off { self.toast_error(why, cx); return true; }
-        let Some(conversation) = p.conversation else { self.toast_error("The session has no conversation to move", cx); return true };
-        let Some(dir) = self.model.projects.iter().find(|q| q.id == project).map(|q| q.dir.clone()).filter(|d| !d.as_os_str().is_empty()) else { self.toast_error("The project has no folder", cx); return true };
+        let Some(conversation) = p.conversation else { self.toast_error(tr("The session has no conversation to move"), cx); return true };
+        let Some(dir) = self.model.projects.iter().find(|q| q.id == project).map(|q| q.dir.clone()).filter(|d| !d.as_os_str().is_empty()) else { self.toast_error(tr("The project has no folder"), cx); return true };
         let bg = self.running_bg_ids();
         // The move copies the transcript and reads the store again: on the registry's worker; its answer is `move_done`
         // (at once when there is no worker: a test's registry, a window without a loop).
@@ -236,7 +237,7 @@ impl Ui {
             Ok(dest) => {
                 self.close_nonlive(Some(conversation), None, cx);
                 if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
-                self.toast(format!("Moved to {}", dest.display()), cx)
+                self.toast(trf("Moved to {0}", &[&dest.display()]), cx)
             }
             Err(why) => self.toast_error(why, cx),
         }

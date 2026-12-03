@@ -18,6 +18,7 @@
 //! `Cx::copy_image`); the clipboard takes it only when no copy was asked after it, and says so (`InputEvent::ImageCopied`,
 //! a toast).
 
+use crate::i18n::{tr, tr_key, tr_known, trf};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -127,6 +128,12 @@ pub fn viewer_px(area: RectPx, scale120: u32) -> (u32, u32) {
 /// A picture asked for: the file and the pixel box it is fitted in.
 type Want = (PathBuf, (u32, u32));
 type Made = (Want, Option<Pixmap>);
+/// Why a picture cannot be copied, made on the worker (English) and translated where the window shows it (`tr_known`).
+const OVER_LIMIT: &str = tr_key("it is over 64 MiB");
+const _: () = assert!(crate::wl::clipboard::READ_LIMIT >> 20 == 64, "OVER_LIMIT tells the limit");
+const NOT_A_PICTURE: &str = tr_key("it is not a PNG, JPEG, GIF, WebP or BMP picture");
+const UNDECODABLE: &str = tr_key("the picture cannot be decoded");
+const EMPTY_PICTURE: &str = tr_key("the picture is empty");
 /// What the picture menu's "Copy image" made of its file on the worker (`image_copy`).
 type Copied = Result<ImageCopy, String>;
 enum Slot { Pending, Ready(Pixmap), Failed }
@@ -148,13 +155,13 @@ fn make((path, (w, h)): &Want) -> Option<Pixmap> {
 /// of it when it is not one (the window's decoder, encoded by tiny-skia). The error says why it cannot be copied.
 pub(crate) fn image_copy(path: &Path) -> Copied {
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size > crate::wl::clipboard::READ_LIMIT as u64 { return Err(format!("it is over {} MiB", crate::wl::clipboard::READ_LIMIT >> 20)); }
+    if size > crate::wl::clipboard::READ_LIMIT as u64 { return Err(OVER_LIMIT.to_owned()); }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mime = super::icons::picture_mime(&bytes).ok_or("it is not a PNG, JPEG, GIF, WebP or BMP picture")?;
+    let mime = super::icons::picture_mime(&bytes).ok_or(NOT_A_PICTURE)?;
     let png = if mime == "image/png" { None } else {
-        let (w, h, rgba) = super::icons::decode_picture(&bytes).ok_or("the picture cannot be decoded")?;
-        let size = tiny_skia::IntSize::from_wh(u32::try_from(w).map_err(|e| e.to_string())?, u32::try_from(h).map_err(|e| e.to_string())?).ok_or("the picture is empty")?;
-        let pixmap = Pixmap::from_vec(rgba, size).ok_or("the picture cannot be decoded")?;
+        let (w, h, rgba) = super::icons::decode_picture(&bytes).ok_or(UNDECODABLE)?;
+        let size = tiny_skia::IntSize::from_wh(u32::try_from(w).map_err(|e| e.to_string())?, u32::try_from(h).map_err(|e| e.to_string())?).ok_or(EMPTY_PICTURE)?;
+        let pixmap = Pixmap::from_vec(rgba, size).ok_or(UNDECODABLE)?;
         Some(pixmap.encode_png().map_err(|e| e.to_string())?)
     };
     Ok(ImageCopy { mime, bytes, png, path: path.to_owned() })
@@ -209,7 +216,7 @@ impl Gallery {
             let job = path.clone();
             let thread = std::thread::Builder::new().name("rustam-copy".into()).spawn(move || {
                 // A picture that panics the decoder takes only its own thread, and is told as one that cannot be decoded.
-                let copied = std::panic::catch_unwind(|| image_copy(&job)).unwrap_or_else(|_| Err("the picture cannot be decoded".into()));
+                let copied = std::panic::catch_unwind(|| image_copy(&job)).unwrap_or_else(|_| Err(UNDECODABLE.into()));
                 let _ = tx.send(Done::Copy(n, copied));
             });
             match thread { Ok(_) => return, Err(error) => eprintln!("rustam: copy thread: {error}") }
@@ -291,7 +298,7 @@ impl Gallery {
         picture.size.w = fixed((pt(work.w) - 2.0 * MARGIN).max(0.0)); picture.size.h = fixed((pt(work.h) - 2.0 * MARGIN - CAPTION).max(0.0));
         n.children.push(picture);
         let path = &v.paths[v.at];
-        let unread = if self.failed(viewer_id(v.at)) { " (could not be read)" } else { "" };
+        let unread = if self.failed(viewer_id(v.at)) { tr(" (could not be read)") } else { "".into() };
         let mut line = Node::new(viewer_key().child_text("line"), Kind::Row);
         line.size.w = fill(); line.size.h = fixed(CAPTION);
         line.flex.align = Align::Center; line.flex.justify = Justify::Center;
@@ -368,12 +375,12 @@ impl Ui {
         for (ticket, copied) in self.gallery.take_copies() {
             match copied {
                 Ok(image) => cx.copy_image(ticket, image),
-                Err(why) => self.toast_error(format!("Could not copy the image: {why}"), cx),
+                Err(why) => self.toast_error(trf("Could not copy the image: {0}", &[&tr_known(&why)]), cx),
             }
         }
     }
     /// The window's clipboard took a copied picture (`InputEvent::ImageCopied`): a toast says so.
-    pub(super) fn gallery_copied(&mut self, cx: &mut Cx) { self.toast("Image copied!", cx); }
+    pub(super) fn gallery_copied(&mut self, cx: &mut Cx) { self.toast(tr("Image copied!"), cx); }
     /// The file of the picture at the device point `p`: the open viewer's picture (where it is drawn in its box), or, with
     /// the viewer closed, a thumbnail of a panel.
     fn picture_at(&self, p: Point) -> Option<PathBuf> {
@@ -394,7 +401,7 @@ impl Ui {
         let p = self.point(x, y);
         let Some(path) = self.picture_at(p) else { return false };
         self.gallery.menu = Some(path);
-        let items = vec![item("Copy image", Act::CopyImage, true), item("Copy path", Act::CopyImagePath, true)];
+        let items = vec![item(tr_key("Copy image"), Act::CopyImage, true), item(tr_key("Copy path"), Act::CopyImagePath, true)];
         self.show_menu(Menu { anchor: p, around: None, target: Target::Image, items, actions: false, sends: false, width: WIDTH });
         self.rebuild(cx);
         true
@@ -411,7 +418,7 @@ impl Ui {
                 self.gallery.copy(path, ticket);
                 self.gallery_copies(cx);
             }
-            Act::CopyImagePath => { cx.copy(Board::Clipboard, path.display().to_string()); self.toast("Path copied!", cx); }
+            Act::CopyImagePath => { cx.copy(Board::Clipboard, path.display().to_string()); self.toast(tr("Path copied!"), cx); }
             _ => {}
         }
     }

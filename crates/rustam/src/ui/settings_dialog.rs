@@ -29,13 +29,14 @@ use crate::wl::Win;
 use super::account::pipe;
 use super::dialog::{Dialog, DialogAct, Reaction, dialog_key};
 use rustam_proto::unit::MemoryLimits;
+use crate::i18n::{self, Lang, tr, tr_key, trf};
 use super::update::About;
 use super::settings::{MEMORY_TITLE, MIN_GB, Prompt, Prompts, Settings, limits_over, memory_note, memory_shown, parse_gb};
 use super::widgets::{MUTED, TEXT, fill, text};
 
-const COUNT_FAILED: &str = "Could not count the trash";
-const WORKER_STOPPED: &str = "the worker stopped";
-const NO_FOLDERS: &str = "the window's folders are not known";
+const COUNT_FAILED: &str = tr_key("Could not count the trash");
+const WORKER_STOPPED: &str = tr_key("the worker stopped");
+const NO_FOLDERS: &str = tr_key("the window's folders are not known");
 
 /// What a worker does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +188,8 @@ pub const FOCUS_FIELD: usize = 10;
 const FOCUS_RESET: usize = 3;
 /// The focus of "Go back to rustam …" of the group "About": the button after the last "Reset to default".
 pub const FOCUS_BACK: usize = FOCUS_RESET + Prompt::ALL.len();
+/// The focus of the first choice of the group "Language" (one button per language, `Lang::ALL`): after "Go back".
+pub const FOCUS_LANG: usize = FOCUS_BACK + 1;
 /// The fields of the section "Prompts": one editor per prompt (`Prompt::ALL`), filled from the settings when the page
 /// opens; the settings take their texts when it closes (`Ui::keep_prompts`).
 #[derive(Clone, Debug)]
@@ -232,12 +235,14 @@ pub struct Page {
     machine: MemoryLimits,
     /// The group "About", as it was when the page opened.
     pub about: About,
+    /// The language in force, as the page last drew it (the group "Language" fills its choice).
+    pub language: Lang,
 }
 impl Page {
     pub fn open(trash: &Trash, settings: &Settings, about: About) -> Self {
         let prompts = PromptFields::new(settings);
         let memory_opened = prompts.split().1;
-        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about }
+        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about, language: settings.language }
     }
     /// What the memory field says of its text: why it is not a number (and what then stays), or `None`.
     pub fn memory_problem(&self) -> Option<&'static str> {
@@ -261,6 +266,8 @@ impl Page {
         if self.about.back.is_some() { order.push(FOCUS_BACK); }
         order.push(FOCUS_FIELD + MEMORY_AT);
         for k in 0..MEMORY_AT { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
+        // the choices of the group "Language" come last: the walk of the page above them stays as it was
+        order.extend(FOCUS_LANG..FOCUS_LANG + Lang::ALL.len());
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
     }
@@ -295,6 +302,8 @@ impl Page {
             // "Go back to rustam …": the question comes first; its "Go back" is the window's (`Ui::go_back_now`).
             (false, FOCUS_BACK) if self.about.back.is_some() => { self.asking = Some(Ask::Back); self.focus = 0; Reaction::Stay(true) }
             (false, FOCUS_BACK) => Reaction::Stay(false),
+            // A language: the window switches to it at once (`Ui::set_language`); the page stays.
+            (false, k) if (FOCUS_LANG..FOCUS_LANG + Lang::ALL.len()).contains(&k) => Reaction::Run(DialogAct::Language(Lang::ALL[k - FOCUS_LANG]), None),
             (false, _) => Reaction::Close,
         }
     }
@@ -307,11 +316,11 @@ impl Page {
     }
     pub fn caption(&self) -> String {
         match &self.state {
-            State::Sample => "sample data".to_owned(),
-            State::Counting => "Counting…".to_owned(),
-            State::Emptying => "Emptying…".to_owned(),
-            State::Count(s) => format!("{} copies · {} · {}", s.entries, human_size(s.bytes), s.root.display()),
-            State::Failed(text) => text.clone(),
+            State::Sample => tr("sample data").into_owned(),
+            State::Counting => tr("Counting…").into_owned(),
+            State::Emptying => tr("Emptying…").into_owned(),
+            State::Count(s) => trf("{0} copies · {1} · {2}", &[&s.entries, &human_size(s.bytes), &s.root.display()]),
+            State::Failed(text) => i18n::tr_known(text).into_owned(),
         }
     }
 }
@@ -325,31 +334,31 @@ fn wrapped(key: Key, value: &str, size: f32) -> Node {
 /// The lines above the buttons: the title, the group, the row and what is under it.
 pub fn content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
-    let mut out = vec![text(key.child_text("title"), "Settings", TEXT, 16.0, false)];
+    let mut out = vec![text(key.child_text("title"), tr("Settings"), TEXT, 16.0, false)];
     // The group "About" comes first: which build runs and the way back are read without scrolling past the prompts.
     out.extend(about_content(page));
     out.extend([
-        text(key.child_text("group"), "Trash", MUTED, 12.0, false),
-        super::dialog::wrapped_sized(key.child_text("row"), "Deleted and moved sessions", TEXT, 13.0),
+        text(key.child_text("group"), tr("Trash"), MUTED, 12.0, false),
+        super::dialog::wrapped_sized(key.child_text("row"), &tr("Deleted and moved sessions"), TEXT, 13.0),
         wrapped(key.child_text("caption"), &page.caption(), 12.0),
     ]);
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
     // The section "Memory": a one-line field of GB for the heavy work of all sessions, what it means under it (and why a
     // text is not taken, when it is not).
-    out.push(text(key.child_text("group-memory"), "Memory", MUTED, 12.0, false));
+    out.push(text(key.child_text("group-memory"), tr("Memory"), MUTED, 12.0, false));
     let k = MEMORY_AT;
-    out.push(super::dialog::wrapped_sized(key.child_text("memory-title").child_number(0), MEMORY_TITLE, TEXT, 13.0));
+    out.push(super::dialog::wrapped_sized(key.child_text("memory-title").child_number(0), &tr(MEMORY_TITLE), TEXT, 13.0));
     out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
     out.push(wrapped(key.child_text("memory-note").child_number(0), &memory_note(&page.machine), 12.0));
-    if let Some(problem) = page.memory_problem() { out.push(wrapped(key.child_text("memory-problem").child_number(0), problem, 12.0)); }
+    if let Some(problem) = page.memory_problem() { out.push(wrapped(key.child_text("memory-problem").child_number(0), &tr(problem), 12.0)); }
     if let Some(over) = page.memory_over_fence() { out.push(wrapped(key.child_text("memory-fence").child_number(0), &over, 12.0)); }
     // The section "Prompts": each prompt's title, its field of lines, what its labels stand for, "Reset to default".
-    out.push(text(key.child_text("group-prompts"), "Prompts", MUTED, 12.0, false));
+    out.push(text(key.child_text("group-prompts"), tr("Prompts"), MUTED, 12.0, false));
     for (k, prompt) in Prompt::ALL.iter().enumerate() {
-        out.push(super::dialog::wrapped_sized(key.child_text("prompt-title").child_number(k as u64), prompt.title(), TEXT, 13.0));
+        out.push(super::dialog::wrapped_sized(key.child_text("prompt-title").child_number(k as u64), &tr(prompt.title()), TEXT, 13.0));
         out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
-        out.push(wrapped(key.child_text("prompt-note").child_number(k as u64), prompt.note(), 12.0));
-        let reset = super::dialog::button_with(super::dialog::button_key(FOCUS_RESET + k), "Reset to default", false, page.asking.is_none() && page.focus == FOCUS_RESET + k);
+        out.push(wrapped(key.child_text("prompt-note").child_number(k as u64), &tr(prompt.note()), 12.0));
+        let reset = super::dialog::button_with(super::dialog::button_key(FOCUS_RESET + k), &tr("Reset to default"), false, page.asking.is_none() && page.focus == FOCUS_RESET + k);
         let reset = if page.prompts.0[k].text() == prompt.default_text() { super::view::dimmed(reset) } else { reset };
         // In a row of its own, so the page's column does not stretch the button across: it fits its words.
         let mut row = rustam_tree::Node::new(key.child_text("prompt-reset").child_number(k as u64), rustam_tree::Kind::Row);
@@ -362,39 +371,51 @@ pub fn content(page: &Page) -> Vec<Node> {
 /// The group "About": which build runs, how it came here and, when the install keeps one, the way back to the previous.
 fn about_content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
-    let mut out = vec![text(key.child_text("group-about"), "About", MUTED, 12.0, false)];
+    let mut out = vec![text(key.child_text("group-about"), tr("About"), MUTED, 12.0, false)];
     out.push(super::dialog::wrapped_sized(key.child_text("about-own"), page.about.own.as_str(), TEXT, 13.0));
     out.push(wrapped(key.child_text("about-line"), &page.about.line, 12.0));
     if let Some((_, label)) = &page.about.back {
-        let back = super::dialog::button_with(super::dialog::button_key(FOCUS_BACK), &format!("Go back to rustam {label}"), false, page.asking.is_none() && page.focus == FOCUS_BACK);
+        let back = super::dialog::button_with(super::dialog::button_key(FOCUS_BACK), &trf("Go back to rustam {0}", &[&label]), false, page.asking.is_none() && page.focus == FOCUS_BACK);
         let mut row = rustam_tree::Node::new(key.child_text("about-back"), rustam_tree::Kind::Row);
         row.size.w = super::widgets::fill(); row.size.h = super::widgets::fixed(32.0);
         row.children.push(back);
         out.push(row);
     } else if let Some(label) = &page.about.stale_back {
-        let line = format!("The previous build ({label}) is older than restart-in-place: rustam-ctl update --back switches to it for the next start.");
+        let line = trf("The previous build ({0}) is older than restart-in-place: rustam-ctl update --back switches to it for the next start.", &[&label]);
         out.push(wrapped(key.child_text("about-back-old"), &line, 12.0));
     }
+    out.extend(language_content(page));
     out
+}
+/// The group "Language": one choice per language, each in its own name (never translated); the one in force is filled.
+fn language_content(page: &Page) -> Vec<Node> {
+    let key = dialog_key();
+    let mut row = rustam_tree::Node::new(key.child_text("language-row"), rustam_tree::Kind::Row);
+    row.size.w = super::widgets::fill(); row.size.h = super::widgets::fixed(32.0);
+    row.flex.gap = 8.0;
+    for (k, lang) in Lang::ALL.into_iter().enumerate() {
+        row.children.push(super::dialog::choice(FOCUS_LANG + k, lang.native_name(), lang == page.language, page.asking.is_none() && page.focus == FOCUS_LANG + k));
+    }
+    vec![text(key.child_text("group-language"), tr("Language"), MUTED, 12.0, false), row]
 }
 /// The existing dialog's button rows form the restore chooser, four copies at a time.
 pub fn restore_content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
-    let mut out = vec![super::dialog::wrapped_sized(key.child_text("restore-title"), "Restore a conversation", TEXT, 16.0)];
-    if page.list_busy { out.push(text(key.child_text("restore-wait"), "Reading the trash…", MUTED, 12.0, false)); return out; }
+    let mut out = vec![super::dialog::wrapped_sized(key.child_text("restore-title"), &tr("Restore a conversation"), TEXT, 16.0)];
+    if page.list_busy { out.push(text(key.child_text("restore-wait"), tr("Reading the trash…"), MUTED, 12.0, false)); return out; }
     let Some(list) = &page.listing else { return out };
-    if list.entries.is_empty() { out.push(text(key.child_text("restore-empty"), "No readable copies", MUTED, 12.0, false)); }
+    if list.entries.is_empty() { out.push(text(key.child_text("restore-empty"), tr("No readable copies"), MUTED, 12.0, false)); }
     for (index, entry) in list.entries.iter().enumerate().skip(page.offset).take(4) {
         let project = entry.project.file_name().unwrap_or_default().to_string_lossy();
         let when = super::data::ago(chrono::Utc::now(), entry.time);
-        let moved = if entry.moved_to.is_some() { " · moved" } else { "" };
+        let moved = if entry.moved_to.is_some() { tr(" · moved") } else { "".into() };
         let label = format!("{} · {} · {}{}", entry.name, project, when, moved);
         out.push(super::dialog::button_with(super::dialog::button_key(index - page.offset + 2), &label, false, page.selected == Some(index)));
     }
-    if list.unreadable > 0 { out.push(text(key.child_text("unreadable"), format!("{} unreadable copies", list.unreadable), MUTED, 12.0, false)); }
+    if list.unreadable > 0 { out.push(text(key.child_text("unreadable"), trf("{0} unreadable copies", &[&list.unreadable]), MUTED, 12.0, false)); }
     if list.entries.len() > 4 {
-        out.push(super::dialog::button_with(super::dialog::button_key(6), "Previous", false, page.focus == 6));
-        out.push(super::dialog::button_with(super::dialog::button_key(7), "Next", false, page.focus == 7));
+        out.push(super::dialog::button_with(super::dialog::button_key(6), &tr("Previous"), false, page.focus == 6));
+        out.push(super::dialog::button_with(super::dialog::button_key(7), &tr("Next"), false, page.focus == 7));
     }
     out
 }
@@ -408,11 +429,11 @@ pub fn question_button(key: Key) -> Option<usize> { (0..2).find(|k| question_but
 pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120: u32) -> Option<Node> {
     let Dialog::Settings(page) = dialog else { return None };
     let (title, body, go, danger) = match page.asking.as_ref()? {
-        Ask::Empty(sizes) => ("Empty the hub trash?".to_owned(), format!("{} copies ({}) are removed for good.", sizes.entries, human_size(sizes.bytes)), "Empty", true),
+        Ask::Empty(sizes) => (tr("Empty the hub trash?").into_owned(), trf("{0} copies ({1}) are removed for good.", &[&sizes.entries, &human_size(sizes.bytes)]), tr("Empty"), true),
         Ask::Back => {
             let label = page.about.back.as_ref().map_or("", |(_, label)| label.as_str());
-            let body = "The window restarts; sessions keep running.".to_owned();
-            (format!("Go back to rustam {label}?"), body, "Go back", false)
+            let body = tr("The window restarts; sessions keep running.").into_owned();
+            (trf("Go back to rustam {0}?", &[&label]), body, tr("Go back"), false)
         }
     };
     let key = question_key();
@@ -423,8 +444,8 @@ pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120:
     col.children.push(text(key.child_text("title"), title, TEXT, 16.0, false));
     col.children.push(body);
     let buttons = vec![
-        super::dialog::button_with(question_button_key(0), "Cancel", false, page.focus == 0),
-        super::dialog::button_with(question_button_key(1), go, danger, page.focus == 1),
+        super::dialog::button_with(question_button_key(0), &tr("Cancel"), false, page.focus == 0),
+        super::dialog::button_with(question_button_key(1), &go, danger, page.focus == 1),
     ];
     Some(super::dialog::finish(col, key, buttons, super::dialog::upper_third(super::dialog::WIDTH, viewport, scale120)))
 }
@@ -481,8 +502,23 @@ impl super::Ui {
         self.memory_sync();
         if self.data.is_some() && self.registry.why_off().is_none() {
             let path = self.places.paths.config.join("config.toml");
-            if let Err(why) = rustam_data::store::projects::save_memory(&path, 0.0, gb) { self.toast_error(format!("Could not save the memory budget: {why}"), cx); }
+            if let Err(why) = rustam_data::store::projects::save_memory(&path, 0.0, gb) { self.toast_error(trf("Could not save the memory budget: {0}", &[&why]), cx); }
         }
+    }
+    /// The owner chose `lang` on the page: the settings take it (`i18n::set` is called here and in `config_taken`, nowhere
+    /// else), `config.toml` keeps it (`language`), and the whole window is drawn again in it, the page too.
+    pub(super) fn set_language(&mut self, lang: Lang, cx: &mut crate::app::Cx) {
+        if self.settings.language == lang { return; }
+        self.settings.language = lang;
+        i18n::set(lang);
+        if self.data.is_some() && self.registry.why_off().is_none() {
+            let path = self.places.paths.config.join("config.toml");
+            if let Err(why) = rustam_data::store::projects::save_language(&path, lang.code()) { self.toast_error(trf("Could not save the language: {0}", &[&why]), cx); }
+        }
+        // what the page took when it opened (the group "About") is said in the new language too
+        let about = self.settings_about();
+        if let Some(Dialog::Settings(page)) = self.dialog.as_mut() { page.about = about; page.language = lang; }
+        self.rebuild(cx);
     }
     /// A load of `config.toml` the window took: the settings are its. The main window gives the slice the budget it names
     /// when it is the first load (the budget waited for it, `BudgetInputs`) or names another budget than the one in force,
@@ -495,6 +531,7 @@ impl super::Ui {
         let first = good && std::mem::take(&mut self.budget_inputs.config_due);
         self.settings = Settings::from_config_on(config, self.settings.machine);
         if !good { self.settings.memory = before; }
+        i18n::set(self.settings.language);
         self.memory_sync();
         if self.budget_inputs.bus_up && good && (first || self.settings.memory != before) { self.apply_budget(false); }
     }
@@ -523,7 +560,7 @@ impl super::Ui {
         // config.toml, not the registry: a registry file that cannot be read does not stop it (the gate's reasons do).
         if self.data.is_none() || self.registry.why_off().is_some() { return; }
         let path = self.places.paths.config.join("config.toml");
-        if let Err(why) = rustam_data::store::projects::save_prompts(&path, &summary, &continue_new) { self.toast_error(format!("Could not save the prompts: {why}"), cx); }
+        if let Err(why) = rustam_data::store::projects::save_prompts(&path, &summary, &continue_new) { self.toast_error(trf("Could not save the prompts: {0}", &[&why]), cx); }
     }
     /// "Empty…" of the page (or the script's `settings-empty`) asks "Empty the hub trash?" about the count shown; Empty of
     /// the question starts the emptying. Only a page that may empty does either; the right is checked again by the
@@ -601,8 +638,8 @@ impl super::Ui {
             }
             Done::Emptied(result) => {
                 match result {
-                    Ok(removed) => self.toast(format!("Trash emptied: {} freed", human_size(removed.bytes)), cx),
-                    Err(error) => self.toast_error(format!("Could not empty the trash: {error}"), cx),
+                    Ok(removed) => self.toast(trf("Trash emptied: {0} freed", &[&human_size(removed.bytes)]), cx),
+                    Err(error) => self.toast_error(trf("Could not empty the trash: {0}", &[&error]), cx),
                 }
                 // Whatever came of it, what is left is counted again.
                 let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
@@ -615,7 +652,7 @@ impl super::Ui {
                 let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
                 if !page.list_busy { return; }
                 page.list_busy = false;
-                match result { Ok(list) => page.listing = Some(list), Err(error) => { self.toast_error(format!("Could not read the trash: {error}"), cx); return; } }
+                match result { Ok(list) => page.listing = Some(list), Err(error) => { self.toast_error(trf("Could not read the trash: {0}", &[&error]), cx); return; } }
                 self.rebuild(cx);
             }
             Done::Restored(result) => {
@@ -623,11 +660,11 @@ impl super::Ui {
                     Ok(restored) => {
                         // back, but the trash entry stayed: said in the same toast, it is not an error of the restore
                         match &restored.entry_left {
-                            Some(note) => self.toast(format!("Restored: {}, but {note}", restored.name), cx),
-                            None => self.toast(format!("Restored: {}", restored.name), cx),
+                            Some(note) => self.toast(trf("Restored: {0}, but {1}", &[&restored.name, &note]), cx),
+                            None => self.toast(trf("Restored: {0}", &[&restored.name]), cx),
                         }
                         if let Some(data) = self.data.as_mut() { data.transcripts_changed(); } },
-                    Err(error) => self.toast_error(format!("Could not restore: {error}"), cx),
+                    Err(error) => self.toast_error(trf("Could not restore: {0}", &[&error]), cx),
                 }
                 if let Some(Dialog::Settings(page)) = self.dialog.as_mut() { page.state = State::Counting; }
                 self.trash.ask(Job::Count);
@@ -1278,5 +1315,22 @@ mod tests {
         assert_eq!(ui.trash.asked.last(), Some(&Job::Count));
         assert!(matches!(&ui.dialog, Some(Dialog::Settings(page)) if page.state == State::Counting));
         assert!(matches!(parse_script("settings-restore;settings-restore-pick 0;settings-restore-confirm"), Ok(steps) if steps.len() == 3));
+    }
+    /// The group "Language": a click on a language switches the page (and the window) at once and the settings keep it;
+    /// the script's `language` does the same; the thread goes back to English for the next test.
+    #[test]
+    fn the_language_choice_switches_the_page_at_once() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.open_settings(&mut cx);
+        for line in ["Language", "English", "Русский", "Українська", "Settings"] { assert!(has(&ui, line), "{line}"); }
+        ui.dialog_button(FOCUS_LANG + 1, &mut cx);
+        assert_eq!(ui.settings.language, Lang::Ru);
+        assert!(has(&ui, "Настройки") && has(&ui, "Язык") && !has(&ui, "Settings"), "the page is Russian");
+        assert!(has(&ui, "Русский"), "a language's own name does not change");
+        ui.run_script(parse_script("language uk").unwrap().remove(0), &mut cx);
+        assert!(has(&ui, "Налаштування") && has(&ui, "Мова"));
+        ui.dialog_button(FOCUS_LANG, &mut cx);
+        assert_eq!((ui.settings.language, i18n::current()), (Lang::En, Lang::En));
+        assert!(has(&ui, "Settings"));
     }
 }

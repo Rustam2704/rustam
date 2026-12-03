@@ -4,6 +4,7 @@
 //! The other keys of the config (roots, depth, exclude) are the store's own.
 use rustam_data::store::projects::Config;
 use rustam_proto::unit::MemoryLimits;
+use crate::i18n::{Lang, tr_key, trf};
 use crate::term::{Look, palette::parse_font};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +29,8 @@ pub struct Settings {
     pub machine: MemoryLimits,
     /// What the owner set, in GB (`sessions_memory_gb`); zero is the machine's default.
     pub memory_gb: f64,
+    /// The language of the window (`language`); the window's texts are shown in it (`i18n`).
+    pub language: Lang,
 }
 impl Default for Settings {
     fn default() -> Self { Self::from_config(&Config::default()) }
@@ -55,7 +58,7 @@ pub fn parse_gb(text: &str) -> Result<Option<f64>, &'static str> {
     if number.is_empty() { return Ok(None); }
     match number.parse::<f64>() {
         Ok(gb) if gb.is_finite() && gb > 0.0 => Ok(Some(gb)),
-        _ => Err("Not a number of GB: the last value stays."),
+        _ => Err(tr_key("Not a number of GB: the last value stays.")),
     }
 }
 impl Settings {
@@ -67,20 +70,20 @@ impl Settings {
         let scrollback = usize::try_from(config.scrollback_lines).unwrap_or(0);
         let claude_bin = if config.claude_bin.trim().is_empty() { "claude".to_string() } else { config.claude_bin.trim().to_string() };
         Self { look: Look { family, pt, scrollback }, claude_bin, fullscreen: config.claude_fullscreen, first_root: config.roots.first().cloned(), roots: config.roots.clone(), open_at_line: Some(config.open_at_line.trim().to_string()).filter(|t| !t.is_empty()), prompts: Prompts::from_config(config),
-            machine, memory: limits_over(machine, config.sessions_memory_gb), memory_gb: config.sessions_memory_gb.max(0.0) }
+            machine, memory: limits_over(machine, config.sessions_memory_gb), memory_gb: config.sessions_memory_gb.max(0.0), language: Lang::from_code(&config.language).unwrap_or_default() }
     }
 }
 
 /// The field of the settings' section "Memory": one budget for the heavy work of all sessions.
-pub const MEMORY_TITLE: &str = "Memory for heavy work of all sessions, GB";
+pub const MEMORY_TITLE: &str = tr_key("Memory for heavy work of all sessions, GB");
 /// What the field means and its default on this machine; an empty field is the default.
 pub fn memory_note(machine: &MemoryLimits) -> String {
-    format!("Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({} GB). The fence at 90% of the RAM ({} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.", gb_text(machine.all_high), gb_text(machine.all_max))
+    trf("Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({0} GB). The fence at 90% of the RAM ({1} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.", &[&gb_text(machine.all_high), &gb_text(machine.all_max)])
 }
 /// Said under the field when what it holds is above the fence: what it will be taken as. `None` when it is not above.
 pub fn over_fence(text: &str, machine: &MemoryLimits) -> Option<String> {
     let gb = parse_gb(text).ok().flatten()?;
-    (gb * GIB as f64 > machine.all_max as f64).then(|| format!("Above the fence: it is taken as {} GB.", gb_text(machine.all_max)))
+    (gb * GIB as f64 > machine.all_max as f64).then(|| trf("Above the fence: it is taken as {0} GB.", &[&gb_text(machine.all_max)]))
 }
 /// What the field shows for the budget in force.
 pub fn memory_shown(memory: &MemoryLimits) -> String { gb_text(memory.all_high) }
@@ -89,12 +92,12 @@ pub fn memory_shown(memory: &MemoryLimits) -> String { gb_text(memory.all_high) 
 pub enum Prompt { Summary, Continue }
 impl Prompt {
     pub const ALL: [Prompt; 2] = [Prompt::Summary, Prompt::Continue];
-    pub fn title(self) -> &'static str { match self { Prompt::Summary => "Generate summary", Prompt::Continue => "Continue in new session" } }
+    pub fn title(self) -> &'static str { match self { Prompt::Summary => tr_key("Generate summary"), Prompt::Continue => tr_key("Continue in new session") } }
     /// What the field's labels stand for, said under it.
     pub fn note(self) -> &'static str {
         match self {
-            Prompt::Summary => "Asked of claude -p in the project's folder. An empty field is the default.",
-            Prompt::Continue => "Put into the new session's input box. {name}: the conversation's name, {id}: its id, {transcript}: its transcript file. An empty field is the default.",
+            Prompt::Summary => tr_key("Asked of claude -p in the project's folder. An empty field is the default."),
+            Prompt::Continue => tr_key("Put into the new session's input box. {name}: the conversation's name, {id}: its id, {transcript}: its transcript file. An empty field is the default."),
         }
     }
     pub fn default_text(self) -> &'static str { match self { Prompt::Summary => rustam_data::store::summary::PROMPT, Prompt::Continue => rustam_data::store::projects::CONTINUE_PROMPT } }

@@ -1,0 +1,602 @@
+# Russian. One line per text: English<TAB>Translation. \n \t \\ are escapes. Sorted by the English text.
+ (could not be read)	 (не удалось прочитать)
+ · background	 · фоновый
+ · detached	 · отсоединён
+ · moved	 · перемещена
+ · running {0}	 · работает {0}
+(last refresh failed: {0})	(последнее обновление не удалось: {0})
+(no session)	(нет сессии)
++{0} more waiting	ещё ждут: +{0}
+1 command held	Удерживается 1 команда
+1 older report ↓	1 старый отчёт ↓
+1 question from {0}	1 вопрос от {0}
+1 running session was started by an older rustam and will not be shown by {0} until it is ended and resumed. It keeps running.	1 работающая сессия запущена более старым rustam и не будет показана в {0}, пока её не завершат и не возобновят. Она продолжает работать.
+A developer build installed by xtask ({0}).	Сборка для разработчика, установленная через xtask ({0}).
+A project is working	Проект работает
+A session needs your input	Сессии нужен ваш ответ
+A session with this name is already running in this folder	Сессия с таким именем уже запущена в этой папке
+About	О программе
+Above the fence: it is taken as {0} GB.	Выше ограждения: будет принято {0} ГБ.
+Account	Аккаунт
+Actions	Действия
+Add a card	Добавить карточку
+All projects	Все проекты
+An earlier session is still starting	Предыдущая сессия ещё запускается
+Antigravity · main	Antigravity · основной
+Antigravity · second	Antigravity · второй
+Archive	Архивировать
+Archived	В архиве
+Asked of claude -p in the project's folder. An empty field is the default.	Запрашивается у claude -p в папке проекта. Пустое поле означает значение по умолчанию.
+Attach	Подключиться
+Can't check for updates	Не удаётся проверить обновления
+Can't check for updates: {0}	Не удаётся проверить обновления: {0}
+Can't restart now: {0}	Сейчас нельзя перезапустить: {0}
+Cancel	Отмена
+Cancel summary generation	Отменить создание сводок
+Cannot be a project: {0}	Не может быть проектом: {0}
+Chat	Чат
+Check for updates	Проверить обновления
+Checking for updates…	Проверка обновлений…
+Choose a PNG, SVG, or JPEG image	Выберите изображение PNG, SVG или JPEG
+Choose a local image file	Выберите локальный файл изображения
+Choose parent folder	Выберите родительскую папку
+Choose project icon	Выберите значок проекта
+Choose the session folder	Выберите папку сессии
+Choose…	Выбрать…
+Claude Code daemon	Демон Claude Code
+Claude Code does not draw {0} in the terminal. {1}	Claude Code не рисует в терминале: {0}. {1}
+Claude Code drew it folded, or the history begins after it	Claude Code нарисовал его свёрнутым, или история начинается после него
+Claude Code starts its own daemon	Claude Code сам запускает свой демон
+Claude Code's notes and summaries	заметки и сводки Claude Code
+Claude week: loading…	Неделя Claude: загрузка…
+Claude week: not read — {0}	Неделя Claude: не прочитана — {0}
+Claude's answers	ответы Claude
+Claude's thinking (when the transcript keeps it)	размышления Claude (если запись разговора их хранит)
+Clear	Очистить
+Click: show in the terminal. Shift+drag: select the text	Щелчок: показать в терминале. Shift+перетаскивание: выделить текст
+Close	Закрыть
+Close its sessions first	Сначала закройте его сессии
+Close program	Закрыть программу
+Close the session first	Сначала закройте сессию
+Closed sessions	Закрытые сессии
+Codex daemon	Демон Codex
+Codex starts its own server	Codex сам запускает свой сервер
+Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({0} GB). The fence at 90% of the RAM ({1} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.	Он общий для команд сессий Claude Code и целых сессий Codex и оболочки. Сверх него самые тяжёлые команды замедляются, а не убиваются; мелкие команды и агенты не замедляются. По умолчанию: 80 % ОЗУ ({0} ГБ). Ограждение на 90 % ОЗУ ({1} ГБ) остаётся, и бюджет не может быть выше него: там ядро останавливает самый тяжёлый процесс. Значение выше ограждения принимается равным ограждению.
+Connecting…	Подключение…
+Continue in new session	Продолжить в новой сессии
+Continue in new session…	Продолжить в новой сессии…
+Copy	Копировать
+Copy image	Копировать изображение
+Copy link	Копировать ссылку
+Copy path	Копировать путь
+Copy reference	Копировать ссылку
+Could not bring the window forward: {0}	Не удалось вывести окно вперёд: {0}
+Could not connect to the new session: {0}; its unit is stopped	Не удалось подключиться к новой сессии: {0}; её юнит остановлен
+Could not continue: {0}	Не удалось продолжить: {0}
+Could not copy image: {0}	Не удалось скопировать изображение: {0}
+Could not copy the image: {0}	Не удалось скопировать изображение: {0}
+Could not count the trash	Не удалось посчитать корзину
+Could not create folder: {0}	Не удалось создать папку: {0}
+Could not delete	Не удалось удалить
+Could not delete the project	Не удалось удалить проект
+Could not empty the trash: {0}	Не удалось очистить корзину: {0}
+Could not load: {0}	Не удалось загрузить: {0}
+Could not open a process monitor for pid {0}: {1}	Не удалось открыть монитор процессов для pid {0}: {1}
+Could not open the file chooser: the window is not attached to its loop	Не удалось открыть выбор файла: окно не подключено к своему циклу
+Could not open the file chooser: {0}	Не удалось открыть выбор файла: {0}
+Could not open the folder chooser: {0}	Не удалось открыть выбор папки: {0}
+Could not open the folder: {0}	Не удалось открыть папку: {0}
+Could not open the link: {0}	Не удалось открыть ссылку: {0}
+Could not open the release notes: {0}	Не удалось открыть заметки о выпуске: {0}
+Could not open: {0}	Не удалось открыть: {0}
+Could not pause {0}: {1}	Не удалось приостановить {0}: {1}
+Could not raise the memory budget: {0}	Не удалось поднять бюджет памяти: {0}
+Could not read the account: {0}	Не удалось прочитать аккаунт: {0}
+Could not read the conversation: {0}	Не удалось прочитать разговор: {0}
+Could not read the image: its type is not supported	Не удалось прочитать картинку: её тип не поддерживается
+Could not read the registry: {0}	Не удалось прочитать реестр: {0}
+Could not read the trash: {0}	Не удалось прочитать корзину: {0}
+Could not read transcript: {0}	Не удалось прочитать запись разговора: {0}
+Could not reconnect to session {0}: {1}	Не удалось снова подключиться к сессии {0}: {1}
+Could not record folder trust for {0}: {1}	Не удалось записать доверие к папке {0}: {1}
+Could not register project: {0}	Не удалось зарегистрировать проект: {0}
+Could not register the home folder	Не удалось зарегистрировать домашнюю папку
+Could not reorder	Не удалось изменить порядок
+Could not restore: {0}	Не удалось восстановить: {0}
+Could not resume {0}: {1}	Не удалось продолжить {0}: {1}
+Could not save the archive state	Не удалось сохранить состояние архива
+Could not save the language: {0}	Не удалось сохранить язык: {0}
+Could not save the memory budget: {0}	Не удалось сохранить бюджет памяти: {0}
+Could not save the name	Не удалось сохранить имя
+Could not save the name: {0}	Не удалось сохранить имя: {0}
+Could not save the pasted image	Не удалось сохранить вставленную картинку
+Could not save the pin	Не удалось сохранить закрепление
+Could not save the prompts: {0}	Не удалось сохранить запросы: {0}
+Could not save the session counter	Не удалось сохранить счётчик сессий
+Could not save the summary	Не удалось сохранить сводку
+Could not save the title	Не удалось сохранить заголовок
+Could not save the {0}	Не удалось сохранить: {0}
+Could not send to session {0}: {1}	Не удалось отправить в сессию {0}: {1}
+Could not set icon	Не удалось задать значок
+Could not set the memory budget: {0}	Не удалось задать бюджет памяти: {0}
+Could not set the registry aside	Не удалось отложить реестр в сторону
+Could not start the session: it ended before it came up	Не удалось запустить сессию: она завершилась, не успев запуститься
+Could not start the session: {0}	Не удалось запустить сессию: {0}
+Could not stop {0}: {1}	Не удалось остановить {0}: {1}
+Could not write the state file: {0}	Не удалось записать файл состояния: {0}
+Counting…	Подсчёт…
+Create	Создать
+Create folder and start	Создать папку и начать
+Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide	Ctrl+Enter: отправить в «{0}» · Ctrl+Shift+Enter: вставить · Esc: скрыть
+Cut	Вырезать
+Delegate runs ({0})	Запуски делегатов ({0})
+Delete	Удалить
+Delete project {0}?	Удалить проект {0}?
+Delete session “{0}”?	Удалить сессию «{0}»?
+Deleted and moved sessions	Удалённые и перемещённые сессии
+Delete…	Удалить…
+Deleting is off: this window may not change the project list	Удаление отключено: это окно не может менять список проектов
+Details	Подробности
+Discard	Отбросить
+Disconnected: the window could not keep up with the output. Press Enter to reconnect	Соединение разорвано: окно не успевало за выводом. Нажмите Enter, чтобы подключиться снова
+Disconnected: {0}. Press Enter to reconnect	Соединение разорвано: {0}. Нажмите Enter, чтобы подключиться снова
+Dismiss	Отклонить
+Dismiss 1 kill	Скрыть 1 остановку
+Dismiss all	Отклонить все
+Dismiss all {0} questions?	Отклонить все вопросы ({0})?
+Dismiss {0} kills	Скрыть остановки: {0}
+Downloading rustam {0}… 0 %	Загрузка rustam {0}… 0 %
+Downloading rustam {0}… {1} %	Загрузка rustam {0}… {1} %
+Downloading {0}… {1} %	Загрузка {0}… {1} %
+Draft	Черновик
+Draft for «{0}»	Черновик для «{0}»
+Drag to change the height of the draft editor	Потяните, чтобы изменить высоту редактора черновика
+Drop all {0} questions of this set without an answer	Отбросить все вопросы набора ({0}) без ответа
+Drop this question only, without an answer	Отбросить только этот вопрос, без ответа
+Drop this question without an answer	Отбросить этот вопрос без ответа
+Emoji	Эмодзи
+Empty	Очистить
+Empty the hub trash?	Очистить корзину хаба?
+Emptying…	Очистка…
+Empty…	Очистить…
+Enter a folder name	Введите имя папки
+Every kind of message here is hidden: choose one above.	Все виды сообщений скрыты: выберите нужный выше.
+Find	Найти
+Flow · main	Flow · основной
+Flow · second	Flow · второй
+Fold	Свернуть
+Fold the older reports	Свернуть старые отчёты
+Fold the reports of closed tabs	Свернуть отчёты закрытых вкладок
+Folder	Папка
+Folder already exists	Папка уже существует
+Folder does not exist	Папки не существует
+Folder must be a full path (it may start with ~)	Папка должна быть полным путём (может начинаться с ~)
+Folder name	Имя папки
+Fork	Ответвить
+Generate missing summaries	Создать недостающие сводки
+Generate summary	Составить сводку
+Generating summaries is off: this window may not change the project list	Создание сводок отключено: это окно не может менять список проектов
+Go back	Вернуться
+Go back to rustam {0}	Вернуться к rustam {0}
+Go back to rustam {0}?	Вернуться к rustam {0}?
+Go to the Archive	Перейти в архив
+Go to the newest message	К самому новому сообщению
+Go to the session and show what it sent	Перейти к сессии и показать, что она прислала
+Go to the session that waits longest	Перейти к сессии, которая ждёт дольше всех
+Hide projects and sessions	Скрыть проекты и сессии
+Hide the chat	Скрыть чат
+Hide the draft editor (Ctrl+Shift+D)	Скрыть редактор черновика (Ctrl+Shift+D)
+Hide the draft editor (Esc, Ctrl+Shift+D); the text stays	Скрыть редактор черновика (Esc, Ctrl+Shift+D); текст остаётся
+Hide the questions	Скрыть вопросы
+Hide the reports	Скрыть отчёты
+Hide {0} ({1} in this conversation)	Скрыть: {0} ({1} в этом разговоре)
+Hide ▾	Скрыть ▾
+Hold Shift and drag to select its text.	Удерживайте Shift и тяните, чтобы выделить его текст.
+Icons	Значки
+Icon…	Значок…
+Image copied!	Изображение скопировано!
+Image file…	Файл изображения…
+Images (PNG, SVG, JPEG)	Изображения (PNG, SVG, JPEG)
+Insert	Вставить
+Installed from a release; it updates itself from the account menu.	Установлен из релиза; обновляется сам из меню аккаунта.
+Installing rustam {0}…	Установка rustam {0}…
+Installing…	Установка…
+It is closed (the running claude stops), moved to {0} and disappears from /resume.	Она будет закрыта (работающий claude остановится), перемещена в {0} и пропадёт из /resume.
+It is moved to {0} and disappears from /resume.	Она будет перемещена в {0} и пропадёт из /resume.
+Its output: journalctl --user -u {0}	Его вывод: journalctl --user -u {0}
+Keep the questions	Оставить вопросы
+Key files	Ключевые файлы
+Kill all	Завершить всё
+Language	Язык
+Last screen	Последний экран
+Later	Позже
+Loading…	Загрузка…
+Memory	Память
+Memory budget reached: {0} GB	Бюджет памяти исчерпан: {0} ГБ
+Memory budget reached: {0} of {1} GB	Бюджет памяти исчерпан: {0} из {1} ГБ
+Memory for heavy work of all sessions, GB	Память для тяжёлой работы всех сессий, ГБ
+Message — goes to the running session's input	Сообщение — попадёт в поле ввода работающей сессии
+Message — sending resumes this session	Сообщение — отправка возобновит эту сессию
+Move the project folder to the Trash and its session history to the hub trash	Переместить папку проекта в корзину, а историю сессий — в корзину хаба
+Move to project…	Перенести в проект…
+Moved to {0}	Перемещено в {0}
+Moving is off: this window may not change the project list	Перенос отключён: это окно не может менять список проектов
+Name	Имя
+Name must be a single folder name	Имя должно быть именем одной папки
+Name must not be empty	Имя не должно быть пустым
+Name must not contain spaces or '/' (it is used for @mentions)	Имя не должно содержать пробелов и «/» (оно используется для @-упоминаний)
+New project	Новый проект
+New project here…	Новый проект здесь…
+New session	Новая сессия
+Next	Далее
+No build of {0} for this system	Нет сборки {0} для этой системы
+No conversation id was recorded for this tab	Для этой вкладки не записан id разговора
+No live session tabs	Нет открытых вкладок сессий
+No messages yet.	Сообщений пока нет.
+No readable copies	Нет читаемых копий
+No reference: {0}	Нет ссылки: {0}
+No reports from this session yet.	В этой сессии пока нет отчётов.
+No session is selected: choose a session in the list to write a draft for it.	Сессия не выбрана: выберите сессию в списке, чтобы написать для неё черновик.
+No sessions	Нет сессий
+No summary yet	Сводки пока нет
+No summary yet — Regenerate with Claude	Сводки пока нет — создайте её заново через Claude
+No tab with id {0}	Нет вкладки с id {0}
+No transcript was found for this tab	Для этой вкладки не найдена запись разговора
+Not a number of GB: the last value stays.	Это не число ГБ: остаётся прежнее значение.
+Not installed: it runs from {0}.	Не установлен: запущен из {0}.
+Not sent: no session is selected	Не отправлено: сессия не выбрана
+Not sent: the input of «{0}» already has text; Insert adds the draft at its caret, or clear it first	Не отправлено: в поле ввода «{0}» уже есть текст; «Вставить» добавит черновик у курсора, или сначала очистите поле
+Not sent: the terminal of {0} is not shown	Не отправлено: терминал «{0}» не показан
+Not sent: the terminal of «{0}» is not shown; the draft stays here	Не отправлено: терминал «{0}» не показан; черновик остаётся здесь
+Not sent: «{0}» has ended; the draft stays here	Не отправлено: «{0}» завершена; черновик остаётся здесь
+Not sent: «{0}» is read-only; Resume it and the draft goes with it	Не отправлено: «{0}» только для чтения; возобновите её, и черновик перейдёт вместе с ней
+Not sent: «{0}» is running {1}; the draft stays here	Не отправлено: в «{0}» выполняется {1}; черновик остаётся здесь
+Not updated yet	Ещё не обновлялось
+Not updated — the last read failed: {0}	Не обновлено — последнее чтение не удалось: {0}
+Nothing found	Ничего не найдено
+Nothing heavy is running right now.	Сейчас тяжёлых команд нет.
+Nothing new in this conversation	Ничего нового в этом разговоре
+Nothing running	Ничего не запущено
+Nothing to send to	Некому отправлять
+OK	OK
+Open	Открыть
+Open folder	Открыть папку
+Open sessions	Открытые сессии
+Open the draft editor (Ctrl+Shift+D)	Открыть редактор черновика (Ctrl+Shift+D)
+Open to load usage	Откройте, чтобы загрузить расход
+Open {0}	Открыть {0}
+Other	Другое
+Output	Вывод
+Overview	Обзор
+Parent folder	Родительская папка
+Parent folder does not exist	Родительской папки не существует
+Paste	Вставить
+Paste an emoji and press Enter	Вставьте эмодзи и нажмите Enter
+Paste the draft into «{0}» and press Enter (Ctrl+Enter)	Вставить черновик в «{0}» и нажать Enter (Ctrl+Enter)
+Paste the draft into «{0}»'s input without sending it (Ctrl+Shift+Enter)	Вставить черновик в поле ввода «{0}» без отправки (Ctrl+Shift+Enter)
+Path copied!	Путь скопирован!
+Pause	Приостановить
+Pin	Закрепить
+Pinned	Закреплённые
+Platform: {0}	Платформа: {0}
+Previous	Назад
+Previous transcript	Предыдущий разговор
+Process monitor	Монитор процессов
+Processes left	Остались процессы
+Program	Программа
+Project deleted ({0} session moved to the hub trash)	Проект удалён ({0} сессия перемещена в корзину хаба)
+Project deleted ({0} sessions moved to the hub trash)	Проект удалён (сессий перемещено в корзину хаба: {0})
+Project not found: {0}	Проект не найден: {0}
+Projects	Проекты
+Prompts	Запросы
+Put into the new session's input box. {name}: the conversation's name, {id}: its id, {transcript}: its transcript file. An empty field is the default.	Кладётся в поле ввода новой сессии. {name}: имя разговора, {id}: его id, {transcript}: файл его записи. Пустое поле означает значение по умолчанию.
+Questions	Вопросы
+Questions {0}	Вопросы {0}
+Quit	Выйти
+Raise to {0} GB	Поднять до {0} ГБ
+Read	Читать
+Read the conversation from disk again	Прочитать разговор с диска заново
+Read transcript	Читать запись
+Read-only	Только чтение
+Reading the conversation…	Чтение разговора…
+Reading the project registry…	Чтение реестра проектов…
+Reading the trash…	Чтение корзины…
+Recent	Недавние
+Reference copied	Ссылка скопирована
+Refresh	Обновить
+Refreshing…	Обновление…
+Regenerate with Claude	Создать заново через Claude
+Register existing folder	Зарегистрировать существующую папку
+Registry is read-only	Реестр только для чтения
+Remove	Убрать
+Remove this report	Убрать этот отчёт
+Rename	Переименовать
+Rename session	Переименовать сессию
+Renamed	Переименовано
+Rename…	Переименовать…
+Renaming is off: this window may not change the project list	Переименование отключено: это окно не может менять список проектов
+Report from {0}: {1}	Отчёт от {0}: {1}
+Reports	Отчёты
+Reset to default	Сбросить по умолчанию
+Reset to initials	Сбросить на инициалы
+Restart now	Перезапустить сейчас
+Restart on rustam {0}	Перезапустить на rustam {0}
+Restarted on rustam {0}	Перезапущено на rustam {0}
+Restore	Восстановить
+Restore a conversation	Восстановить разговор
+Restored: {0}	Восстановлено: {0}
+Restored: {0}, but {1}	Восстановлено: {0}, но {1}
+Restore…	Восстановить…
+Resume	Возобновить
+Resume lets it grow until the kernel kills it at {0} GB; Stop ends it	«Продолжить» даст ей расти, пока ядро не завершит её на {0} ГБ; «Остановить» завершит её сейчас
+Resume lets it grow until the kernel kills it; Stop ends it	«Продолжить» даст ей расти, пока ядро её не завершит; «Остановить» завершит её сейчас
+Resume or Stop under What uses it	«Продолжить» и «Остановить» — в списке «Что использует»
+Resume session	Возобновить сессию
+Running in another terminal · pid {0}	Работает в другом терминале · pid {0}
+Scroll to the beginning	К началу
+Search icons or emoji	Поиск значков и эмодзи
+Search projects	Поиск проектов
+Search projects and sessions	Поиск проектов и сессий
+Select All	Выделить всё
+Select a live session first	Сначала выберите работающую сессию
+Select all	Выделить всё
+Send	Отправить
+Send all	Отправить все
+Send pastes the draft into «{0}» and presses Enter; Insert only pastes it	«Отправить» вставит черновик в «{0}» и нажмёт Enter; «Вставить» только вставит его
+Send reference to current session	Отправить ссылку в текущую сессию
+Send the answer to the session (Ctrl+Enter)	Отправить ответ в сессию (Ctrl+Enter)
+Send the answer to this question only	Отправить ответ только на этот вопрос
+Send the answers to all {0} questions of this set (Ctrl+Enter)	Отправить ответы на все вопросы набора, всего {0} (Ctrl+Enter)
+Send to session	Отправить в сессию
+Send your cards to the session as one message (Ctrl+Enter)	Отправить карточки в сессию одним сообщением (Ctrl+Enter)
+Sending to «{0}»…	Отправка в «{0}»…
+Sending…	Отправка…
+Sent to {0}	Отправлено в {0}
+Session actions	Действия сессии
+Session closed, not deleted: {0}	Сессия закрыта, но не удалена: {0}
+Session ended	Сессия завершена
+Session ended —	Сессия завершена —
+Session exited with code {0}	Сессия завершилась с кодом {0}
+Session killed by signal {0}	Сессия убита сигналом {0}
+Sessions	Сессии
+Sessions open, work finished	Сессии открыты, работа закончена
+Set aside and start empty	Отложить и начать с пустого
+Set the project registry aside?	Отложить реестр проектов в сторону?
+Settings	Настройки
+Settings…	Настройки…
+Show	Показать
+Show all that wait	Показать все ожидающие
+Show in file manager	Показать в файловом менеджере
+Show its window	Показать её окно
+Show location	Показать расположение
+Show only the conversation: your messages and Claude's answers	Показать только разговор: ваши сообщения и ответы Claude
+Show projects and sessions	Показать проекты и сессии
+Show the older reports	Показать старые отчёты
+Show the questions	Показать вопросы
+Show the reports	Показать отчёты
+Show the reports of this project's closed tabs	Показать отчёты закрытых вкладок этого проекта
+Show the reports: a new one came	Показать отчёты: пришёл новый
+Show {0} ({1} in this conversation)	Показать: {0} ({1} в этом разговоре)
+Showing the first {0} blocks of {1} lines	Показаны первые {0} блоков из {1} строк
+Start	Начать
+Start a session	Начать сессию
+Still running in the session:	Ещё работает в сессии:
+Still running rustam {0}.	Продолжает работать rustam {0}.
+Stop	Остановить
+Stop background job	Остановить фоновую задачу
+Stop the whole session?	Остановить всю сессию?
+Stop unit	Остановить юнит
+Summary	Сводка
+Summary added above your text	Сводка добавлена над вашим текстом
+Summary generation cancelled	Создание сводок отменено
+Summary generation complete	Создание сводок завершено
+Summary of {0}: {1}	Сводка «{0}»: {1}
+Summary updated	Сводка обновлена
+Summary worker stopped	Генератор сводки остановлен
+Summary worker stopped: {0}	Генератор сводки остановлен: {0}
+System	Система
+The conversation with Claude Code without the work between. Click a message to see it in the terminal.	Разговор с Claude Code без работы между репликами. Нажмите на сообщение, чтобы увидеть его в терминале.
+The draft is in the session's input but was not sent: its tab is no longer shown	Черновик вставлен в поле ввода сессии, но не отправлен: её вкладка больше не показана
+The folder {0} is moved to the Trash and its Claude session history to {1}.	Папка {0} будет перемещена в Корзину, а история сессий Claude — в {1}.
+The input box is empty	Поле ввода пусто
+The last check failed: {0}	Последняя проверка не удалась: {0}
+The message may not have reached the session: {0}	Сообщение могло не дойти до сессии: {0}
+The old registry is kept as {0}; starting empty	Старый реестр сохранён как {0}; начинаем с пустого
+The paste did not reach {0}: its tab is closed (the picture is saved as {1})	Вставка не дошла до «{0}»: вкладка закрыта (картинка сохранена как {1})
+The paste did not reach {0}: {1}	Вставка не дошла до {0}: {1}
+The previous build ({0}) is older than restart-in-place: rustam-ctl update --back switches to it for the next start.	Предыдущая сборка ({0}) старше перезапуска на месте: rustam-ctl update --back переключит на неё при следующем запуске.
+The project has no folder	У проекта нет папки
+The project registry {0} cannot be read: {1}. It is kept next to itself as projects.json.bad-<time>, and the registry starts empty: pins, titles, badges and session names begin again. Your conversations are not touched.	Реестр проектов {0} не читается: {1}. Он сохраняется рядом с собой как projects.json.bad-<time>, а реестр начинается с пустого: закрепления, заголовки, значки и имена сессий начнутся заново. Ваши разговоры не затрагиваются.
+The registry file reads fine now; nothing was set aside	Файл реестра теперь читается; ничего не отложено
+The release notes have no web address to open	У заметок о выпуске нет веб-адреса, который можно открыть
+The session has no conversation to delete	У сессии нет разговора для удаления
+The session has no conversation to move	У сессии нет разговора для перемещения
+The session has no conversation to name yet	У сессии ещё нет разговора, которому можно дать имя
+The session is open in another window. Press Enter to take it here	Сессия открыта в другом окне. Нажмите Enter, чтобы забрать её сюда
+The session is still starting or already closing; try again in a moment	Сессия ещё запускается или уже закрывается; попробуйте через мгновение
+The session refused: {0}	Сессия отказала: {0}
+The session starts in the folder; the name is passed as `claude --name` and is used to @-mention this session from other sessions.	Сессия запускается в этой папке; имя передаётся как `claude --name` и нужно, чтобы @-упоминать эту сессию из других сессий.
+The session was asked to close	Сессию попросили закрыться
+The session was started by a newer version	Сессию запустила более новая версия
+The session was taken by another window. Press Enter to take it back	Сессию забрало другое окно. Нажмите Enter, чтобы забрать её обратно
+The session's buttons	Кнопки сессии
+The tab {0} cannot be closed now: {1}	Вкладку {0} сейчас нельзя закрыть: {1}
+The terminal changed before it could scroll there.	Терминал изменился раньше, чем удалось прокрутить туда.
+The terminal of this session is not shown.	Терминал этой сессии не показан.
+The transcript can no longer be read: {0}	Запись разговора больше не читается: {0}
+The window restarts; sessions keep running.	Окно перезапустится; сессии продолжат работать.
+The {0} did not start ({1}). The session started anyway: {2}.	{0} не запустился ({1}). Сессия всё равно запущена: {2}.
+Thinking	Размышления
+This conversation has no id to resume	У этого разговора нет идентификатора для возобновления
+This conversation is running as background session {0}	Этот разговор идёт как фоновая сессия {0}
+This conversation is running in another terminal (pid {0})	Этот разговор идёт в другом терминале (pid {0})
+This message is not in the terminal's history: {0}. {1}	Этого сообщения нет в истории терминала: {0}. {1}
+This session runs as a background agent; stop it first	Эта сессия работает как фоновый агент; сначала остановите его
+This window has no state file: sessions cannot be started here	У этого окна нет файла состояния: сессии здесь запускать нельзя
+Tool calls	Вызовы инструментов
+Tool output	Вывод инструментов
+Transcript is not available yet	Запись разговора пока недоступна
+Trash	Корзина
+Trash emptied: {0} freed	Корзина очищена: освобождено {0}
+Unarchive	Вернуть из архива
+Unfold	Развернуть
+Unpin	Открепить
+Update now	Обновить сейчас
+Update to {0}	Обновить до {0}
+Update to {0} (failed last time)	Обновить до {0} (в прошлый раз не вышло)
+Update to {0} failed: {1}	Обновление до {0} не удалось: {1}
+Update to {0}?	Обновить до {0}?
+Updated to rustam {0}	Обновлено до rustam {0}
+Updated {0}	Обновлено {0}
+Usage: click to read	Расход: нажмите, чтобы прочитать
+Week {0}%	Неделя {0}%
+Went back to rustam {0}	Возврат к rustam {0}
+What uses it	Что использует
+What's new in {0}	Что нового в {0}
+Will create {0}	Будет создано: {0}
+Write a reply to «{0}» here	Напишите ответ для «{0}» здесь
+Write your reply to «{0}» here. Enter makes a new line; Ctrl+Enter sends it; hold Space to dictate.	Напишите ответ для «{0}» здесь. Enter — новая строка; Ctrl+Enter — отправить; удерживайте пробел, чтобы диктовать.
+You	Вы
+Your answer or comment	Ваш ответ или комментарий
+Your point or question	Ваш пункт или вопрос
+Your points	Ваши пункты
+a background job has no reference	у фоновой задачи нет ссылки
+a close of its program is already requested	закрытие её программы уже запрошено
+a dialog with unsent text is open	открыт диалог с неотправленным текстом
+a dictation is running	идёт диктовка
+a tool	инструмент
+agent {0}{1}	агент {0}{1}
+agents: {0}	агентов: {0}
+an unknown folder	неизвестной папки
+asked to close	просьба закрыться
+at the prompt	у приглашения
+cut off with no end record (a reboot or a crash)	оборвалась без записи о завершении (перезагрузка или сбой)
+ended	завершена
+ended together with its processes	завершена вместе с её процессами
+exited with code {0}	завершилась с кодом {0}
+folder: {0}	папка: {0}
+held at {0} GB	удерживается на {0} ГБ
+it is not a PNG, JPEG, GIF, WebP or BMP picture	это не изображение PNG, JPEG, GIF, WebP или BMP
+it is over 64 MiB	больше 64 МиБ
+its program has exited	её программа завершилась
+its program has left processes behind	её программа оставила после себя процессы
+its tab	его вкладка
+its tab is closed	его вкладка закрыта
+killed by signal {0}	убита сигналом {0}
+last process list, {0}: empty	последний список процессов, {0}: пуст
+last process list, {0}: {1}	последний список процессов, {0}: {1}
+list at {0}	список на {0}
+no commands	нет команд
+no processes	нет процессов
+no records in the journal	в журнале нет записей
+no records in the journal (could not read the journal: {0})	в журнале нет записей (не удалось прочитать журнал: {0})
+now	сейчас
+off	выкл.
+paused	приостановлено
+paused before the fence	приостановлено до ограждения
+paused: rustam memory almost full · {0}	приостановлено: память rustam почти заполнена · {0}
+processes left	остались процессы
+program: {0}	программа: {0}
+projects.json cannot be read: nothing is saved until it is set aside (Set aside… under the projects)	projects.json не читается: ничего не сохраняется, пока файл не отложен в сторону (Отложить… под списком проектов)
+reading the earlier messages…	читаются более ранние сообщения…
+reading the journal…	чтение журнала…
+running	работает
+running {0}	работает {0}
+runs on to the fence	работает до ограждения
+rustam memory is almost full. Resume lets it grow until the kernel kills it at the memory limit; Stop ends it now.	Память rustam почти заполнена. «Продолжить» даст ей расти, пока ядро не завершит её на пределе памяти; «Остановить» завершит её сейчас.
+rustam memory: {0}	память rustam: {0}
+rustam memory: {0} GB	память rustam: {0} ГБ
+rustam memory: {0} of {1} GB	память rustam: {0} из {1} ГБ
+rustam paused in {0}: {1}	rustam приостановил в {0}: {1}
+rustam paused: {0}	rustam приостановил: {0}
+rustam sessions are unavailable: {0}	сессии rustam недоступны: {0}
+rustam {0} closed unexpectedly after the last update, and rustam went back to {1}. This tries it again.	rustam {0} неожиданно закрылся после последнего обновления, и rustam вернулся на {1}. Это пробует ещё раз.
+rustam {0} did not start	rustam {0} не запустился
+rustam {0} did not start — still on {1}	rustam {0} не запустился — по-прежнему {1}
+rustam {0} is installed — restart to use it	rustam {0} установлен — перезапустите, чтобы им пользоваться
+rustam {0} is up to date	rustam {0} — последняя версия
+sample data	демонстрационные данные
+session	сессия
+session name (for @mentions)	имя сессии (для @-упоминаний)
+sessions are unavailable	сессии недоступны
+slowed {0}%	замедлено на {0}%
+starting	запускается
+state unknown	состояние неизвестно
+summaries are being generated	создаются сводки
+swap {0} GB	подкачка {0} ГБ
+swap {0} of {1} GB	подкачка {0} из {1} ГБ
+task {0} · {1}	задача {0} · {1}
+tasks: {0}	задач: {0}
+the chooser's worker stopped	рабочий поток выбора остановился
+the commands and tools Claude ran	команды и инструменты, которые запускал Claude
+the connection closed ({0})	соединение закрылось ({0})
+the conversation is not in the list	разговора нет в списке
+the history begins after it (the conversation was resumed, cleared or compacted, or the history is shorter)	история начинается после него (разговор был возобновлён, очищен или сжат, либо история короче)
+the kernel stopped 1 heavy process	ядро остановило 1 тяжёлый процесс
+the kernel stopped {0} heavy processes	ядро остановило тяжёлых процессов: {0}
+the largest commands are slowed, the rest are not	самые тяжёлые команды замедляются, остальные нет
+the picture cannot be decoded	изображение не удаётся расшифровать
+the picture is empty	изображение пустое
+the program exited	программа завершилась
+the program exited with code {0}	программа завершилась с кодом {0}
+the program exited, the window saw it	программа завершилась, окно это увидело
+the program starts its own	программа запускает свой сама
+the program was killed by signal {0}	программа убита сигналом {0}
+the project has no folder	у проекта нет папки
+the project is not in the list	проекта нет в списке
+the question who is alive is already on its way	вопрос, кто ещё жив, уже отправлен
+the session ended	сессия завершилась
+the session has no conversation yet	у сессии ещё нет разговора
+the session is closing	сессия закрывается
+the session was not started	сессия не запущена
+the state of its program is not known yet	состояние её программы пока неизвестно
+the terminal has no reference	у терминала нет ссылки
+the text has no reference	у текста нет ссылки
+the window has no data source	у окна нет источника данных
+the window has no folders to read from	у окна нет папок для чтения
+the window has no reference	у окна нет ссылки
+the window is not attached to its loop	окно не подключено к своему циклу
+the window's folders are not known	папки окна неизвестны
+the worker stopped	исполнитель остановился
+this window is cut off from the session ({0})	это окно отрезано от сессии ({0})
+unknown	неизвестно
+waiting for a prompt	ждёт запроса
+what the commands and tools printed	то, что напечатали команды и инструменты
+worker panicked	рабочий поток аварийно завершился
+your messages	ваши сообщения
+{0} Archive ({1})	{0} Архив ({1})
+{0} Delegate runs ({1})	{0} Запуски делегатов ({1})
+{0} From closed tabs ({1})	{0} Из закрытых вкладок ({1})
+{0} asks permission	{0} просит разрешения
+{0} asks permission: {1}	{0} просит разрешения: {1}
+{0} commands held	Удерживается команд: {0}
+{0} copies ({1}) are removed for good.	Копий: {0} ({1}) будут удалены навсегда.
+{0} copies · {1} · {2}	копий: {0} · {1} · {2}
+{0} messages	Сообщений: {0}
+{0} of {1}	{0} из {1}
+{0} older reports ↓	Старых отчётов: {0} ↓
+{0} paused	приостановлено: {0}
+{0} questions from {1}	Вопросов от {1}: {0}
+{0} reports from {1}	Отчётов от {1}: {0}
+{0} running sessions were started by an older rustam and will not be shown by {1} until they are ended and resumed. They keep running.	Работающих сессий, запущенных более старым rustam: {0}. {1} не покажет их, пока их не завершат и не возобновят. Они продолжают работать.
+{0} runs on to the fence ({1} GB): there the kernel stops it	{0} работает до ограждения ({1} ГБ): там ядро его остановит
+{0} runs on to the fence: there the kernel stops it	{0} работает до ограждения: там ядро его остановит
+{0} unreadable copies	нечитаемых копий: {0}
+{0} {1}% of its limit ({2}% of the week)	{0} {1}% своего лимита ({2}% недели)
+{0}% remaining	осталось {0}%
+{0}d	{0} д
+{0}h	{0} ч
+{0}m	{0} мин
+{0}{1} · pid {2}{3}	{0}{1} · pid {2}{3}
+«{0}» has ended: the draft stays here	«{0}» завершена: черновик остаётся здесь
+«{0}» in {1}	«{0}» в {1}
+«{0}» is read-only: Resume it to send; the draft goes with it	«{0}» только для чтения: возобновите, чтобы отправить; черновик перейдёт вместе с ней
+«{0}» paused: rustam memory almost full · {1}	«{0}» приостановлена: память rustam почти заполнена · {1}
+«{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	В поле ввода «{0}» уже есть текст: очистите его для отправки или вставьте у курсора (Ctrl+Shift+Enter)
+…{0} more	…ещё {0}
+↓ 1 new message	↓ 1 новое сообщение
+↓ {0} new messages	↓ Новых сообщений: {0}
+▴ Show less	▴ Показать меньше
+▸ Details	▸ Подробности
+▾ Details	▾ Подробности
+▾ Show all ({0} more characters)	▾ Показать всё (ещё символов: {0})

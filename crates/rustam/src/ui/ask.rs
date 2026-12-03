@@ -29,6 +29,7 @@ use super::{Holder, Ui};
 use super::lines::LinesField;
 use super::widgets::{ACCENT, CHOICE_BG, HOVER, MUTED, PRESSED, TEXT, fill, fixed, icon_button, panel, text, text_button};
 use crate::app::{Board, Content, Cx, Pasted};
+use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
 use crate::wl::input::InputEvent;
 
@@ -44,8 +45,8 @@ const CARD_PAD: f32 = 10.0;
 /// The room under a set's foot, over the gap between sets: the next set's heading stands apart from this set's pair.
 const SET_GAP: f32 = 16.0;
 const SIZE: f32 = 13.0;
-const HINT: &str = "Your answer or comment";
-const OWN_HINT: &str = "Your point or question";
+const HINT: &str = tr_key("Your answer or comment");
+const OWN_HINT: &str = tr_key("Your point or question");
 
 pub fn panel_key() -> Key { Key::from_text("ask-panel") }
 pub fn divider_key() -> Key { Key::from_text("ask-divider") }
@@ -494,14 +495,14 @@ fn big_button(key: Key, label: &str, fills: Fills) -> Node {
     n
 }
 pub fn button(count: usize, open: bool) -> Node {
-    let label = if count == 0 { "Questions".to_owned() } else { format!("Questions {count}") };
+    let label = if count == 0 { tr("Questions").into_owned() } else { trf("Questions {0}", &[&count]) };
     let mut n = icon_button(button_key(), &label);
     n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Content, min: None, max: None };
     n.size.h = fixed(22.0);
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
     // On exactly while the panel shows the questions; the count is the button's own mark of them.
     n.style.fill = Some(super::widgets::toggle_fill(open));
-    n.behave.tooltip = Some(if open { "Hide the questions" } else { "Show the questions" }.into());
+    n.behave.tooltip = Some(if open { tr("Hide the questions") } else { tr("Show the questions") }.into_owned());
     if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
     n
 }
@@ -534,10 +535,10 @@ impl Questions {
         head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
         // The close button's box ends where the cards' own "×" boxes end, and its glyph is in the middle of it.
         head.style.padding = Edges { left: PAD + 2.0, top: 0.0, right: PAD + CARD_PAD, bottom: 0.0 };
-        head.children.push(text(Key::from_text("ask-title"), "Questions", TEXT, 14.0, true));
+        head.children.push(text(Key::from_text("ask-title"), tr("Questions"), TEXT, 14.0, true));
         let mut close = icon_button(close_key(), "×");
         close.size.w = fixed(28.0); close.size.h = fixed(28.0); close.flex.justify = Justify::Center;
-        close.behave.tooltip = Some("Hide the questions".into());
+        close.behave.tooltip = Some(tr("Hide the questions").into_owned());
         head.children.push(close);
         let mut content = Node::new(Key::from_text("ask-content"), Kind::Col);
         content.size.w = fill();
@@ -564,7 +565,7 @@ impl Questions {
                 if !question.images.is_empty() { node.children.push(super::gallery::strip(images_key(id, q), &question.images.iter().map(PathBuf::from).collect::<Vec<_>>(), gallery)); }
                 if let Some(details) = question.details.as_deref().filter(|d| !d.trim().is_empty()) {
                     let mut toggle = click_row(details_key(id, q));
-                    toggle.children.push(text(details_key(id, q).child_text("label"), if card.details { "▾ Details" } else { "▸ Details" }, ACCENT, 12.0, false));
+                    toggle.children.push(text(details_key(id, q).child_text("label"), if card.details { tr("▾ Details") } else { tr("▸ Details") }, ACCENT, 12.0, false));
                     ring(&mut toggle, focus == Some(Spot::Details(k, q)));
                     node.children.push(toggle);
                     if card.details { node.children.push(wrapped(details_key(id, q).child_text("text"), details, MUTED, 12.0)); }
@@ -579,19 +580,19 @@ impl Questions {
                     ring(&mut row, focus == Some(Spot::Choice(k, q, o)));
                     node.children.push(row);
                 }
-                let field = card.field.node(field_key(id, q), focus == Some(Spot::Field(k, q)), HINT, SIZE);
+                let field = card.field.node(field_key(id, q), focus == Some(Spot::Field(k, q)), &tr(HINT), SIZE);
                 node.children.push(self.voice.with_meter(session, &voice::Target::Answer { set: id.clone(), question: q }, field));
                 // The question's own pair, while it is not the set's last one: the pair under the set is then its only one.
                 if several {
                     let sending = shown.sending.map(|(_, part)| part) == Some(Part::One(q));
-                    let mut send = text_button(send_one_key(id, q), if sending { "Sending…" } else { "Send" });
+                    let mut send = text_button(send_one_key(id, q), &if sending { tr("Sending…") } else { tr("Send") });
                     send.size.w = button_w(); send.size.h = fixed(32.0);
-                    send.behave.tooltip = Some("Send the answer to this question only".into());
+                    send.behave.tooltip = Some(tr("Send the answer to this question only").into_owned());
                     send.style.fill = Some(Fills { normal: SEND_BG, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
                     ring(&mut send, focus == Some(Spot::SendOne(k, q)));
-                    let mut dismiss = text_button(dismiss_one_key(id, q), "Dismiss");
+                    let mut dismiss = text_button(dismiss_one_key(id, q), &tr("Dismiss"));
                     dismiss.size.w = button_w(); dismiss.size.h = fixed(32.0);
-                    dismiss.behave.tooltip = Some("Drop this question only, without an answer".into());
+                    dismiss.behave.tooltip = Some(tr("Drop this question only, without an answer").into_owned());
                     dismiss.style.fill = Some(Fills { normal: super::widgets::BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
                     ring(&mut dismiss, focus == Some(Spot::DismissOne(k, q)));
                     let mut buttons = Node::new(question_key(id, q).child_text("buttons"), Kind::Row);
@@ -632,12 +633,12 @@ impl Questions {
         if self.confirming(session, k) {
             let mut confirm = Node::new(confirm_key(id), Kind::Col);
             confirm.size.w = fill(); confirm.flex.gap = 8.0;
-            confirm.children.push(wrapped(confirm_key(id).child_text("text"), format!("Dismiss all {left} questions?"), TEXT, SIZE));
-            let mut yes = big_button(confirm_yes_key(id), "Dismiss all", Fills { normal: super::widgets::DANGER_BG, hover: Some(super::widgets::DANGER_HOVER), pressed: Some(super::widgets::DANGER_PRESSED), disabled: None, selected: None });
-            yes.behave.tooltip = Some(format!("Drop all {left} questions of this set without an answer"));
+            confirm.children.push(wrapped(confirm_key(id).child_text("text"), trf("Dismiss all {0} questions?", &[&left]), TEXT, SIZE));
+            let mut yes = big_button(confirm_yes_key(id), &tr("Dismiss all"), Fills { normal: super::widgets::DANGER_BG, hover: Some(super::widgets::DANGER_HOVER), pressed: Some(super::widgets::DANGER_PRESSED), disabled: None, selected: None });
+            yes.behave.tooltip = Some(trf("Drop all {0} questions of this set without an answer", &[&left]));
             ring(&mut yes, focus == Some(Spot::DismissYes(k)));
-            let mut no = big_button(confirm_no_key(id), "Cancel", plain_fill());
-            no.behave.tooltip = Some("Keep the questions".into());
+            let mut no = big_button(confirm_no_key(id), &tr("Cancel"), plain_fill());
+            no.behave.tooltip = Some(tr("Keep the questions").into_owned());
             ring(&mut no, focus == Some(Spot::DismissNo(k)));
             buttons.children.push(yes);
             buttons.children.push(no);
@@ -647,12 +648,12 @@ impl Questions {
         }
         let all = left > 1;
         let sending = shown.sending.map(|(_, part)| part) == Some(Part::All);
-        let label = match (sending, all) { (true, _) => "Sending…", (false, true) => "Send all", (false, false) => "Send" };
-        let mut send = big_button(send_key(id), label, Fills { normal: SEND_ALL_BG, hover: Some(SEND_ALL_HOVER), pressed: Some(SEND_BG), disabled: None, selected: None });
-        send.behave.tooltip = Some(if all { format!("Send the answers to all {left} questions of this set (Ctrl+Enter)") } else { "Send the answer to the session (Ctrl+Enter)".into() });
+        let label = match (sending, all) { (true, _) => tr("Sending…"), (false, true) => tr("Send all"), (false, false) => tr("Send") };
+        let mut send = big_button(send_key(id), &label, Fills { normal: SEND_ALL_BG, hover: Some(SEND_ALL_HOVER), pressed: Some(SEND_BG), disabled: None, selected: None });
+        send.behave.tooltip = Some(if all { trf("Send the answers to all {0} questions of this set (Ctrl+Enter)", &[&left]) } else { tr("Send the answer to the session (Ctrl+Enter)").into_owned() });
         ring(&mut send, focus == Some(Spot::Send(k)));
-        let mut dismiss = big_button(dismiss_key(id), if all { "Dismiss all" } else { "Dismiss" }, plain_fill());
-        dismiss.behave.tooltip = Some(if all { format!("Drop all {left} questions of this set without an answer") } else { "Drop this question without an answer".into() });
+        let mut dismiss = big_button(dismiss_key(id), &if all { tr("Dismiss all") } else { tr("Dismiss") }, plain_fill());
+        dismiss.behave.tooltip = Some(if all { trf("Drop all {0} questions of this set without an answer", &[&left]) } else { tr("Drop this question without an answer").into_owned() });
         ring(&mut dismiss, focus == Some(Spot::Dismiss(k)));
         let busy = shown.sending.is_some();
         buttons.children.push(if busy { super::view::dimmed(send) } else { send });
@@ -666,7 +667,7 @@ impl Questions {
         let cards = self.own_cards(session);
         let mut section = Node::new(own_key(), Kind::Col);
         section.size.w = fill(); section.flex.gap = 8.0;
-        if !self.list(session).is_empty() { section.children.push(text(own_key().child_text("title"), "Your points", MUTED, 12.0, true)); }
+        if !self.list(session).is_empty() { section.children.push(text(own_key().child_text("title"), tr("Your points"), MUTED, 12.0, true)); }
         for (i, card) in cards.iter().enumerate() {
             let n = card.n;
             let mut node = Node::new(own_card_key(n), Kind::Col);
@@ -681,11 +682,11 @@ impl Questions {
             top.children.push(number);
             let mut remove = icon_button(own_remove_key(n), "×");
             remove.size.w = fixed(28.0); remove.size.h = fixed(28.0); remove.flex.justify = Justify::Center;
-            remove.behave.tooltip = Some("Remove".into());
+            remove.behave.tooltip = Some(tr("Remove").into_owned());
             ring(&mut remove, focus == Some(Spot::OwnRemove(n)));
             top.children.push(remove);
             node.children.push(top);
-            let field = card.field.node(own_field_key(n), focus == Some(Spot::Own(n)), OWN_HINT, SIZE);
+            let field = card.field.node(own_field_key(n), focus == Some(Spot::Own(n)), &tr(OWN_HINT), SIZE);
             node.children.push(self.voice.with_meter(session, &voice::Target::Own(n), field));
             section.children.push(node);
         }
@@ -693,16 +694,16 @@ impl Questions {
         buttons.size.w = fill(); buttons.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
         let mut add = icon_button(own_add_key(), "+");
         add.size.w = fixed(40.0); add.size.h = fixed(32.0); add.flex.justify = Justify::Center;
-        add.behave.tooltip = Some("Add a card".into());
+        add.behave.tooltip = Some(tr("Add a card").into_owned());
         add.style.fill = Some(Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
         if let Some(label) = add.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size = 18.0; } }
         ring(&mut add, focus == Some(Spot::OwnAdd));
         buttons.children.push(add);
         if !cards.is_empty() {
             let sending = own.is_some_and(|o| o.sending.is_some());
-            let mut send = text_button(own_send_key(), if sending { "Sending…" } else { "Send" });
+            let mut send = text_button(own_send_key(), &if sending { tr("Sending…") } else { tr("Send") });
             send.size.w = button_w(); send.size.h = fixed(32.0);
-            send.behave.tooltip = Some("Send your cards to the session as one message (Ctrl+Enter)".into());
+            send.behave.tooltip = Some(tr("Send your cards to the session as one message (Ctrl+Enter)").into_owned());
             send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
             ring(&mut send, focus == Some(Spot::OwnSend));
             buttons.children.push(if sending { super::view::dimmed(send) } else { send });
@@ -841,9 +842,9 @@ impl Ui {
             if shown.as_deref() == Some(session.as_str()) { continue; }
             let count: usize = self.questions.list(&session).iter().filter(|s| ids.contains(&s.set.id)).map(Shown::left_count).sum();
             let name = super::permission::name_of(&self.model, &session);
-            let what = if count == 1 { "1 question".to_owned() } else { format!("{count} questions") };
+            let what = if count == 1 { trf("1 question from {0}", &[&name]) } else { trf("{0} questions from {1}", &[&count, &name]) };
             // One notice of the lane (`notices.rs`): its «Show» goes to the session, in whatever project it is.
-            self.notice(super::notices::News::Questions, &session, format!("{what} from {name}"));
+            self.notice(super::notices::News::Questions, &session, what);
         }
         self.rebuild(cx);
     }
@@ -1040,7 +1041,7 @@ impl Ui {
         }
         let pasted = self.pane.as_ref().is_some_and(|o| o.session == session)
             && self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx)).is_some();
-        if !pasted { self.toast_error(format!("Not sent: the terminal of {name} is not shown"), cx); return true; }
+        if !pasted { self.toast_error(trf("Not sent: the terminal of {0} is not shown", &[&name]), cx); return true; }
         self.own_done(&session);
         true
     }
@@ -1145,7 +1146,7 @@ impl Ui {
         }
         let pasted = self.pane.as_ref().is_some_and(|o| o.session == session)
             && self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx)).is_some();
-        if !pasted { self.toast_error(format!("Not sent: the terminal of {name} is not shown"), cx); return true; }
+        if !pasted { self.toast_error(trf("Not sent: the terminal of {0} is not shown", &[&name]), cx); return true; }
         self.ask_part_done(&session, &id, part);
         true
     }

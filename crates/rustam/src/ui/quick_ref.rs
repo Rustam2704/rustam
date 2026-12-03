@@ -22,7 +22,7 @@ use crate::app::Cx;
 use crate::wl::input::InputEvent;
 
 /// The old hub's texts and numbers: a body of 420 x 250, at most 30 results.
-const PLACEHOLDER: &str = "Search projects and sessions";
+const PLACEHOLDER: &str = crate::i18n::tr_key("Search projects and sessions");
 const WIDTH: f32 = 420.0;
 const HEIGHT: f32 = 250.0;
 pub const LIMIT: usize = 30;
@@ -87,7 +87,7 @@ fn row(k: usize, hit: &Hit, chosen: bool) -> Node {
 }
 fn branch(p: &Popup, model: &Model) -> Node {
     let mut col = popup_frame(popup_key(), WIDTH, HEIGHT, p.at);
-    col.children.push(search_field(search_key(), INNER, &p.search, true, PLACEHOLDER));
+    col.children.push(search_field(search_key(), INNER, &p.search, true, &crate::i18n::tr(PLACEHOLDER)));
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
     content.size.w = fill();
     content.flex.gap = 2.0;

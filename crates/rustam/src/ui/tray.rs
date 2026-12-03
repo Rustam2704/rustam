@@ -59,7 +59,9 @@ pub struct Link { sink: Sink }
 
 /// The name of the item: the window's name on the bus, with the instance suffix when there is one.
 pub fn config(instance: Option<&str>) -> Result<TrayConfig, String> {
-    Ok(TrayConfig::new(rustam_instance::bus_name(instance)?, "rustam"))
+    let mut config = TrayConfig::new(rustam_instance::bus_name(instance)?, "rustam");
+    config.translate = |text| crate::i18n::tr(text).into_owned();
+    Ok(config)
 }
 
 impl Ui {

@@ -18,6 +18,7 @@
 //! The ghost is the picture of the held row under the pointer (the old hub's drag icon, `WidgetPaintable` of the row
 //! at the point it was taken by): a node of the window's top stack anchored at the pointer, not a surface of its own.
 //! It moves with the pointer, so a move repaints its old and its new place.
+use crate::i18n::tr;
 use rustam_tree::{Anchor, Fills, Justify, Key, Kind, Node, Overlay, Point, RectPx};
 use super::Ui;
 use super::model::split_sections;
@@ -171,7 +172,7 @@ impl Ui {
         match held.list {
             List::Pinned => {
                 let Some(dir) = self.model.projects.iter().find(|p| p.id == held.id).map(|p| p.dir.clone()) else { return true };
-                self.registry_call("Could not reorder", cx, |sink| sink.move_pinned(&dir, to));
+                self.registry_call(&tr("Could not reorder"), cx, |sink| sink.move_pinned(&dir, to));
             }
             List::Open => {
                 let mut order = order;

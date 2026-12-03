@@ -1,5 +1,6 @@
 //! The states of one terminal view and the pure rules that move between them.
 
+use crate::i18n::{tr, tr_key, tr_known, trf};
 use rustam_proto::ProgramState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +60,7 @@ pub fn next(state: &PaneState, ev: &Ev) -> PaneState {
         (_, Ev::TooSlow) => S::TooSlow,
         (S::Ended(_), Ev::Closed(_) | Ev::Closing) => state.clone(),
         (_, Ev::Closed(r)) => S::Closed(r.clone()),
-        (_, Ev::Closing) => S::Closed("the session is closing".into()),
+        (_, Ev::Closing) => S::Closed(tr_key("the session is closing").into()),
         (S::Connecting, Ev::Welcome) => S::Snapshot,
         (S::Snapshot, Ev::SnapshotEnd) => S::Live,
         (S::Connecting | S::Snapshot, Ev::Busy) => S::Busy,
@@ -89,22 +90,22 @@ pub fn status_text(state: &PaneState, end_shown_outside: bool) -> Option<String>
     use PaneState as S;
     Some(match state {
         S::Ended(ProgramState::Exited { .. } | ProgramState::Leftover) if end_shown_outside => return None,
-        S::Connecting => "Connecting…".into(),
-        S::Snapshot => "Loading…".into(),
+        S::Connecting => tr("Connecting…").into_owned(),
+        S::Snapshot => tr("Loading…").into_owned(),
         S::Live => return None,
-        S::Busy => "The session is open in another window. Press Enter to take it here".into(),
-        S::Evicted => "The session was taken by another window. Press Enter to take it back".into(),
-        S::TooSlow => "Disconnected: the window could not keep up with the output. Press Enter to reconnect".into(),
-        S::Closed(reason) => format!("Disconnected: {reason}. Press Enter to reconnect"),
-        S::Refused(reason) => format!("The session refused: {reason}"),
-        S::PeerNewer => "The session was started by a newer version".into(),
-        S::Ended(ProgramState::Exited { code: Some(n), .. }) => format!("Session exited with code {n}"),
+        S::Busy => tr("The session is open in another window. Press Enter to take it here").into_owned(),
+        S::Evicted => tr("The session was taken by another window. Press Enter to take it back").into_owned(),
+        S::TooSlow => tr("Disconnected: the window could not keep up with the output. Press Enter to reconnect").into_owned(),
+        S::Closed(reason) => trf("Disconnected: {0}. Press Enter to reconnect", &[&tr_known(reason)]),
+        S::Refused(reason) => trf("The session refused: {0}", &[reason]),
+        S::PeerNewer => tr("The session was started by a newer version").into_owned(),
+        S::Ended(ProgramState::Exited { code: Some(n), .. }) => trf("Session exited with code {0}", &[&n]),
         S::Ended(ProgramState::Exited { code: None, signal: Some(s) }) => {
-            format!("Session killed by signal {s}")
+            trf("Session killed by signal {0}", &[&s])
         }
-        S::Ended(ProgramState::Exited { .. }) => "Session ended".into(),
-        S::Ended(ProgramState::CloseRequested) => "The session was asked to close".into(),
-        S::Ended(ProgramState::Leftover) => "Processes left".into(),
+        S::Ended(ProgramState::Exited { .. }) => tr("Session ended").into_owned(),
+        S::Ended(ProgramState::CloseRequested) => tr("The session was asked to close").into_owned(),
+        S::Ended(ProgramState::Leftover) => tr("Processes left").into_owned(),
         S::Ended(ProgramState::Running) => return None,
     })
 }

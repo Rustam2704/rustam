@@ -36,6 +36,7 @@ use super::Ui;
 use super::account::{Act, Row, pipe};
 use super::dialog::{Button, Dialog, DialogAct};
 use super::toast::ToastButton;
+use crate::i18n::{tr, tr_known, trf};
 
 /// A check is made at an opening of the menu when the last began more than this ago.
 pub const MENU_AGE: Duration = Duration::from_secs(60 * 60);
@@ -320,11 +321,11 @@ impl Update {
     /// What the Settings page shows of this window; read once, when the page opens.
     pub fn about(&self) -> About {
         let line = match (self.mode, self.own_id.as_deref()) {
-            (Mode::Updating, _) => "Installed from a release; it updates itself from the account menu.".to_owned(),
-            (Mode::Developer, id) => format!("A developer build installed by xtask ({}).", id.unwrap_or("unknown")),
+            (Mode::Updating, _) => tr("Installed from a release; it updates itself from the account menu.").into_owned(),
+            (Mode::Developer, id) => trf("A developer build installed by xtask ({0}).", &[&id.map_or_else(|| tr("unknown"), |id| id.to_owned().into())]),
             (Mode::Outside, _) => {
                 let folder = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|p| p.display().to_string()));
-                format!("Not installed: it runs from {}.", folder.as_deref().unwrap_or("an unknown folder"))
+                trf("Not installed: it runs from {0}.", &[&folder.as_deref().map_or_else(|| tr("an unknown folder"), |folder| folder.to_owned().into())])
             }
         };
         let previous = if self.mode == Mode::Outside { None } else { self.hooks.as_ref().and_then(|hooks| (hooks.previous)().map(|(id, label)| (id.clone(), label, (hooks.known)(&id).takes_over))) };
@@ -356,28 +357,28 @@ impl Update {
                 State::Ready { version, .. } => version.clone(),
                 _ => self.current_known.as_ref().map_or(id, |known| known.name.clone()),
             };
-            rows.push(Row::new(format!("Restart on rustam {title}"), Act::Restart, "system-reboot-symbolic"));
+            rows.push(Row::new(trf("Restart on rustam {0}", &[&title]), Act::Restart, "system-reboot-symbolic"));
         }
         if self.mode != Mode::Updating { return rows; }
-        let update = |version: &str| Row::new(format!("Update to {version}"), Act::Update, "folder-download-symbolic");
-        let notes = |version: &str| Row::new(format!("What's new in {version}"), Act::Notes, "help-about-symbolic").muted();
+        let update = |version: &str| Row::new(trf("Update to {0}", &[&version]), Act::Update, "folder-download-symbolic");
+        let notes = |version: &str| Row::new(trf("What's new in {0}", &[&version]), Act::Notes, "help-about-symbolic").muted();
         match &self.state {
-            State::Idle if self.checking => rows.push(Row::new("Checking for updates…", Act::Check, "view-refresh-symbolic").off(None)),
+            State::Idle if self.checking => rows.push(Row::new(tr("Checking for updates…"), Act::Check, "view-refresh-symbolic").off(None)),
             State::Idle => {
                 rows.push(match &self.failed {
-                    Some(why) => Row { tip: Some(format!("The last check failed: {why}")), ..Row::new("Can't check for updates", Act::Check, "view-refresh-symbolic") },
-                    None => Row::new("Check for updates", Act::Check, "view-refresh-symbolic"),
+                    Some(why) => Row { tip: Some(trf("The last check failed: {0}", &[why])), ..Row::new(tr("Can't check for updates"), Act::Check, "view-refresh-symbolic") },
+                    None => Row::new(tr("Check for updates"), Act::Check, "view-refresh-symbolic"),
                 });
             }
             State::Available(release) if self.crashed(release) => {
-                let tip = format!("rustam {} closed unexpectedly after the last update, and rustam went back to {}. This tries it again.", release.version, name(&self.own));
-                rows.push(Row { tip: Some(tip), ..Row::new(format!("Update to {} (failed last time)", release.version), Act::Update, "folder-download-symbolic") });
+                let tip = trf("rustam {0} closed unexpectedly after the last update, and rustam went back to {1}. This tries it again.", &[&release.version, &name(&self.own)]);
+                rows.push(Row { tip: Some(tip), ..Row::new(trf("Update to {0} (failed last time)", &[&release.version]), Act::Update, "folder-download-symbolic") });
                 rows.push(notes(&release.version));
             }
             State::Available(release) => { rows.push(update(&release.version)); rows.push(notes(&release.version)); }
-            State::NoBuild(version) => rows.push(Row::new(format!("No build of {version} for this system"), Act::Update, "folder-download-symbolic").off(Some(format!("Platform: {}", feed::platform())))),
+            State::NoBuild(version) => rows.push(Row::new(trf("No build of {0} for this system", &[version]), Act::Update, "folder-download-symbolic").off(Some(trf("Platform: {0}", &[&feed::platform()])))),
             State::Downloading(release, step) => {
-                let label = match step { Step::Percent(n) => format!("Downloading {}… {n} %", release.version), Step::Installing => "Installing…".to_owned() };
+                let label = match step { Step::Percent(n) => trf("Downloading {0}… {1} %", &[&release.version, &n]), Step::Installing => tr("Installing…").into_owned() };
                 rows.push(Row::new(label, Act::Update, "folder-download-symbolic").off(None));
                 rows.push(notes(&release.version));
             }
@@ -416,7 +417,7 @@ impl Ui {
     /// The window hands over to build `id`, unless something in it would be lost (the one path of "Restart to update"
     /// and of "Go back" of the Settings page).
     pub(super) fn restart_on(&mut self, id: String, cx: &mut Cx) {
-        if let Some(why) = self.busy() { self.toast(format!("Can't restart now: {why}"), cx); return; }
+        if let Some(why) = self.busy() { self.toast(trf("Can't restart now: {0}", &[&tr_known(why)]), cx); return; }
         cx.hand_over(HandOverAsk { id, answer: None, rest: Vec::new() });
     }
     /// "Check for updates": a check now, which answers with a toast.
@@ -432,15 +433,15 @@ impl Ui {
         if older == 0 { self.update_download_now(cx); return; }
         let version = &release.version;
         let body = if older == 1 {
-            format!("1 running session was started by an older rustam and will not be shown by {version} until it is ended and resumed. It keeps running.")
+            trf("1 running session was started by an older rustam and will not be shown by {0} until it is ended and resumed. It keeps running.", &[version])
         } else {
-            format!("{older} running sessions were started by an older rustam and will not be shown by {version} until they are ended and resumed. They keep running.")
+            trf("{0} running sessions were started by an older rustam and will not be shown by {1} until they are ended and resumed. They keep running.", &[&older, version])
         };
         let buttons = vec![
-            Button { label: "Update now".into(), act: DialogAct::UpdateNow, danger: false },
-            Button { label: "Later".into(), act: DialogAct::Close, danger: false },
+            Button { label: tr("Update now").into_owned(), act: DialogAct::UpdateNow, danger: false },
+            Button { label: tr("Later").into_owned(), act: DialogAct::Close, danger: false },
         ];
-        self.open_dialog(Dialog::alert(format!("Update to {version}?"), body, buttons), cx);
+        self.open_dialog(Dialog::alert(trf("Update to {0}?", &[version]), body, buttons), cx);
     }
     /// The download starts on a worker (the click on "Update to <version>", or "Update now" of its question).
     pub(super) fn update_download_now(&mut self, cx: &mut Cx) { self.begin_download(false, cx); }
@@ -453,7 +454,7 @@ impl Ui {
         self.update.told = 0;
         self.update.resumed = resumed;
         self.update.state = State::Downloading(release.clone(), Step::Percent(0));
-        if !resumed { self.toast_step(format!("Downloading rustam {}\u{2026} 0 %", release.version), cx); }
+        if !resumed { self.toast_step(trf("Downloading rustam {0}… 0 %", &[&release.version]), cx); }
         (hooks.spawn.clone())(Box::new(move || {
             let mut last = None;
             let progress = mail.clone();
@@ -469,10 +470,10 @@ impl Ui {
     pub fn toast_start_failed(&mut self, id: &str, line: String, why: Option<&str>, unit: Option<&str>, cx: &mut Cx) {
         let (title, body) = crate::takeover::failed_details(id, &name(&self.update.own), why, unit);
         let action = move |ui: &mut Ui, cx: &mut Cx| {
-            let close = Button { label: "Close".into(), act: DialogAct::Close, danger: false };
+            let close = Button { label: tr("Close").into_owned(), act: DialogAct::Close, danger: false };
             ui.open_dialog(Dialog::alert(title, body, vec![close]), cx);
         };
-        self.toast_button_with(line, true, Some(ToastButton { label: "Details".into(), action: Box::new(action) }), cx);
+        self.toast_button_with(line, true, Some(ToastButton { label: tr("Details").into_owned(), action: Box::new(action) }), cx);
     }
     /// "What's new in …": the page of the release notes opens in the browser.
     pub(super) fn update_notes(&mut self, cx: &mut Cx) {
@@ -480,10 +481,10 @@ impl Ui {
             State::Available(release) | State::Downloading(release, _) => release.notes_url.clone(),
             _ => return,
         };
-        if !url.starts_with("https://") { self.toast_error("The release notes have no web address to open", cx); return; }
+        if !url.starts_with("https://") { self.toast_error(tr("The release notes have no web address to open"), cx); return; }
         let mut command = std::process::Command::new("xdg-open");
         command.arg(url);
-        if let Err(error) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { self.toast_error(format!("Could not open the release notes: {error}"), cx); }
+        if let Err(error) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { self.toast_error(trf("Could not open the release notes: {0}", &[&error]), cx); }
     }
 
     /// What the workers said, taken in `wake`; true when the screen changes.
@@ -507,11 +508,11 @@ impl Ui {
                         let text = why.text(&rustam_update::app::RUSTAM);
                         self.update.failed = Some(text.clone());
                         // A failure nobody asked about is not told (the row's tip keeps it).
-                        if manual { self.toast_error(format!("Can't check for updates: {text}"), cx); }
+                        if manual { self.toast_error(trf("Can't check for updates: {0}", &[&text]), cx); }
                         return true;
                     }
                     Check::UpToDate => {
-                        if manual { self.toast(format!("rustam {} is up to date", name(&self.update.own)), cx); }
+                        if manual { self.toast(trf("rustam {0} is up to date", &[&name(&self.update.own)]), cx); }
                         State::Idle
                     }
                     Check::Available(release) => State::Available(release),
@@ -533,9 +534,9 @@ impl Ui {
                 // The toast says it at once and then once per 5 %, so each line is a real change.
                 let line = match step {
                     _ if self.update.resumed => None,
-                    Step::Percent(n) if n >= self.update.told.saturating_add(5) => { self.update.told = n; Some(format!("Downloading rustam {version}\u{2026} {n} %")) }
+                    Step::Percent(n) if n >= self.update.told.saturating_add(5) => { self.update.told = n; Some(trf("Downloading rustam {0}… {1} %", &[&version, &n])) }
                     Step::Percent(_) => None,
-                    Step::Installing => Some(format!("Installing rustam {version}\u{2026}")),
+                    Step::Installing => Some(trf("Installing rustam {0}…", &[&version])),
                 };
                 if let Some(line) = line { self.toast_step(line, cx); }
                 true
@@ -551,7 +552,7 @@ impl Ui {
                     Err(FetchError::Transport(_)) if resumed => { self.update.state = State::Available(release); return true; }
                     Err(error) => {
                         self.update.state = State::Available(release.clone());
-                        self.toast_error(format!("Update to {} failed: {}", release.version, error.text()), cx);
+                        self.toast_error(trf("Update to {0} failed: {1}", &[&release.version, &error.text()]), cx);
                         return true;
                     }
                 };
@@ -568,8 +569,8 @@ impl Ui {
                 // The window stays. The build is added (and held while this window lives), `current` is not touched: a
                 // build becomes current only through the hand-over of "Restart now" or "Restart on …", whose window is
                 // on trial under its guard. A plain next start is never an unguarded first start of a new build.
-                let button = ToastButton { label: "Restart now".into(), action: Box::new(|ui, cx| ui.update_restart(cx)) };
-                self.toast_button_with(format!("rustam {} is installed \u{2014} restart to use it", release.version), false, Some(button), cx);
+                let button = ToastButton { label: tr("Restart now").into_owned(), action: Box::new(|ui, cx| ui.update_restart(cx)) };
+                self.toast_button_with(trf("rustam {0} is installed — restart to use it", &[&release.version]), false, Some(button), cx);
                 true
             }
         }

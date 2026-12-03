@@ -18,6 +18,7 @@ use rustam_tree::{Color, Key};
 use super::Ui;
 use super::menu::{Act, Item};
 use crate::app::Cx;
+use crate::i18n::{tr, trf};
 
 /// What a notice tells of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +77,7 @@ impl Ui {
         let newest = self.notices.newest()?;
         let more = self.notices.len() - 1;
         let look = super::permission::LaneLook::grey();
-        Some(super::permission::lane_strip(strip_key(), &look, "✉", newest.words.clone(), (more > 0).then(|| format!("+{more} more waiting")), "Go to the session and show what it sent", Some(newest.order)))
+        Some(super::permission::lane_strip(strip_key(), &look, "✉", newest.words.clone(), (more > 0).then(|| trf("+{0} more waiting", &[&more])), tr("Go to the session and show what it sent").into_owned(), Some(newest.order)))
     }
     /// The lines of the lane's list: every ask that waits, the longest first, then every notice, the newest first.
     pub(super) fn lane_items(&self) -> Vec<Item> {

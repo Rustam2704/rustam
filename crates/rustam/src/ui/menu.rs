@@ -22,6 +22,7 @@ use super::model::{BgRow, Model, ProjectRow, SessionRow};
 use super::view::{background_key, dimmed, project_key, session_key};
 use super::widgets::{fill, fixed, text, vscroll};
 use crate::app::{Board, Cx};
+use crate::i18n::{tr, tr_key, trf};
 
 pub const WIDTH: f32 = 230.0;
 pub const ROW: f32 = 30.0;
@@ -81,7 +82,7 @@ pub struct Item {
 /// What the owner may do to the registry and the files, as the items are made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rights { pub write: bool, pub delete: bool }
-const NO_DELETE: &str = "Deleting is off: this window may not change the project list";
+const NO_DELETE: &str = tr_key("Deleting is off: this window may not change the project list");
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
     pub anchor: Point, pub target: Target, pub items: Vec<Item>,
@@ -143,28 +144,28 @@ const EDGE: f32 = 8.0;
 pub(super) fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None, shown: None } }
 /// The red "Delete…": it works when `works` and the right to delete is given; without the right it says why.
 fn delete_item(works: bool, rights: Rights) -> Item {
-    Item { label: "Delete…", act: (works && rights.delete).then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE), shown: None }
+    Item { label: tr_key("Delete…"), act: (works && rights.delete).then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE), shown: None }
 }
 /// The list of the page's "Send to session" when several sessions run (original `project_page.rs:551`): one item per
 /// live session, "name — folder". `targets` are `Ui::live_targets`.
 fn send_items(targets: Vec<(u64, String, String)>) -> Vec<Item> {
-    targets.into_iter().map(|(row, _, label)| Item { label: "Send to session", act: Some(Act::SendTo(row)), danger: false, why: None, shown: Some(label) }).collect()
+    targets.into_iter().map(|(row, _, label)| Item { label: tr_key("Send to session"), act: Some(Act::SendTo(row)), danger: false, why: None, shown: Some(label) }).collect()
 }
 /// "Delete…" of a saved conversation: it works only with the right to delete and with a known transcript; without the
 /// right it says why.
 fn delete_conversation(s: &SessionRow, rights: Rights) -> Item { delete_item(s.claude.is_some() && s.transcript.is_some(), rights) }
 
 /// The original's tooltip of "Move to project…" while the conversation runs (`workspace.rs:587`, `:624`).
-pub const CLOSE_FIRST: &str = "Close the session first";
+pub const CLOSE_FIRST: &str = tr_key("Close the session first");
 /// Why "Move to project…" is off without the right to delete (the move leaves a copy in the trash and changes Claude
 /// Code's folder: the same right).
-pub const NO_MOVE: &str = "Moving is off: this window may not change the project list";
+pub const NO_MOVE: &str = tr_key("Moving is off: this window may not change the project list");
 /// "Move to project…": the conversation must be known and not run (an open session whose program runs, a conversation
 /// running in another terminal), and the right to delete must be given; each refusal says why.
 fn move_to(s: &SessionRow, rights: Rights) -> Item {
     let runs = s.foreign_pid.is_some() || (s.terminal.is_some() && !super::view::ended(s));
     let why = if runs { Some(CLOSE_FIRST) } else if !rights.delete { Some(NO_MOVE) } else { None };
-    Item { label: "Move to project…", act: (why.is_none() && s.claude.is_some()).then_some(Act::MoveTo), danger: false, why, shown: None }
+    Item { label: tr_key("Move to project…"), act: (why.is_none() && s.claude.is_some()).then_some(Act::MoveTo), danger: false, why, shown: None }
 }
 
 /// What the window can do now: a project folder is known; a running session of ours can be asked to close;
@@ -175,13 +176,13 @@ fn project_items(p: &ProjectRow, rights: Rights, unreadable: bool) -> Vec<Item> 
     let (known, writable) = (!p.dir.as_os_str().is_empty(), rights.write);
     let writer = |label, act, works| registry_item(label, act, works, writable, unreadable);
     vec![
-        writer(if p.pinned { "Unpin" } else { "Pin" }, Act::Pin, writable),
-        writer(if p.archived { "Unarchive" } else { "Archive" }, Act::Archive, writable),
-        item("Open folder", Act::OpenFolder, known),
-        item("New project here…", Act::NewProjectHere, known),
-        item("Copy path", Act::CopyPath, known),
-        item("Copy reference", Act::CopyReference, known),
-        writer("Icon…", Act::Icon, writable && known),
+        writer(if p.pinned { tr_key("Unpin") } else { tr_key("Pin") }, Act::Pin, writable),
+        writer(if p.archived { tr_key("Unarchive") } else { tr_key("Archive") }, Act::Archive, writable),
+        item(tr_key("Open folder"), Act::OpenFolder, known),
+        item(tr_key("New project here…"), Act::NewProjectHere, known),
+        item(tr_key("Copy path"), Act::CopyPath, known),
+        item(tr_key("Copy reference"), Act::CopyReference, known),
+        writer(tr_key("Icon…"), Act::Icon, writable && known),
         delete_item(known, rights),
     ]
 }
@@ -192,15 +193,15 @@ fn registry_item(label: &'static str, act: Act, works: bool, writable: bool, unr
 }
 /// "Rename…": the name goes to the registry. Always offered (the old hub's), except while the registry file cannot be
 /// read: then it is dimmed and says why.
-fn rename_item(unreadable: bool) -> Item { registry_item("Rename…", Act::Rename, !unreadable, !unreadable, unreadable) }
+fn rename_item(unreadable: bool) -> Item { registry_item(tr_key("Rename…"), Act::Rename, !unreadable, !unreadable, unreadable) }
 /// `reader`: the row is a reader tab (`Model::readers`); `unreadable`: as `project_items`.
 fn session_items(s: &SessionRow, reader: bool, rights: Rights, unreadable: bool) -> Option<Vec<Item>> {
     // A dead tab's card is a tab whose program ended: its menu is the tab's, and its "Close" lets the tab go (as "Discard").
     Some(if s.terminal.is_some() || s.card.is_some() {
         vec![
-            item("Close", Act::Close, s.own.is_some() || s.card.is_some()),
-            item("Copy reference", Act::CopyReference, s.claude.is_some()),
-            item("Continue in new session…", Act::ContinueNew, s.claude.is_some()),
+            item(tr_key("Close"), Act::Close, s.own.is_some() || s.card.is_some()),
+            item(tr_key("Copy reference"), Act::CopyReference, s.claude.is_some()),
+            item(tr_key("Continue in new session…"), Act::ContinueNew, s.claude.is_some()),
             rename_item(unreadable),
             move_to(s, rights),
             // An open session: its conversation must be known (the original's menu has it for a row with an id).
@@ -209,23 +210,23 @@ fn session_items(s: &SessionRow, reader: bool, rights: Rights, unreadable: bool)
     } else {
         // A reader tab (the open row that says "Read-only") has "Close", then the saved conversation's menu (the old hub's
         // open row of a reader, `workspace.rs:575-577`).
-        let close = reader.then(|| item("Close", Act::Close, true));
+        let close = reader.then(|| item(tr_key("Close"), Act::Close, true));
         close.into_iter().chain([
-            item("Resume", Act::Resume, s.claude.is_some()),
-            item("Read", Act::Read, s.transcript.is_some()),
-            item("Fork", Act::Fork, s.claude.is_some()),
-            item("Copy reference", Act::CopyReference, s.claude.is_some()),
-            item("Send reference to current session", Act::SendReference, s.claude.is_some()),
-            item("Continue in new session…", Act::ContinueNew, s.claude.is_some()),
+            item(tr_key("Resume"), Act::Resume, s.claude.is_some()),
+            item(tr_key("Read"), Act::Read, s.transcript.is_some()),
+            item(tr_key("Fork"), Act::Fork, s.claude.is_some()),
+            item(tr_key("Copy reference"), Act::CopyReference, s.claude.is_some()),
+            item(tr_key("Send reference to current session"), Act::SendReference, s.claude.is_some()),
+            item(tr_key("Continue in new session…"), Act::ContinueNew, s.claude.is_some()),
             rename_item(unreadable),
-            item("Show location", Act::ShowLocation, s.transcript.is_some()),
+            item(tr_key("Show location"), Act::ShowLocation, s.transcript.is_some()),
             move_to(s, rights),
             delete_conversation(s, rights),
         ]).collect()
     })
 }
 fn background_items(b: &BgRow) -> Vec<Item> {
-    vec![item("Attach", Act::Attach, !b.job.is_empty()), item("Stop background job", Act::StopJob, !b.job.is_empty())]
+    vec![item(tr_key("Attach"), Act::Attach, !b.job.is_empty()), item(tr_key("Stop background job"), Act::StopJob, !b.job.is_empty())]
 }
 /// The items of the row `target` stands for in `model`; `None` when the row is not there (or has no menu).
 pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Item>> {
@@ -352,7 +353,8 @@ fn item_node(k: usize, it: &Item, width: f32) -> Node {
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     let color = if it.danger { super::widgets::DANGER } else { super::widgets::TEXT };
     // Ends in "…" only when the window is narrower than the menu's own width.
-    n.children.push(text(key.child_text("label"), it.shown.as_deref().unwrap_or(it.label), color, 13.0, true));
+    let shown = match it.shown.as_deref() { Some(name) => std::borrow::Cow::Borrowed(name), None => tr(it.label) };
+    n.children.push(text(key.child_text("label"), shown, color, 13.0, true));
     if it.act.is_some() { return n; }
     // Dimmed to the eye as the old hub's insensitive popover button is (libadwaita's `filter: opacity(50%)`; a red Delete
     // goes grey first, `style.css` `destructive-action:disabled`). An item that knows why it is off still takes the click,
@@ -573,12 +575,12 @@ impl Ui {
                 let mut command = std::process::Command::new("xdg-open");
                 command.arg(dir);
                 let result = (self.link.hooks.spawn)(self.handle.as_ref(), command);
-                self.set_command_note(result.err().map(|e| format!("Could not open the folder: {e}")));
+                self.set_command_note(result.err().map(|e| trf("Could not open the folder: {0}", &[&e])));
             }
             (Act::CopyPath, Target::Project(id)) => {
                 if let Some(p) = self.model.projects.iter().find(|p| p.id == id) {
                     cx.copy(Board::Clipboard, p.dir.display().to_string());
-                    self.toast("Path copied!", cx);
+                    self.toast(tr("Path copied!"), cx);
                 }
             }
             (Act::NewProjectHere, Target::Project(id)) => { self.open_new_project_here(id, cx); }
@@ -595,7 +597,8 @@ impl Ui {
             (Act::StopJob, Target::Background(id)) => self.stop_background(id, cx),
             (Act::Rename, Target::Session(id)) => {
                 let Some(name) = self.model.sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()) else { return };
-                self.open_dialog(Dialog::prompt("Rename session", "Name", &name, "Rename", DialogAct::Rename(Target::Session(id))), cx);
+                self.open_dialog(Dialog::prompt(tr("Rename session"), tr("Name"), &name, tr("Rename"), DialogAct
+::Rename(Target::Session(id))), cx);
             }
             (Act::Close, Target::Session(id)) => {
                 let row = self.model.sessions.iter().find(|s| s.id == id);
@@ -651,7 +654,7 @@ impl Ui {
     /// The menu of the reader's text at the point `at` (device pixels), as the GTK view of the old hub's reader had it: Copy
     /// (dimmed without a selection), Select All. A menu already open is replaced, as for the rows.
     pub(super) fn open_reader_menu(&mut self, at: Point, copy: bool, cx: &mut Cx) {
-        let items = vec![item("Copy", Act::ReaderCopy, copy), item("Select All", Act::ReaderSelectAll, true)];
+        let items = vec![item(tr_key("Copy"), Act::ReaderCopy, copy), item(tr_key("Select All"), Act::ReaderSelectAll, true)];
         self.show_menu(Menu { anchor: at, around: None, target: Target::Reader, items, actions: false, sends: false, width: WIDTH });
         self.rebuild(cx);
     }

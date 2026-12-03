@@ -4,6 +4,7 @@
 //! Who owns what: the pid is on the row (`SessionRow::foreign_pid`, from the store's live record); the card is drawn by
 //! `view::foreign_card`; "Read" is `ViewState::reading` (the reader opens for that row only until the selection changes).
 //! The calls to the outside world (the window activation, the start of the monitor) are `Hooks`, replaceable in tests.
+use crate::i18n::{tr, trf};
 use super::Ui;
 use super::view::selected_foreign;
 use crate::app::Cx;
@@ -38,7 +39,7 @@ impl Ui {
                 Err(error) => last = Some(error.to_string()),
             }
         }
-        self.set_command_note((!started).then(|| format!("Could not open a process monitor for pid {pid}: {}", last.unwrap_or_else(|| "no commands".into()))));
+        self.set_command_note((!started).then(|| trf("Could not open a process monitor for pid {0}: {1}", &[&pid, &last.unwrap_or_else(|| tr("no commands").into_owned())])));
         true
     }
     /// "Read": the reader of this conversation takes the work area in place of the card.

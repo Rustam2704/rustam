@@ -33,6 +33,7 @@ use chrono::{DateTime, Local};
 use rustam_data::store::usage::{self as store, CLAUDE_WEEK, Pool};
 use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Side, Stroke, logical_px};
 use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Transform};
+use crate::i18n::{tr, tr_key, tr_known, trf};
 use crate::wl::Win;
 use super::account::pipe;
 use super::text::rgba;
@@ -91,7 +92,7 @@ pub fn refresh_key() -> Key { Key::from_text("usage-refresh") }
 
 /// The tooltip of a limit: its long name, then "resets Thu 03:00 · 77% remaining".
 fn tooltip(pool: &Pool) -> String {
-    let remaining = pool.used_percent.map(|p| format!("{:.0}% remaining", (100.0 - p).clamp(0.0, 100.0)));
+    let remaining = pool.used_percent.map(|p| trf("{0}% remaining", &[&format!("{:.0}", (100.0 - p).clamp(0.0, 100.0))]));
     let tail = [Some(pool.detail.clone()).filter(|d| !d.is_empty()), remaining].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     if tail.is_empty() { pool.name.clone() } else { format!("{}\n{tail}", pool.name) }
 }
@@ -107,8 +108,8 @@ impl Source {
     fn title(self) -> &'static str {
         match self {
             Source::Claude => "Claude", Source::Codex => "Codex",
-            Source::AgySecond => "Antigravity · second", Source::AgyMain => "Antigravity · main",
-            Source::FlowSecond => "Flow · second", Source::FlowMain => "Flow · main",
+            Source::AgySecond => tr_key("Antigravity · second"), Source::AgyMain => tr_key("Antigravity · main"),
+            Source::FlowSecond => tr_key("Flow · second"), Source::FlowMain => tr_key("Flow · main"),
         }
     }
     /// A reading younger than this is not asked again at an opening; `None`: the source is read at every opening.
@@ -159,8 +160,8 @@ fn model_split(pools: &[Pool]) -> Option<(&Pool, f64, f64)> {
 /// tooltips of the ring and of the week's rows. `None` without a week.
 fn week_line(pools: &[Pool]) -> Option<String> {
     let week = pools.iter().find(|p| p.name == CLAUDE_WEEK)?.used_percent?;
-    let mut line = format!("Week {week:.0}%");
-    if let Some((model, own, share)) = model_split(pools) { line += &format!(" · {} {own:.0}% of its limit ({share:.0}% of the week)", model.short); }
+    let mut line = trf("Week {0}%", &[&format!("{week:.0}")]);
+    if let Some((model, own, share)) = model_split(pools) { line += &format!(" · {}", trf("{0} {1}% of its limit ({2}% of the week)", &[&model.short, &format!("{own:.0}"), &format!("{share:.0}")])); }
     Some(line)
 }
 /// The arcs of Claude's week: the share of the week that one model's use takes (in the colour of the model's own
@@ -266,7 +267,7 @@ pub struct Usage {
     pub no_loop: bool,
 }
 /// Why a worker's job could not start: the channel into the window's loop did not come up (`account::pipe`).
-pub(super) const NO_LOOP: &str = "the window is not attached to its loop";
+pub(super) const NO_LOOP: &str = tr_key("the window is not attached to its loop");
 impl Usage {
     /// The `--sample` window: made-up limits in the shapes the sources give since 25.11.2026, nothing is read. Claude:
     /// the week and Fable's part of it (no 5-hour window); Antigravity: a week in use and an unused one.
@@ -367,8 +368,8 @@ impl Usage {
         let places = self.places.clone();
         std::thread::spawn(move || {
             let result = match places {
-                Some(places) => std::panic::catch_unwind(|| source.fetch(&places)).unwrap_or_else(|_| Err("worker panicked".into())),
-                None => Err("the window has no folders to read from".into()),
+                Some(places) => std::panic::catch_unwind(|| source.fetch(&places)).unwrap_or_else(|_| Err(tr_key("worker panicked").into())),
+                None => Err(tr_key("the window has no folders to read from").into()),
             };
             let _ = tx.send((source, result));
         });
@@ -412,8 +413,8 @@ impl Usage {
     pub fn set_clock(&mut self, at: Instant, wall: DateTime<Local>) { self.clock = Some((at, wall)); }
     /// The footer: "Refreshing…" while a non-Claude reading goes, else when the last one came back.
     fn footer_text(&self) -> String {
-        if Source::ALL.iter().any(|source| *source != Source::Claude && self.slots[source.index()].reading) { return "Refreshing…".into(); }
-        self.updated.map_or_else(|| "Not updated yet".into(), |at| format!("Updated {}", at.format("%H:%M")))
+        if Source::ALL.iter().any(|source| *source != Source::Claude && self.slots[source.index()].reading) { return tr("Refreshing…").into_owned(); }
+        self.updated.map_or_else(|| tr("Not updated yet").into_owned(), |at| trf("Updated {0}", &[&at.format("%H:%M")]))
     }
     /// A reading is done. An error keeps the numbers of the last good reading. True when the screen changes.
     pub fn finish(&mut self, source: Source, result: Result<Vec<Pool>, String>, now: Instant) -> bool {
@@ -448,11 +449,11 @@ impl Usage {
     fn tooltip(&self) -> String {
         let slot = &self.slots[0];
         let (Some(line), Some(week)) = (week_line(&slot.pools), slot.pools.iter().find(|p| p.name == CLAUDE_WEEK)) else {
-            return if slot.reading { "Claude week: loading…".into() } else if let Some(error) = &slot.error { format!("Claude week: not read — {error}") } else { "Usage: click to read".into() };
+            return if slot.reading { tr("Claude week: loading…").into_owned() } else if let Some(error) = &slot.error { trf("Claude week: not read — {0}", &[&tr_known(error)]) } else { tr("Usage: click to read").into_owned() };
         };
         let mut tip = format!("Claude\n{line}");
         if !week.detail.is_empty() { tip += &format!("\n{}", week.detail); }
-        if let Some(error) = &slot.error { tip += &format!(" (last refresh failed: {error})"); }
+        if let Some(error) = &slot.error { tip += &format!(" {}", trf("(last refresh failed: {0})", &[&tr_known(error)])); }
         tip
     }
     /// The button in the top row of the session column: the ring as a picture.
@@ -499,7 +500,7 @@ impl Usage {
         row.children.push(short);
         if pool.used_percent.is_none() {
             // no number to draw: a limit that is switched off, or a row the source prints without saying what it counts
-            let off = text(key.child_text("off"), if pool.detail == "disabled" { "off" } else { pool.detail.as_str() }, MUTED, 11.0, true);
+            let off = text(key.child_text("off"), if pool.detail == "disabled" { tr("off") } else { std::borrow::Cow::Borrowed(pool.detail.as_str()) }, MUTED, 11.0, true);
             row.children.push(off);
             return (24.0, row);
         }
@@ -538,7 +539,7 @@ impl Usage {
     fn entries(&self, columns: Columns) -> Vec<(f32, Node)> {
         let mut out = Vec::new();
         if !self.slots.iter().any(|s| s.answered) {
-            out.push(Self::message(Key::from_text("usage-empty"), "Open to load usage", MUTED));
+            out.push(Self::message(Key::from_text("usage-empty"), &tr("Open to load usage"), MUTED));
             return out;
         }
         for source in Source::ALL {
@@ -549,7 +550,7 @@ impl Usage {
             head.size.w = fill(); head.size.h = fixed(26.0);
             head.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
             head.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 0.0 };
-            head.children.push(text(key.child_text("title"), source.title(), TEXT, 12.0, true));
+            head.children.push(text(key.child_text("title"), tr(source.title()), TEXT, 12.0, true));
             let credits = slot.pools.first().filter(|_| source.one_line());
             if let Some(pool) = credits {
                 head.children.push(text(key.child_text("credits"), pool.short.as_str(), TEXT, 12.0, false));
@@ -560,7 +561,7 @@ impl Usage {
             if !source.one_line() { for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool, &slot.pools, wall, columns)); } }
             let note = key.child_text("note");
             if let Some(error) = &slot.error {
-                let line = if slot.pools.is_empty() { error.clone() } else { format!("Not updated — the last read failed: {error}") };
+                let line = if slot.pools.is_empty() { tr_known(error).into_owned() } else { trf("Not updated — the last read failed: {0}", &[&tr_known(error)]) };
                 let mut message = Self::message(note, &line, super::widgets::DANGER);
                 message.1.behave.tooltip = Some(line);
                 out.push(message);
@@ -603,7 +604,7 @@ impl Usage {
         button.style.radius = 6.0;
         button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-        button.children.push(text(refresh_key().child_text("label"), "Refresh", TEXT, 12.0, false));
+        button.children.push(text(refresh_key().child_text("label"), tr("Refresh"), TEXT, 12.0, false));
         row.children.push(button);
         row
     }

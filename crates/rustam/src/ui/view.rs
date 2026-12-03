@@ -3,6 +3,7 @@ use super::bar::{self, Bars};
 use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
 use super::data::stable_id;
+use crate::i18n::{tr, trf};
 use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
 use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, PROJECT_HOVER, RAIL_SELECTED, rail_badge, rail_letters, row_item, section_band, text, text_button, vscroll, with_badge, with_mark};
 
@@ -302,7 +303,7 @@ pub(super) fn dimmed(mut button: Node) -> Node {
 }
 
 pub(super) fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
-    if model.loading { return vec![(ROW_H, note_row(Key::from_text("loading"), "Loading…"))]; }
+    if model.loading { return vec![(ROW_H, note_row(Key::from_text("loading"), &tr("Loading…")))]; }
     lined(project_entries(model, state, lane, false), PROJECT_LINE)
 }
 /// The rail of the project list: the same rows in the same order and height, as badges (the section bands keep their place).
@@ -335,9 +336,9 @@ fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         if rows.is_empty() || (rail && section == 3) { continue; }
         let key = Key::from_text("section").child_number(section as u64);
         let head = match section {
-            0 => section_band(key, Section::Pinned, "Pinned"),
-            1 => section_band(key, Section::Recent, "Recent"),
-            2 => section_band(key, Section::All, "All projects"),
+            0 => section_band(key, Section::Pinned, &tr("Pinned")),
+            1 => section_band(key, Section::Recent, &tr("Recent")),
+            2 => section_band(key, Section::All, &tr("All projects")),
             _ => archived_header(key, rows.len(), !state.collapsed[section]),
         };
         out.push((if section == 3 { ARCHIVED_H } else { HEAD_H }, head));
@@ -379,7 +380,7 @@ fn archived_header(key: Key, count: usize, open: bool) -> Node {
     n.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     n.style.padding.left = 12.0;
     n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(PROJECT_HOVER), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, tooltip: Some("Archived".into()), ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, tooltip: Some(tr("Archived").into_owned()), ..Behave::default() };
     n.children.push(super::theme_icons::symbol(key.child_text("icon"), "package-x-generic-symbolic", "", MUTED));
     let mut label = text(key.child_text("label"), format!("{count} {}", if open { "▾" } else { "▸" }), MUTED, 13.0, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for span in &mut spec.spans { span.weight = 700; } }
@@ -433,7 +434,7 @@ fn session_band(key: Key, picture: &str, tip: &str, folds: bool) -> Node {
     n
 }
 /// The band of the open sessions: it folds them and the background jobs under them, as "Sessions" folds the saved ones.
-fn open_band() -> Node { session_band(open_header_key(), super::theme_icons::SECTION_OPEN, "Open sessions", true) }
+fn open_band() -> Node { session_band(open_header_key(), super::theme_icons::SECTION_OPEN, &tr("Open sessions"), true) }
 /// The key of the header "Open" of the session column (its fold).
 pub fn open_header_key() -> Key { Key::from_text("open-header") }
 /// The key of the words "No sessions" under the bands of a project that has no session of any kind.
@@ -444,7 +445,7 @@ fn no_sessions(model: &Model, state: &ViewState) -> bool {
     !model.sessions.iter().any(|s| s.project_id == state.selected_project) && !model.background.iter().any(|b| b.project_id == state.selected_project)
 }
 /// The band of the saved conversations: it folds them (the old hub's `header:sessions`, `Action::ToggleSessions`).
-fn sessions_band() -> Node { session_band(sessions_header_key(), super::theme_icons::SECTION_CLOSED, "Closed sessions", true) }
+fn sessions_band() -> Node { session_band(sessions_header_key(), super::theme_icons::SECTION_CLOSED, &tr("Closed sessions"), true) }
 /// The sessions of the selected project in the order of the column (open, then saved while "Sessions" is open, then the
 /// delegates' runs while their fold is open too): what Ctrl+Tab and Ctrl+1..9 walk and the rail shows. A folded row is
 /// in neither.
@@ -531,7 +532,7 @@ const SESSION_SELECTED: rustam_tree::Color = rustam_tree::Color { r: 20, g: 56, 
 const SESSION_GROUND: rustam_tree::Color = rustam_tree::Color { r: 0, g: 0, b: 0, a: 255 };
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    out.push(session_shape(row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H));
+    out.push(session_shape(row_item(Key::from_text("overview"), &tr("Overview"), "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
         let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
@@ -569,7 +570,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     out.push((HEAD_H,sessions_band()));
     if state.sessions_open { out.extend(saved.into_iter().map(&row)); }
     if state.sessions_open && !delegates.is_empty() {
-        let label = format!("{} Delegate runs ({})", if state.delegates_open { "▾" } else { "▸" }, delegates.len());
+        let label = trf("{0} Delegate runs ({1})", &[&if state.delegates_open { "▾" } else { "▸" }, &delegates.len()]);
         let mut fold = plain_row(delegates_key(), &label, None);
         fold.size.h = fixed(SESSION_ROW_H);
         out.push((SESSION_ROW_H, fold));
@@ -577,7 +578,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     }
     let mut out = lined(out, RAIL_LINE);
     // A project with no session of any kind says so under the bands (no line under the words: they are no row).
-    if no_sessions(model, state) { out.push((ROW_H, note_row(no_sessions_key(), "No sessions"))); }
+    if no_sessions(model, state) { out.push((ROW_H, note_row(no_sessions_key(), &tr("No sessions")))); }
     out
 }
 /// Where the row `key` lies in the list that holds it, as `view` makes the lists: the list's scroller and the row's top
@@ -670,10 +671,10 @@ fn foreign_card(row: &SessionRow, pid: u32) -> Node {
     work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
     work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
     work.children.push(text(Key::from_text("foreign-title"), row.name.as_str(), TEXT, 20.0, true));
-    work.children.push(text(Key::from_text("foreign-line"), format!("Running in another terminal · pid {pid}"), MUTED, 13.0, true));
-    work.children.push(text_button(Key::from_text(FOREIGN_SHOW), "Show its window"));
-    work.children.push(text_button(Key::from_text(FOREIGN_MONITOR), "Process monitor"));
-    let read = text_button(Key::from_text(FOREIGN_READ), "Read");
+    work.children.push(text(Key::from_text("foreign-line"), trf("Running in another terminal · pid {0}", &[&pid]), MUTED, 13.0, true));
+    work.children.push(text_button(Key::from_text(FOREIGN_SHOW), &tr("Show its window")));
+    work.children.push(text_button(Key::from_text(FOREIGN_MONITOR), &tr("Process monitor")));
+    let read = text_button(Key::from_text(FOREIGN_READ), &tr("Read"));
     work.children.push(if row.transcript.is_some() { read } else { dimmed(read) });
     work
 }
@@ -708,15 +709,15 @@ pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<&super::ca
     for (i, line) in card.lines.iter().enumerate() {
         work.children.push(text(Key::from_text("dead-line").child_number(i as u64), line.as_str(), MUTED, 13.0, true));
     }
-    let mut resume = text_button(Key::from_text(RESUME_TAB), "Resume session");
-    if card.no_id { resume.behave.tooltip = Some("No conversation id was recorded for this tab".into()); }
+    let mut resume = text_button(Key::from_text(RESUME_TAB), &tr("Resume session"));
+    if card.no_id { resume.behave.tooltip = Some(tr("No conversation id was recorded for this tab").into_owned()); }
     work.children.push(if card.can_resume { resume } else { dimmed(resume) });
-    let mut read = text_button(Key::from_text(READ_TAB), "Read transcript");
-    if row.transcript.is_none() { read.behave.tooltip = Some("No transcript was found for this tab".into()); }
+    let mut read = text_button(Key::from_text(READ_TAB), &tr("Read transcript"));
+    if row.transcript.is_none() { read.behave.tooltip = Some(tr("No transcript was found for this tab").into_owned()); }
     work.children.push(if row.transcript.is_some() { read } else { dimmed(read) });
-    work.children.push(text_button(Key::from_text(DROP_TAB), "Discard"));
+    work.children.push(text_button(Key::from_text(DROP_TAB), &tr("Discard")));
     let Some(super::card_screen::Shown { w, h, source }) = screen.cloned() else { work_panel.children = body.children; return work_panel };
-    body.children.push(text(Key::from_text("dead-screen-caption"), "Last screen", MUTED, 13.0, true));
+    body.children.push(text(Key::from_text("dead-screen-caption"), tr("Last screen"), MUTED, 13.0, true));
     // The room the picture has: the work area less the card's padding and the frame's (device pixels).
     let px = |logical: f32| rustam_tree::logical_px(logical, state.scale120);
     let room = (state.work_width_px() - px(2.0 * 26.0) - px(2.0 * 9.0)).max(1) as u32;

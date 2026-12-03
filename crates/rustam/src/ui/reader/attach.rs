@@ -1,6 +1,7 @@
 //! The composer's attachments: pasted pictures saved in the paste folder, picture files, their thumbnails, and the work the
 //! reader's worker does for them (`Work`).
 use super::*;
+use crate::i18n::tr_key;
 
 /// A path as a terminal takes it: plainly when it is safe, else in single quotes.
 pub(super) fn shell_quote(path: &Path) -> String {
@@ -25,6 +26,8 @@ const THUMB_HEIGHT: i32 = 36;
 const THUMB_FILE_LIMIT: u64 = 20 << 20;
 /// The pixels of a thumbnail are made at this many times its size in points (sharp up to a scale of 2).
 const THUMB_DENSITY: u32 = 2;
+/// What the window says of a picture whose saving panicked (made on the worker, translated where the toast shows it).
+const SAVE_PANICKED: &str = tr_key("Could not save the pasted image");
 const PNG_MAGIC: [u8; 4] = [0x89, b'P', b'N', b'G'];
 
 /// The new file of a pasted picture: `<dir>/<yyyymmdd-hhmmss-mmm>.png`, or `…-mmm-2.png`, `…-mmm-3.png`, … when that name
@@ -198,7 +201,7 @@ impl TermPictures {
                 let session = job.session.clone();
                 // A job that panics takes only itself, and is told as a failure.
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.save()))
-                    .unwrap_or_else(|_| (session, Err("Could not save the pasted image".to_owned())));
+                    .unwrap_or_else(|_| (session, Err(SAVE_PANICKED.to_owned())));
                 let _ = tx.send(done);
             }
         });

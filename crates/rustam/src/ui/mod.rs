@@ -1234,7 +1234,7 @@ impl Content for Ui {
         self.chat_attach(handle);
         self.gallery.attach(handle);
         if self.data.is_some() {
-            if let Some(why) = self.account.ask(&self.places) { self.toast_error(format!("Could not read the account: {why}"), cx); }
+            if let Some(why) = self.account.ask(&self.places) { self.toast_error(crate::i18n::trf("Could not read the account: {0}", &[&why]), cx); }
             self.usage.startup(cx.now());
             // A window of real data asks what it is (a release of the install, a developer build, neither) and checks once.
             self.update = update::Update::live();
@@ -1255,7 +1255,10 @@ impl Content for Ui {
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) {
+            let language = self.settings.language;
             self.config_taken(&config);
+            // the language of the file is not the one the window drew in: everything is drawn again
+            if self.settings.language != language { self.rebuild(cx); }
             // the open terminal looks in the roots of the settings it was made with no more
             if let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) {
                 let roots = self.search_roots(&session);

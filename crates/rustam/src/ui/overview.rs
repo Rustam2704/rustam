@@ -31,6 +31,7 @@ use super::text::rgba;
 use super::view::dimmed;
 use super::widgets::{ACCENT, MUTED, fill, fixed, panel, text, text_button};
 use crate::app::{Board, Cx, Pasted};
+use crate::i18n::{tr, tr_key, tr_known, trf};
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
 
@@ -85,12 +86,12 @@ impl Default for Summaries {
 }
 /// The old hub's generator (`claude -p` in the folder, at most 120 s) on a worker thread that ends with it.
 fn spawn_generator(binary: &str, prompt: &str, dir: &Path, tx: Option<&channel::Sender<Generated>>) -> Result<(), String> {
-    let tx = tx.ok_or("Summary worker stopped")?.clone();
+    let tx = tx.ok_or_else(|| tr("Summary worker stopped").into_owned())?.clone();
     let (binary, prompt, dir) = (binary.to_owned(), prompt.to_owned(), dir.to_path_buf());
     std::thread::Builder::new().name("rustam-summary".into()).spawn(move || {
-        let result = std::panic::catch_unwind(|| summary::generate(&binary, &prompt, &dir)).unwrap_or_else(|_| Err("Summary worker stopped".into()));
+        let result = std::panic::catch_unwind(|| summary::generate(&binary, &prompt, &dir)).unwrap_or_else(|_| Err(tr_key("Summary worker stopped").into()));
         let _ = tx.send((dir, result));
-    }).map(drop).map_err(|e| format!("Summary worker stopped: {e}"))
+    }).map(drop).map_err(|e| trf("Summary worker stopped: {0}", &[&e]))
 }
 impl Summaries {
     /// Join the window's loop: a finished generation lands in the inbox and wakes the loop.
@@ -214,7 +215,7 @@ fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
     n.behave.selected = on;
     match off {
         None => n,
-        Some(why) => { let mut n = dimmed(n); n.behave.tooltip = Some(why.to_owned()); n }
+        Some(why) => { let mut n = dimmed(n); n.behave.tooltip = Some(tr_known(why).into_owned()); n }
     }
 }
 /// An icon alone on a flat button (the old hub's `add_css_class("flat")` with an icon child): no box until the pointer
@@ -246,11 +247,11 @@ fn pin_button(pinned: bool, off: Option<&str>) -> Node {
             spec.tint = Some(Color { a: if pinned { 255 } else { 115 }, ..base });
         }
     }
-    if off.is_none() { n.behave.tooltip = Some(if pinned { "Unpin" } else { "Pin" }.into()); }
+    if off.is_none() { n.behave.tooltip = Some(if pinned { tr("Unpin") } else { tr("Pin") }.into_owned()); }
     n
 }
 /// Why a project with no folder cannot do what needs one (the reference's own words, `conversation.rs`).
-const NO_FOLDER: &str = "the project has no folder";
+const NO_FOLDER: &str = tr_key("the project has no folder");
 fn row(key: &str, gap: f32) -> Node {
     let mut n = Node::new(Key::from_text(key), Kind::Row);
     n.size.w = fill();
@@ -320,11 +321,11 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     // The old hub's `project_controls` (a flow of Pin, Archive and the trash beside the title, `project_page.rs:304-323`).
     let mut controls = flow("ov-controls", 12.0);
     controls.children.push(pin_button(p.pinned, off));
-    controls.children.push(button(archive_key(), if p.archived { "Unarchive" } else { "Archive" }, p.archived, off));
+    controls.children.push(button(archive_key(), &if p.archived { tr("Unarchive") } else { tr("Archive") }, p.archived, off));
     // "Delete" (`delete.rs`): without the right to delete it is dimmed, says why and still takes the click, to say why.
     // The old hub's button is the theme's `user-trash-symbolic` alone on a flat button, red (`destructive-action`;
     // dimmed it is grey, `style.css:103`), with its tooltip (`project_page.rs:320-323`).
-    let mut delete = flat_icon(delete_key(), "user-trash-symbolic", "✕", 34.0, super::theme_icons::SIZE, "Move the project folder to the Trash and its session history to the hub trash", delete_off);
+    let mut delete = flat_icon(delete_key(), "user-trash-symbolic", "✕", 34.0, super::theme_icons::SIZE, &tr("Move the project folder to the Trash and its session history to the hub trash"), delete_off);
     if delete_off.is_some() { delete.behave.disabled = false; delete.behave.click = true; } else { tint_icon(&mut delete, super::widgets::DANGER); }
     controls.children.push(delete);
     // A line of a GTK flow box is as tall as its tallest child and the others fill it: Archive and the trash are as tall
@@ -336,7 +337,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     controls.size.w = AxisRule::new(SizeRule::Content);
     head.children.push(controls);
     col.children.push(head);
-    if let Some(phrase) = off { col.children.push(wrapped(off_key(), phrase, WARN, 12.0)); }
+    if let Some(phrase) = off { col.children.push(wrapped(off_key(), tr_known(phrase), WARN, 12.0)); }
 
     let mut place = row("ov-place", 8.0);
     let mut path = text(path_key(), p.path.as_str(), ACCENT, 13.0, true);
@@ -344,13 +345,13 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     place.children.push(path);
     let no_folder = p.dir.as_os_str().is_empty().then_some(NO_FOLDER);
     // The old hub's "Open folder" is Dolphin's folder icon, 20 px, alone on a flat button (`project_page.rs:416-419`).
-    place.children.push(flat_icon(folder_key(), super::theme_icons::FOLDER, "▭", 40.0, 20.0, "Open folder", no_folder));
+    place.children.push(flat_icon(folder_key(), super::theme_icons::FOLDER, "▭", 40.0, 20.0, &tr("Open folder"), no_folder));
     col.children.push(place);
 
-    col.children.push(label("ov-summary-label", "Summary"));
+    col.children.push(label("ov-summary-label", &tr("Summary")));
     col.children.push(match editing(Field::Summary) {
         Some(e) => framed(summary_key(), edit_spans(&e.editor, 13.0), true, true, true),
-        None if p.summary.is_empty() => framed(summary_key(), (vec![Span { text: "No summary yet".into(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None, family: None }], None), true, false, writable),
+        None if p.summary.is_empty() => framed(summary_key(), (vec![Span { text: tr("No summary yet").into_owned(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None, family: None }], None), true, false, writable),
         None => framed(summary_key(), (vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { MUTED }, size: 13.0, weight: 400, italic: false, image: None, family: None }], None), true, false, writable),
     });
     let mut tools = flow("ov-tools", 8.0);
@@ -358,8 +359,8 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     // spinner); without the right to write it is dimmed and the line above says why.
     let running = ov.summaries.is_running(&p.dir);
     // Held down while Claude writes, the button says what it is (the old hub's tooltip of every button: its label).
-    let regenerate_off = off.or(no_folder).or(running.then_some("Regenerate with Claude"));
-    let mut regenerate = button(regenerate_key(), "Regenerate with Claude", running, regenerate_off);
+    let regenerate_off = off.or(no_folder).or(running.then_some(tr_key("Regenerate with Claude")));
+    let mut regenerate = button(regenerate_key(), &tr("Regenerate with Claude"), running, regenerate_off);
     // The old hub shows its spinner before the label while Claude writes, 6 px apart (its spinner stands beside the button
     // and the line it is in is not moved by it, `project_page.rs:487-500`). The button keeps the room of the spinner and the
     // gap in both states, so it is the same width with the generation running or not and its neighbours stay where they are.
@@ -371,17 +372,17 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     if running { regenerate.children.insert(0, super::widgets::spinner(regenerate_key().child_text("spinner"))); }
     tools.children.push(regenerate);
     // The old hub's "Copy reference" is the chain link, 16 px, alone on a flat button (`project_page.rs:518-524`).
-    tools.children.push(flat_icon(reference_key(), super::theme_icons::LINK, "⛓", 36.0, 16.0, "Copy reference", None));
-    tools.children.push(button(send_key(), "Send to session", false, None));
+    tools.children.push(flat_icon(reference_key(), super::theme_icons::LINK, "⛓", 36.0, 16.0, &tr("Copy reference"), None));
+    tools.children.push(button(send_key(), &tr("Send to session"), false, None));
     col.children.push(tools);
 
-    col.children.push(label("ov-actions-label", "Actions"));
+    col.children.push(label("ov-actions-label", &tr("Actions")));
     let mut actions = flow("ov-actions", 8.0);
-    actions.children.push(button(new_key(), "New session", false, None));
+    actions.children.push(button(new_key(), &tr("New session"), false, None));
     col.children.push(actions);
 
     if !p.key_files.is_empty() {
-        col.children.push(label("ov-files-label", "Key files"));
+        col.children.push(label("ov-files-label", &tr("Key files")));
         // The old hub's key files are a flow too (`project_page.rs:580-583`, 6 px apart).
         let mut files = flow("ov-files", 6.0);
         for (i, file) in p.key_files.iter().enumerate() {
@@ -533,7 +534,7 @@ impl Ui {
     pub(super) fn copy_project_path(&mut self, cx: &mut Cx) {
         let Some(dir) = self.selected_row().map(|p| p.dir.display().to_string()) else { return };
         cx.copy(Board::Clipboard, dir);
-        self.toast("Path copied!", cx);
+        self.toast(tr("Path copied!"), cx);
     }
     /// "Copy reference" of the page: the same act as the menu's item for the selected project.
     pub(super) fn copy_project_reference(&mut self, cx: &mut Cx) {
@@ -547,7 +548,7 @@ impl Ui {
         let id = self.state.selected_project;
         let targets = self.live_targets();
         match targets[..] {
-            [] => { self.toast_error("No live session tabs", cx); false }
+            [] => { self.toast_error(tr("No live session tabs"), cx); false }
             [(row, ..)] => { self.send_project_to(id, row, cx); false }
             _ => {
                 let at = self.laid.get(send_key()).map_or(rustam_tree::Point { x: 0, y: 0 }, |item| rustam_tree::Point { x: item.rect.x, y: item.rect.y + item.rect.h });
@@ -616,12 +617,12 @@ impl Ui {
                     }
                     edit.base = edit.editor.text();
                 }
-                if on_screen { self.toast(if typed { "Summary added above your text" } else { "Summary updated" }, cx); }
+                if on_screen { self.toast(if typed { tr("Summary added above your text") } else { tr("Summary updated") }, cx); }
             }
-            Err(why) if on_screen => self.toast_error(why, cx),
+            Err(why) if on_screen => self.toast_error(tr_known(&why).into_owned(), cx),
             Err(why) => {
                 let name = self.model.projects.iter().find(|p| p.dir == dir).map_or_else(|| dir.display().to_string(), |p| p.name.clone());
-                self.toast_error(format!("Summary of {name}: {why}"), cx);
+                self.toast_error(trf("Summary of {0}: {1}", &[&name, &tr_known(&why)]), cx);
             }
         }
         if batch_waits { self.batch_passes(cx); }
@@ -635,7 +636,7 @@ impl Ui {
         let mut command = std::process::Command::new("xdg-open");
         command.arg(path);
         let result = (self.link.hooks.spawn)(self.handle.as_ref(), command);
-        self.set_command_note(result.err().map(|e| format!("Could not open: {e}")));
+        self.set_command_note(result.err().map(|e| trf("Could not open: {0}", &[&e])));
     }
     /// The script's `overview-title TEXT`: enter the title, replace it, Enter.
     pub(super) fn script_title(&mut self, value: &str, cx: &mut Cx) -> (usize, u64) {

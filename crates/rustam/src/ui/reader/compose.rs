@@ -1,6 +1,7 @@
 //! The composer (`Composer`): the message being written, its keys, its pointer (`ViewPointer`), the fit of its box and the
 //! thumbnails' anchors in its text, and its node.
 use super::*;
+use crate::i18n::tr;
 
 /// What has the keyboard in the reader: one field at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -244,7 +245,7 @@ pub(super) fn composer(c: &Composer, focused: bool, waiting: bool, running: bool
     field.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     field.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     let size = TEXT_SIZE * c.zoom;
-    if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), if running { HINT_RUNNING } else { HINT }, MUTED, size, true)); }
+    if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), tr(if running { HINT_RUNNING } else { HINT }), MUTED, size, true)); }
     let mut body = Node::new(compose_text_key(), Kind::Leaf(Leaf::Text(Composer::wrapped(c.spans(size, if focused { ACCENT } else { CLEAR })))));
     body.size.w = fill();
     let mut content = Node::new(Key::from_text("reader-compose-content"), Kind::Col);
@@ -256,7 +257,7 @@ pub(super) fn composer(c: &Composer, focused: bool, waiting: bool, running: bool
     field.children.push(scroll);
     row.children.push(field);
     // The old hub's Send is a `suggested-action` button (`transcript_page.rs:197`).
-    let mut send = super::super::dialog::suggested(text_button(compose_send_key(), "Send"));
+    let mut send = super::super::dialog::suggested(text_button(compose_send_key(), &tr("Send")));
     send.size.w = fixed(k(SEND_W)); send.size.h = fixed(k(SEND_H));
     send.style.padding.left = k(send.style.padding.left);
     for label in &mut send.children { if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size *= c.zoom; } } }

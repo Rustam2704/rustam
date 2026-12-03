@@ -16,6 +16,7 @@
 //!    The bar's own steps (4, 6) are one ladder of widths measured from the bar's nodes, `BarLadder`.
 //!
 //! The notice lane over the window and the draft strip under it cut their words with "…" at any width.
+use crate::i18n::tr;
 use rustam_tree::{Align, Behave, Color, Edges, Fills, Key, Kind, Node};
 use super::columns::{Column, DIVIDER, HANDLE, MIN_WORK};
 use super::view::{Room, ViewState};
@@ -127,7 +128,7 @@ pub fn handle(open: bool) -> Node {
     let mut button = super::theme_icons::with_symbol(icon_button(handle_key(), "»"), "sidebar-show-symbolic");
     button.size.w = fixed(26.0); button.size.h = fixed(26.0); button.style.radius = 4.0;
     button.style.fill = Some(super::widgets::toggle_fill(open));
-    button.behave.tooltip = Some(if open { "Hide projects and sessions" } else { "Show projects and sessions" }.into());
+    button.behave.tooltip = Some(if open { tr("Hide projects and sessions") } else { tr("Show projects and sessions") }.into());
     let mut strip = Node::new(Key::from_text("columns-handle-strip"), Kind::Col);
     strip.size.w = fixed(HANDLE); strip.size.h = fill();
     strip.flex.align = Align::Center;
@@ -173,7 +174,7 @@ pub fn with_columns_over(work: Node, side: Vec<Node>) -> Node {
     scrim.size.w = fill(); scrim.size.h = fill();
     scrim.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 120 }, hover: None, pressed: None, disabled: None, selected: None });
     scrim.behave.click = true;
-    scrim.behave.tooltip = Some("Hide projects and sessions".into());
+    scrim.behave.tooltip = Some(tr("Hide projects and sessions").into());
     row.children.push(scrim);
     let mut stack = Node::new(Key::from_text("columns-over-stack"), Kind::Stack);
     stack.size.w = fill(); stack.size.h = fill();

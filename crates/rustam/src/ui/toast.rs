@@ -279,7 +279,7 @@ impl super::Ui {
     /// A problem of the hub's `config.toml` (at the start, and when a new load brings a new one): a toast with "OK", as
     /// the old hub's `config_problem`.
     pub fn config_problem(&mut self, problem: impl Into<String>, cx: &mut crate::app::Cx) {
-        self.toast_button_with(problem, true, Some(ToastButton { label: "OK".into(), action: Box::new(|_, _| {}) }), cx);
+        self.toast_button_with(problem, true, Some(ToastButton { label: crate::i18n::tr("OK").into_owned(), action: Box::new(|_, _| {}) }), cx);
     }
     /// A click on the button of the toast (the script's `toast-button`): the toast goes, its action runs.
     pub(super) fn toast_button(&mut self, cx: &mut crate::app::Cx) -> bool {

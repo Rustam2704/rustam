@@ -30,12 +30,13 @@ use super::dialog::{Button, Dialog, DialogAct};
 use super::menu::Target;
 use super::view::ended;
 use crate::app::Cx;
+use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
 
 /// The original's texts.
-pub const CLOSE_FIRST: &str = "Close its sessions first";
-pub const BACKGROUND: &str = "This session runs as a background agent; stop it first";
-pub const NOT_NOW: &str = "The session is still starting or already closing; try again in a moment";
+pub const CLOSE_FIRST: &str = tr_key("Close its sessions first");
+pub const BACKGROUND: &str = tr_key("This session runs as a background agent; stop it first");
+pub const NOT_NOW: &str = tr_key("The session is still starting or already closing; try again in a moment");
 
 /// The waiting of a stop command, run on a worker; `Err` says why it failed.
 pub type Wait = Box<dyn FnOnce() -> Result<(), String> + Send>;
@@ -129,11 +130,11 @@ impl Ui {
         let Some(row) = self.model.sessions.iter().find(|s| s.id == id) else { return };
         let live = row.terminal.is_some() && !ended(row);
         let trash = rustam_data::store::sessions_fs::trash_root(&self.places).display().to_string();
-        let body = if live { format!("It is closed (the running claude stops), moved to {trash} and disappears from /resume.") } else { format!("It is moved to {trash} and disappears from /resume.") };
-        let title = format!("Delete session \u{201c}{}\u{201d}?", shorten_name(&row.name));
+        let body = if live { trf("It is closed (the running claude stops), moved to {0} and disappears from /resume.", &[&trash]) } else { trf("It is moved to {0} and disappears from /resume.", &[&trash]) };
+        let title = trf("Delete session “{0}”?", &[&shorten_name(&row.name)]);
         let buttons = vec![
-            Button { label: "Cancel".into(), act: DialogAct::Close, danger: false },
-            Button { label: "Delete".into(), act: DialogAct::DeleteSession(target), danger: true },
+            Button { label: tr("Cancel").into_owned(), act: DialogAct::Close, danger: false },
+            Button { label: tr("Delete").into_owned(), act: DialogAct::DeleteSession(target), danger: true },
         ];
         self.open_dialog(Dialog::alert(title, body, buttons), cx);
     }
@@ -142,21 +143,21 @@ impl Ui {
     /// program ended and a saved conversation go now. The right is checked here and again by the registry.
     pub(super) fn delete_conversation(&mut self, target: Target, cx: &mut Cx) {
         let Target::Session(id) = target else { return };
-        if let Some(why) = self.registry.why_delete_off().map(str::to_owned) { self.toast_error(why, cx); return; }
+        if let Some(why) = self.registry.why_delete_off().map(|why| crate::i18n::tr_known(why).into_owned()) { self.toast_error(why, cx); return; }
         let Some(row) = self.model.sessions.iter().find(|s| s.id == id) else { return };
         let (terminal, running) = (row.terminal.clone(), !ended(row));
-        let Some(conversation) = self.conversation_of(id) else { self.toast_error("The session has no conversation to delete", cx); return };
-        if self.held_by_background(&conversation) { self.toast_error(BACKGROUND, cx); return; }
+        let Some(conversation) = self.conversation_of(id) else { self.toast_error(tr("The session has no conversation to delete"), cx); return };
+        if self.held_by_background(&conversation) { self.toast_error(tr(BACKGROUND), cx); return; }
         match terminal {
-            Some(session) if running => { if !self.close_then_delete(&session, &conversation, cx) { self.toast_error(NOT_NOW, cx); } }
+            Some(session) if running => { if !self.close_then_delete(&session, &conversation, cx) { self.toast_error(tr(NOT_NOW), cx); } }
             Some(session) => self.trash_closed(&session, &conversation, cx),
             None => {
                 let bg = self.running_bg();
                 let mut moved = PathBuf::new();
-                if self.registry_call("Could not delete", cx, |sink| sink.delete_session(&conversation, false, &bg).map(|path| moved = path)) {
+                if self.registry_call(&tr("Could not delete"), cx, |sink| sink.delete_session(&conversation, false, &bg).map(|path| moved = path)) {
                     self.close_nonlive(Some(&conversation), None, cx);
                     if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
-                    self.toast(format!("Moved to {}", moved.display()), cx);
+                    self.toast(trf("Moved to {0}", &[&moved.display()]), cx);
                 }
             }
         }
@@ -188,8 +189,8 @@ impl Ui {
         let bg = self.running_bg();
         let deleted = match self.registry.sink() { Ok(sink) => sink.delete_session(conversation, true, &bg).map_err(|e| e.to_string()), Err(why) => Err(why) };
         match deleted {
-            Ok(path) => { self.close_nonlive(Some(conversation), Some(session), cx); self.toast(format!("Moved to {}", path.display()), cx); }
-            Err(why) => { self.close_nonlive(None, Some(session), cx); self.toast_error(format!("Session closed, not deleted: {why}"), cx); }
+            Ok(path) => { self.close_nonlive(Some(conversation), Some(session), cx); self.toast(trf("Moved to {0}", &[&path.display()]), cx); }
+            Err(why) => { self.close_nonlive(None, Some(session), cx); self.toast_error(trf("Session closed, not deleted: {0}", &[&why]), cx); }
         }
         // Deleted or not, the lists say what is on disk now (the old hub reloads in both cases).
         if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
@@ -211,32 +212,32 @@ impl Ui {
         // The question to be seen names the row's shown path when the folder is not known (the sample's projects).
         let (dir, name, shown) = (p.dir.clone(), p.name.clone(), if p.dir.as_os_str().is_empty() { p.path.clone() } else { p.dir.display().to_string() });
         if !look {
-            if let Some(why) = self.registry.why_delete_off().map(str::to_owned) { self.toast(why, cx); return true; }
+            if let Some(why) = self.registry.why_delete_off().map(|why| crate::i18n::tr_known(why).into_owned()) { self.toast(why, cx); return true; }
             if dir.as_os_str().is_empty() { return false; }
-            if self.project_has_tabs(id) { self.toast_error(CLOSE_FIRST, cx); return true; }
+            if self.project_has_tabs(id) { self.toast_error(tr(CLOSE_FIRST), cx); return true; }
             let bg = self.running_bg();
             let blocker = match self.registry.sink() { Ok(sink) => sink.project_delete_blocker(&dir, &bg), Err(why) => Some(why) };
             if let Some(reason) = blocker { self.toast_error(reason, cx); return true; }
         }
-        let body = format!("The folder {shown} is moved to the Trash and its Claude session history to {}.", rustam_data::store::sessions_fs::trash_root(&self.places).display());
+        let body = trf("The folder {0} is moved to the Trash and its Claude session history to {1}.", &[&shown, &rustam_data::store::sessions_fs::trash_root(&self.places).display()]);
         let buttons = vec![
-            Button { label: "Cancel".into(), act: DialogAct::Close, danger: false },
-            Button { label: "Delete".into(), act: DialogAct::DeleteProject(id), danger: true },
+            Button { label: tr("Cancel").into_owned(), act: DialogAct::Close, danger: false },
+            Button { label: tr("Delete").into_owned(), act: DialogAct::DeleteProject(id), danger: true },
         ];
-        self.open_dialog(Dialog::alert(format!("Delete project {}?", shorten_name(&name)), body, buttons), cx);
+        self.open_dialog(Dialog::alert(trf("Delete project {0}?", &[&shorten_name(&name)]), body, buttons), cx);
         true
     }
     /// The «Delete» of the project's question: the right and the open tabs again, then the store's `delete_project` through
     /// the registry. Done: the original's message, and the home folder's project is shown when the deleted one was.
     pub(super) fn delete_project_now(&mut self, id: u64, cx: &mut Cx) {
-        if let Some(why) = self.registry.why_delete_off().map(str::to_owned) { self.toast_error(why, cx); return; }
+        if let Some(why) = self.registry.why_delete_off().map(|why| crate::i18n::tr_known(why).into_owned()) { self.toast_error(why, cx); return; }
         let Some(dir) = self.project_dir(id) else { return };
         // tabs may have opened while the question was on screen
-        if self.project_has_tabs(id) { self.toast_error(CLOSE_FIRST, cx); return; }
+        if self.project_has_tabs(id) { self.toast_error(tr(CLOSE_FIRST), cx); return; }
         let bg = self.running_bg();
         let mut moved = 0;
-        if !self.registry_call("Could not delete the project", cx, |sink| sink.delete_project(&dir, &bg).map(|n| moved = n)) { return; }
-        self.toast(format!("Project deleted ({moved} session{} moved to the hub trash)", if moved == 1 { "" } else { "s" }), cx);
+        if !self.registry_call(&tr("Could not delete the project"), cx, |sink| sink.delete_project(&dir, &bg).map(|n| moved = n)) { return; }
+        self.toast(if moved == 1 { trf("Project deleted ({0} session moved to the hub trash)", &[&moved]) } else { trf("Project deleted ({0} sessions moved to the hub trash)", &[&moved]) }, cx);
         self.overview_deleted(&dir, cx);
         if self.state.selected_project != id { return; }
         // The original goes to the home folder's project (`dirs::home_dir`, which is `$HOME`); without one in the list, to
@@ -267,7 +268,7 @@ impl Ui {
                     self.model.background_total = self.model.background_total.saturating_sub(before - self.model.background.len());
                     self.rebuild(cx);
                 }
-                Err(why) => self.toast_error(format!("Could not stop {job}: {why}"), cx),
+                Err(why) => self.toast_error(trf("Could not stop {0}: {1}", &[&job, &why]), cx),
             }
         }
     }

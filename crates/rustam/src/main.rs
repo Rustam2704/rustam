@@ -4,6 +4,7 @@ mod clock;
 mod demo;
 mod fonts;
 mod guard;
+mod i18n;
 mod kinetic;
 mod takeover;
 mod term;

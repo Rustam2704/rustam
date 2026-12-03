@@ -22,6 +22,7 @@ use rustam_tree::{Align, AxisRule, Edges, SizeRule, Fills, Flex, Key, Kind, Leaf
 use super::Ui;
 use super::fold::{BarFit, BarLadder};
 use super::data::{own_words, program_words};
+use crate::i18n::{tr, tr_key, trf};
 use super::menu::{self, Target};
 use super::model::{OwnState, SessionRow};
 use super::text::rgba;
@@ -42,7 +43,7 @@ impl Act {
     pub fn key(self) -> Key { Key::from_text(self.name()) }
     fn from_key(key: Key) -> Option<Act> { Act::ALL.into_iter().find(|a| a.key() == key) }
     fn label(self) -> &'static str {
-        match self { Act::Close => "Close", Act::CloseProgram => "Close program", Act::EndAll => "Kill all", Act::Cancel => "Cancel", Act::StopUnit => "Stop unit", Act::Remove => "Remove" }
+        match self { Act::Close => tr_key("Close"), Act::CloseProgram => tr_key("Close program"), Act::EndAll => tr_key("Kill all"), Act::Cancel => tr_key("Cancel"), Act::StopUnit => tr_key("Stop unit"), Act::Remove => tr_key("Remove") }
     }
 }
 /// The "Stop" button of one process of the list.
@@ -64,7 +65,7 @@ impl Tool {
     fn from_key(key: Key) -> Option<Tool> { Tool::ALL.into_iter().find(|t| t.key() == key) }
     /// The tooltip of an icon button, the label of a strip button.
     fn text(self) -> &'static str {
-        match self { Tool::CopyReference => "Copy reference", Tool::Read => "Read transcript", Tool::ShowLocation => "Show location", Tool::Rename => "Rename…", Tool::EndedResume => "Resume", Tool::EndedClose => "Close" }
+        match self { Tool::CopyReference => tr_key("Copy reference"), Tool::Read => tr_key("Read transcript"), Tool::ShowLocation => tr_key("Show location"), Tool::Rename => tr_key("Rename…"), Tool::EndedResume => tr_key("Resume"), Tool::EndedClose => tr_key("Close") }
     }
     /// What stands in for the old hub's symbolic icon where no icon theme has it: a glyph of the bar's font.
     fn glyph(self) -> &'static str {
@@ -87,18 +88,18 @@ impl Tool {
 fn tool_button(tool: Tool, row: &SessionRow) -> Node {
     let mut n = super::theme_icons::with_symbol(icon_button(tool.key(), tool.glyph()), tool.icon());
     n.size.w = fixed(26.0); n.size.h = fixed(22.0); n.style.radius = 4.0;
-    if tool.works(row) { n.behave.tooltip = Some(tool.text().into()); return n; }
+    if tool.works(row) { n.behave.tooltip = Some(tr(tool.text()).into_owned()); return n; }
     // A dimmed icon says what it is and why it does nothing now, as the dimmed buttons of the overview page do.
     let mut n = dimmed(n);
-    n.behave.tooltip = Some(match off_reason(tool) { Some(why) => format!("{}\n{why}", tool.text()), None => tool.text().into() });
+    n.behave.tooltip = Some(match off_reason(tool) { Some(why) => format!("{}\n{}", tr(tool.text()), tr(why)), None => tr(tool.text()).into_owned() });
     n
 }
 /// Why an icon of the bar is dimmed: the words the hub says when the same act cannot be done (the old hub's toast
 /// "Transcript is not available yet", `sessions.rs:850`; the reference's own reason, `conversation.rs`).
 fn off_reason(tool: Tool) -> Option<&'static str> {
     match tool {
-        Tool::Read | Tool::ShowLocation => Some("Transcript is not available yet"),
-        Tool::CopyReference => Some("the session has no conversation yet"),
+        Tool::Read | Tool::ShowLocation => Some(tr_key("Transcript is not available yet")),
+        Tool::CopyReference => Some(tr_key("the session has no conversation yet")),
         Tool::Rename | Tool::EndedResume | Tool::EndedClose => None,
     }
 }
@@ -136,11 +137,11 @@ fn ended_strip(can_resume: bool) -> Node {
     strip.style.fill = Some(Fills { normal: rgba(28, 36, 44), hover: None, pressed: None, disabled: None, selected: None });
     strip.style.radius = 6.0;
     strip.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 };
-    let mut label = text(ended_key().child_text("label"), "Session ended —", TEXT, 13.0, false);
+    let mut label = text(ended_key().child_text("label"), tr("Session ended —"), TEXT, 13.0, false);
     label.size.w = fixed(112.0);
     strip.children.push(label);
     for tool in [Tool::EndedResume, Tool::EndedClose] {
-        let mut b = text_button(tool.key(), tool.text());
+        let mut b = text_button(tool.key(), &tr(tool.text()));
         b.size.w = fixed(80.0); b.size.h = fixed(26.0);
         strip.children.push(if tool == Tool::EndedResume && !can_resume { dimmed(b) } else { b });
     }
@@ -260,7 +261,7 @@ fn available(own: &OwnState, entry: Option<&Entry>) -> Vec<Act> {
 }
 
 fn button(act: Act, dim: bool) -> Node {
-    let mut n = text_button(act.key(), act.label());
+    let mut n = text_button(act.key(), &tr(act.label()));
     // Every text button is the text with the same padding each side (the chip fits its words), 6 px apart in the bar.
     n.size.w = AxisRule::new(SizeRule::Content); n.size.h = fixed(22.0);
     n.style.padding.left = 10.0; n.style.padding.right = 10.0;
@@ -285,22 +286,23 @@ fn age_words(secs: u64) -> String {
 /// lived, its pid.
 fn process_words(p: &rustam_proto::Process) -> String {
     let name = if p.command.is_empty() { p.comm.clone() } else if p.command.chars().count() > COMMAND_MAX { format!("{}…", p.command.chars().take(COMMAND_MAX).collect::<String>()) } else { p.command.clone() };
-    let age = p.age.map(|a| format!(" · running {}", age_words(a))).unwrap_or_default();
-    format!("{name}{age} · pid {}{}", p.pid, if p.detached { " · detached" } else { "" })
+    let age = p.age.map(|a| trf(" · running {0}", &[&age_words(a)])).unwrap_or_default();
+    let detached = if p.detached { tr(" · detached") } else { std::borrow::Cow::Borrowed("") };
+    trf("{0}{1} · pid {2}{3}", &[&name, &age, &p.pid, &detached])
 }
 /// The lines of the list: the words of each, and the pid of the process it stands for (its "Stop").
 fn lines(alive: &Alive, mem: &HashMap<u32, (u64, u64)>) -> Vec<(String, Option<u32>)> {
-    let mut out = vec![(format!("list at {}", alive.time), None)];
-    if alive.processes.is_empty() { out.push(("no processes".into(), None)); }
+    let mut out = vec![(trf("list at {0}", &[&alive.time]), None)];
+    if alive.processes.is_empty() { out.push((tr("no processes").into_owned(), None)); }
     for p in &alive.processes { out.push((format!("{}{}", process_words(p), mem.get(&p.pid).map(|m| super::memory::process_suffix(*m)).unwrap_or_default()), Some(p.pid))); }
-    for (id, agent) in &alive.agents.by_id { out.push((format!("agent {id}{}", if agent.background { " · background" } else { "" }), None)); }
-    for task in &alive.agents.tasks { out.push((format!("task {} · {}", task.kind, task.id), None)); }
+    for (id, agent) in &alive.agents.by_id { out.push((trf("agent {0}{1}", &[&id, &if agent.background { tr(" · background") } else { std::borrow::Cow::Borrowed("") }]), None)); }
+    for task in &alive.agents.tasks { out.push((trf("task {0} · {1}", &[&task.kind, &task.id]), None)); }
     out
 }
 fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
     let mut all = lines(alive, &entry.mem);
-    if all.len() > LIST_MAX { let more = all.len() - LIST_MAX; all.truncate(LIST_MAX); all.push((format!("…{more} more"), None)); }
-    if entry.choice { all.insert(0, ("Still running in the session:".into(), None)); }
+    if all.len() > LIST_MAX { let more = all.len() - LIST_MAX; all.truncate(LIST_MAX); all.push((trf("…{0} more", &[&more]), None)); }
+    if entry.choice { all.insert(0, (tr("Still running in the session:").into_owned(), None)); }
     let mut panel = Node::new(Key::from_text("bar-list"), Kind::Col);
     panel.size.w = fill();
     let height: f32 = all.iter().map(|(_, pid)| if pid.is_some() { PROCESS_LINE } else { LINE }).sum();
@@ -313,7 +315,7 @@ fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
         let Some(pid) = pid else { panel.children.push(t); continue };
         // A process: its words, then "Stop" (dimmed while its stop is on its way or the window is cut off).
         t.size.w = fill();
-        let mut stop = text_button(stop_key(pid), "Stop");
+        let mut stop = text_button(stop_key(pid), &tr("Stop"));
         stop.size.w = AxisRule::new(SizeRule::Content); stop.size.h = fixed(20.0);
         stop.style.padding.left = 10.0; stop.style.padding.right = 10.0;
         let stop = if entry.stops.contains(&pid) || entry.lost.is_some() { dimmed(stop) } else { stop };
@@ -335,7 +337,7 @@ fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
 /// What the bar says after the row's name: what its program does, or that this window is cut off from the session (the
 /// words of the terminal's own label for a closed connection, `term/state.rs`).
 fn bar_words(own: &OwnState, lost: Option<&str>) -> String {
-    match lost { Some(reason) => format!("Disconnected: {reason}. Press Enter to reconnect"), None => own_words(own) }
+    match lost { Some(reason) => trf("Disconnected: {0}. Press Enter to reconnect", &[&reason]), None => own_words(own) }
 }
 /// The bar of a tab (28 high): the row's name with what its program does, then the questions button when there is one and
 /// the four icon buttons.
@@ -545,7 +547,7 @@ pub fn more_branch_key() -> Key { Key::from_text("bar-more-list") }
 fn more_button() -> Node {
     let mut n = super::theme_icons::with_symbol(icon_button(more_key(), "⋯"), "view-more-symbolic");
     n.size.w = fixed(26.0); n.size.h = fixed(22.0); n.style.radius = 4.0;
-    n.behave.tooltip = Some("The session's buttons".into());
+    n.behave.tooltip = Some(tr("The session's buttons").into_owned());
     n
 }
 /// The icon and the glyph standing in for it of a right panel's button (`BarFit::Icons`), by the button's key.
@@ -585,8 +587,8 @@ pub fn more_branch(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>, acts
     let mut items: Vec<Node> = if all { ask } else { Vec::new() };
     let shown = fit.tools_shown(Tool::ICONS.len());
     items.extend(Tool::ICONS.into_iter().skip(shown).map(|tool| {
-        let b = text_button(tool.key(), tool.text());
-        if tool.works(row) { b } else { let mut b = dimmed(b); b.behave.tooltip = off_reason(tool).map(Into::into); b }
+        let b = text_button(tool.key(), &tr(tool.text()));
+        if tool.works(row) { b } else { let mut b = dimmed(b); b.behave.tooltip = off_reason(tool).map(|why| tr(why).into_owned()); b }
     }));
     if all && acts && let Some(own) = &row.own { items.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim))); }
     for item in &mut items {
@@ -676,16 +678,16 @@ impl Ui {
     /// when it is offered.
     pub(super) fn close_refusal(&self, id: &str) -> Option<String> {
         let Some(own) = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).and_then(|s| s.own.as_ref()) else {
-            return Some("the state of its program is not known yet".to_string());
+            return Some(tr("the state of its program is not known yet").into_owned());
         };
         let entry = self.state.bars.get(id);
         if available(own, entry).contains(&Act::Close) { return None; }
         Some(match (&own.state, entry) {
-            (_, Some(Entry { lost: Some(reason), .. })) => format!("this window is cut off from the session ({reason})"),
-            (Some(ProgramState::Exited { .. }), _) => "its program has exited".to_string(),
-            (Some(ProgramState::Leftover), _) => "its program has left processes behind".to_string(),
-            (Some(ProgramState::CloseRequested), _) => "a close of its program is already requested".to_string(),
-            _ => "the question who is alive is already on its way".to_string(),
+            (_, Some(Entry { lost: Some(reason), .. })) => trf("this window is cut off from the session ({0})", &[&reason]),
+            (Some(ProgramState::Exited { .. }), _) => tr("its program has exited").into_owned(),
+            (Some(ProgramState::Leftover), _) => tr("its program has left processes behind").into_owned(),
+            (Some(ProgramState::CloseRequested), _) => tr("a close of its program is already requested").into_owned(),
+            _ => tr("the question who is alive is already on its way").into_owned(),
         })
     }
     /// A caller with its own failure message can leave the generic send toast out.
@@ -716,11 +718,11 @@ impl Ui {
         let result = match (&mut self.link.hooks.reconnect, &self.data) {
             (Some(reconnect), _) => reconnect(&id),
             (None, Some(data)) => data.reconnect(&id),
-            (None, None) => Err("sessions are unavailable".to_string()),
+            (None, None) => Err(tr("sessions are unavailable").into_owned()),
         };
         match result {
             Ok(()) => { self.state.bars.found(&id); }
-            Err(why) => { self.state.bars.lost(&id, &why); self.toast_error(format!("Could not reconnect to session {id}: {why}"), cx); }
+            Err(why) => { self.state.bars.lost(&id, &why); self.toast_error(trf("Could not reconnect to session {0}: {1}", &[&id, &why]), cx); }
         }
         self.rebuild(cx);
         true
@@ -769,10 +771,10 @@ impl Ui {
         let result = match (&mut self.link.hooks.send, &self.data) {
             (Some(send), _) => send(id, message),
             (None, Some(data)) => data.send(id, message),
-            (None, None) => Err("sessions are unavailable".to_string()),
+            (None, None) => Err(tr("sessions are unavailable").into_owned()),
         };
         if ends && result.is_ok() { self.state.bars.closing(id); }
-        result.map_err(|e| format!("Could not send to session {id}: {e}"))
+        result.map_err(|e| trf("Could not send to session {0}: {1}", &[&id, &e]))
     }
     /// The answer of a session to `WhoIsAlive` (the picture changes). A close that could not be sent comes back as the
     /// sentence to show (`Absorbed::toast`): the deletion's own when a deletion waited for that close, else the send's.
@@ -784,7 +786,7 @@ impl Ui {
         // A close that could not be sent is a close that will not come: a deletion waiting for it waits no more.
         let deleting = self.after_close_pending(id);
         self.after_close_dropped(id);
-        Some(if deleting { super::delete::NOT_NOW.to_string() } else { why })
+        Some(if deleting { tr(super::delete::NOT_NOW).into_owned() } else { why })
     }
     /// The program's state came in the news: entering "processes left" asks for the list. The second value is the
     /// sentence of a question that could not be sent.
