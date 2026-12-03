@@ -298,7 +298,7 @@ impl Chat {
         let id = self.first + i as u64;
         let block = &self.blocks[i];
         let (text, _) = shown_text(block, self.unfolded.contains(&id));
-        Item { id, kind: Sort::of(block.role) as u8, text }
+        Item { id, kind: Sort::of(block.role) as u8, text: text.into() }
     }
     /// The pager's messages for the kinds shown now; the first message in the view stays where it is.
     fn reshow(&mut self) {
@@ -1195,10 +1195,10 @@ mod tests {
         let (shown, hidden) = shown_text(r.ui.chat.block(0).unwrap(), false);
         assert!(hidden > 0 && shown.ends_with('…'));
         assert_eq!(shown.trim_end_matches('…').chars().count() + hidden, long.chars().count(), "nothing is lost: what is hidden is counted");
-        assert_eq!(r.ui.chat.pager.item(0).text, shown, "the panel lays out the start");
+        assert_eq!(*r.ui.chat.pager.item(0).text, shown, "the panel lays out the start");
         click(&mut r, more_key(0));
         assert!(r.ui.chat.unfolded.contains(&0));
-        assert_eq!(r.ui.chat.pager.item(0).text, long, "unfolded, the whole text is laid out (and measured again)");
+        assert_eq!(*r.ui.chat.pager.item(0).text, long, "unfolded, the whole text is laid out (and measured again)");
         assert!(r.ui.laid.get(more_key(0)).is_some(), "«Show less» folds it back");
         r.ui.run_script(crate::ui::ScriptAction::Chat(Step::More(usize::MAX)), &mut r.cx);
         assert!(r.ui.chat.unfolded.is_empty(), "`chat-more last` is the newest long message laid out");

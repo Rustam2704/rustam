@@ -13,7 +13,7 @@ fn mk(n: usize) -> Vec<Item> {
         .map(|i| Item {
             id: i as u64,
             kind: 0,
-            text: "x".repeat(10 + (i % 5) * 30),
+            text: "x".repeat(10 + (i % 5) * 30).into(),
         })
         .collect()
 }
@@ -38,7 +38,7 @@ fn text_item(id: u64, text: &str) -> Item {
     Item {
         id,
         kind: 0,
-        text: text.to_owned(),
+        text: text.into(),
     }
 }
 
@@ -337,7 +337,7 @@ fn next_and_prev_hit_wrap_and_start_from_offset() {
 fn reveal_hit_makes_item_visible() {
     let mut p = pager(1000);
     let mut items = mk(1000);
-    items[700].text.push_str(" needle");
+    items[700].text = format!("{} needle", items[700].text).into();
     p.set_items(items);
     assert_eq!(p.search("needle", false), 1);
     let mut calls = 0;
@@ -402,7 +402,7 @@ fn measure_100k() {
         items.push(Item {
             id: i as u64,
             kind: 0,
-            text,
+            text: text.into(),
         });
     }
     let mut p = Pager::new(60, 8);

@@ -1,6 +1,6 @@
 use crate::{SessionId, plugin, units};
 use rustam_proto::{claude_launch::{ClaudeLaunch, claude_command}, names, unit::{PropValue, SessionUnit, session_properties}};
-use std::{env, ffi::OsString, fs::File, io::Read, path::{Path, PathBuf}};
+use std::{env, ffi::OsString, fs::File, io::Read, path::{Path, PathBuf}, sync::Mutex};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 #[derive(Debug, Clone)]
@@ -194,11 +194,14 @@ pub fn start_session_nowait(request: SessionRequest) -> Result<PendingSession, S
 pub fn start_ids() -> Result<[String; 3], String> { Ok([random_id()?, random_id()?, random_id()?]) }
 /// `start_session_nowait` over a connection that already hears the units (the window's one, `Sessions`): no new
 /// connection and no `Subscribe` of its own; the ids of its tries are `ids` (`start_ids`). Blocking: a worker thread's.
-pub(crate) fn start_on(connection: &zbus::blocking::Connection, request: &SessionRequest, ids: &[String]) -> Result<PendingSession, StartError> {
-    daemon_for(request, || Ok(connection.clone()));
-    let proxy = units::proxy(connection)?;
-    let mut ids = ids.iter();
-    start_with_proxy(&proxy, request, || ids.next().cloned().ok_or_else(|| "no session id left".to_owned())).map(|(pending, _)| pending)
+/// Beside the start's answer: the daemon of the launch that could not be started (the session starts all the same).
+pub(crate) fn start_on(connection: &zbus::blocking::Connection, request: &SessionRequest, ids: &[String]) -> (Option<DaemonFailure>, Result<PendingSession, StartError>) {
+    let daemon = daemon_for(request, || Ok(connection.clone()));
+    let started = units::proxy(connection).map_err(StartError::from).and_then(|proxy| {
+        let mut ids = ids.iter();
+        start_with_proxy(&proxy, request, || ids.next().cloned().ok_or_else(|| "no session id left".to_owned())).map(|(pending, _)| pending)
+    });
+    (daemon, started)
 }
 pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
     daemon_for(&request, units::connection);
@@ -262,27 +265,42 @@ impl Daemon {
 }
 /// How long systemd lets a daemon's start run: the starts measured take 0.04–0.5 s.
 const DAEMON_START_TIMEOUT_MICROS: u64 = 5_000_000;
-/// The daemon of a launch, when it needs one, before its session: a daemon that cannot be started is told and the session
-/// starts all the same (its program then raises the daemon itself, as it does without rustam).
-fn daemon_for(request: &SessionRequest, connection: impl FnOnce() -> Result<zbus::blocking::Connection, String>) {
-    let Some((daemon, program)) = Daemon::of(request) else { return };
-    if let Err(e) = connection().map_err(StartError::Message).and_then(|connection| ensure_daemon_on(&connection, daemon, program)) {
-        eprintln!("rustam: {} could not be started ({e}): the session starts without it", daemon.unit());
+/// A daemon a launch needed that could not be started: its unit (`names::CODEX_DAEMON_UNIT`, `names::CLAUDE_DAEMON_UNIT`)
+/// and why. The session started all the same: its program raises the daemon itself, as it does without rustam.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonFailure { pub unit: String, pub why: String }
+/// The daemon of a launch, when it needs one, before its session: a daemon that cannot be started is given back (the
+/// window tells it) and the session starts all the same.
+fn daemon_for(request: &SessionRequest, connection: impl FnOnce() -> Result<zbus::blocking::Connection, String>) -> Option<DaemonFailure> {
+    let (daemon, program) = Daemon::of(request)?;
+    let error = connection().map_err(StartError::Message).and_then(|connection| ensure_daemon_on(&connection, daemon, program)).err()?;
+    eprintln!("rustam: {} could not be started ({error}): the session starts without it", daemon.unit());
+    Some(DaemonFailure { unit: daemon.unit().to_owned(), why: error.to_string() })
+}
+/// What this process knows of each daemon's starts (`Daemon as usize`): the program file its last start failed with, as
+/// that file was then. Its lock is held through a whole start, so the launches that come meanwhile wait for that start,
+/// not one of their own. A new window begins knowing nothing.
+static DAEMON_STARTS: [Mutex<Option<FileStamp>>; 2] = [Mutex::new(None), Mutex::new(None)];
+/// A program file as it is on disk: a start that failed is not made again while its file stays the same (each would wait
+/// for systemd's timeout again); a changed file (the program updated) is tried again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp { path: PathBuf, device: u64, inode: u64, size: u64, modified: (i64, i64) }
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self { path: path.to_owned(), device: meta.dev(), inode: meta.ino(), size: meta.size(), modified: (meta.mtime(), meta.mtime_nsec()) })
     }
 }
 /// Starts the daemon's unit unless it is active, and waits for the start job: a Codex session started before that job
-/// ended would find no server and raise one in its own unit. A job that ended otherwise than `done` is told, and the
+/// ended would find no server and raise one in its own unit. A job that ended otherwise than `done` is an error, and the
 /// session starts all the same: its program then raises the daemon itself, as it does without rustam.
 fn ensure_daemon_on(connection: &zbus::blocking::Connection, daemon: Daemon, program: &str) -> Result<(), StartError> {
     let proxy = units::proxy(connection)?;
     // The daemon's unit takes the UTF-8 variables only: it is not a session and has no `--env-hex`.
-    ensure_daemon_with(daemon, program, env::var_os("PATH"), unit_env(env::vars_os()).utf8,
+    ensure_daemon_with(daemon, program, env::var_os("PATH"), unit_env(env::vars_os()).utf8, &DAEMON_STARTS[daemon as usize],
         || Ok(units::rows(&proxy, daemon.unit())?.iter().any(|row| row.3 == "active")),
-        |properties| {
-            let result = start_and_wait(&proxy, daemon.unit(), units::dbus_properties(properties)?)?;
-            if result != "done" { eprintln!("rustam: the start of {} ended {result}: the session starts without it", daemon.unit()); }
-            Ok(())
-        })
+        |properties| start_and_wait(&proxy, daemon.unit(), units::dbus_properties(properties)?))
 }
 /// Starts `unit` (`StartTransientUnit`; a unit that exists takes `StartUnit`, which joins the start job of another launch
 /// or, for an active unit, is done at once) and gives the result of that job (`done`, `failed`, …) once systemd removes
@@ -303,14 +321,26 @@ fn start_and_wait(proxy: &zbus::blocking::Proxy<'_>, unit: &str, properties: Vec
     }
     Err(StartError::Message(format!("systemd JobRemoved stream ended before the start of {unit} completed")))
 }
-/// The daemon's start with the bus calls passed in: `running` asks whether its unit is active, `start` starts the unit.
-fn ensure_daemon_with(daemon: Daemon, program: &str, path_var: Option<OsString>, inherited_env: Vec<(String, String)>,
-    running: impl FnOnce() -> Result<bool, StartError>, start: impl FnOnce(Vec<(String, PropValue)>) -> Result<(), StartError>) -> Result<(), StartError> {
-    if running()? { return Ok(()); }
+/// The daemon's start with the bus calls passed in: `running` asks whether its unit is active, `start` starts the unit
+/// and gives the result of its job. `failed` is the daemon's record in `DAEMON_STARTS`: held through the start, and the
+/// file of a start whose job failed is kept there; a launch with the same file starts nothing and waits for nothing.
+fn ensure_daemon_with(daemon: Daemon, program: &str, path_var: Option<OsString>, inherited_env: Vec<(String, String)>, failed: &Mutex<Option<FileStamp>>,
+    running: impl FnOnce() -> Result<bool, StartError>, start: impl FnOnce(Vec<(String, PropValue)>) -> Result<String, StartError>) -> Result<(), StartError> {
+    // A start that panicked left nothing half-written: the record is whole either way.
+    let mut failed = failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if running()? { *failed = None; return Ok(()); }
     let executable = daemon_executable(program, path_var)?;
+    let stamp = FileStamp::of(&executable);
+    if stamp.is_some() && *failed == stamp {
+        eprintln!("rustam: {} failed to start with this {} before: not started again until the program changes", daemon.unit(), executable.display());
+        return Ok(());
+    }
     let executable = executable.to_str().ok_or_else(|| format!("{}: path is not UTF-8", executable.display()))?;
     let environment: Vec<String> = inherited_env.into_iter().filter(|(k, _)| k != names::SESSION_ENV).map(|(k, v)| format!("{k}={v}")).collect();
-    start(daemon.properties(executable.to_owned(), environment))
+    let result = start(daemon.properties(executable.to_owned(), environment))?;
+    if result == "done" { *failed = None; return Ok(()); }
+    *failed = stamp;
+    Err(StartError::Message(format!("systemd ended its start: {result}")))
 }
 /// The file systemd runs: a path (`/opt/x/cc-wrapper`) as it is, made absolute; a bare name is looked up in the
 /// window's `PATH`, which systemd's own search path does not include (`~/.local/bin`).
@@ -500,6 +530,261 @@ mod tests {
         drop(_stop);
         assert!(!credentials.exists(), "the credential outlived its unit: {}", credentials.display());
     }
+    /// Stops each unit by its exact name, the last named first, when a live test ends, also by a panic.
+    struct StopUnits(Vec<String>);
+    impl Drop for StopUnits {
+        fn drop(&mut self) {
+            for unit in self.0.iter().rev() { let _ = std::process::Command::new("systemctl").args(["--user", "stop", unit]).output(); }
+        }
+    }
+    /// The unit state `systemctl --user is-active` says (`active`, `inactive`, `failed`, …).
+    fn is_active(unit: &str) -> String {
+        let out = std::process::Command::new("systemctl").args(["--user", "is-active", unit]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+    /// The cgroup directory of a running unit of the user's manager.
+    fn cgroup_dir(unit: &str) -> PathBuf {
+        let out = std::process::Command::new("systemctl").args(["--user", "show", "-p", "ControlGroup", "--value", unit]).output().unwrap();
+        let path = String::from_utf8(out.stdout).unwrap();
+        assert!(!path.trim().is_empty(), "{unit} has no cgroup");
+        Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'))
+    }
+    /// The scope of session `id` (`rustam-w-<id>-<pid>.scope`) that lies in the slice's cgroup directory now.
+    fn work_scope_in(slice: &Path, id: &str) -> Option<String> {
+        let prefix = format!("{}{id}-", names::WORK_SCOPE_PREFIX);
+        std::fs::read_dir(slice).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok())
+            .find(|name| name.starts_with(&prefix) && name.ends_with(".scope"))
+    }
+    /// The program states a session told its journal so far (`RUSTAM_STATE=` of each "Program state changed" record).
+    fn states_told(journal: &std::os::unix::net::UnixDatagram, text: &mut String) -> Vec<String> {
+        told(journal, text).lines().filter_map(|line| line.strip_prefix("RUSTAM_STATE=")).map(str::to_owned).collect()
+    }
+    /// A whole session (the real `rustam-session`, with the window's own properties from `prepared`) as unit `unit` in
+    /// `slice`, told that `slice` is the work slice it follows. Its program is `script` under `sh -c`; its journal records
+    /// go to `journal_path`. The session takes the unit's name and slice of the test (a window lists `rustam-s-*` only).
+    fn start_session_in(proxy: &zbus::blocking::Proxy<'_>, session_bin: &Path, id: &str, unit: &str, slice: &str, journal_path: &Path, script: String) {
+        let mut request = request(false);
+        request.program = vec!["sh".into(), "-c".into(), script];
+        // The session works in the folder of its journal socket: the test's own.
+        request.project_dir = journal_path.parent().unwrap().to_owned();
+        let (mut properties, _) = prepared(&request, id, &unit_env(env::vars_os()), true).unwrap();
+        for (name, value) in &mut properties {
+            match (name.as_str(), value) {
+                ("Slice", PropValue::String(set)) => *set = slice.to_owned(),
+                ("Environment", PropValue::Strings(env)) => {
+                    let var = format!("{}=", names::WORK_SLICE_ENV);
+                    for entry in env.iter_mut().filter(|entry| entry.starts_with(&var)) { *entry = format!("{var}{slice}"); }
+                }
+                ("ExecStart", PropValue::Strings(exec)) => {
+                    exec[0] = session_bin.to_str().unwrap().to_owned();
+                    exec.splice(1..1, ["--journal".to_owned(), journal_path.to_str().unwrap().to_owned()]);
+                }
+                _ => (),
+            }
+        }
+        let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+        let _: OwnedObjectPath = proxy.call("StartTransientUnit", &(unit, "fail", units::dbus_properties(properties).unwrap(), aux)).expect("systemd did not start the session");
+    }
+    /// Live, on the user's systemd: a whole session follows the work slice it was told (`RUSTAM_WORK_SLICE`) and no other.
+    /// The program of each of two sessions starts a command under the real `rustam-work` (which puts it into a scope
+    /// `rustam-w-<id>-<pid>.scope` of the slice it is told) and ends with the command still running. The session `a`
+    /// follows the slice its command's scope is in: it says "Leftover" (the program is gone, the command is alive), stays
+    /// up, and says "Exited" once the scope is stopped. The session `b` has a scope of its own id too, but in the slice of
+    /// `a`, which is not `b`'s: it says "Exited" at once with that scope alive. The slices, the two sessions and the
+    /// scopes have names of the test's own and are stopped by name at its end. What systemd is not needed for is covered
+    /// by `rustam-session`'s tests of `cgroup.rs` (`own_scope_cases`, `union_of_job_and_own_scopes`,
+    /// `follows_a_scope_through_the_slice_appearing`: the names, the union, the events, over plain directories) and
+    /// `rules.rs` (a populated job holds the program in "Leftover"); `slice_dir_cases` is the name of the slice's directory.
+    #[test]
+    #[ignore = "starts two sessions, two slices and two scopes (qf7slice*, qf7-follow-*, rustam-w-<id>-*) in the user's systemd \
+        session; run on purpose after `cargo build --workspace`: cargo test -p rustam-client a_live_session_follows -- --ignored"]
+    fn a_live_session_follows_the_slice_it_is_told_and_no_other() {
+        let work = rustam_testdir::TestDir::new("launch", "live-follow");
+        let work: &Path = &work;
+        let session_bin = env::current_exe().unwrap().ancestors().skip(1).map(|dir| dir.join("rustam-session")).find(|p| p.is_file())
+            .expect("rustam-session is not built: run `cargo build --workspace` first");
+        let work_bin = session_bin.with_file_name("rustam-work");
+        assert!(work_bin.is_file(), "rustam-work is not built: run `cargo build --workspace` first");
+        let (id_a, id_b) = (random_id().unwrap(), random_id().unwrap());
+        let (slice_a, slice_b) = (format!("qf7slicea{id_a}.slice"), format!("qf7sliceb{id_b}.slice"));
+        let (unit_a, unit_b) = (format!("qf7-follow-{id_a}.service"), format!("qf7-follow-{id_b}.service"));
+        // Stopped last first: the scopes, then the sessions, then the slices.
+        let mut stop = StopUnits(vec![slice_a.clone(), slice_b.clone(), unit_a.clone(), unit_b.clone()]);
+        let connection = units::connection().unwrap();
+        let proxy = units::proxy(&connection).unwrap();
+        for slice in [&slice_a, &slice_b] {
+            let started = std::process::Command::new("systemctl").args(["--user", "start", slice]).output().unwrap();
+            assert!(started.status.success(), "start {slice}: {}", String::from_utf8_lossy(&started.stderr));
+        }
+        let (cgroup_a, cgroup_b) = (cgroup_dir(&slice_a), cgroup_dir(&slice_b));
+        let (flag_a, flag_b) = (work.join("end-a"), work.join("end-b"));
+        // `trap '' HUP`: the pty's hangup at the program's end does not reach the command (Codex's own tools do the same).
+        let script = |bind: &str, scope_slice: &str, flag: &Path| format!(
+            "trap '' HUP; RUSTAM_WORK_BIND='{bind}' RUSTAM_WORK_SLICE='{scope_slice}' '{work}' 'exec sleep 300' >/dev/null 2>&1 & \
+             while [ ! -e '{flag}' ]; do sleep 0.1; done", work = work_bin.display(), flag = flag.display());
+        let journal = |name: &str| {
+            let path = work.join(format!("journal-{name}"));
+            let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+            (path, socket)
+        };
+        let ((path_a, journal_a), (path_b, journal_b)) = (journal("a"), journal("b"));
+        // `a`: its command's scope is in `a`'s slice. `b`: the session follows its own slice, its command's scope is in `a`'s.
+        start_session_in(&proxy, &session_bin, &id_a, &unit_a, &slice_a, &path_a, script(&unit_a, &slice_a, &flag_a));
+        start_session_in(&proxy, &session_bin, &id_b, &unit_b, &slice_b, &path_b, script(&unit_b, &slice_a, &flag_b));
+        assert!(until(15, || work_scope_in(&cgroup_a, &id_a).is_some() && work_scope_in(&cgroup_a, &id_b).is_some()), "the commands got no scope in {slice_a}");
+        let (scope_a, scope_b) = (work_scope_in(&cgroup_a, &id_a).unwrap(), work_scope_in(&cgroup_a, &id_b).unwrap());
+        stop.0.push(scope_b.clone());
+        stop.0.push(scope_a.clone());
+        assert!(work_scope_in(&cgroup_b, &id_a).is_none() && work_scope_in(&cgroup_b, &id_b).is_none(), "a scope is in the slice of `b`");
+        // Both programs end now, each with its command alive in a scope.
+        std::fs::write(&flag_a, "").unwrap();
+        std::fs::write(&flag_b, "").unwrap();
+        let (mut text_a, mut text_b) = (String::new(), String::new());
+        let said_b = until(15, || states_told(&journal_b, &mut text_b).iter().any(|state| state.contains("Exited") || state.contains("Leftover")));
+        let (states_a, states_b) = (states_told(&journal_a, &mut text_a), states_told(&journal_b, &mut text_b));
+        eprintln!("a: {states_a:?}\nb: {states_b:?}");
+        assert!(said_b, "b said nothing about its program ending: {states_b:?}");
+        // `b`: its own id's scope is alive, in another slice than the one it follows: the program's end is the session's.
+        assert_eq!(is_active(&scope_b), "active", "the scope of b is gone");
+        assert!(states_b.iter().any(|state| state.contains("Exited")) && !states_b.iter().any(|state| state.contains("Leftover")), "b saw a scope of another slice: {states_b:?}");
+        // `a`: the scope of its slice keeps it at "Leftover", and the session stays up.
+        assert!(until(15, || states_told(&journal_a, &mut text_a).iter().any(|state| state.contains("Leftover"))), "a did not see the scope of its slice: {text_a:?}");
+        assert!(!states_told(&journal_a, &mut text_a).iter().any(|state| state.contains("Exited")), "a ended with a scope alive: {text_a:?}");
+        assert_eq!(is_active(&scope_a), "active");
+        assert_eq!(is_active(&unit_a), "active", "the session ended while its command was alive");
+        // The command's scope goes: the session hears it (an event of the scope's `cgroup.events`) and says "Exited".
+        let stopped = std::process::Command::new("systemctl").args(["--user", "stop", &scope_a]).output().unwrap();
+        assert!(stopped.status.success(), "stop {scope_a}: {}", String::from_utf8_lossy(&stopped.stderr));
+        assert!(until(15, || states_told(&journal_a, &mut text_a).iter().any(|state| state.contains("Exited"))), "a did not hear its scope end: {text_a:?}");
+        drop(stop);
+        for unit in [&unit_a, &unit_b, &slice_a, &slice_b] { assert_ne!(is_active(unit), "active", "{unit} outlived the test"); }
+    }
+    /// Median and maximum of ten timings, in seconds with milliseconds.
+    fn median_max(times: &mut [std::time::Duration]) -> String {
+        times.sort();
+        format!("median {:.3} s, max {:.3} s", times[times.len() / 2].as_secs_f64(), times[times.len() - 1].as_secs_f64())
+    }
+    /// A load of `n` busy loops at the normal priority in a unit of its own (`systemd-run`), stopped by name when it drops.
+    struct Load(String);
+    impl Load {
+        fn start(unit: String, n: usize) -> Load {
+            let script = format!("{}wait", "(while :; do :; done) & ".repeat(n));
+            let run = std::process::Command::new("systemd-run").args(["--user", "--collect", &format!("--unit={unit}"), "sh", "-c", &script]).output().unwrap();
+            assert!(run.status.success(), "systemd-run {unit}: {}", String::from_utf8_lossy(&run.stderr));
+            Load(unit)
+        }
+    }
+    impl Drop for Load {
+        fn drop(&mut self) { let _ = std::process::Command::new("systemctl").args(["--user", "stop", &self.0]).status(); }
+    }
+    /// A measurement, not a check: how long three waits of the session's design take in a slice with `CPUWeight=idle` (as the
+    /// work slice has) with the cores free and with every core busy with normal-priority loops of another unit. (1) the first
+    /// answer of a session to an observer (`blocking::observe_once`, the window waits 1 s for it); (2) the time from "end
+    /// all" to the program's death by SIGKILL when the program ignores SIGTERM (`GRACE`, 3 s in `rustam-session`);
+    /// (3) the stop of a command's scope whose command ignores SIGTERM (`TimeoutStopUSec` 5 s of `rustam-work`'s scope).
+    /// Ten runs of each, each way; the load runs for one measurement at a time and for under three minutes.
+    #[test]
+    #[ignore = "measurement: busies every core for up to two minutes in all, in units of its own (qf7load-*, qf7idle*, qf7-meas-*); \
+        run on purpose after `cargo build --workspace`: cargo test -p rustam-client the_waits_of_a_session -- --ignored --nocapture"]
+    fn the_waits_of_a_session_in_an_idle_slice_with_and_without_busy_cores() {
+        use rustam_proto::{End, EndMode, frame::Message};
+        use std::time::{Duration, Instant};
+        let work = rustam_testdir::TestDir::new("launch", "live-measure");
+        let work: &Path = &work;
+        let session_bin = env::current_exe().unwrap().ancestors().skip(1).map(|dir| dir.join("rustam-session")).find(|p| p.is_file())
+            .expect("rustam-session is not built: run `cargo build --workspace` first");
+        let work_bin = session_bin.with_file_name("rustam-work");
+        assert!(work_bin.is_file(), "rustam-work is not built: run `cargo build --workspace` first");
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let tag = random_id().unwrap();
+        let slice = format!("qf7idle{tag}.slice");
+        let mut stop = StopUnits(vec![slice.clone()]);
+        let started = std::process::Command::new("systemctl").args(["--user", "start", &slice]).output().unwrap();
+        assert!(started.status.success(), "start {slice}: {}", String::from_utf8_lossy(&started.stderr));
+        let set = std::process::Command::new("systemctl").args(["--user", "set-property", "--runtime", &slice, "CPUWeight=idle"]).output().unwrap();
+        assert!(set.status.success(), "set-property: {}", String::from_utf8_lossy(&set.stderr));
+        let shown = std::process::Command::new("systemctl").args(["--user", "show", "-p", "CPUWeight", &slice]).output().unwrap();
+        eprintln!("{slice}: {}", String::from_utf8_lossy(&shown.stdout).trim());
+        assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), "CPUWeight=idle");
+        let connection = units::connection().unwrap();
+        let proxy = units::proxy(&connection).unwrap();
+        let journal_of = |name: &str| {
+            let path = work.join(format!("journal-{name}"));
+            let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+            socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            (path, socket)
+        };
+        // A session in the slice, ready when an observer is answered (the wait for that is not measured).
+        let mut start = |kind: &str, script: String| -> (String, String, std::os::unix::net::UnixDatagram) {
+            let id = random_id().unwrap();
+            let unit = format!("qf7-meas-{kind}-{id}.service");
+            stop.0.push(unit.clone());
+            let (path, socket) = journal_of(&format!("{kind}-{id}"));
+            start_session_in(&proxy, &session_bin, &id, &unit, &slice, &path, script);
+            assert!(until(30, || crate::blocking::observe_once(&id, Duration::from_secs(5)).is_ok()), "{unit} did not answer");
+            (id, unit, socket)
+        };
+        let loaded_for = |what: &str, run: &mut dyn FnMut() -> Vec<Duration>| {
+            let free = run();
+            let load = Load::start(format!("qf7load-{what}-{tag}.service"), cores);
+            let busy = run();
+            drop(load);
+            (free, busy)
+        };
+        let mut table = Vec::new();
+
+        // (1) The first answer of a settled session, ten connections each way.
+        let (id, _unit, _journal) = start("observe", "exec sleep 600".to_owned());
+        let (mut free, mut busy) = loaded_for("observe", &mut || (0..10).map(|_| { let at = Instant::now(); crate::blocking::observe_once(&id, Duration::from_secs(5)).expect("no answer"); at.elapsed() }).collect());
+        table.push(("first answer to an observer (expected < 1 s)", median_max(&mut free), median_max(&mut busy)));
+
+        // (2) "End all" to the program's death, a program that ignores SIGTERM; a new session for each run.
+        let mut end_all = || -> Vec<Duration> {
+            (0..10).map(|_| {
+                let (id, _unit, socket) = start("end", "trap '' TERM; while :; do sleep 0.2; done".to_owned());
+                let mut text = String::new();
+                let at = Instant::now();
+                crate::blocking::request(&id, Message::End(End { mode: EndMode::All }), Duration::from_secs(10)).expect("End all was not taken");
+                loop {
+                    let said = states_told(&socket, &mut text);
+                    if said.iter().any(|state| state.contains("Exited")) { break at.elapsed(); }
+                    assert!(at.elapsed() < Duration::from_secs(20), "the program did not end: {text:?}");
+                }
+            }).collect()
+        };
+        let (mut free, mut busy) = loaded_for("end", &mut end_all);
+        table.push(("end all to SIGKILL (GRACE 3 s)", median_max(&mut free), median_max(&mut busy)));
+
+        // (3) The stop of a scope whose command ignores SIGTERM: the scopes of `rustam-work`, bound to a unit of the test.
+        let id = random_id().unwrap();
+        let bind = format!("qf7-meas-bind-{id}.service");
+        stop.0.push(bind.clone());
+        let run = std::process::Command::new("systemd-run").args(["--user", "--collect", &format!("--unit={bind}"), "sleep", "900"]).output().unwrap();
+        assert!(run.status.success(), "systemd-run: {}", String::from_utf8_lossy(&run.stderr));
+        let slice_cgroup = cgroup_dir(&slice);
+        let mut stop_scope = || -> Vec<Duration> {
+            (0..10).map(|_| {
+                let mut child = std::process::Command::new(&work_bin).arg("trap '' TERM; while :; do sleep 0.2; done")
+                    .env("RUSTAM_SESSION", &id).env(names::WORK_SLICE_ENV, &slice).env("RUSTAM_WORK_BIND", &bind)
+                    .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                let scope = names::work_scope(&id, child.id()).unwrap();
+                // The loop runs once `cgroup.procs` of the scope holds the shell and a `sleep` (the trap is set before the first).
+                assert!(until(30, || std::fs::read_to_string(slice_cgroup.join(&scope).join("cgroup.procs")).is_ok_and(|procs| procs.lines().count() >= 2)), "{scope} did not run its loop");
+                let at = Instant::now();
+                let stopped = std::process::Command::new("systemctl").args(["--user", "stop", &scope]).output().unwrap();
+                let took = at.elapsed();
+                assert!(stopped.status.success(), "stop {scope}: {}", String::from_utf8_lossy(&stopped.stderr));
+                let _ = child.wait();
+                took
+            }).collect()
+        };
+        let (mut free, mut busy) = loaded_for("scope", &mut stop_scope);
+        table.push(("stop of a scope that ignores SIGTERM (TimeoutStopUSec 5 s)", median_max(&mut free), median_max(&mut busy)));
+
+        for (what, free, busy) in &table { eprintln!("{what}\n    cores free: {free}\n    {cores} cores busy: {busy}"); }
+        drop(stop);
+    }
     /// The `codex app-server --listen` processes of the machine and the cgroup each one lives in.
     fn app_servers() -> Vec<(u32, String)> {
         let pids = std::fs::read_dir("/proc").unwrap().filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok());
@@ -637,6 +922,66 @@ mod tests {
         fn drop(&mut self) { let _ = std::process::Command::new(&self.0).args(["app-server", "daemon", "stop"]).output(); }
     }
     #[test]
+    #[ignore = "starts a unit of the test's own name in the user's systemd session, a daemon whose start hangs (`sleep 60`, \
+        ended by systemd after 5 s), seven times; takes about 30 s: \
+        cargo test -p rustam-client a_live_hanging -- --ignored --nocapture"]
+    fn a_live_hanging_daemon_start_is_waited_for_once_by_all_the_launches_that_need_it() {
+        let sleep = daemon_executable("sleep", env::var_os("PATH")).expect("sleep is not in PATH");
+        let sleep = sleep.to_str().unwrap();
+        let unit = format!("qf7-hang-{}.service", random_id().unwrap());
+        let _stop = StopUnit(unit.clone());
+        // The jobs systemd makes for the unit, counted apart.
+        let jobs = std::sync::Arc::new(Mutex::new(0));
+        { let (jobs, unit) = (jobs.clone(), unit.clone()); std::thread::spawn(move || {
+            let connection = units::connection().unwrap();
+            let proxy = units::proxy(&connection).unwrap();
+            units::subscribe(&proxy).unwrap();
+            for _ in proxy.receive_signal_with_args("JobNew", &[(2, unit.as_str())]).unwrap() { *jobs.lock().unwrap() += 1; }
+        }); }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let jobs_now = || { std::thread::sleep(std::time::Duration::from_millis(300)); *jobs.lock().unwrap() };
+        // The window's one connection, shared by its worker threads.
+        let connection = units::connection().unwrap();
+        // The Codex daemon's unit as a launch makes it, with `sleep 60` for `codex app-server daemon start` and outside the
+        // work slice.
+        let hanging = |mut properties: Vec<(String, PropValue)>| {
+            properties.retain(|(name, _)| name != "Slice");
+            for (name, value) in &mut properties { if name == "ExecStart" { *value = PropValue::Strings(vec![sleep.into(), "60".into()]); } }
+            units::dbus_properties(properties)
+        };
+        let launch = |failed: &Mutex<Option<FileStamp>>| {
+            let proxy = units::proxy(&connection).unwrap();
+            let begun = std::time::Instant::now();
+            let result = ensure_daemon_with(Daemon::Codex, sleep, None, Vec::new(), failed,
+                || Ok(units::rows(&proxy, &unit)?.iter().any(|row| row.3 == "active")),
+                |properties| start_and_wait(&proxy, &unit, hanging(properties)?));
+            (format!("{:.1}", begun.elapsed().as_secs_f32()).parse::<f32>().unwrap(), result.is_ok())
+        };
+        let together = |first: &Mutex<Option<FileStamp>>, second: &Mutex<Option<FileStamp>>| std::thread::scope(|scope| {
+            let one = scope.spawn(|| launch(first));
+            let two = scope.spawn(|| launch(second));
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        // Each launch without a record of its own, as before: two one after the other, then two at once.
+        let (one, two) = (launch(&Mutex::default()), launch(&Mutex::default()));
+        let sequential_jobs = jobs_now();
+        let (three, four) = together(&Mutex::default(), &Mutex::default());
+        let together_jobs = jobs_now() - sequential_jobs;
+        eprintln!("without the record: one after the other {one:?} {two:?} ({sequential_jobs} jobs); at once {three:?} {four:?} ({together_jobs} jobs)");
+        // With the record: the first waits, the next does not.
+        let record = Mutex::default();
+        let (five, six) = (launch(&record), launch(&record));
+        let recorded_jobs = jobs_now() - sequential_jobs - together_jobs;
+        // At once with the record: one start, both wait for it.
+        let record = Mutex::default();
+        let (seven, eight) = together(&record, &record);
+        let joined_jobs = jobs_now() - sequential_jobs - together_jobs - recorded_jobs;
+        eprintln!("with the record: one after the other {five:?} {six:?} ({recorded_jobs} jobs); at once {seven:?} {eight:?} ({joined_jobs} jobs)");
+        assert!(one.0 >= 4.5 && two.0 >= 4.5 && sequential_jobs == 2, "each launch waited for a start of its own before");
+        assert!(five.0 >= 4.5 && !five.1 && six.0 < 1.0 && six.1 && recorded_jobs == 1, "a failed start is waited for once");
+        assert!(seven.0 >= 4.5 && eight.0 >= 4.5 && joined_jobs == 1 && (seven.1 != eight.1), "two launches at once wait for one start, one tells it");
+    }
+    #[test]
     fn a_taken_unit_name_is_told_by_the_error_name_in_any_language() {
         assert!(unit_exists(&reply(UNIT_EXISTS, "Unit rustam-abc.service was already loaded or has a fragment file.")));
         assert!(unit_exists(&reply(UNIT_EXISTS, "Юнит rustam-abc.service уже загружен.")));
@@ -648,7 +993,7 @@ mod tests {
     fn the_daemon_runs_the_configured_claude_program() {
         let mut started = None;
         ensure_daemon_with(Daemon::Claude, "/opt/x/cc-wrapper", None, unit_env(vec![("PATH".into(), "/bin".into()), ("CLAUDE_X".into(), "1".into()), (names::SESSION_ENV.into(), "id".into())]).utf8,
-            || Ok(false), |properties| { started = Some(properties); Ok(()) }).unwrap();
+            &Mutex::default(), || Ok(false), |properties| { started = Some(properties); Ok("done".into()) }).unwrap();
         let properties = started.expect("the daemon's unit was not started");
         let exec = properties.iter().find(|(name, _)| name == "ExecStart").map(|(_, value)| value.clone());
         assert_eq!(exec, Some(PropValue::Strings(vec!["/opt/x/cc-wrapper".into(), "daemon".into(), "run".into()])));
@@ -656,7 +1001,7 @@ mod tests {
         assert_eq!(property(&properties, "Slice"), None, "Claude Code's daemon is not heavy work");
         assert_eq!(environment(&properties), vec!["PATH=/bin".to_owned()]);
         // A running daemon is left alone.
-        ensure_daemon_with(Daemon::Claude, "/opt/x/cc-wrapper", None, Vec::new(), || Ok(true), |_| panic!("started twice")).unwrap();
+        ensure_daemon_with(Daemon::Claude, "/opt/x/cc-wrapper", None, Vec::new(), &Mutex::default(), || Ok(true),|_| panic!("started twice")).unwrap();
     }
     fn property(properties: &[(String, PropValue)], name: &str) -> Option<PropValue> {
         properties.iter().find(|(n, _)| n == name).map(|(_, value)| value.clone())
@@ -665,7 +1010,7 @@ mod tests {
     fn the_codex_daemon_is_codex_app_server_in_a_unit_that_lives_with_the_server() {
         let mut started = None;
         ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, unit_env(vec![("PATH".into(), "/bin".into()), (names::SESSION_ENV.into(), "id".into())]).utf8,
-            || Ok(false), |properties| { started = Some(properties); Ok(()) }).unwrap();
+            &Mutex::default(), || Ok(false), |properties| { started = Some(properties); Ok("done".into()) }).unwrap();
         let properties = started.expect("the daemon's unit was not started");
         assert_eq!(property(&properties, "ExecStart"), Some(PropValue::Strings(vec!["/opt/x/codex".into(), "app-server".into(), "daemon".into(), "start".into()])));
         // `daemon start` exits once the server is up: the unit follows the server it leaves, not the command, and goes
@@ -677,7 +1022,67 @@ mod tests {
         // a `daemon start` that hangs is ended by systemd within seconds (critic 5, B1: its default of 90 s held the session)
         assert_eq!(property(&properties, "TimeoutStartUSec"), Some(PropValue::Micros(5_000_000)));
         assert_eq!(environment(&properties), vec!["PATH=/bin".to_owned()]);
-        ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, Vec::new(), || Ok(true), |_| panic!("started twice")).unwrap();
+        ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, Vec::new(), &Mutex::default(), || Ok(true),|_| panic!("started twice")).unwrap();
+    }
+    #[test]
+    fn a_daemon_start_that_failed_is_not_waited_for_again_until_its_program_changes() {
+        // A `daemon start` that hangs held each Codex launch for systemd's timeout (5 s), one launch after another.
+        let dir = rustam_testdir::TestDir::new("launch", "daemon-failed");
+        let codex = dir.join("codex");
+        std::fs::write(&codex, "v1").unwrap();
+        let codex = codex.to_str().unwrap();
+        let failed = Mutex::default();
+        let starts = std::cell::Cell::new(0);
+        let launch = |active: bool, result: &str| ensure_daemon_with(Daemon::Codex, codex, None, Vec::new(), &failed,
+            || Ok(active), |_| { starts.set(starts.get() + 1); Ok(result.to_owned()) });
+        assert_eq!(launch(false, "timeout"), Err(StartError::Message("systemd ended its start: timeout".into())));
+        assert_eq!(starts.get(), 1);
+        // The same program: nothing is started, nothing waited for, nothing told again.
+        assert_eq!(launch(false, "timeout"), Ok(()));
+        assert_eq!(starts.get(), 1, "the failed start was made again");
+        // The program updated: its start is tried again, and one that is done forgets the failure.
+        std::fs::write(codex, "v2, updated").unwrap();
+        assert_eq!(launch(false, "done"), Ok(()));
+        assert_eq!(starts.get(), 2);
+        assert_eq!(*failed.lock().unwrap(), None);
+        // A unit found active (raised elsewhere) forgets it too.
+        assert!(launch(false, "failed").is_err());
+        assert_eq!(launch(true, "failed"), Ok(()));
+        assert_eq!((starts.get(), failed.lock().unwrap().clone()), (3, None));
+        // A start that could not be asked (a bus error) waited for nothing: the next launch asks again.
+        let refused = ensure_daemon_with(Daemon::Codex, codex, None, Vec::new(), &failed, || Ok(false), |_| Err("no bus".into()));
+        assert_eq!((refused, failed.lock().unwrap().clone()), (Err(StartError::Message("no bus".into())), None));
+    }
+    #[test]
+    fn a_launch_during_a_daemon_start_waits_for_that_start_and_starts_none_of_its_own() {
+        let dir = rustam_testdir::TestDir::new("launch", "daemon-joined");
+        let codex = dir.join("codex");
+        std::fs::write(&codex, "v1").unwrap();
+        let codex = codex.to_str().unwrap().to_owned();
+        let failed: &'static Mutex<Option<FileStamp>> = Box::leak(Box::default());
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (begun, wait_begun) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let first = { let (codex, log) = (codex.clone(), log.clone()); std::thread::spawn(move || {
+            ensure_daemon_with(Daemon::Codex, &codex, None, Vec::new(), failed, || Ok(false), |_| {
+                log.lock().unwrap().push("first starts");
+                begun.send(()).unwrap();
+                wait_release.recv().unwrap();
+                log.lock().unwrap().push("first's job ends");
+                Ok("timeout".to_owned())
+            })
+        }) };
+        wait_begun.recv().unwrap();
+        let second = { let log = log.clone(); std::thread::spawn(move || {
+            ensure_daemon_with(Daemon::Codex, &codex, None, Vec::new(), failed, || { log.lock().unwrap().push("second looks"); Ok(false) },
+                |_| { log.lock().unwrap().push("second starts"); Ok("timeout".to_owned()) })
+        }) };
+        // Time for the second launch to reach the start, were it not held.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        release.send(()).unwrap();
+        assert!(first.join().unwrap().is_err());
+        assert_eq!(second.join().unwrap(), Ok(()), "the second launch is told nothing: the first told the failure");
+        assert_eq!(*log.lock().unwrap(), ["first starts", "first's job ends", "second looks"]);
     }
     #[test]
     fn a_launch_gets_the_daemon_of_its_program() {

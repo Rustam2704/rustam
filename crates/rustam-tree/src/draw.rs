@@ -16,7 +16,25 @@ pub trait Painter {
     fn image(&mut self, rect: RectPx, spec: &ImageSpec, opacity: f32);
     /// The film of `key` in `rect`, at `opacity` (its own and its ancestors', as a picture's).
     fn anim(&mut self, rect: RectPx, spec: &AnimSpec, key: Key, opacity: f32);
+    /// The terminal of `spec` in `rect`, its part `damage`: every pixel of that part is drawn opaque (what lies under a
+    /// terminal is not drawn first, `paint`).
     fn term(&mut self, rect: RectPx, spec: &TermSpec, damage: RectPx);
+}
+
+/// Whether `item` is a terminal that draws all of `dirty` itself (`Painter::term`: opaque): inside its visible box and under
+/// no rounded clip of its own or of an ancestor.
+fn covers(laid: &Laid, item: &Item, dirty: RectPx) -> bool {
+    if item.kind_tag != KindTag::Term || item.round_clip.is_some() || visible(item).intersect(dirty) != dirty {
+        return false;
+    }
+    let mut ancestor = item.parent;
+    while let Some(index) = ancestor {
+        if laid.items[index].round_clip.is_some() {
+            return false;
+        }
+        ancestor = laid.items[index].parent;
+    }
+    true
 }
 
 fn node_at<'a>(root: &'a Node, path: &[usize]) -> Option<&'a Node> {
@@ -464,7 +482,10 @@ pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Pain
             continue;
         }
         painter.push_clip(dirty, None);
-        for item in &laid.items {
+        // A damage the terminal covers whole is drawn from the terminal on: what lies under it (the window's ground) would
+        // be filled only to be copied over. A terminal's every frame was drawn twice so (`fill_rows` as long as `copy_block`).
+        let first = laid.items.iter().rposition(|item| covers(laid, item, dirty)).unwrap_or(0);
+        for item in &laid.items[first..] {
             if let Some(color) = item.dim {
                 painter.fill(dirty, color, 0.0, 1.0);
             }

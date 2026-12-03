@@ -286,6 +286,8 @@ impl World {
             SessionEvent::UnitsReady(Ok(_)) => false,
             // The answers to the window's own calls (`launch.rs` `absorb`).
             SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)
+            // A launch's daemon that could not be started: the window's toast (`launch.rs` `absorb`).
+            | SessionEvent::DaemonFailed(_)
             // The memory budget of rustam is the window's view state (`memory.rs`, `launch.rs` `absorb`), not a row of the model.
             | SessionEvent::Budget(_) | SessionEvent::BudgetSet(_) | SessionEvent::FencePaused(_) => false,
         }
@@ -821,6 +823,7 @@ impl Data {
                     if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)
                         | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack | SessionEvent::UnitsReady(_)
                         | SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)
+                        | SessionEvent::DaemonFailed(_)
                         | SessionEvent::Budget(_) | SessionEvent::BudgetSet(_) | SessionEvent::FencePaused(_)) { self.events.push(*event); }
                 }
                 // A task file of an idle session changed: whether its tasks still run is read again.
