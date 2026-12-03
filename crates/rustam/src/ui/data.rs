@@ -353,6 +353,13 @@ impl World {
     pub fn session_names(&self) -> &BTreeMap<String, String> { &self.session_names }
     /// The hub's name of the conversation `id` and when it was given (`Naming::hub`).
     pub fn hub_name(&self, id: &str) -> Option<HubName<'_>> { self.session_names.get(id).map(|n| (n.as_str(), self.session_named_at.get(id).copied())) }
+    /// The name the row of the conversation `id` shows, by the one rule of the rows (`session_name`: the hub's name, a
+    /// `/rename` in its running Claude Code, its tab's name, its own, its title, else its first request). `None`: the
+    /// last load has no such conversation.
+    pub fn row_name(&self, id: &str) -> Option<String> {
+        let meta = self.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id)?;
+        Some(session_name(meta, self.naming_record(id), self.hub_name(id), self.tab_names.get(id).map(String::as_str)))
+    }
     /// The names the window's tabs were started with, by conversation (`tab_names`); whether they changed.
     pub fn set_tab_names(&mut self, names: BTreeMap<String, String>) -> bool {
         let changed = names != self.tab_names;
@@ -669,6 +676,8 @@ impl Data {
     pub fn session_names(&self) -> &BTreeMap<String, String> { self.world.session_names() }
     /// `World::hub_name`, `World::set_tab_names`, `World::given_name`, `World::tab_name`.
     pub fn hub_name(&self, id: &str) -> Option<HubName<'_>> { self.world.hub_name(id) }
+    /// `World::row_name`.
+    pub fn row_name(&self, id: &str) -> Option<String> { self.world.row_name(id) }
     pub fn set_tab_names(&mut self, names: BTreeMap<String, String>) -> bool { self.world.set_tab_names(names) }
     pub fn given_name(&self, id: &str) -> Option<String> { self.world.given_name(id) }
     pub fn kept_name(&self, id: &str) -> Option<String> { self.world.kept_name(id) }
