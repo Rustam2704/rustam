@@ -503,7 +503,7 @@ impl Ui {
     }
     /// The tab of the file a row stands for: its terminal's or its card's session, or (the reader of a dead tab's
     /// conversation) the first dead tab of that conversation by place. `None` without a state file.
-    fn row_tab(&self, row: &SessionRow) -> Option<String> {
+    pub(super) fn row_tab(&self, row: &SessionRow) -> Option<String> {
         let store = self.link.store.as_ref()?;
         let tabs = &store.state().tabs;
         if let Some(session) = row.terminal.as_deref().or(row.card.as_ref().map(|c| c.session.as_str())) {
@@ -1740,6 +1740,20 @@ mod tests {
         let again = ui.model.clone();
         ui.apply_model(again, &mut cx);
         assert_eq!(open(&ui), ["t-card-name", "t-live", "c-a", "c-b"]);
+    }
+    /// A "Read-only" row takes a draft (owner 3.12: no draft could be written for it): it is kept under the row's dead tab,
+    /// which a resume carries to the new session; Send is refused with the reason and the draft stays.
+    #[test]
+    fn a_reader_row_takes_a_draft_kept_under_its_dead_tab() {
+        let (mut ui, mut cx, _, _path) = window("reader-draft", |_| {});
+        ui.state.selected_session = Some(stable_id("c-a"));
+        let target = ui.draft_target().expect("a reader row has a draft");
+        assert_eq!((target.session.as_str(), target.read_only, target.live), ("t-read", true, false));
+        ui.draft_field("t-read").paste("later");
+        ui.draft_save("t-read");
+        assert!(ui.draft_send(true, &mut cx));
+        assert_eq!(ui.saved_draft("t-read").as_deref(), Some("later"), "refused, the draft stays");
+        assert!(ui.toasts.current().is_some_and(|(t, _)| t.contains("read-only")), "{:?}", ui.toasts.current());
     }
     #[test]
     fn the_overview_comes_back_and_is_written_with_the_tab_kept() {

@@ -12,8 +12,9 @@
 //! Ctrl+Shift+D close it; the text stays.
 //!
 //! Who owns what:
-//! - which session the draft is for: the selected row's session (`target`), live or ended; none on a project's page or a
-//!   saved conversation;
+//! - which session the draft is for: the selected row's session (`target`), live or ended; for a "Read-only" row, the
+//!   running session of its conversation, else its dead tab (the draft waits there and a resume carries it); none on a
+//!   project's page. A pasted picture is saved in the paste folder and its path goes in at the caret (`ask/picture.rs`);
 //! - each session's text: the state file (`WindowState::drafts`, by session id), the one lasting copy, written at every edit
 //!   through the window's one change of the state (`Ui::write`: in memory at once, in the file at the save time, the batch
 //!   of `window.json`); it goes with its tab (`WindowState::remove_tab`) and goes over to the session that resumes the tab
@@ -91,7 +92,9 @@ impl Drafts {
 
 /// The session a draft is for: the selected row's.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Target { pub session: String, pub name: String, pub live: bool, pub claude: bool, pub busy: Option<String> }
+pub(super) struct Target { pub session: String, pub name: String, pub live: bool, pub claude: bool, pub busy: Option<String>,
+    /// A "Read-only" row's dead tab: the draft is written, it goes once the conversation is resumed.
+    pub read_only: bool }
 
 /// What the strip shows: the panel open or not, and the start of the selected session's draft.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -154,15 +157,24 @@ fn button(key: Key, label: &str, tooltip: String, enabled: bool, suggested: bool
 
 impl Ui {
     /// The session the draft panel writes for: the selected row's, when it has one (a running tab or the card of one that
-    /// ended). `busy`: a shell holds a command (its output would get the text).
+    /// ended). A "Read-only" row (a reader tab of a conversation) writes for the running session of that conversation
+    /// when there is one, else for its dead tab: the draft is kept under that tab and goes over to the session that
+    /// resumes it (`WindowState::carry_draft`). `busy`: a shell holds a command (its output would get the text).
     pub(super) fn draft_target(&self) -> Option<Target> {
         let id = self.state.selected_session?;
-        let row = self.model.sessions.iter().find(|s| s.id == id && s.project_id == self.state.selected_project)?;
-        if let Some(card) = &row.card { return Some(Target { session: card.session.clone(), name: row.name.clone(), live: false, claude: false, busy: None }); }
+        let mut row = self.model.sessions.iter().find(|s| s.id == id && s.project_id == self.state.selected_project)?;
+        if let Some(card) = &row.card { return Some(Target { session: card.session.clone(), name: row.name.clone(), live: false, claude: false, busy: None, read_only: false }); }
+        if row.terminal.is_none() {
+            let conversation = row.claude.as_deref().filter(|_| row.transcript.is_some())?;
+            match self.model.sessions.iter().find(|s| s.terminal.is_some() && s.claude.as_deref() == Some(conversation)) {
+                Some(live) => row = live,
+                None => return Some(Target { session: self.row_tab(row)?, name: row.name.clone(), live: false, claude: true, busy: None, read_only: true }),
+            }
+        }
         let session = row.terminal.clone()?;
         let live = row.live && !super::view::ended(row);
         let busy = row.own.as_ref().and_then(|o| o.shell.as_ref()).filter(|a| a.working).and_then(|a| a.command.clone());
-        Some(Target { session, name: row.name.clone(), live, claude: row.claude.is_some(), busy })
+        Some(Target { session, name: row.name.clone(), live, claude: row.claude.is_some(), busy, read_only: false })
     }
     /// The text of `session`'s draft: its editor's when it has one, else the state file's.
     fn draft_text(&self, session: &str) -> String {
@@ -283,6 +295,7 @@ impl Ui {
         let sending = self.drafts.sending.is_some();
         let (status, can) = match &target {
             None => ("Nothing to send to".to_owned(), false),
+            Some(t) if t.read_only => (format!("«{}» is read-only: Resume it to send; the draft goes with it", t.name), false),
             Some(t) if !t.live => (format!("«{}» has ended: the draft stays here", t.name), false),
             Some(t) if sending => (format!("Sending to «{}»…", t.name), false),
             Some(t) if !has_text => (format!("Send pastes the draft into «{}» and presses Enter; Insert only pastes it", t.name), false),
@@ -394,12 +407,15 @@ impl Ui {
                 if taken { self.rebuild(cx); }
                 true
             }
-            InputEvent::Pasted { content, .. } if self.draft_keys() => {
+            InputEvent::Pasted { board, content } if self.draft_keys() => {
                 let Some(session) = session else { return true };
                 let text = match content {
                     Pasted::Text(t) => Some(t.clone()),
                     Pasted::Files(files) => crate::term::files_path_text(files),
-                    _ => None,
+                    // A picture is saved in the paste folder and its path goes in at the caret, as in the questions
+                    // panel's fields; the program reads the picture by that path when the draft is sent.
+                    Pasted::Image | Pasted::Picture { .. } => { self.paste_other_into(&session, Some(VoiceTarget::Draft), *board, content, cx); return true; }
+                    Pasted::Empty => None,
                 };
                 if let Some(text) = text { self.draft_field(&session).paste(&text); self.draft_save(&session); self.rebuild(cx); }
                 true
@@ -430,6 +446,7 @@ impl Ui {
         let text = self.draft_text(&target.session).trim_end().to_owned();
         if text.trim().is_empty() { return false; }
         let name = target.name.clone();
+        if target.read_only { self.toast_error(format!("Not sent: «{name}» is read-only; Resume it and the draft goes with it"), cx); return true; }
         if !target.live { self.toast_error(format!("Not sent: «{name}» has ended; the draft stays here"), cx); return true; }
         if let Some(command) = &target.busy { self.toast_error(format!("Not sent: «{name}» is running {command}; the draft stays here"), cx); return true; }
         // Send would press Enter on what the owner already typed there too: one message of both he did not mean.

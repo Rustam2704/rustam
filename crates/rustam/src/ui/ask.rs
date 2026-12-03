@@ -2500,4 +2500,25 @@ mod tests {
         assert_eq!(r.ui.questions.own_cards("s1")[0].field.text(), before);
         assert!(toast(&mut r).is_some());
     }
+    /// The draft editor takes a pasted picture as the questions panel's fields do (owner 3.12: a picture could not be
+    /// pasted there): saved in the paste folder, its path at the caret, written to the draft.
+    #[test]
+    fn a_picture_pasted_into_the_draft_puts_its_path_at_the_caret() {
+        let (mut r, _root, _) = window("draft-picture");
+        let dir = r.scratch.join("paste");
+        r.ui.questions.pictures.dir = Some(dir.clone());
+        let session = r.ui.draft_target().expect("a session is selected").session;
+        r.ui.draft_toggle();
+        r.ui.draft_field(&session).paste("see");
+        r.ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Image }, &mut r.cx);
+        assert_eq!(r.ui.draft_field(&session).text(), "see", "the picture itself is asked for, nothing typed meanwhile");
+        let png = tiny_skia::Pixmap::new(4, 4).unwrap().encode_png().unwrap();
+        r.ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: png.clone() } }, &mut r.cx);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 1, "the picture is a file in the paste folder");
+        assert_eq!(std::fs::read(&files[0]).unwrap(), png);
+        let want = format!("see {} ", files[0].display());
+        assert_eq!(r.ui.draft_field(&session).text(), want, "its path stands at the caret, parted by spaces");
+        assert_eq!(r.ui.saved_draft(&session).as_deref(), Some(want.as_str()), "the draft is written");
+    }
 }

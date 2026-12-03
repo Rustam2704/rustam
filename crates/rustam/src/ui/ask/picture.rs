@@ -1,5 +1,5 @@
-//! A picture or files pasted into a field of the panel: the field takes the file's path as text, and the program of the
-//! session reads the picture by that path when the answers arrive.
+//! A picture or files pasted into a field of the panel or into the draft editor: the field takes the file's path as text,
+//! and the program of the session reads the picture by that path when the text arrives.
 //!
 //! The picture is saved as the terminal's pasted pictures are — the same paste folder, the same worker off the window's
 //! loop (`reader::TermPictures`) — and its path comes back through the loop. Who owns what: a paste in flight is an entry
@@ -30,12 +30,19 @@ impl Pictures {
 impl Ui {
     /// What the board gave for the field at `spot`, other than text. True: the content was one of these.
     pub(super) fn ask_paste_other(&mut self, session: &str, spot: Spot, board: crate::app::Board, content: &Pasted, cx: &mut Cx) -> bool {
+        let target = self.questions.target_of(session, spot);
+        self.paste_other_into(session, target, board, content, cx)
+    }
+    /// What the board gave for the field `target` of `session` (a field of the panel, or the session's draft), other than
+    /// text: a picture is saved and its path goes in at the caret when it is written; files go in as their paths. True:
+    /// the content was one of these. `None`: the field is gone, the content is dropped.
+    pub(in crate::ui) fn paste_other_into(&mut self, session: &str, target: Option<Target>, board: crate::app::Board, content: &Pasted, cx: &mut Cx) -> bool {
         match content {
             Pasted::Text(_) | Pasted::Empty => false,
             // The board holds a picture and no text, and it was not read: ask for the picture itself.
             Pasted::Image => { cx.paste_picture(board); true }
             Pasted::Picture { mime, bytes } => {
-                let Some(target) = self.questions.target_of(session, spot) else { return true };
+                let Some(target) = target else { return true };
                 let pictures = &mut self.questions.pictures;
                 pictures.serial += 1;
                 let tag = pictures.serial.to_string();
@@ -47,7 +54,7 @@ impl Ui {
             }
             Pasted::Files(paths) => {
                 let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" ");
-                if let Some(target) = self.questions.target_of(session, spot) { self.ask_put_path(session, &target, &text); }
+                if let Some(target) = target { self.ask_put_path(session, &target, &text); }
                 self.rebuild(cx);
                 true
             }
@@ -66,9 +73,9 @@ impl Ui {
     /// The path at the caret, parted by a space from what stands before it and followed by one, as a path pasted into the
     /// terminal is.
     fn ask_put_path(&mut self, session: &str, target: &Target, path: &str) {
-        let Some(field) = self.questions.target_field(session, target) else { return };
+        let Some(field) = self.voice_field(session, target) else { return };
         let lead = field.editor.beside_caret().0.is_some_and(|c| !c.is_whitespace());
         field.paste(&format!("{}{path} ", if lead { " " } else { "" }));
-        self.questions.target_touch(session, target);
+        self.voice_touch(session, target);
     }
 }

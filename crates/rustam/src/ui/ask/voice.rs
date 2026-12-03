@@ -229,14 +229,14 @@ impl Ui {
         self.voice_key(session, target, ev, cx)
     }
     /// The field of a target: the panel's, or the session's draft (made from the state file's text the first time).
-    fn voice_field(&mut self, session: &str, target: &Target) -> Option<&mut LinesField> {
+    pub(super) fn voice_field(&mut self, session: &str, target: &Target) -> Option<&mut LinesField> {
         match target {
             Target::Draft => Some(self.draft_field(session)),
             _ => self.questions.target_field(session, target),
         }
     }
     /// The target's text changed: its owner keeps it (the panel's drafts are written later, the draft goes to the state file).
-    fn voice_touch(&mut self, session: &str, target: &Target) {
+    pub(super) fn voice_touch(&mut self, session: &str, target: &Target) {
         match target {
             Target::Draft => self.draft_save(session),
             _ => self.questions.target_touch(session, target),
