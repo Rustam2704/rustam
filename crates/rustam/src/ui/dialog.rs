@@ -51,6 +51,8 @@ pub enum DialogAct {
     RestoreTrash,
     /// "Go back" of the question of the settings page: the window restarts on the previous build (`settings_dialog.rs`).
     GoBack,
+    /// A choice of the settings page's section "Language": the window switches to it at once (`Ui::set_language`).
+    Language(crate::i18n::Lang),
     /// Make and register the project the form describes (`Ui::submit_new_project`; the dialog stays open on an error).
     NewProject,
     /// "Choose…" of a form's folder: the system's folder chooser (`Ui::dialog_choose`); the dialog stays.
@@ -196,7 +198,7 @@ impl Dialog {
             Dialog::Alert { buttons, focus, .. } => { if k >= buttons.len() { return Reaction::Stay(false); } *focus = k; }
             Dialog::Prompt { focus, .. } => { if k > 1 { return Reaction::Stay(false); } *focus = k + 1; }
             // 3 and 4: "Reset to default" of the section "Prompts".
-            Dialog::Settings(page) => { if k > if page.listing.is_some() { 7 } else { super::settings_dialog::FOCUS_BACK } { return Reaction::Stay(false); } page.focus = k; }
+            Dialog::Settings(page) => { if k > if page.listing.is_some() { 7 } else { super::settings_dialog::FOCUS_LANG + crate::i18n::Lang::ALL.len() - 1 } { return Reaction::Stay(false); } page.focus = k; }
             Dialog::Form(form) => match k {
                 0 | 1 => form.focus = k + 3,
                 2 | 3 => { form.focus = 2; form.program = if k == 2 { Program::Claude } else { Program::Codex }; return Reaction::Stay(true); }
@@ -400,7 +402,7 @@ pub(super) fn suggested(mut n: Node) -> Node {
     n
 }
 /// One of two buttons of a choice (the program of a new session): the chosen one is filled.
-fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node {
+pub(super) fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node {
     let mut n = button(k, label, false, focused);
     use super::widgets::{CHOSEN_HOVER, PRESSED};
     if chosen { n.style.fill = Some(Fills { normal: PRESSED, hover: Some(CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None }); }
@@ -631,6 +633,7 @@ impl Ui {
             // The settings page stays open: it shows the emptying and the new count.
             Reaction::Run(DialogAct::EmptyTrash, _) => self.empty_trash_now(cx),
             Reaction::Run(DialogAct::GoBack, _) => self.go_back_now(cx),
+            Reaction::Run(DialogAct::Language(lang), _) => self.set_language(lang, cx),
             Reaction::Run(DialogAct::ListTrash, _) => self.list_trash_now(cx),
             Reaction::Run(DialogAct::RestoreTrash, _) => self.restore_trash_now(cx),
             Reaction::Run(act, answer) => { self.close_dialog(cx); self.run_dialog(act, answer, cx); self.rebuild(cx); }
@@ -638,7 +641,7 @@ impl Ui {
     }
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
         match act {
-            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose => {}
+            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::Language(_) | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose => {}
             DialogAct::UpdateNow => self.update_download_now(cx),
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),

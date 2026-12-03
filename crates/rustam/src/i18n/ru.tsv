@@ -1,0 +1,50 @@
+# Russian. One line per text: English<TAB>Translation.
+Settings	Настройки
+Draft for «{0}»	Черновик для «{0}»
+Language	Язык
+ · moved	 · перемещена
+About	О программе
+Above the fence: it is taken as {0} GB.	Выше ограждения: будет принято {0} ГБ.
+Asked of claude -p in the project's folder. An empty field is the default.	Запрашивается у claude -p в папке проекта. Пустое поле означает значение по умолчанию.
+Cancel	Отмена
+Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({0} GB). The fence at 90% of the RAM ({1} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.	Он общий для команд сессий Claude Code и целых сессий Codex и оболочки. Сверх него самые тяжёлые команды замедляются, а не убиваются; мелкие команды и агенты не замедляются. По умолчанию: 80 % ОЗУ ({0} ГБ). Ограждение на 90 % ОЗУ ({1} ГБ) остаётся, и бюджет не может быть выше него: там ядро останавливает самый тяжёлый процесс. Значение выше ограждения принимается равным ограждению.
+Continue in new session	Продолжить в новой сессии
+Could not count the trash	Не удалось посчитать корзину
+Could not empty the trash: {0}	Не удалось очистить корзину: {0}
+Could not read the trash: {0}	Не удалось прочитать корзину: {0}
+Could not restore: {0}	Не удалось восстановить: {0}
+Could not save the language: {0}	Не удалось сохранить язык: {0}
+Could not save the memory budget: {0}	Не удалось сохранить бюджет памяти: {0}
+Could not save the prompts: {0}	Не удалось сохранить запросы: {0}
+Counting…	Подсчёт…
+Deleted and moved sessions	Удалённые и перемещённые сессии
+Empty	Очистить
+Empty the hub trash?	Очистить корзину хаба?
+Emptying…	Очистка…
+Generate summary	Составить сводку
+Go back	Вернуться
+Go back to rustam {0}	Вернуться к rustam {0}
+Go back to rustam {0}?	Вернуться к rustam {0}?
+Memory	Память
+Memory for heavy work of all sessions, GB	Память для тяжёлой работы всех сессий, ГБ
+Next	Далее
+No readable copies	Нет читаемых копий
+Not a number of GB: the last value stays.	Это не число ГБ: остаётся прежнее значение.
+Previous	Назад
+Prompts	Запросы
+Put into the new session's input box. {name}: the conversation's name, {id}: its id, {transcript}: its transcript file. An empty field is the default.	Кладётся в поле ввода новой сессии. {name}: имя разговора, {id}: его id, {transcript}: файл его записи. Пустое поле означает значение по умолчанию.
+Reading the trash…	Чтение корзины…
+Reset to default	Сбросить по умолчанию
+Restore a conversation	Восстановить разговор
+Restored: {0}	Восстановлено: {0}
+Restored: {0}, but {1}	Восстановлено: {0}, но {1}
+The previous build ({0}) is older than restart-in-place: rustam-ctl update --back switches to it for the next start.	Предыдущая сборка ({0}) старше перезапуска на месте: rustam-ctl update --back переключит на неё при следующем запуске.
+The window restarts; sessions keep running.	Окно перезапустится; сессии продолжат работать.
+Trash	Корзина
+Trash emptied: {0} freed	Корзина очищена: освобождено {0}
+sample data	демонстрационные данные
+the window's folders are not known	папки окна неизвестны
+the worker stopped	исполнитель остановился
+{0} copies ({1}) are removed for good.	Копий: {0} ({1}) будут удалены навсегда.
+{0} copies · {1} · {2}	копий: {0} · {1} · {2}
+{0} unreadable copies	нечитаемых копий: {0}

@@ -1250,7 +1250,10 @@ impl Content for Ui {
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) {
+            let language = self.settings.language;
             self.config_taken(&config);
+            // the language of the file is not the one the window drew in: everything is drawn again
+            if self.settings.language != language { self.rebuild(cx); }
             // the open terminal looks in the roots of the settings it was made with no more
             if let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) {
                 let roots = self.search_roots(&session);

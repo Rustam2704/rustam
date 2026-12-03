@@ -29,6 +29,8 @@ pub struct Config {
     /// `subl {path}:{line}` or `kate -l {line} {path}`. Empty: the desktop's default editor is used when rustam knows its
     /// line syntax, else the first known editor found on the PATH, else the file opens without the line.
     pub open_at_line: String,
+    /// The language of the window: `en`, `ru` or `uk` (the window's settings, "Language"). Absent or empty: English.
+    pub language: String,
     /// Why config.toml was not used (it does not parse or cannot be read): everything above is then the built-in
     /// default, and the window says so once instead of quietly running with other roots.
     #[serde(skip)]
@@ -50,6 +52,7 @@ impl Default for Config {
             session_memory_gb: 0.0,
             sessions_memory_gb: 0.0,
             open_at_line: String::new(),
+            language: String::new(),
             load_error: None,
         }
     }
@@ -82,6 +85,18 @@ pub fn save_memory(path: &Path, session_gb: f64, all_gb: f64) -> Result<(), Stri
     for (key, gb) in [("session_memory_gb", session_gb), ("sessions_memory_gb", all_gb)] {
         if gb.is_finite() && gb > 0.0 { doc[key] = toml_edit::value(gb); } else { doc.remove(key); }
     }
+    super::atomic_write(path, doc.to_string().as_bytes()).map_err(|e| format!("{} cannot be written: {e}", path.display()))
+}
+/// The window's language (`en`, `ru`, `uk`) into `config.toml` at `path`: only its key changes, the rest of the file stays as
+/// written. A file that does not parse is not touched.
+pub fn save_language(path: &Path, code: &str) -> Result<(), String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+    };
+    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{} does not parse: {}", path.display(), e.message()))?;
+    doc["language"] = toml_edit::value(code);
     super::atomic_write(path, doc.to_string().as_bytes()).map_err(|e| format!("{} cannot be written: {e}", path.display()))
 }
 pub fn load_config(path: &Path, home: Option<&Path>) -> Config {
@@ -425,6 +440,24 @@ mod tests {
         assert_eq!((config.prompt_summary.as_str(), config.prompt_continue.as_str(), config.font.as_str()), ("Say \"what\".\nTwo lines", "Go on from {name}", "Iosevka 12"));
         fs::write(&path, "roots = [").unwrap();
         assert!(save_prompts(&path, "a", "b").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "roots = [");
+    }
+    /// The language key: absent it is empty (English); saving changes only it and keeps the owner's lines.
+    #[test]
+    fn language_key_defaults_to_empty_and_saving_keeps_the_rest_of_the_file() {
+        let dir = crate::test_dir::TestDir::new("projects", "config-language");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let old = "# mine\nfont = \"Iosevka 12\"\n";
+        fs::write(&path, old).unwrap();
+        assert_eq!(load_config(&path, None).language, "");
+        save_language(&path, "uk").unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with(old), "the owner's lines stay first and unchanged: {raw}");
+        let config = load_config(&path, None);
+        assert_eq!((config.language.as_str(), config.font.as_str()), ("uk", "Iosevka 12"));
+        fs::write(&path, "roots = [").unwrap();
+        assert!(save_language(&path, "ru").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "roots = [");
     }
     /// The memory keys: absent they are zero (the machine's default); saving changes only them and keeps the owner's

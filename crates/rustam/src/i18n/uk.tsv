@@ -1,0 +1,50 @@
+# Ukrainian. One line per text: English<TAB>Translation.
+Settings	Налаштування
+Draft for «{0}»	Чернетка для «{0}»
+Language	Мова
+ · moved	 · переміщена
+About	Про програму
+Above the fence: it is taken as {0} GB.	Вище огородження: буде прийнято {0} ГБ.
+Asked of claude -p in the project's folder. An empty field is the default.	Запитується в claude -p у теці проєкту. Порожнє поле означає значення за замовчуванням.
+Cancel	Скасувати
+Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({0} GB). The fence at 90% of the RAM ({1} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.	Він спільний для команд сесій Claude Code і цілих сесій Codex та оболонки. Понад нього найважчі команди сповільнюються, а не вбиваються; дрібні команди й агенти не сповільнюються. За замовчуванням: 80 % ОЗП ({0} ГБ). Огородження на 90 % ОЗП ({1} ГБ) лишається, і бюджет не може бути вищим за нього: там ядро зупиняє найважчий процес. Значення вище огородження приймається рівним огородженню.
+Continue in new session	Продовжити в новій сесії
+Could not count the trash	Не вдалося порахувати кошик
+Could not empty the trash: {0}	Не вдалося очистити кошик: {0}
+Could not read the trash: {0}	Не вдалося прочитати кошик: {0}
+Could not restore: {0}	Не вдалося відновити: {0}
+Could not save the language: {0}	Не вдалося зберегти мову: {0}
+Could not save the memory budget: {0}	Не вдалося зберегти бюджет пам’яті: {0}
+Could not save the prompts: {0}	Не вдалося зберегти запити: {0}
+Counting…	Підрахунок…
+Deleted and moved sessions	Видалені та переміщені сесії
+Empty	Очистити
+Empty the hub trash?	Очистити кошик хаба?
+Emptying…	Очищення…
+Generate summary	Створити зведення
+Go back	Повернутися
+Go back to rustam {0}	Повернутися до rustam {0}
+Go back to rustam {0}?	Повернутися до rustam {0}?
+Memory	Пам’ять
+Memory for heavy work of all sessions, GB	Пам’ять для важкої роботи всіх сесій, ГБ
+Next	Далі
+No readable copies	Немає читабельних копій
+Not a number of GB: the last value stays.	Це не число ГБ: лишається попереднє значення.
+Previous	Назад
+Prompts	Запити
+Put into the new session's input box. {name}: the conversation's name, {id}: its id, {transcript}: its transcript file. An empty field is the default.	Кладеться в поле вводу нової сесії. {name}: назва розмови, {id}: її id, {transcript}: файл її запису. Порожнє поле означає значення за замовчуванням.
+Reading the trash…	Читання кошика…
+Reset to default	Скинути до типового
+Restore a conversation	Відновити розмову
+Restored: {0}	Відновлено: {0}
+Restored: {0}, but {1}	Відновлено: {0}, але {1}
+The previous build ({0}) is older than restart-in-place: rustam-ctl update --back switches to it for the next start.	Попередня збірка ({0}) старіша за перезапуск на місці: rustam-ctl update --back перемкне на неї під час наступного запуску.
+The window restarts; sessions keep running.	Вікно перезапуститься; сесії продовжать працювати.
+Trash	Кошик
+Trash emptied: {0} freed	Кошик очищено: звільнено {0}
+sample data	демонстраційні дані
+the window's folders are not known	теки вікна невідомі
+the worker stopped	виконавець зупинився
+{0} copies ({1}) are removed for good.	Копій: {0} ({1}) буде видалено назавжди.
+{0} copies · {1} · {2}	копій: {0} · {1} · {2}
+{0} unreadable copies	нечитабельних копій: {0}
