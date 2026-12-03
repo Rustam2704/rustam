@@ -740,7 +740,7 @@ pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<&super::ca
     work_panel
 }
 #[cfg(test)]
-pub fn view(model: &Model, state: &ViewState) -> Node { view_with(model, state, None, Chrome::default()) }
+pub fn view(model: &Model, state: &ViewState) -> Node { view_with(model, state, None, Chrome { lane: super::permission::strip(model, 0), ..Chrome::default() }) }
 /// The account bar and the usage ring: made by `Ui` from their owners (`account.rs`, `usage.rs`) and put in their places.
 #[derive(Default)]
 pub struct Chrome {
@@ -757,6 +757,9 @@ pub struct Chrome {
     pub ask: Option<Node>, pub ask_button: Vec<Node>,
     /// The draft strip at the bottom of the window (made by `draft.rs`); a bare strip when none is given.
     pub draft: Option<Node>,
+    /// The strip of the notice lane at the top of the window (`Ui::lane_strip`): the red one of an ask, the grey one of a
+    /// notice; none while nothing is told.
+    pub lane: Option<Node>,
     /// The open draft panel (made by `draft.rs`), standing on the strip: the columns end above it.
     pub draft_panel: Option<Node>,
 }
@@ -803,12 +806,13 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     // panel (`ViewState::draft_h`, `draft.rs`), so the terminal over it is shorter, not covered.
     let strip = chrome.draft.take().unwrap_or_else(|| super::draft::strip(&super::draft::StripLook::default()));
     let panel = chrome.draft_panel.take();
+    let lane = chrome.lane.take();
     let mut body = Node::new(Key::from_text("over-draft"), Kind::Col);
     body.size.w = fill(); body.size.h = fill();
     body.children.push(columns(model, state, reader, chrome));
     body.children.extend(panel);
     body.children.push(strip);
-    super::permission::under_lane(model, body)
+    super::permission::under_lane(body, lane)
 }
 fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
     let mut root = Node::new(Key::from_text("root"), Kind::Row);

@@ -623,16 +623,15 @@ impl Ui {
         for (session, ids) in news.into_iter().filter(|(_, ids)| !ids.is_empty()) {
             self.reports.opened.insert(session.clone());
             if shown.as_deref() == Some(session.as_str()) { continue; }
-            let name = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str())).map(|r| r.name.clone());
-            // The reports of the session not seen yet: one toast tells them all, and a later one takes its place.
+            let name = super::permission::name_of(&self.model, &session);
+            // The reports of the session not seen yet: one notice of the lane tells them all, and a later one takes its
+            // place (`notices.rs`).
             let unseen: Vec<&Report> = self.reports.list(&session).iter().filter(|r| !r.read).collect();
             let what = match unseen.as_slice() {
-                [one] => format!("Report from {}: {}", name.as_deref().unwrap_or(&session), one.input.title),
-                many => format!("{} reports from {}", many.len().max(ids.len()), name.as_deref().unwrap_or(&session)),
+                [one] => format!("Report from {name}: {}", one.input.title),
+                many => format!("{} reports from {name}", many.len().max(ids.len())),
             };
-            // The button names the session, not a row: the row is found when it is pressed, in whatever project it is.
-            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_panel(&session, cx); }) } });
-            if self.toasts.push_topic(what, button, format!("report {session}"), cx.now()) { self.rebuild(cx); }
+            self.notice(super::notices::News::Reports, &session, what);
         }
         self.rebuild(cx);
     }
@@ -1442,12 +1441,12 @@ mod tests {
         assert!(laid(&r, report_key("s1", &r.ui.reports.nth("s1", 1).unwrap().id.clone())), "the older reports are unfolded under it");
     }
 
-    /// Reports from a session of ANOTHER project: several at once are one toast that counts them, and its "Show", clicked
-    /// with the pointer, goes to that project and tab with the panel open.
+    /// Reports from a session of ANOTHER project: several at once are one notice of the lane that counts them (3.12: the
+    /// toast moved there), and its "Show", clicked with the pointer, goes to that project and tab with the panel open.
     #[test]
-    fn many_reports_of_a_session_in_another_project_are_one_toast_and_show_goes_there() {
+    fn many_reports_of_a_session_in_another_project_are_one_notice_and_show_goes_there() {
         use crate::app::Content;
-        use super::super::toast::toast_button_key;
+        use super::super::notices::show_key;
         use super::super::model::ProjectRow;
         let (mut r, root, _) = window("report-show-other");
         let mut model = r.ui.model.clone();
@@ -1456,15 +1455,16 @@ mod tests {
         r.ui.apply_model(model, &mut r.cx);
         assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (0, Some(1)));
         report(&mut r, &root, "s5", &input("First"));
-        assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()).as_deref(), Some("Report from far: First"));
+        assert_eq!(r.ui.notices.words(), ["Report from «far» in other: First"]);
+        assert!(r.ui.toasts.current().is_none(), "no toast: the lane tells it");
         report(&mut r, &root, "s5", &input("Second"));
         let third = report(&mut r, &root, "s5", &input("Third"));
-        assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()).as_deref(), Some("3 reports from far"), "one toast counts them");
-        assert_eq!(r.ui.toasts.waiting(), 0, "and none waits behind it");
+        assert_eq!(r.ui.notices.words(), ["3 reports from «far» in other"], "one notice counts them");
         r.ui.rebuild(&mut r.cx);
-        let button = r.ui.laid.get(toast_button_key()).expect("the button is laid out").rect;
+        let button = r.ui.laid.get(show_key()).expect("the button is laid out").rect;
         r.ui.event(InputEvent::PointerMove { x: f64::from(button.x + button.w / 2), y: f64::from(button.y + button.h / 2) }, &mut r.cx);
-        click(&mut r, toast_button_key());
+        click(&mut r, show_key());
+        assert_eq!(r.ui.notices.len(), 0, "the notice went");
         assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (1, Some(5)), "its project and its tab are shown");
         assert!(laid(&r, panel_key()) && laid(&r, report_key("s5", &third)), "the panel stands with its newest report");
     }

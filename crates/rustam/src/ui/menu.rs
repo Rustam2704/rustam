@@ -53,6 +53,8 @@ pub enum Act {
     /// A line of the list of the notice lane (`Target::Notices`, `permission.rs`): the ask of that place
     /// (`PermissionAsk::order`); the window goes to its session.
     Notice(u64),
+    /// A grey notice of that list (`notices.rs`, `Notice::order`): the window goes to its session with its panel.
+    News(u64),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window,
@@ -120,13 +122,18 @@ pub fn item_index(key: Key, count: usize) -> Option<usize> { child_index(items_k
 /// the lane's list) is keyed by that thing, so that a click made while the lines shift cannot reach the neighbour; the
 /// other lines are keyed by their place.
 pub fn item_key_of(k: usize, it: &Item) -> Key {
-    match it.act { Some(Act::Notice(order)) => items_key().child_text("ask").child_number(order), _ => item_key(k) }
+    match it.act {
+        Some(Act::Notice(order)) => items_key().child_text("ask").child_number(order),
+        Some(Act::News(order)) => items_key().child_text("news").child_number(order),
+        _ => item_key(k),
+    }
 }
 /// The line of `menu` that `key` is the key of: by the thing a line stands for, else by its place (never a line that is
 /// keyed by its thing, so a stale place does not reach it).
 pub fn item_at(menu: &Menu, key: Key) -> Option<&Item> {
-    menu.items.iter().find(|it| matches!(it.act, Some(Act::Notice(_))) && item_key_of(0, it) == key)
-        .or_else(|| item_index(key, menu.items.len()).and_then(|k| menu.items.get(k)).filter(|it| !matches!(it.act, Some(Act::Notice(_)))))
+    let own = |it: &Item| matches!(it.act, Some(Act::Notice(_) | Act::News(_)));
+    menu.items.iter().find(|it| own(it) && item_key_of(0, it) == key)
+        .or_else(|| item_index(key, menu.items.len()).and_then(|k| menu.items.get(k)).filter(|it| !own(it)))
 }
 /// The scroll area of the menu's items: a menu taller than the window scrolls, as the lists do (`vscroll`).
 pub fn scroll_key() -> Key { menu_key().child_text("scroll") }
@@ -513,6 +520,7 @@ impl Ui {
         let text = self.reader_menu_holds();
         let report = self.report_menu_holds();
         let image = self.image_menu_holds();
+        let lane = if self.menu.as_ref().is_some_and(|m| m.target == Target::Notices) { self.lane_items() } else { Vec::new() };
         let Some(menu) = self.menu.as_mut() else { return };
         if menu.target == Target::Image { if !image { self.menu = None; } return; }
         // The text's menu keeps its items too; it goes with the text it was opened on.
@@ -525,8 +533,7 @@ impl Ui {
         if menu.target == Target::Window { menu.items = header; return; }
         // The lane's list is the asks that wait now; with one left the lane itself says it all.
         if menu.target == Target::Notices {
-            let items = super::permission::items(&self.model);
-            if items.len() < 2 { self.menu = None; } else { menu.items = items; }
+            if lane.len() < 2 { self.menu = None; } else { menu.items = lane; }
             return;
         }
         // The terminal's menu keeps the items it was opened with (the original's popover too); it goes with its node.
@@ -618,6 +625,7 @@ impl Ui {
             (Act::CancelSummaries, Target::Window) => self.cancel_summaries(),
             (Act::Quit, Target::Window) => cx.quit(),
             (Act::Notice(order), Target::Notices) => { self.show_notice(order, cx); }
+            (Act::News(order), Target::Notices) => { self.show_news(order, cx); }
             (Act::Term(act), Target::Terminal) => { self.with_pane(cx, |pane, cx| pane.menu_act(act, cx)); }
             (Act::ReaderCopy | Act::ReaderSelectAll, Target::Reader) => self.reader_menu_act(act, cx),
             (Act::ReportCopy | Act::ReportSelectAll, Target::Report) => self.report_menu_act(act, cx),

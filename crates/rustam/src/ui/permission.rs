@@ -53,75 +53,104 @@ pub fn oldest(model: &Model) -> Option<(&str, &PermissionAsk)> {
 }
 /// Who asks, in words: the session's name as its row shows it, in quotes (a row named by its program's title — "Kill zzq
 /// process" — must not read as a sentence about a process), and its project; the id itself when no row holds it.
-fn name_of(model: &Model, id: &str) -> String {
+pub(super) fn name_of(model: &Model, id: &str) -> String {
     let Some(row) = model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)) else { return format!("«{id}»") };
     match model.projects.iter().find(|p| p.id == row.project_id) {
         Some(project) => format!("«{}» in {}", row.name, project.name),
         None => format!("«{}»", row.name),
     }
 }
-/// The words of the strip: the session that waits longest and what it asks; with more, how many more.
-pub fn words(model: &Model) -> Option<(String, Option<String>)> {
+/// The words of the strip: the session that waits longest and what it asks; with more, how many more (`extra`: the grey
+/// notices of the lane, `notices.rs`, wait behind the asks and are counted with them).
+pub fn words(model: &Model, extra: usize) -> Option<(String, Option<String>)> {
     let (id, ask) = oldest(model)?;
-    let more = model.permission.len() - 1;
+    let more = model.permission.len() - 1 + extra;
     Some((format!("{} asks permission: {}", name_of(model, id), ask.what), (more > 0).then(|| format!("+{more} more waiting"))))
 }
 
-/// The strip over the whole window while any session asks. `None` while none does.
-pub fn strip(model: &Model) -> Option<Node> {
-    let (line, more) = words(model)?;
-    let mut n = Node::new(strip_key(), Kind::Row);
+/// The colours of a strip of the lane: its ground, the ground under the pointer, the "Show" button's ground and its
+/// words. The red of an ask; the grey of a notice (`notices.rs`).
+pub struct LaneLook { pub ground: Color, pub hover: Color, pub show: Fills, pub show_text: Color }
+impl LaneLook {
+    pub fn red() -> Self {
+        Self { ground: RED, hover: STRIP_HOVER, show: Fills { normal: WHITE, hover: Some(rgba(255, 225, 225)), pressed: Some(rgba(240, 200, 200)), disabled: None, selected: None }, show_text: RED }
+    }
+    pub fn grey() -> Self {
+        use super::notices::{GREY, GREY_HOVER};
+        Self { ground: GREY, hover: GREY_HOVER, show: Fills { normal: WHITE, hover: Some(rgba(226, 230, 234)), pressed: Some(rgba(204, 209, 214)), disabled: None, selected: None }, show_text: GREY }
+    }
+}
+
+/// The strip over the whole window while any session asks. `None` while none does. `extra`: the notices behind the asks.
+pub fn strip(model: &Model, extra: usize) -> Option<Node> {
+    let (line, more) = words(model, extra)?;
+    Some(lane_strip(strip_key(), &LaneLook::red(), "⚠", line, more, "Go to the session that waits longest", false))
+}
+/// A strip of the lane: the sign, the one line of words, the count of the rest with its "▾" (the strip is then the button
+/// of their list), «Show» and, for a notice the owner may let go, «×».
+pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Option<String>, show_tip: &str, close: bool) -> Node {
+    let mut n = Node::new(key, Kind::Row);
     n.size.w = fill(); n.size.h = fixed(STRIP_H);
     n.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: RED, hover: None, pressed: None, disabled: None, selected: None });
-    let mut sign = text(strip_key().child_text("sign"), "⚠", WHITE, 15.0, false);
-    sign.size.w = AxisRule::new(SizeRule::Content);
-    n.children.push(sign);
+    n.style.fill = Some(Fills { normal: look.ground, hover: None, pressed: None, disabled: None, selected: None });
+    let mut mark = text(key.child_text("sign"), sign, WHITE, 15.0, false);
+    mark.size.w = AxisRule::new(SizeRule::Content);
+    n.children.push(mark);
     // One line: a narrow window cuts the command with "…"; the whole of it is the tooltip.
     // More than one waits: the strip itself is the button of their list, and looks it (RU-130(5)): it darkens under the
     // pointer, the pointer is the hand, as over the other wide places a click acts on (a message of the Chat panel, a
     // link of a report), and the count with its "▾" says what the click does in its tooltip.
     if more.is_some() {
         n.behave = rustam_tree::Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Hand, tooltip: Some(LIST_TIP.into()), ..rustam_tree::Behave::default() };
-        if let Some(fills) = &mut n.style.fill { fills.hover = Some(STRIP_HOVER); }
+        if let Some(fills) = &mut n.style.fill { fills.hover = Some(look.hover); }
     }
-    let mut said = text(strip_key().child_text("words"), &line, WHITE, 13.0, true);
+    let mut said = text(key.child_text("words"), &line, WHITE, 13.0, true);
     if let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut said.kind { for s in &mut spec.spans { s.weight = 700; } }
     // over the words, which fill most of the strip, the tooltip says what the click does too
     said.behave.tooltip = Some(if more.is_some() { format!("{line}\n{LIST_TIP}") } else { line });
     n.children.push(said);
     if let Some(more) = more {
         // "▾": the count opens a list (the strip is its button).
-        let mut count = text(strip_key().child_text("more"), format!("{more} ▾"), WHITE, 12.0, false);
+        let mut count = text(key.child_text("more"), format!("{more} ▾"), WHITE, 12.0, false);
         count.size.w = AxisRule::new(SizeRule::Content);
-        // While the list is open under it the count is lit (`menu::light` takes the hover fill): a darker red, not the
-        // window's hover colour.
-        count.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(STRIP_HOVER), pressed: None, disabled: None, selected: None });
+        // While the list is open under it the count is lit (`menu::light` takes the hover fill): the strip's darker
+        // shade, not the window's hover colour.
+        count.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(look.hover), pressed: None, disabled: None, selected: None });
         count.behave.tooltip = Some(LIST_TIP.into());
         count.style.radius = 4.0;
         count.style.padding = Edges { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 };
         n.children.push(count);
     }
-    let mut show = super::widgets::text_button(show_key(), "Show");
+    let mut show = super::widgets::text_button(key.child_text("show"), "Show");
     show.size.w = AxisRule::new(SizeRule::Content); show.size.h = fixed(22.0);
     show.flex.justify = Justify::Center;
     show.style.padding = Edges { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 };
-    show.style.fill = Some(Fills { normal: WHITE, hover: Some(rgba(255, 225, 225)), pressed: Some(rgba(240, 200, 200)), disabled: None, selected: None });
+    show.style.fill = Some(look.show.clone());
     if let Some(label) = show.children.first_mut() && let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut label.kind {
-        for s in &mut spec.spans { s.color = RED; s.weight = 700; }
+        for s in &mut spec.spans { s.color = look.show_text; s.weight = 700; }
     }
-    show.behave.tooltip = Some("Go to the session that waits longest".into());
+    show.behave.tooltip = Some(show_tip.into());
     n.children.push(show);
-    Some(n)
+    if close {
+        let mut x = super::widgets::icon_button(key.child_text("close"), "×");
+        x.size.w = fixed(22.0); x.size.h = fixed(22.0);
+        x.flex.justify = Justify::Center;
+        x.style.radius = 4.0;
+        x.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(look.hover), pressed: Some(look.hover), disabled: None, selected: None });
+        if let Some(label) = x.children.first_mut() && let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = WHITE; } }
+        x.behave.tooltip = Some("Dismiss".into());
+        n.children.push(x);
+    }
+    n
 }
-/// The window's view under the notice lane: the lane is the first row, empty while nothing is told, the red strip in it
-/// while any session asks.
-pub fn under_lane(model: &Model, view: Node) -> Node {
+/// The window's view under the notice lane: the lane is the first row, empty while nothing is told, the strip in it
+/// (`Ui::lane_strip`: the red one of an ask, else the grey one of a notice).
+pub fn under_lane(view: Node, strip: Option<Node>) -> Node {
     let mut lane = Node::new(lane_key(), Kind::Row);
     lane.size.w = fill(); lane.size.h = fixed(STRIP_H);
     lane.style.fill = Some(Fills { normal: LANE, hover: None, pressed: None, disabled: None, selected: None });
-    lane.children.extend(strip(model));
+    lane.children.extend(strip);
     let mut col = Node::new(Key::from_text("under-lane"), Kind::Col);
     col.size.w = fill(); col.size.h = fill();
     col.children.push(lane);
@@ -307,11 +336,12 @@ impl Ui {
         let id = oldest(&self.model)?.0.to_owned();
         Some(self.show_terminal(&id, cx) != (0, 0))
     }
-    /// The list of all that waits, under the strip (under its "+N more waiting" when laid). Nothing with one ask or none.
-    fn open_notices(&mut self) -> bool {
-        let items = items(&self.model);
+    /// The list of all that waits, under the strip (under its "+N more waiting" when laid). Nothing with one line or none.
+    pub(super) fn open_notices(&mut self) -> bool {
+        let items = self.lane_items();
         if items.len() < 2 { return false; }
-        let from = [strip_key().child_text("more"), strip_key()].into_iter().find_map(|key| self.laid.get(key).map(|item| (key, item.rect)));
+        let grey = super::notices::strip_key();
+        let from = [strip_key().child_text("more"), strip_key(), grey.child_text("more"), grey].into_iter().find_map(|key| self.laid.get(key).map(|item| (key, item.rect)));
         self.show_menu(super::menu::Menu { anchor: rustam_tree::Point { x: 0, y: 0 }, around: from, target: super::menu::Target::Notices, items, actions: false, sends: false, width: super::menu::WIDTH });
         true
     }
@@ -357,7 +387,7 @@ mod tests {
         for s in super::super::parse_script(line).unwrap() { r.ui.run_script(s, &mut r.cx); }
     }
     fn laid(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some() }
-    fn strip_words(r: &Rig) -> Option<String> { words(&r.ui.model).map(|(line, more)| format!("{line}{}", more.map(|m| format!(" | {m}")).unwrap_or_default())) }
+    fn strip_words(r: &Rig) -> Option<String> { words(&r.ui.model, r.ui.notices.len()).map(|(line, more)| format!("{line}{}", more.map(|m| format!(" | {m}")).unwrap_or_default())) }
 
     /// Owner 26.11: while a session asks for permission the window says so over everything — a red strip with the session,
     /// the command and «Show» — and the session's row is red with a "!"; the strip goes with the ask, by the model alone.
@@ -477,7 +507,7 @@ mod tests {
     fn the_strip_shows_a_sign_that_it_opens_a_list_only_when_more_than_one_waits() {
         let mut r = window("perm-sign");
         let more_text = |r: &Rig| -> Option<String> {
-            let strip = strip(&r.ui.model)?;
+            let strip = strip(&r.ui.model, 0)?;
             let node = strip.children.iter().find(|c| c.key == strip_key().child_text("more"))?;
             match &node.kind { Kind::Leaf(rustam_tree::Leaf::Text(spec)) => Some(spec.spans.iter().map(|s| s.text.as_str()).collect()), _ => None }
         };
@@ -493,7 +523,7 @@ mod tests {
     #[test]
     fn the_strip_that_opens_the_list_shows_it_can_be_clicked() {
         let mut r = window("perm-hand");
-        let behave = |r: &Rig, key: Key| strip(&r.ui.model).and_then(|s| std::iter::once(&s).chain(&s.children).find(|n| n.key == key).map(|n| (n.behave.clone(), n.style.fill.as_ref().and_then(|f| f.hover))));
+        let behave = |r: &Rig, key: Key| strip(&r.ui.model, 0).and_then(|s| std::iter::once(&s).chain(&s.children).find(|n| n.key == key).map(|n| (n.behave.clone(), n.style.fill.as_ref().and_then(|f| f.hover))));
         step(&mut r, "perm-ask s4 approve Bash: a");
         let (one, hover) = behave(&r, strip_key()).unwrap();
         assert!(!one.click && hover.is_none() && one.tooltip.is_none(), "one ask: the strip is no button");

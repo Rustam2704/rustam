@@ -840,12 +840,10 @@ impl Ui {
         for (session, ids) in news.into_iter().filter(|(_, ids)| !ids.is_empty()) {
             if shown.as_deref() == Some(session.as_str()) { continue; }
             let count: usize = self.questions.list(&session).iter().filter(|s| ids.contains(&s.set.id)).map(Shown::left_count).sum();
-            let name = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str())).map(|r| r.name.clone());
+            let name = super::permission::name_of(&self.model, &session);
             let what = if count == 1 { "1 question".to_owned() } else { format!("{count} questions") };
-            // The button names the session, not a row: the row is found when it is pressed, in whatever project it is.
-            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_panel(&session, cx); }) } });
-            let name = name.unwrap_or_else(|| session.clone());
-            self.toast_button_with(format!("{what} from {name}"), false, button, cx);
+            // One notice of the lane (`notices.rs`): its «Show» goes to the session, in whatever project it is.
+            self.notice(super::notices::News::Questions, &session, format!("{what} from {name}"));
         }
         self.rebuild(cx);
     }
@@ -1474,7 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn a_set_for_the_shown_session_opens_the_panel_and_marks_its_row_and_one_for_another_tells_in_a_toast() {
+    fn a_set_for_the_shown_session_opens_the_panel_and_marks_its_row_and_one_for_another_tells_in_the_lane() {
         let (mut r, root, _) = window("ask-open");
         assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.laid.get(button_key()).is_some(), "nothing asked: no panel, the button stands");
         let id = ask(&mut r, &root, "s1", &input());
@@ -1482,20 +1480,23 @@ mod tests {
         assert!(r.ui.laid.get(button_key()).is_some());
         assert!(r.ui.laid.get(session_key(1).child_text("ask")).is_some(), "the row of the session is marked");
         assert!(r.ui.laid.get(field_key(&id, 2)).is_some() && r.ui.laid.get(option_key(&id, 1, 2)).is_some());
-        assert!(toast(&mut r).is_none(), "the shown session's set needs no toast");
+        assert_eq!(r.ui.notices.len(), 0, "the shown session's set needs no notice");
         ask(&mut r, &root, "s4", &Input { title: None, questions: vec![q("Go?", &[], false), q("Now?", &[], false)] });
-        assert_eq!(toast(&mut r).as_deref(), Some("2 questions from shell"));
+        assert!(toast(&mut r).is_none(), "no toast: the lane tells it");
+        assert_eq!(r.ui.notices.words(), ["2 questions from «shell» in p"]);
         assert!(r.ui.laid.get(session_key(4).child_text("ask")).is_some(), "the other row is marked too");
-        // The toast's button shows that session, with its panel open.
-        assert!(r.ui.toast_button(&mut r.cx));
+        // The notice's «Show» shows that session, with its panel open, and the notice goes.
+        click(&mut r, super::super::notices::show_key());
         assert_eq!(r.ui.state.selected_session, Some(4));
         assert!(r.ui.laid.get(panel_key()).is_some());
+        assert!(r.ui.laid.get(super::super::notices::strip_key()).is_none() && r.ui.notices.len() == 0);
     }
-    /// The owner's case (26.11): the set comes from a session of ANOTHER project than the shown one. Its toast's "Show",
-    /// clicked with the pointer as in the live window, goes to that project and that tab, and the panel stands with the set.
+    /// The owner's case (26.11): the set comes from a session of ANOTHER project than the shown one. «Show» of its notice in
+    /// the lane (3.12: the toast moved there), clicked with the pointer as in the live window, goes to that project and
+    /// that tab, and the panel stands with the set.
     #[test]
-    fn show_on_the_toast_of_a_session_in_another_project_goes_to_its_project_and_tab_with_the_panel_open() {
-        use super::super::toast::toast_button_key;
+    fn show_on_the_notice_of_a_session_in_another_project_goes_to_its_project_and_tab_with_the_panel_open() {
+        use super::super::notices::{show_key, strip_key};
         use super::super::model::ProjectRow;
         let (mut r, root, _) = window("ask-show-other");
         let mut model = r.ui.model.clone();
@@ -1504,19 +1505,18 @@ mod tests {
         r.ui.apply_model(model, &mut r.cx);
         assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (0, Some(1)));
         let id = ask(&mut r, &root, "s5", &Input { title: None, questions: vec![q("Go?", &[], false)] });
-        assert_eq!(toast(&mut r).as_deref(), Some("1 question from far"));
+        assert_eq!(r.ui.notices.words(), ["1 question from «far» in other"]);
         r.ui.rebuild(&mut r.cx);
-        // The toast stands over the shown tab's terminal: the pointer on its button is the button's, not the terminal's.
-        let button = r.ui.laid.get(toast_button_key()).expect("the button is laid out").rect;
+        // The notice is the lane's strip, the window's head, above the terminal: it covers nothing.
+        let (strip, lane) = (r.ui.laid.get(strip_key()).expect("the grey strip").rect, r.ui.laid.get(super::super::permission::lane_key()).unwrap().rect);
+        assert_eq!(strip, lane, "the strip fills the lane");
         let term = r.ui.laid.get(super::super::TERM_VIEW).expect("the tab's terminal is shown").rect;
-        assert!(term.x <= button.x && term.right() >= button.right() && term.y <= button.y && term.bottom() >= button.bottom(), "the toast is over the terminal: {button:?} in {term:?}");
-        // Centred over the tab's page (its bar and terminal), not over the whole window.
-        let (plate, page) = (r.ui.laid.get(super::super::toast::toast_key()).unwrap().rect, r.ui.laid.get(Key::from_text("work-column")).expect("the tab's page").rect);
-        assert!(((plate.x + plate.w / 2) - (page.x + page.w / 2)).abs() <= 2, "{plate:?} centred over {page:?}");
+        assert!(strip.bottom() <= term.y, "{strip:?} above {term:?}");
+        let button = r.ui.laid.get(show_key()).expect("the button is laid out").rect;
         r.ui.event(InputEvent::PointerMove { x: f64::from(button.x + button.w / 2), y: f64::from(button.y + button.h / 2) }, &mut r.cx);
-        assert_eq!(r.ui.state.tree.hover, Some(toast_button_key()), "the button lights up under the pointer");
-        click(&mut r, toast_button_key());
-        assert_ne!(r.ui.toasts.current().map(|(t, _)| t), Some("1 question from far"), "the toast went");
+        assert_eq!(r.ui.state.tree.hover, Some(show_key()), "the button lights up under the pointer");
+        click(&mut r, show_key());
+        assert_eq!(r.ui.notices.len(), 0, "the notice went");
         assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (1, Some(5)), "its project and its tab are shown");
         assert!(r.ui.laid.get(session_key(5)).is_some(), "its row is in the column");
         assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "the panel stands with the set");
@@ -2084,18 +2084,18 @@ mod tests {
         assert!(r.ui.laid.get(panel_key()).is_some() && rail(&r, "projects-panel"), "asked again, it stands");
     }
 
-    /// «Show» of a toast in a narrow window: the tab, and its panel standing with the set. The selection changes the rows,
+    /// «Show» of a notice in a narrow window: the tab, and its panel standing with the set. The selection changes the rows,
     /// so the rig's own least widths stand: its 560 is the squeeze the live window has at 640.
     #[test]
-    fn show_on_a_toast_in_a_narrow_window_makes_the_panel_stand_with_the_set() {
-        use super::super::toast::toast_button_key;
+    fn show_on_a_notice_in_a_narrow_window_makes_the_panel_stand_with_the_set() {
+        use super::super::notices::show_key;
         let (mut r, root, _) = window("ask-insist-show");
         r.ui.state.viewport.w = 560;
         r.ui.rebuild(&mut r.cx);
         let id = ask(&mut r, &root, "s4", &Input { title: None, questions: vec![q("Go?", &[], false)] });
-        assert_eq!(toast(&mut r).as_deref(), Some("1 question from shell"));
+        assert_eq!(r.ui.notices.words(), ["1 question from «shell» in p"]);
         r.ui.rebuild(&mut r.cx);
-        click(&mut r, toast_button_key());
+        click(&mut r, show_key());
         assert_eq!(r.ui.state.selected_session, Some(4), "its tab is shown");
         assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "the panel stands with the set");
         // Two rails leave it no room beside the work area here: it lies over the work area (`fold.rs`).
@@ -2499,6 +2499,31 @@ mod tests {
         r.ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: Vec::new() } }, &mut r.cx);
         assert_eq!(r.ui.questions.own_cards("s1")[0].field.text(), before);
         assert!(toast(&mut r).is_some());
+    }
+    /// The lane (3.12): the red strip of an ask stands over a notice and counts it, a click on it lists both; with the ask
+    /// gone the grey notice is back, «×» lets it go; a notice whose reason is gone (no unread report) goes by itself.
+    #[test]
+    fn a_notice_waits_behind_an_ask_is_listed_with_it_and_goes_by_its_reason_or_its_cross() {
+        use super::super::{notices, permission};
+        let (mut r, root, _) = window("lane-both");
+        ask(&mut r, &root, "s4", &Input { title: None, questions: vec![q("Go?", &[], false)] });
+        assert!(r.ui.laid.get(notices::strip_key()).is_some(), "the grey strip tells the set");
+        let step = |r: &mut Rig, line: &str| for s in super::super::parse_script(line).unwrap() { r.ui.run_script(s, &mut r.cx); };
+        step(&mut r, "perm-ask s4 approve Bash: ls");
+        assert!(r.ui.laid.get(notices::strip_key()).is_none() && r.ui.laid.get(permission::strip_key()).is_some(), "the red strip stands over it");
+        assert_eq!(permission::words(&r.ui.model, r.ui.notices.len()).and_then(|w| w.1).as_deref(), Some("+1 more waiting"));
+        click(&mut r, permission::strip_key());
+        let lines: Vec<_> = r.ui.menu.as_ref().expect("the list").items.iter().map(|i| i.shown.clone().unwrap_or_default()).collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0] == "«shell» in p: ls" && lines[1] == "1 question from «shell» in p", "{lines:?}");
+        r.ui.close_menu();
+        step(&mut r, "perm-clear s4");
+        assert!(r.ui.laid.get(notices::strip_key()).is_some(), "the ask gone, the notice is back");
+        click(&mut r, notices::close_key());
+        assert!(r.ui.notices.len() == 0 && r.ui.laid.get(notices::strip_key()).is_none(), "«×» lets it go");
+        r.ui.notice(notices::News::Reports, "s4", "Report from «shell» in p: old".into());
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(r.ui.notices.len(), 0, "no unread report of s4: the notice has no reason");
     }
     /// The draft editor takes a pasted picture as the questions panel's fields do (owner 3.12: a picture could not be
     /// pasted there): saved in the paste folder, its path at the caret, written to the draft.

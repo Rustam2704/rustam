@@ -47,9 +47,8 @@ pub type ToastAction = Box<dyn FnOnce(&mut super::Ui, &mut crate::app::Cx)>;
 /// The button of a toast: its caption and its action (the old hub's `set_button_label` and `connect_button_clicked`).
 pub struct ToastButton { pub label: String, pub action: ToastAction }
 
-/// `progress`: a step of a long run (the batch of summaries, "2/7 … /path"): the next step replaces it. `topic`: what
-/// the toast tells about (the reports of one session): a newer toast of the same topic takes its place, shown or waiting.
-struct Entry { text: String, error: bool, button: Option<ToastButton>, progress: bool, long: bool, topic: Option<String> }
+/// `progress`: a step of a long run (the batch of summaries, "2/7 … /path"): the next step replaces it.
+struct Entry { text: String, error: bool, button: Option<ToastButton>, progress: bool, long: bool }
 impl Entry {
     /// How long it stays once shown.
     fn life(&self) -> Duration { if self.error || self.button.is_some() || self.long { ERROR } else { PLAIN } }
@@ -83,26 +82,21 @@ impl Toasts {
     /// A new toast, with a button or without: shown at once when nothing is shown, otherwise it waits. True when the
     /// screen or the shown toast's time changed.
     pub fn push_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error, button, progress: false, long: false, topic: None }, now)
-    }
-    /// A toast about `topic`: it takes the place of the one about the same topic, on screen (its time starts again) or in
-    /// the queue, so many news of one kind are one toast that says how many. True as `push_with`.
-    pub fn push_topic(&mut self, text: impl Into<String>, button: Option<ToastButton>, topic: String, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error: false, button, progress: false, long: false, topic: Some(topic) }, now)
+        self.add(Entry { text: text.into(), error, button, progress: false, long: false }, now)
     }
     /// A step of a long run: it replaces the step before it — on screen when that one is shown and nothing waits,
     /// otherwise in the queue (it goes to the back, after what the run said since). True as `push_with`.
     pub fn push_progress(&mut self, text: impl Into<String>, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error: false, button: None, progress: true, long: false, topic: None }, now)
+        self.add(Entry { text: text.into(), error: false, button: None, progress: true, long: false }, now)
     }
     /// A step of a run that is slow between its steps (a download): as `push_progress`, and it stays as long as an error
     /// does, so the gap between two steps is not blank.
     pub fn push_step(&mut self, text: impl Into<String>, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error: false, button: None, progress: true, long: true, topic: None }, now)
+        self.add(Entry { text: text.into(), error: false, button: None, progress: true, long: true }, now)
     }
     /// A plain toast that stays as long as an error does: the only sign of what happened (the window that took over).
     pub fn push_long(&mut self, text: impl Into<String>, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error: false, button: None, progress: false, long: true, topic: None }, now)
+        self.add(Entry { text: text.into(), error: false, button: None, progress: false, long: true }, now)
     }
     /// The run that told its steps is over: its step goes, on screen and in the queue, and the next toast starts. True
     /// when the screen changed.
@@ -122,13 +116,6 @@ impl Toasts {
                 return true;
             }
             self.queue.retain(|e| !e.progress);
-        }
-        if let Some(topic) = entry.topic.clone() {
-            if let Some(shown) = self.shown.as_mut().filter(|s| s.entry.topic.as_ref() == Some(&topic)) {
-                *shown = Shown::new(entry, now);
-                return true;
-            }
-            if let Some(waiting) = self.queue.iter_mut().find(|e| e.topic.as_ref() == Some(&topic)) { *waiting = entry; return false; }
         }
         if self.queue.iter().any(|e| e.same(&entry)) { return false; }
         if let Some(shown) = self.shown.as_mut().filter(|s| s.entry.same(&entry)) {
