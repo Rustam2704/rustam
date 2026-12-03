@@ -70,12 +70,17 @@ const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
 const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 
 /// How the main process of a unit ended, as its manager tells it: `code` is `ExecMainCode` (the `si_code` of the end:
-/// 1 exited, 2 killed by a signal, 3 killed and dumped core), `status` is `ExecMainStatus` (the exit code, or the signal).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MainEnd { pub code: i32, pub status: i32 }
+/// 1 exited, 2 killed by a signal, 3 killed and dumped core), `status` is `ExecMainStatus` (the exit code, or the signal),
+/// `result` is the service's `Result` (`signal`, `oom-kill`, `timeout`, …; empty when the manager did not say it). The
+/// manager sets `Result` with the end of the main process (an out-of-memory kill is checked before the end is handled), so
+/// the change that names the end names its result too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainEnd { pub code: i32, pub status: i32, pub result: String }
 
 /// `ExecMainCode` of a process killed by a signal (`CLD_KILLED`).
 pub const KILLED: i32 = 2;
+/// The service's `Result` when the kernel's (or systemd-oomd's) out-of-memory killer ended a process of it.
+pub const OOM_KILL: &str = "oom-kill";
 
 /// The watch over the end of a unit's main process, set up while the unit is loaded: the manager's word on the end comes
 /// as a signal and is not missed, though the unit is collected right after it ends (`CollectMode=inactive-or-failed`
@@ -108,13 +113,16 @@ pub fn watch_end(connection: &Bus, unit: &str) -> Result<EndWatch, String> {
         .map_err(|e| e.to_string())?
         .build();
     let signals = zbus::blocking::MessageIterator::for_match_rule(rule, connection, None).map_err(|e| e.to_string())?;
-    let get = |name: &str| -> Result<i32, String> {
+    let get = |name: &str| -> Result<OwnedValue, String> {
         let reply = connection.call_method(Some(units::BUS), path.as_str(), Some(PROPERTIES_IFACE), "Get", &(SERVICE_IFACE, name)).map_err(|e| format!("{unit}: {e}"))?;
-        let value: OwnedValue = reply.body().deserialize().map_err(|e| e.to_string())?;
-        i32::try_from(value).map_err(|e| e.to_string())
+        reply.body().deserialize().map_err(|e| e.to_string())
     };
-    let code = get("ExecMainCode")?;
-    let ended = if code == 0 { None } else { Some(MainEnd { code, status: get("ExecMainStatus")? }) };
+    let int = |name: &str| get(name).and_then(|value| i32::try_from(value).map_err(|e| e.to_string()));
+    let code = int("ExecMainCode")?;
+    let ended = if code == 0 { None } else {
+        let result = get("Result").ok().and_then(|value| String::try_from(value).ok()).unwrap_or_default();
+        Some(MainEnd { code, status: int("ExecMainStatus")?, result })
+    };
     Ok(EndWatch { signals, ended })
 }
 
@@ -137,7 +145,8 @@ impl EndWatch {
 fn main_end(changed: &std::collections::HashMap<String, OwnedValue>) -> Option<MainEnd> {
     let int = |name: &str| changed.get(name).and_then(|value| i32::try_from(value).ok());
     let code = int("ExecMainCode").filter(|code| *code != 0)?;
-    Some(MainEnd { code, status: int("ExecMainStatus").unwrap_or(0) })
+    let result = changed.get("Result").and_then(|value| <&str>::try_from(value).ok()).unwrap_or_default().to_owned();
+    Some(MainEnd { code, status: int("ExecMainStatus").unwrap_or(0), result })
 }
 
 /// `app-rustam@<unix seconds>-<pid>.service`: the form desktops read as application `rustam` (the instance after the `@`);
@@ -208,8 +217,12 @@ mod tests {
     #[test]
     fn the_end_of_a_main_process_is_read_from_a_change_that_names_it() {
         let change = |pairs: &[(&str, i32)]| pairs.iter().map(|(name, value)| ((*name).to_owned(), OwnedValue::from(*value))).collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(main_end(&change(&[("ExecMainCode", 2), ("ExecMainStatus", 9)])), Some(MainEnd { code: KILLED, status: 9 }));
-        assert_eq!(main_end(&change(&[("ExecMainCode", 1), ("ExecMainStatus", 101)])), Some(MainEnd { code: 1, status: 101 }));
+        let end = |code, status, result: &str| Some(MainEnd { code, status, result: result.into() });
+        assert_eq!(main_end(&change(&[("ExecMainCode", 2), ("ExecMainStatus", 9)])), end(KILLED, 9, ""), "no Result in the change: none told");
+        let mut oom = change(&[("ExecMainCode", 2), ("ExecMainStatus", 9)]);
+        oom.insert("Result".into(), OwnedValue::try_from(Value::from(OOM_KILL)).unwrap());
+        assert_eq!(main_end(&oom), end(KILLED, 9, OOM_KILL), "the result is read from the same change");
+        assert_eq!(main_end(&change(&[("ExecMainCode", 1), ("ExecMainStatus", 101)])), end(1, 101, ""));
         assert_eq!(main_end(&change(&[("ExecMainCode", 0), ("ExecMainStatus", 0)])), None, "still running");
         assert_eq!(main_end(&change(&[("MainPID", 7)])), None, "a change that does not name the end");
     }

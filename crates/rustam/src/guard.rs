@@ -11,9 +11,10 @@
 //! - [`CONFIRMED`]: the build has proven itself (its sessions are settled and the user used it, or it left through its own
 //!   door). The guard removes the failure record of this build, if any, and ends.
 //! - The end of the stream after `ARM` and with no `CONFIRMED`: the window's process is gone without leaving. How it
-//!   ended is what systemd says of its unit (`window_unit::watch_end`, watched from the guard's start): killed with
-//!   SIGKILL (the kernel's out-of-memory killer, or someone from outside) is no failure of the build, and nothing is
-//!   taken back; any other end (a panic, a crash, an exit with an error, or an end that could not be read) is. Then the
+//!   ended is what systemd says of its unit (`window_unit::watch_end`, watched from the guard's start): killed by the
+//!   out-of-memory killer (the unit's `Result` is `oom-kill`) is no failure of the build, and nothing is taken back; any
+//!   other end (a SIGKILL from KWin's "Terminate" or a stop that ran out of time, a panic, a crash, an exit with an
+//!   error, or an end that could not be read) is. Then the
 //!   guard takes the build back and starts the previous window (`rustam_update::handover::restore`), which says
 //!   "rustam <id> did not start — still on <build>".
 //!
@@ -186,15 +187,17 @@ enum Blame {
     Build(String),
 }
 
-/// What the end of the window's main process says of the build. Only SIGKILL is not its doing: the kernel's
-/// out-of-memory killer sends it, and so does a `kill -9` from outside; the program itself never does (a panic aborts or
-/// exits with an error, a crash is another signal). An end that could not be read counts as the build's, as before the
-/// end was read at all.
+/// What the end of the window's unit says of the build. Only an out-of-memory kill is not its doing, and systemd, which
+/// owns the unit, tells it apart: the unit's `Result` is `oom-kill`. A plain SIGKILL is the build's: KWin's "Terminate"
+/// for a window that does not respond sends it, and so does a stop that ran out of time (the program hung). A panic
+/// aborts or exits with an error, a crash is another signal. An end that could not be read counts as the build's, as
+/// before the end was read at all.
 fn blame(end: Result<MainEnd, String>) -> Blame {
     match end {
-        Ok(MainEnd { code: window_unit::KILLED, status: libc::SIGKILL }) => Blame::Outside("it was killed with SIGKILL (out of memory, or from outside)".into()),
-        Ok(MainEnd { code: window_unit::KILLED, status }) => Blame::Build(format!("killed by signal {status}")),
-        Ok(MainEnd { code: 3, status }) => Blame::Build(format!("crashed with signal {status}")),
+        Ok(MainEnd { result, .. }) if result == window_unit::OOM_KILL => Blame::Outside("the system ran out of memory and killed it".into()),
+        Ok(MainEnd { code: window_unit::KILLED, status: libc::SIGKILL, .. }) => Blame::Build("it was killed with SIGKILL (it did not respond, or was ended from outside)".into()),
+        Ok(MainEnd { code: window_unit::KILLED, status, .. }) => Blame::Build(format!("killed by signal {status}")),
+        Ok(MainEnd { code: 3, status, .. }) => Blame::Build(format!("crashed with signal {status}")),
         Ok(MainEnd { status, .. }) => Blame::Build(format!("exited with code {status}")),
         Err(why) => Blame::Build(format!("its end could not be read: {why}")),
     }
@@ -332,9 +335,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_sigkill_is_not_the_builds_doing() {
-        let end = |code, status| blame(Ok(MainEnd { code, status }));
-        assert!(matches!(end(2, 9), Blame::Outside(_)), "the out-of-memory killer and kill -9 send SIGKILL");
+    fn only_an_out_of_memory_kill_is_not_the_builds_doing() {
+        let told = |code, status, result: &str| blame(Ok(MainEnd { code, status, result: result.into() }));
+        let end = |code, status| told(code, status, "signal");
+        assert!(matches!(told(2, 9, "oom-kill"), Blame::Outside(_)), "systemd says the out-of-memory killer ended it");
+        // Critic 6, B1: KWin's "Terminate" for a hung window and a stop that ran out of time are SIGKILL too.
+        assert!(matches!(end(2, 9), Blame::Build(why) if why.contains("SIGKILL")), "a plain SIGKILL is taken back");
+        assert!(matches!(told(2, 9, "timeout"), Blame::Build(_)), "a stop that ran out of time");
+        assert!(matches!(told(2, 9, ""), Blame::Build(_)), "a result not told is no proof of memory");
         assert_eq!(end(2, 11), Blame::Build("killed by signal 11".into()));
         assert_eq!(end(3, 6), Blame::Build("crashed with signal 6".into()), "an abort that dumped core");
         assert_eq!(end(1, 101), Blame::Build("exited with code 101".into()), "a panic");
