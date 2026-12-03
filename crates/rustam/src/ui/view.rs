@@ -905,7 +905,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
         let plus = plus_button("new-session", NEW_SESSION_TIP);
         session_top.children.push(if state.launching { dimmed(plus) } else { plus });
         session_top.children.push(head_gap("session-label-gap"));
-        session_top.children.push(text(Key::from_text("sessions-label"), "Sessions", MUTED, 11.0, true));
+        session_top.children.push(text(Key::from_text("sessions-label"), tr("Sessions"), MUTED, 11.0, true));
         session_top.children.extend(chrome.ring);
     }
     let session_entries = if sessions_folded { session_rail_entries(model, state) } else { session_entries(model, state, &chrome.reorder.open) };
@@ -983,7 +983,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
         work.children.push(text(Key::from_text("work-summary"), &p.subtitle, MUTED, 13.0, true));
         // The groups of the column (the old hub's `workspace.rs:447`): a saved session is no delegate's run.
         let (open, saved, _) = column_groups(model, state);
-        work.children.push(text(Key::from_text("work-counts"), format!("{} open, {} saved sessions", open.len(), saved.len()), MUTED, 13.0, true));
+        work.children.push(text(Key::from_text("work-counts"), trf("{0} open, {1} saved sessions", &[&open.len(), &saved.len()]), MUTED, 13.0, true));
     }
     root.children.push(columns_over(work)); root
 }

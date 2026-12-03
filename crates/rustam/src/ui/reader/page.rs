@@ -503,10 +503,11 @@ fn header(head: &Head, ready: Option<&Ready>) -> Node {
 fn subtitle(parts: &[String]) -> String { parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ") }
 /// A button of the bar: a label on a filled box; dimmed when it has nothing to do now.
 fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool) -> Node {
-    let mut button = Node::new(key, Kind::Row);
-    button.size.w = fixed(width); button.size.h = fixed(32.0);
+    let button = Node::new(key, Kind::Row);
+    // At least `width`, wider when the label is (another language): the label is never cut.
+    let mut button = super::super::widgets::fit_label(button, width); button.size.h = fixed(32.0);
     button.flex.align = Align::Center;
-    button.style.radius = 6.0; button.style.padding.left = 12.0;
+    button.style.radius = 6.0;
     use super::super::widgets::{CHOICE_BG, HOVER, PRESSED, SELECTED};
     button.style.fill = Some(Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: Some(SELECTED) });
     button.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, ..Behave::default() };

@@ -92,6 +92,14 @@ pub fn icon_button(key: Key, label: &str) -> Node {
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tab_stop: true, tooltip: Some(label.into()), ..Behave::default() };
     n.children.push(text(key.child_text("label"), label, TEXT, 13.0, false)); n
 }
+/// A labelled button at least `least` wide and otherwise as wide as its label with `PAD_X` on either side: a longer word
+/// (the label in another language, `crate::i18n`) widens the button instead of being cut at its edge.
+pub fn fit_label(mut button: Node, least: f32) -> Node {
+    const PAD_X: f32 = 12.0;
+    button.size.w = AxisRule { rule: SizeRule::Content, min: Some(least), max: None };
+    button.style.padding.left = PAD_X; button.style.padding.right = PAD_X;
+    button
+}
 /// A labelled button for the work area (the icon button is a 40 px square).
 pub fn text_button(key: Key, label: &str) -> Node {
     let mut n = icon_button(key, label);

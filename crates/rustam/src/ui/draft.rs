@@ -149,8 +149,8 @@ fn button(key: Key, label: &str, tooltip: String, enabled: bool, suggested: bool
         b.style.fill = Some(Fills { normal: BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
         b.style.stroke = Some(Stroke { color: EDGE, width: 1.0 });
     }
-    // `BUTTON_W` where the panel has room; in a narrow window down to the label's own width, so both stay in it.
-    b.size.w = AxisRule { rule: SizeRule::Fill(1), min: None, max: Some(BUTTON_W) }; b.size.h = fixed(30.0);
+    // At least `BUTTON_W`, wider when the label is (another language): the label is never cut.
+    let mut b = super::widgets::fit_label(b, BUTTON_W); b.size.h = fixed(30.0);
     b.flex.justify = rustam_tree::Justify::Center;
     b.behave.tooltip = Some(tooltip);
     if enabled { b } else { super::view::dimmed(b) }
