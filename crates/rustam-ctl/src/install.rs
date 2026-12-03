@@ -9,9 +9,27 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// `package DIR`: writes `BUILD.json` for the files in `DIR` as the build of this very program; prints the id.
+/// A build that is sealed without its commit says so on stderr (`unordered`); it is still sealed: `xtask install` from
+/// a tree without git (a source archive) makes such a build on purpose and says so itself.
 pub fn package(dir: &Path, out: &mut impl Write) -> Result<(), String> {
-    let package = Package::seal(&rustam_update::app::RUSTAM, dir, &Build::own()).map_err(|e| e.to_string())?;
+    let build = Build::own();
+    if let Some(warning) = unordered(&build) { eprintln!("{warning}"); }
+    let package = Package::seal(&rustam_update::app::RUSTAM, dir, &build).map_err(|e| e.to_string())?;
     writeln!(out, "{}", package.id).map_err(|e| e.to_string())
+}
+
+/// The warning of a developer build that does not know its commit time (this program was built by a plain `cargo
+/// build`, without the `RUSTAM_BUILD_COMMIT*` variables `xtask` gives): such a build is neither older nor newer than
+/// another developer build of its version (`Build::age`). The commit is not taken from a git tree here: the tree at
+/// packing time is not what the programs in the folder were built from, and `BUILD.json` must say the latter.
+fn unordered(build: &Build) -> Option<String> {
+    if build.release || build.commit_time.is_some() { return None }
+    Some(format!(
+        "rustam-ctl: warning: this rustam-ctl was built without RUSTAM_BUILD_COMMIT and RUSTAM_BUILD_COMMIT_TIME (a plain cargo build), so the package is \
+         sealed as {} with no commit: no other developer build of {} counts as older or newer than it (a start never goes over to it as a \
+         downloaded build, and its window says \"Restarted\", not \"Updated\"). `cargo run --release -p xtask -- install` builds with the commit.",
+        build.label(), build.version,
+    ))
 }
 
 /// The folders of the install: under `prefix` when one is given, else the user's own.
@@ -238,6 +256,15 @@ mod tests {
         let result = install(dirs, dir, None, &mut out, &mut err);
         assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
         (result, String::from_utf8(out).unwrap().lines().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn a_developer_build_without_its_commit_is_sealed_with_a_warning_that_says_why_it_is_unordered() {
+        let build = |release: bool, commit_time: Option<u64>| Build { version: "0.3.1".into(), release, commit: commit_time.map(|_| "abc".into()), commit_time, dirty: false };
+        let warning = unordered(&build(false, None)).expect("a plain cargo build is told");
+        assert!(warning.contains("RUSTAM_BUILD_COMMIT") && warning.contains("xtask") && warning.contains("0.3.1"), "{warning}");
+        assert_eq!(unordered(&build(false, Some(1_795_953_600))), None, "a build that knows its commit");
+        assert_eq!(unordered(&build(true, None)), None, "a release is ordered by its version");
     }
 
     #[test]
