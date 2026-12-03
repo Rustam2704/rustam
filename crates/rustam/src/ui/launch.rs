@@ -126,7 +126,7 @@ impl Waiting {
     /// page at once and started the process behind it): the launch name, working, in the start's project. Its second
     /// line says the start (`data::STARTING`): nothing runs yet, and what the program does comes with its session.
     fn row(&self) -> SessionRow {
-        SessionRow { id: stable_id(self.shown()), project_id: self.project_id, name: self.launch_name.clone(), subtitle: tr(super::data::STARTING).into_owned(), live: true, status: Status::Working,
+        SessionRow { id: stable_id(self.shown()), project_id: self.project_id, name: self.launch_name.clone(), subtitle: super::data::STARTING.into(), live: true, status: Status::Working,
             time: String::new(), terminal: Some(self.shown().to_owned()), card: None, own: None, transcript: None, claude: None, foreign_pid: None }
     }
 }
@@ -457,7 +457,7 @@ impl Ui {
             if let Some(c) = conversation.as_deref() {
                 if live_reader_row(model, c).is_some() { continue; }
                 let reader = model.sessions.iter().find(|s| s.terminal.is_some() && s.claude.as_deref() == Some(c) && s.transcript.is_some()).map(|live| SessionRow {
-                    id: stable_id(&reader_session(c)), project_id: live.project_id, name: live.name.clone(), subtitle: tr(READ_ONLY).into_owned(), live: true, status: Status::Gone,
+                    id: stable_id(&reader_session(c)), project_id: live.project_id, name: live.name.clone(), subtitle: READ_ONLY.into(), live: true, status: Status::Gone,
                     time: String::new(), terminal: None, card: None, own: None, transcript: live.transcript.clone(), claude: Some(c.to_string()), foreign_pid: None });
                 if let Some(reader) = reader { model.readers.insert(reader.id); model.sessions.push(reader); continue; }
             }
@@ -465,7 +465,7 @@ impl Ui {
             // `/rename` in Claude Code), else by the name the tab was started with.
             let name = self.data.as_ref().map_or_else(|| dead.tab.launch_name.clone(), |data| data.tab_name(conversation.as_deref(), &dead.tab.launch_name));
             let card = Card { title: name.clone(), ..dead.card(&self.settings.claude_bin) };
-            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name, subtitle: tr(super::data::ENDED).into_owned(),
+            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name, subtitle: super::data::ENDED.into(),
                 live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(card), own: None, transcript: None, claude: None, foreign_pid: None });
         }
         self.order_tabs(model);
@@ -493,7 +493,7 @@ impl Ui {
                 .and_then(|c| reader_place.get(&(row.project_id, c.clone())).copied());
             // The reader of a dead tab is that tab: an open row, "Read-only" under its name (the old hub's reader tab,
             // `workspace.rs:415`).
-            if own.is_none() && read.is_some() { row.live = true; row.subtitle = tr(READ_ONLY).into_owned(); readers.push(row.id); }
+            if own.is_none() && read.is_some() { row.live = true; row.subtitle = READ_ONLY.into(); readers.push(row.id); }
             let project = rank.get(&row.project_id).copied().unwrap_or(usize::MAX);
             let key = match own.or(read) { Some((position, index)) => (project, 0, position, index), None => (project, 1, 0, i) };
             (key, row)
@@ -1709,6 +1709,23 @@ mod tests {
         assert_eq!(ui.state.selected_session, Some(stable_id("c-a")), "the chosen tab came back as the reader of its conversation");
         assert!(super::super::view::selected_reader(&ui.model, &ui.state).is_some_and(|(_, p)| p.is_file()));
         assert_eq!(ui.tab_row("t-reader").map(|r| r.id), Some(stable_id("c-b")), "a tab opened only to read is the reader again");
+    }
+    /// The rows the window makes itself keep English words in the model ("Read-only"); the rail says them in the window's
+    /// language when it draws them, so a switch to Russian shows "Только чтение" at once.
+    #[test]
+    fn the_read_only_rows_are_said_in_the_language_of_the_window() {
+        fn shown(node: &rustam_tree::Node, out: &mut Vec<String>) {
+            if let rustam_tree::Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &node.kind { out.push(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+            for child in &node.children { shown(child, out); }
+        }
+        let (mut ui, mut cx, _, _state) = window("u-s2-language", |_| {});
+        let says = |ui: &Ui, text: &str| { let mut all = Vec::new(); shown(&ui.root, &mut all); all.iter().any(|t| t == text) };
+        assert!(says(&ui, READ_ONLY), "English at first");
+        ui.set_language(crate::i18n::Lang::Ru, &mut cx);
+        let (russian, english_left) = (says(&ui, "Только чтение"), says(&ui, READ_ONLY));
+        crate::i18n::set(crate::i18n::Lang::En);
+        assert!(russian && !english_left, "the row says it in Russian after the switch");
+        assert!(ui.model.sessions.iter().any(|s| s.subtitle == READ_ONLY), "the model keeps the English words");
     }
     /// The live tab of the last run comes back with the keyboard in its terminal (the old hub's `select_page` →
     /// `focus_page`): the owner types without a click first. A reader that comes back has no terminal to give it to.

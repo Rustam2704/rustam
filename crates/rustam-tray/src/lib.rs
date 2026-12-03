@@ -128,6 +128,15 @@ fn show<'l, D: 'l>(clock: &Rc<RefCell<Clock<'l, D>>>, state: AppState) {
     arm(&mut inner, clock);
 }
 
+/// Say the shown state again: its tooltip is translated anew (the window's language changed), the picture goes with it.
+fn retell<'l, D: 'l>(clock: &Rc<RefCell<Clock<'l, D>>>) {
+    let mut inner = clock.borrow_mut();
+    if let Some(shown) = inner.shown.as_mut() {
+        shown.frame = None;
+    }
+    inner.send_frame();
+}
+
 /// The deadline of a moving glow: it ends with the state (taken off the loop when the next state comes).
 fn arm<'l, D: 'l>(inner: &mut Clock<'l, D>, clock: &Rc<RefCell<Clock<'l, D>>>) {
     let Some(wait) = inner.wait() else { return };
@@ -197,6 +206,11 @@ impl<'l, D: 'l> Tray<'l, D> {
     pub fn set_state(&self, state: AppState) {
         show(&self.clock, state);
     }
+
+    /// The window's language changed: the shown state's tooltip is told again, in the new language (`translate`).
+    pub fn retranslate(&self) {
+        retell(&self.clock);
+    }
 }
 
 impl<D> Drop for Tray<'_, D> {
@@ -234,6 +248,24 @@ mod tests {
 
     fn deadline<D>(clock: &Rc<RefCell<Clock<'_, D>>>) -> Option<bool> {
         clock.borrow().shown.as_ref().map(|shown| shown.deadline.is_some())
+    }
+
+    thread_local! { static SHOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+    #[test]
+    fn a_new_language_tells_the_tooltip_again() {
+        let event_loop = EventLoop::<()>::try_new().unwrap();
+        let (clock, sent) = clock(&event_loop);
+        clock.borrow_mut().translate = |text| if SHOUT.with(std::cell::Cell::get) { text.to_uppercase() } else { text.to_owned() };
+        retell(&clock);
+        assert!(sent.borrow().is_empty(), "nothing shown, nothing to tell");
+        show(&clock, AppState::Quiet);
+        show(&clock, AppState::Quiet);
+        assert_eq!(sent.borrow().len(), 1, "the same state again changes nothing");
+        SHOUT.with(|c| c.set(true));
+        retell(&clock);
+        assert_eq!(sent.borrow().last().map(|(_, tip)| tip.as_str()), Some("NOTHING RUNNING"));
+        SHOUT.with(|c| c.set(false));
     }
 
     #[test]

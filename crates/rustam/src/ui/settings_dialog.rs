@@ -518,7 +518,19 @@ impl super::Ui {
         // what the page took when it opened (the group "About") is said in the new language too
         let about = self.settings_about();
         if let Some(Dialog::Settings(page)) = self.dialog.as_mut() { page.about = about; page.language = lang; }
-        self.rebuild(cx);
+        self.language_changed(cx);
+    }
+    /// The window's language is another one now (`set_language`, or a load of `config.toml` that names another): what the
+    /// window kept of words made in the old one is made again by its owner, then the window is drawn again. The tray tells its
+    /// tooltip again; the reader makes the label lines of its paragraphs again; the chat panel drops the note a click made;
+    /// the rows of the data are made from the data again (the rows the window made itself keep English and are said at their
+    /// drawing, `view.rs`).
+    pub(super) fn language_changed(&mut self, cx: &mut crate::app::Cx) {
+        self.retranslate_tray();
+        self.reader.language_changed();
+        self.chat.language_changed();
+        let model = self.data.as_ref().map(super::data::Data::model_now);
+        if !model.is_some_and(|model| self.apply_model(model, cx)) { self.rebuild(cx); }
     }
     /// A load of `config.toml` the window took: the settings are its. The main window gives the slice the budget it names
     /// when it is the first load (the budget waited for it, `BudgetInputs`) or names another budget than the one in force,

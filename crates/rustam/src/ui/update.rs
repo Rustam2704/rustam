@@ -465,11 +465,14 @@ impl Ui {
             mail(Msg::Fetched(built));
         }));
     }
-    /// The toast of a window that came back because build `id` did not come up (`line` is what it says): its button
+    /// The toast of a window that came back because build `id` did not come up: its button
     /// "Details" opens the reason, the running build and where the failed build's output is (`takeover::failed_details`).
-    pub fn toast_start_failed(&mut self, id: &str, line: String, why: Option<&str>, unit: Option<&str>, cx: &mut Cx) {
-        let (title, body) = crate::takeover::failed_details(id, &name(&self.update.own), why, unit);
+    pub fn toast_start_failed(&mut self, id: &str, why: Option<&str>, unit: Option<&str>, cx: &mut Cx) {
+        let line = crate::takeover::failed_line(id);
+        let (id, own, why, unit) = (id.to_owned(), name(&self.update.own), why.map(str::to_owned), unit.map(str::to_owned));
         let action = move |ui: &mut Ui, cx: &mut Cx| {
+            // the words are made when the button is pressed, in the language of that moment
+            let (title, body) = crate::takeover::failed_details(&id, &own, why.as_deref(), unit.as_deref());
             let close = Button { label: tr("Close").into_owned(), act: DialogAct::Close, danger: false };
             ui.open_dialog(Dialog::alert(title, body, vec![close]), cx);
         };
@@ -1058,8 +1061,8 @@ mod tests {
     #[test]
     fn the_toast_of_the_way_back_has_details_that_open_the_reason_the_build_and_the_output() {
         let mut r = rig(Mode::Updating, "a");
-        r.ui.toast_start_failed("b-2", "rustam b-2 did not start".into(), Some("exited before its window was ready"), Some("app-rustam-1-2.service"), &mut r.cx);
-        assert_eq!(r.toast(), Some(("rustam b-2 did not start".to_owned(), true)));
+        r.ui.toast_start_failed("b-2", Some("exited before its window was ready"), Some("app-rustam-1-2.service"), &mut r.cx);
+        assert!(r.toast().is_some_and(|(line, error)| error && line.starts_with("rustam b-2 did not start \u{2014} still on ")), "{:?}", r.toast());
         assert_eq!(r.ui.toasts.button(), Some("Details"));
         assert!(r.ui.toast_button(&mut r.cx));
         assert_eq!(alert(&r), Some((
@@ -1070,7 +1073,7 @@ mod tests {
         assert!(r.ui.dialog_button(0, &mut r.cx) && r.ui.dialog.is_none());
         // No unit: two lines.
         let mut r = rig(Mode::Updating, "a");
-        r.ui.toast_start_failed("b-2", "x".into(), Some("exited after taking over"), None, &mut r.cx);
+        r.ui.toast_start_failed("b-2", Some("exited after taking over"), None, &mut r.cx);
         assert!(r.ui.toast_button(&mut r.cx));
         assert_eq!(alert(&r).map(|a| a.1), Some("Exited after taking over.\nStill running rustam 0.1.0.".to_owned()));
     }

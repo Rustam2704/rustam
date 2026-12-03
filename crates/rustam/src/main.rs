@@ -323,12 +323,11 @@ fn start() -> Result<(), Box<dyn Error>> {
         ui.initial(&mut cx);
         // The window that came back because the build it was asked for did not come up says so.
         if let Some((id, r)) = received.as_ref().and_then(|r| r.failed.as_deref().map(|id| (id, r))) {
-            let line = takeover::failed_line(id);
-            eprintln!("rustam: {line}");
-            ui.toast_start_failed(id, line, r.why.as_deref(), r.unit.as_deref(), &mut cx);
+            eprintln!("rustam: {}", takeover::failed_line(id));
+            ui.start_failed_waits(id, r.why.as_deref(), r.unit.as_deref(), &mut cx);
         } else if let Some(from) = received.as_ref().and_then(|r| r.from.as_ref()) {
             // A window that takes over says which build it is now, once the hand-over has come to it (`Content::took_over`).
-            ui.arrival_waits(takeover::arrival_line(from, &rustam_proto::build::Build::own()));
+            ui.arrival_waits(from.clone(), rustam_proto::build::Build::own());
         }
         Box::new(ui)
     };

@@ -426,6 +426,9 @@ impl Host {
         if let Some(setup) = cx.measure_setup().filter(|_| !asks.is_empty()) { self.lay(asks, setup); }
     }
     pub fn is_open(&self) -> bool { self.open.is_some() }
+    /// The window's language changed: the open reader makes the label lines of its paragraphs again (`Ready::language_changed`).
+    /// A reader that is not open keeps nothing drawn: it is read again when its row comes back.
+    pub fn language_changed(&mut self) { if let Some(ready) = self.ready_mut() { ready.language_changed(); } }
     /// Where the open reader's keyboard goes when it takes it again: the part that had it when it last gave it up (its tab's
     /// memory, kept with the tab while its row is not shown).
     pub fn remembered(&self) -> Focus { self.open.as_ref().map_or(Focus::Text, |r| r.last) }
