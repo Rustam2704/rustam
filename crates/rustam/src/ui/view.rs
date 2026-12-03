@@ -771,13 +771,19 @@ fn header_button(key: &str, glyph: &str, tip: &str) -> Node {
 }
 /// The spacing of the old hub's column top rows, `gtk::Box::new(Horizontal, 6)` (`sidebar.rs:197`, `workspace.rs:94`).
 const HEAD_SPACING: f32 = 6.0;
-/// The width of the old hub's head "+": a flat Adwaita image button, `min-width: 24px; padding-left/right: 5px`.
-const PLUS_W: f32 = 34.0;
-/// The fold toggle of a column head: the old toggle is 40×40 (`set_size_request(40, 40)`) with its icon in the middle
-/// (`collapsible.rs:10`, `halign/valign Center`).
-fn fold_button(key: &str, glyph: &str, tip: &str) -> Node {
+/// The side of both buttons of a column head, the fold toggle and the "+": one square, so the two hover and take the
+/// pointer over the same area (the owner 3.12: the old 40×40 toggle beside a 34×40 "+" looked uneven).
+const HEAD_BUTTON: f32 = 34.0;
+/// A button of a column head: `HEAD_BUTTON` square with its picture in the middle.
+fn head_button(key: &str, glyph: &str, tip: &str) -> Node {
     let mut n = header_button(key, glyph, tip);
-    n.flex.justify = Justify::Center;
+    n.size.w = fixed(HEAD_BUTTON); n.size.h = fixed(HEAD_BUTTON);
+    n.flex.align = Align::Center; n.flex.justify = Justify::Center;
+    n
+}
+/// The fold toggle of a column head with the old toggle's chevron in the middle (`collapsible.rs:10`).
+fn fold_button(key: &str, glyph: &str, tip: &str) -> Node {
+    let mut n = head_button(key, glyph, tip);
     // The old hub's toggle shows its drawn chevron (`panel_icon`, 20 px) in the button's colour, not a letter: "›" opens.
     let chevron = if glyph == "›" { super::icons::Chevron::Unfold } else { super::icons::Chevron::Fold };
     let mut picture = Node::new(Key::from_text(key).child_text("label"), Kind::Leaf(Leaf::Image(ImageSpec { source: chevron.source(), tint: Some(TEXT), round: false })));
@@ -785,18 +791,9 @@ fn fold_button(key: &str, glyph: &str, tip: &str) -> Node {
     n.children = vec![picture];
     n
 }
-/// The "+" of a column head, 34 px wide as the old hub's.
+/// The "+" of a column head, the same square as the toggle beside it.
 fn plus_button(key: &str, tip: &str) -> Node {
-    let mut n = super::theme_icons::with_symbol(header_button(key, "+", tip), "list-add-symbolic");
-    n.size.w = fixed(PLUS_W);
-    n
-}
-/// The old row's 6 px between the toggle and the "+" in the session head, where the label and the ring that follow them
-/// (the owner's additions, not in the old row) keep no spacing.
-fn head_gap(key: &str) -> Node {
-    let mut n = Node::new(Key::from_text(key), Kind::Row);
-    n.size.w = fixed(HEAD_SPACING); n.size.h = fixed(1.0);
-    n
+    super::theme_icons::with_symbol(head_button(key, "+", tip), "list-add-symbolic")
 }
 /// The window; `reader` is the work area of the open reader (made by `reader.rs` for the selected saved conversation).
 /// The window's view: the notice lane (`permission.rs`: the window's own first row, so what it tells covers nothing) and
@@ -887,12 +884,11 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     }
 
     let mut session_top = Node::new(Key::from_text("session-top"), Kind::Row);
-    session_top.size.w = fill(); session_top.size.h = fixed(TOP_H); session_top.flex.align = Align::Center;
+    session_top.size.w = fill(); session_top.size.h = fixed(TOP_H); session_top.flex.align = Align::Center; session_top.flex.gap = HEAD_SPACING;
     session_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
     let session_tip = if sessions_folded { unfold_tip(super::Side::Sessions, "Show session list", "The window is too narrow to show the session list") } else { "Hide session list" };
     session_top.children.push(fold_button("fold-sessions", if sessions_folded { "›" } else { "‹" }, session_tip));
     if !sessions_folded {
-        session_top.children.push(head_gap("session-top-gap"));
         let plus = plus_button("new-session", NEW_SESSION_TIP);
         session_top.children.push(if state.launching { dimmed(plus) } else { plus });
         session_top.children.push(text(Key::from_text("sessions-label"), "Sessions", MUTED, 11.0, true));
@@ -1555,7 +1551,7 @@ pub(super) mod delegate_tests {
         let panel = r.ui.laid.get(Key::from_text("sessions-panel")).unwrap().rect;
         assert_eq!(panel.w, 62, "the column is not widened by its head");
         let plus = r.ui.laid.get(Key::from_text("new-session")).unwrap();
-        assert_eq!((plus.rect.w, plus.rect.h), (34, 40), "the button keeps its size");
+        assert_eq!((plus.rect.w, plus.rect.h), (34, 34), "the button keeps its size");
         assert!(plus.rect.x + plus.rect.w > panel.x + panel.w, "the test needs the button past the edge: {:?}", plus.rect);
         assert!(plus.clip.x + plus.clip.w <= panel.x + panel.w, "drawn past the column's edge: {:?} {panel:?}", plus.clip);
         // At a usual width nothing of the head is cut.
@@ -1701,25 +1697,27 @@ pub(super) mod delegate_tests {
         state.kept_open = None;
         assert_eq!(tip(&state), "Show project list");
     }
-    /// w104: the heads' two buttons as the old hub's: the toggle 40 px with its glyph in the middle, the "+" 34 px (an
-    /// Adwaita image button), 6 px between them (`gtk::Box` spacing 6) and, in the project head, before the search field
-    /// too; in the session head the label follows the "+" with no gap, so it keeps the 53 px it had.
+    /// The heads' two buttons are one 34 px square each with its picture in the middle (the owner 3.12: a 40×40 toggle
+    /// beside a 34×40 "+" hovered unevenly), centred in the head's height, and every item of a head is 6 px from the
+    /// next (`gtk::Box` spacing 6): the toggle to the "+", the "+" to the search field and to the label "Sessions".
     #[test]
-    fn the_heads_buttons_are_the_old_hubs_toggle_and_plus() {
+    fn the_heads_buttons_are_equal_squares_six_px_apart() {
         let r = rig(Model::sample());
         let rect = |k: Key| r.ui.laid.get(k).unwrap_or_else(|| panic!("{k:?} is not laid out")).rect;
         let gap = |a: Key, b: Key| rect(b).x - (rect(a).x + rect(a).w);
         for (fold, plus) in [("fold-projects", "new-project"), ("fold-sessions", "new-session")] {
             let (fold, plus) = (Key::from_text(fold), Key::from_text(plus));
-            let (button, glyph) = (rect(fold), rect(fold.child_text("label")));
-            assert_eq!(button.w, 40, "{fold:?}");
-            assert!(((glyph.x + glyph.w / 2) - (button.x + button.w / 2)).abs() <= 1, "{fold:?}: the glyph in the middle, {glyph:?} in {button:?}");
-            assert_eq!(rect(plus).w, 34, "{plus:?}");
+            for button in [fold, plus] {
+                let (b, glyph) = (rect(button), rect(button.child_text("label")));
+                assert_eq!((b.w, b.h), (34, 34), "{button:?}");
+                assert!(((glyph.x + glyph.w / 2) - (b.x + b.w / 2)).abs() <= 1, "{button:?}: the glyph in the middle, {glyph:?} in {b:?}");
+                assert!(((glyph.y + glyph.h / 2) - (b.y + b.h / 2)).abs() <= 1, "{button:?}: the glyph in the middle, {glyph:?} in {b:?}");
+            }
+            assert_eq!(rect(fold).y, rect(plus).y, "{fold:?} and {plus:?} on one line");
             assert_eq!(gap(fold, plus), 6, "{fold:?} to {plus:?}");
         }
         assert_eq!(gap(Key::from_text("new-project"), crate::ui::search::field_key()), 6, "the + to the search field");
-        assert_eq!(gap(Key::from_text("new-session"), Key::from_text("sessions-label")), 0, "the + to the label");
-        assert_eq!(rect(Key::from_text("sessions-label")).w, 53, "the label keeps its width");
+        assert_eq!(gap(Key::from_text("new-session"), Key::from_text("sessions-label")), 6, "the + to the label");
     }
 }
 
