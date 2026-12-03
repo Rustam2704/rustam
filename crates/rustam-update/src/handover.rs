@@ -3,8 +3,10 @@
 //! The old window (the parent) leaves its event loop but keeps the bus name, and starts the new build (the child) in
 //! a window of its own that has one end of a socket pair as its standard input. The child writes two marks on it:
 //! [`READY`] (its window is shown and its sessions are attached) and [`COMMITTED`] (it made itself the installed build).
-//! On `READY` the parent lets the bus name go to the child, which queued for it. The one deadline bounds only the wait
-//! for `READY`. The end of the child's process is the end of the stream: the parent sees EOF a moment after it.
+//! On `READY` the parent lets the bus name go to the child, which queued for it. The one deadline bounds only the time
+//! with no window on the screen: the wait for [`SHOWN`] (the child's first frame), or for `READY` from a child that does
+//! not say `SHOWN`. After `SHOWN` every outcome is an event: `READY`, [`UNREADY`], or the end of the child's process,
+//! which is the end of the stream: the parent sees EOF a moment after it.
 //! When the target does not come up, the build that was running is started the same way and gets the window back. The
 //! parent stands in the bus queue behind every window it lets the name go to, so the name is never free until the last
 //! window it started has it: a launch that comes in between is never a window of its own beside it.
@@ -27,13 +29,19 @@ pub const NOT_INSTALLED: u8 = b'F';
 /// The child's window was closed at the user's word (Quit, a signal) after `R` and before its commit was done: it left on
 /// purpose, nothing is to be returned to.
 pub const LEFT: u8 = b'Q';
+/// Before `R`: the child's first frame is on the screen. Written only to a supervisor that reads it (`Windows::start`
+/// tells the first start so); an older one would take it for an unknown mark.
+pub const SHOWN: u8 = b'W';
+/// Before `R`: the child can never be ready (every session of its list answered and none could be attached, or the
+/// session bus could not be reached). Written only to a supervisor that reads `SHOWN`.
+pub const UNREADY: u8 = b'N';
 
 /// How the supervisor starts and stops a build's window; the window crate implements it with systemd, tests with
 /// threads.
 pub trait Windows {
     /// Starts `exe --take-over` with `socket` as its standard input. `failed`: on the way back, the id of the build
-    /// that did not come up (the returning window tells the user). Returns the name of what it started.
-    ///
+    /// that did not come up (the returning window tells the user). Returns the name of what it started. A first start
+    /// (`failed` none) is told that this supervisor reads `SHOWN` and `UNREADY`.
     ///
     /// `held`: the name is held for this window (the caller of `supervise` holds it, or stands next in line for it), so a
     /// window of the way back says `READY` at its first frame and gets the name when it is let go at that mark. Not held
@@ -52,7 +60,7 @@ pub struct Plan<'a> {
     pub own_exe: &'a Path,
     /// Its id when it runs from `<versions>/`.
     pub own_id: Option<&'a str>,
-    /// Bounds the wait for `READY` only.
+    /// Bounds the wait for the first of `SHOWN` and `READY` only: the time no window is on the screen.
     pub deadline: Duration,
 }
 
@@ -126,7 +134,25 @@ fn attempt(plan: &Plan, windows: &mut dyn Windows, exe: &Path, failed: Option<&s
     let started = windows.start(exe, child.into(), failed, release.is_some()).map_err(|e| fail(format!("could not be started: {e}")))?;
     say(&format!("started {started} for {}", exe.display()));
     let ms = |began: Instant| began.elapsed().as_millis();
-    match read_mark(&mut parent, Some(began + plan.deadline)) {
+    // The deadline is for the time with nothing on the screen; once the child says its window is shown, what is left
+    // before `READY` ends in an event: `READY`, `UNREADY`, or the end of its process (it died, or the user closed it).
+    let mut deadline = Some(began + plan.deadline);
+    let first = loop {
+        match read_mark(&mut parent, deadline) {
+            Mark::Byte(SHOWN) if deadline.is_some() => {
+                say(&format!("{started}: shown after {} ms", ms(began)));
+                deadline = None;
+            }
+            mark => break mark,
+        }
+    };
+    match first {
+        Mark::Byte(UNREADY) => {
+            say(&format!("{started}: could attach none of its sessions (after {} ms)", ms(began)));
+            windows.stop(&started);
+            wait_for_end(&mut parent);
+            Err(fail("could attach none of its sessions".into()))
+        }
         Mark::Byte(READY) => {
             say(&format!("{started}: ready after {} ms", ms(began)));
             if let Some(release) = release && let Err(e) = release() { say(&format!("letting the bus name go: {e} (it leaves with this process anyway)")) }
@@ -305,6 +331,12 @@ mod tests {
         SwitchesThenNotInstalled { dirs: Dirs, id: String },
         /// Writes `R`, waits for the release, makes `id` current, drops the socket without `C`.
         SwitchesThenDies { dirs: Dirs, id: String },
+        /// Writes `W`, waits `slow` (a start under load), then comes as `Comes`.
+        ShownThenSlow { slow: Duration },
+        /// Writes `W` then `N`, and holds the socket until it is stopped.
+        ShownThenUnready,
+        /// Writes `W` and drops the socket.
+        ShownThenDies,
     }
 
     struct Stand {
@@ -373,6 +405,15 @@ mod tests {
                     layout::switch(&dirs, &lock, &id).unwrap();
                     drop(lock);
                 }
+                Child::ShownThenSlow { slow } => {
+                    stream.write_all(&[SHOWN]).unwrap();
+                    thread::sleep(slow);
+                    stream.write_all(&[READY]).unwrap();
+                    wait(&release_rx);
+                    stream.write_all(&[COMMITTED]).unwrap();
+                }
+                Child::ShownThenUnready => { stream.write_all(&[SHOWN, UNREADY]).unwrap(); let _ = stop_rx.recv(); }
+                Child::ShownThenDies => stream.write_all(&[SHOWN]).unwrap(),
             }));
             Ok(name)
         }
@@ -470,6 +511,35 @@ mod tests {
         let spent = r.stand.began[1].duration_since(r.stand.began[0]);
         assert!(spent >= Duration::from_millis(200) && spent < Duration::from_millis(2200), "{spent:?}");
         assert_eq!(r.released, 1);
+        r.stand.join();
+    }
+
+    #[test]
+    fn a_target_whose_window_is_shown_is_waited_for_past_the_deadline_until_an_event() {
+        // Slow after its window is shown (a machine under load): no deadline, it takes over.
+        let td = TestDir::new("handover", "shown-slow");
+        let dirs = layout_with(&td);
+        let r = run(&dirs, vec![Child::ShownThenSlow { slow: Duration::from_millis(600) }], Duration::from_millis(200));
+        assert_eq!(r.verdict, Verdict::TookOver, "{:?}", r.said);
+        assert!(r.stand.stopped.is_empty());
+        assert!(r.said.iter().any(|l| l.starts_with("stand-in-0: shown after")), "{:?}", r.said);
+        r.stand.join();
+        // It says it can never be ready: stopped at once, the old build returns, and the reason says why.
+        let td = TestDir::new("handover", "shown-unready");
+        let dirs = layout_with(&td);
+        waiting(&dirs);
+        let r = run(&dirs, vec![Child::ShownThenUnready, Child::Comes], LONG);
+        let Verdict::Returned { why } = &r.verdict else { panic!("{:?}", r.verdict) };
+        assert!(why.contains("could attach none of its sessions"), "{why}");
+        assert_eq!(r.stand.stopped, vec!["stand-in-0".to_owned()]);
+        assert_eq!(layout::failed(&dirs).map(|record| record.id).as_deref(), Some("new"), "it did not come up");
+        r.stand.join();
+        // It dies after its window was shown (or the user closed it): the end of the stream, the old build returns.
+        let td = TestDir::new("handover", "shown-dies");
+        let dirs = layout_with(&td);
+        let r = run(&dirs, vec![Child::ShownThenDies, Child::Comes], LONG);
+        let Verdict::Returned { why } = &r.verdict else { panic!("{:?}", r.verdict) };
+        assert!(why.contains("exited before its window was ready"), "{why}");
         r.stand.join();
     }
 
