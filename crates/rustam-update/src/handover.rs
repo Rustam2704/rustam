@@ -41,7 +41,8 @@ pub const UNREADY: u8 = b'N';
 pub trait Windows {
     /// Starts `exe --take-over` with `socket` as its standard input. `failed`: on the way back, the id of the build
     /// that did not come up (the returning window tells the user). Returns the name of what it started. A first start
-    /// (`failed` none) is told that this supervisor reads `SHOWN` and `UNREADY`.
+    /// (`failed` none) of a build that says it writes `SHOWN` and `UNREADY` (`layout::says_shown`) is told that this
+    /// supervisor reads them.
     ///
     /// `held`: the name is held for this window (the caller of `supervise` holds it, or stands next in line for it), so a
     /// window of the way back says `READY` at its first frame and gets the name when it is let go at that mark. Not held

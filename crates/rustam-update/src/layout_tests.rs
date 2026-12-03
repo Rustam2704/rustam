@@ -510,6 +510,21 @@ fn a_sealed_build_says_it_takes_the_window_over_and_an_older_one_does_not() {
 }
 
 #[test]
+fn only_a_build_whose_build_json_says_it_writes_w_and_n_is_told_its_old_window_reads_them() {
+    let td = TestDir::new("layout", "says-shown");
+    let dirs = Dirs::under(&RUSTAM, &td.path().join("prefix"));
+    let pkg = package(td.path(), "a", "x", true);
+    let lock = Lock::take(&dirs).unwrap();
+    add(&dirs, &lock, &pkg).unwrap();
+    assert!(says_shown(&dirs, &pkg.id), "a build sealed by this code writes them");
+    // A build made before `W` and `N` (ebeb433, the release 0.3.0): it takes the window over, but told the variable it
+    // would keep it and hand it on to the next window it starts (critic 6, A1).
+    edit_manifest(&dirs.version(&pkg.id), |value| { value.as_object_mut().unwrap().remove("says_shown"); });
+    assert!(takes_over(&dirs, &pkg.id) && !says_shown(&dirs, &pkg.id));
+    assert!(!says_shown(&dirs, "no-such-build") && !says_shown(&dirs, "../x"));
+}
+
+#[test]
 fn the_release_0_2_0_comes_back_on_a_guards_way_back_though_its_build_json_does_not_say_so() {
     let td = TestDir::new("layout", "comes-back");
     let dirs = Dirs::under(&RUSTAM, &td.path().join("prefix"));

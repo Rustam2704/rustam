@@ -234,6 +234,11 @@ struct Manifest {
     /// existed: such a build cannot be handed the window, it is only started.
     #[serde(default)]
     hand_over: u32,
+    /// The build's window, started with `--take-over` and told `RUSTAM_TAKE_OVER_SHOWN`, writes the marks `W` (its first
+    /// frame) and `N` (no session can be attached). Absent (false) from a build made before them: told the variable, such
+    /// a build would neither write the marks nor remove the variable, and would hand it on to every window it starts.
+    #[serde(default)]
+    says_shown: bool,
 }
 
 /// The hand-over contract this code writes into the packages it seals.
@@ -326,7 +331,7 @@ impl Package {
         }
         check_dirs(dir, &found.iter().map(String::as_str).collect::<Vec<_>>(), &found_dirs)?;
         id_of(build, &files)?;
-        let mut text = serde_json::to_string_pretty(&Manifest { schema: SCHEMA, build: build.clone(), files, hand_over: HAND_OVER }).map_err(io::Error::other)?;
+        let mut text = serde_json::to_string_pretty(&Manifest { schema: SCHEMA, build: build.clone(), files, hand_over: HAND_OVER, says_shown: true }).map_err(io::Error::other)?;
         text.push('\n');
         write_over(&dir.join(MANIFEST), text.as_bytes(), 0o644)?;
         Package::open(app, dir)
@@ -549,6 +554,13 @@ pub fn build_of(dirs: &Dirs, id: &str) -> Option<Build> {
 /// 30.11: 35 s with no window when going back to such a build).
 pub fn takes_over(dirs: &Dirs, id: &str) -> bool {
     valid_id(id) && Package::read_manifest(&dirs.version(id).join(MANIFEST)).is_ok_and(|manifest| manifest.hand_over == HAND_OVER)
+}
+
+/// Whether the window of build `id`, taking the window over, is to be told that its old window reads `W` and `N`
+/// (`RUSTAM_TAKE_OVER_SHOWN`): only when its `BUILD.json` says the build writes them and removes the variable at its start.
+/// The version is not asked: a build says what it can.
+pub fn says_shown(dirs: &Dirs, id: &str) -> bool {
+    valid_id(id) && Package::read_manifest(&dirs.version(id).join(MANIFEST)).is_ok_and(|manifest| manifest.hand_over == HAND_OVER && manifest.says_shown)
 }
 
 /// Whether the window of build `id` can be started on a way back (`--take-over` with the failed build named, by the guard

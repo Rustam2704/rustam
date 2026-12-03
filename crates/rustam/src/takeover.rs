@@ -56,16 +56,22 @@ pub const UNIT: &str = "RUSTAM_TAKE_OVER_UNIT";
 pub const HELD: &str = "RUSTAM_TAKE_OVER_HELD";
 /// The variable (`1`) that tells a first start its supervisor reads `W` and `N` (`handover::SHOWN`, `handover::UNREADY`).
 /// Without it (an old window of an older build) the window writes neither: that supervisor would take them for unknown
-/// marks.
+/// marks. Only a target whose `BUILD.json` says it writes them is told it (`layout::says_shown`): an older build would keep
+/// the variable and hand it on to the windows it starts later.
 pub const SHOWN: &str = "RUSTAM_TAKE_OVER_SHOWN";
 
+/// The variables of one hand-over: the new window removes each from its environment at its start (`receive`), so a value
+/// lives for exactly one hand-over and never reaches a window that window starts later.
+const HAND_OVER_VARIABLES: [&str; 6] = [FAILED, WHY, UNIT, FROM, HELD, SHOWN];
+
 /// The variables that go to a new window besides the environment of this one: the token of the first start only (the
-/// compositor honours it once), and, on the way back, the id of the build that did not come up with why and the unit it
+/// compositor honours it once); on a first start, `SHOWN` when the target build says it writes `W` and `N` (`shown`,
+/// `layout::says_shown`); and, on the way back, the id of the build that did not come up with why and the unit it
 /// ran in (what the old window knows of the first attempt; each only when it is known), and whether the name is held for it.
-fn extra_environment(token: Option<String>, failed: Option<&str>, held: bool, story: &Story) -> Vec<(String, String)> {
+fn extra_environment(token: Option<String>, failed: Option<&str>, held: bool, shown: bool, story: &Story) -> Vec<(String, String)> {
     let mut extra = Vec::new();
     if let Some(token) = token.filter(|token| !token.is_empty()) { extra.push((TOKEN.to_owned(), token)); }
-    if failed.is_none() { extra.push((SHOWN.to_owned(), "1".to_owned())); }
+    if failed.is_none() && shown { extra.push((SHOWN.to_owned(), "1".to_owned())); }
     if let Some(id) = failed {
         extra.push((FAILED.to_owned(), id.to_owned()));
         if let Some(why) = &story.why { extra.push((WHY.to_owned(), why.clone())); }
@@ -121,12 +127,13 @@ fn back_name(name: String, starts: u32) -> String {
     }
 }
 
-/// Starts and stops windows as transient units of the user's systemd (`rustam_client::window_unit`).
-struct Units { connection: Bus, token: Option<String>, starts: u32, story: Rc<RefCell<Story>> }
+/// Starts and stops windows as transient units of the user's systemd (`rustam_client::window_unit`). `shown`: the target
+/// of the first start writes `W` and `N` (`layout::says_shown`).
+struct Units { connection: Bus, token: Option<String>, starts: u32, shown: bool, story: Rc<RefCell<Story>> }
 
 impl Windows for Units {
     fn start(&mut self, exe: &Path, socket: OwnedFd, failed: Option<&str>, held: bool) -> Result<String, String> {
-        let mut extra = extra_environment(self.token.take(), failed, held, &self.story.borrow());
+        let mut extra = extra_environment(self.token.take(), failed, held, self.shown, &self.story.borrow());
         extra.extend(from_variable(&rustam_proto::build::Build::own()));
         let name = unit_name(self.starts);
         self.starts += 1;
@@ -245,7 +252,7 @@ fn pass_on(verdict: &Result<Verdict, String>, rest: Vec<Command>, send: &mut dyn
 /// failed build's unit and `why`.
 pub(crate) fn way_back_windows(failed: &str, unit: Option<String>, why: String) -> Result<impl Windows, String> {
     let story = Story { target: failed.to_owned(), unit, why: Some(why) };
-    Ok(Units { connection: window_unit::connect()?, token: None, starts: 0, story: Rc::new(RefCell::new(story)) })
+    Ok(Units { connection: window_unit::connect()?, token: None, starts: 0, shown: false, story: Rc::new(RefCell::new(story)) })
 }
 
 /// The supervisor's verdict, or why it could not start.
@@ -256,7 +263,10 @@ fn run(id: &str, token: Option<String>, release: &mut dyn FnMut() -> Result<(), 
     let own_id = match &own { Origin::Managed { id, .. } => Some(id.as_str()), Origin::Outside => None };
     let connection = window_unit::connect()?;
     let story = Rc::new(RefCell::new(Story { target: id.to_owned(), ..Story::default() }));
-    let mut windows = Units { connection, token, starts: 0, story: story.clone() };
+    // An older build (ebeb433, the release 0.3.0) knows nothing of `SHOWN`: told it, it would keep it and hand it on, and
+    // the next build it starts would write `W` to a supervisor that takes it for an unknown mark.
+    let shown = layout::says_shown(&dirs, id);
+    let mut windows = Units { connection, token, starts: 0, shown, story: story.clone() };
     let plan = Plan { dirs: &dirs, target: id, own_exe: &own_exe, own_id, deadline: READY_DEADLINE };
     Ok(handover::supervise(&plan, &mut windows, release, &mut |line| {
         story.borrow_mut().said(line);
@@ -302,7 +312,7 @@ pub fn receive() -> Result<Received, String> {
     let held = std::env::var(HELD).is_ok_and(|value| value == "1");
     let shown = std::env::var(SHOWN).is_ok_and(|value| value == "1");
     // SAFETY: called at the start of `start`, before this process has started any thread.
-    unsafe { for name in [FAILED, WHY, UNIT, FROM, HELD, SHOWN] { std::env::remove_var(name); } }
+    unsafe { for name in HAND_OVER_VARIABLES { std::env::remove_var(name); } }
     Ok(Received { stream, failed, why, unit, held, from, shown })
 }
 
@@ -635,21 +645,46 @@ mod tests {
     fn the_first_start_carries_the_token_and_the_way_back_names_the_build_that_failed() {
         let none = Story::default();
         let shown = || ("RUSTAM_TAKE_OVER_SHOWN".to_owned(), "1".to_owned());
-        assert_eq!(extra_environment(Some("t0k".into()), None, false, &none), [("XDG_ACTIVATION_TOKEN".to_owned(), "t0k".to_owned()), shown()]);
-        assert_eq!(extra_environment(None, Some("b-2"), false, &none), [("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned())], "the way back is not told SHOWN: its R is its first frame");
-        assert_eq!(extra_environment(Some("t0k".into()), Some("b-2"), false, &none).len(), 2);
-        assert_eq!(extra_environment(None, None, false, &none), [shown()]);
-        assert_eq!(extra_environment(Some(String::new()), None, false, &none), [shown()], "an empty token is none");
+        assert_eq!(extra_environment(Some("t0k".into()), None, false, true, &none), [("XDG_ACTIVATION_TOKEN".to_owned(), "t0k".to_owned()), shown()]);
+        assert_eq!(extra_environment(None, Some("b-2"), false, true, &none), [("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned())], "the way back is not told SHOWN: its R is its first frame");
+        assert_eq!(extra_environment(Some("t0k".into()), Some("b-2"), false, true, &none).len(), 2);
+        assert_eq!(extra_environment(None, None, false, true, &none), [shown()]);
+        assert_eq!(extra_environment(Some(String::new()), None, false, true, &none), [shown()], "an empty token is none");
+    }
+
+    /// Critic 6, A1: `SHOWN` went to every first start, the start of ebeb433 on `update --back` too; that build kept it and
+    /// handed it to the next window it started, which wrote `W` to it (an unknown mark) and was recorded as failed.
+    #[test]
+    fn a_first_start_of_a_build_that_does_not_say_it_writes_w_is_not_told_shown() {
+        let none = Story::default();
+        assert_eq!(extra_environment(Some("t0k".into()), None, false, false, &none), [("XDG_ACTIVATION_TOKEN".to_owned(), "t0k".to_owned())]);
+        assert!(extra_environment(None, None, false, false, &none).is_empty());
+    }
+
+    /// Each variable of a hand-over lives for one hand-over: the new window removes every one it can be given (`receive`),
+    /// so none reaches a window it starts later (critic 6, A1: an older build that kept `SHOWN` handed it on).
+    #[test]
+    fn every_variable_a_hand_over_passes_is_one_the_new_window_removes() {
+        let story = Story { target: "b-2".into(), unit: Some("u.service".into()), why: Some("why".into()) };
+        let mut passed: Vec<String> = Vec::new();
+        for (failed, held) in [(None, false), (Some("b-2"), false), (Some("b-2"), true)] {
+            passed.extend(extra_environment(None, failed, held, true, &story).into_iter().map(|(name, _)| name));
+        }
+        passed.extend(from_variable(&rustam_proto::build::Build::own()).map(|(name, _)| name));
+        passed.sort();
+        passed.dedup();
+        assert_eq!(passed.len(), HAND_OVER_VARIABLES.len(), "{passed:?}");
+        for name in &passed { assert!(HAND_OVER_VARIABLES.contains(&name.as_str()), "{name} stays in the new window's environment"); }
     }
 
     #[test]
     fn a_way_back_with_the_name_held_for_it_is_told_so_and_a_first_start_never_is() {
         let none = Story::default();
-        assert_eq!(extra_environment(None, Some("b-2"), true, &none), [
+        assert_eq!(extra_environment(None, Some("b-2"), true, true, &none), [
             ("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned()),
             ("RUSTAM_TAKE_OVER_HELD".to_owned(), "1".to_owned()),
         ]);
-        assert!(extra_environment(None, None, true, &none).iter().all(|(name, _)| name != "RUSTAM_TAKE_OVER_HELD"), "the build taking over does not wait for the name before R anyway");
+        assert!(extra_environment(None, None, true, true, &none).iter().all(|(name, _)| name != "RUSTAM_TAKE_OVER_HELD"), "the build taking over does not wait for the name before R anyway");
     }
 
     #[test]
@@ -658,15 +693,15 @@ mod tests {
         story.unit = Some("app-rustam-1-2.service".into());
         for line in ["started app-rustam-1-2.service for /x/rustam", "app-rustam-1-2.service: ready after 5 ms", "b-2: exited before its window was ready", "returning to a-1", "b-2: a later line"] { story.said(line); }
         assert_eq!(story.why.as_deref(), Some("exited before its window was ready"), "the first line of the target is the reason");
-        let back = extra_environment(None, Some("b-2"), false, &story);
+        let back = extra_environment(None, Some("b-2"), false, true, &story);
         assert_eq!(back, [
             ("RUSTAM_TAKE_OVER_FAILED".to_owned(), "b-2".to_owned()),
             ("RUSTAM_TAKE_OVER_WHY".to_owned(), "exited before its window was ready".to_owned()),
             ("RUSTAM_TAKE_OVER_UNIT".to_owned(), "app-rustam-1-2.service".to_owned()),
         ]);
-        assert!(extra_environment(Some("t".into()), None, false, &story).iter().all(|(name, _)| name == "XDG_ACTIVATION_TOKEN" || name == "RUSTAM_TAKE_OVER_SHOWN"), "a first start has no reason and no unit");
+        assert!(extra_environment(Some("t".into()), None, false, true, &story).iter().all(|(name, _)| name == "XDG_ACTIVATION_TOKEN" || name == "RUSTAM_TAKE_OVER_SHOWN"), "a first start has no reason and no unit");
         let only_unit = Story { unit: Some("u.service".into()), ..Story::default() };
-        assert_eq!(extra_environment(None, Some("b-2"), false, &only_unit).len(), 2, "what is not known is not passed");
+        assert_eq!(extra_environment(None, Some("b-2"), false, true, &only_unit).len(), 2, "what is not known is not passed");
     }
 
     #[test]
