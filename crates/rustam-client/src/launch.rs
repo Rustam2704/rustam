@@ -253,7 +253,7 @@ impl Daemon {
             ("Environment".into(), PropValue::Strings(environment)),
             ("Restart".into(), PropValue::String("no".into())),
             // A start that hangs (Codex's `daemon start` never ending) is ended by systemd after these seconds, not after its
-            // default of 90: the session waits for the start job (`start_and_wait`), and then starts without the daemon.
+            // default of 90: the session waits for the start job (`start_unit`), and then starts without the daemon.
             ("TimeoutStartUSec".into(), PropValue::Micros(DAEMON_START_TIMEOUT_MICROS)),
             // A dead daemon leaves no unit behind, so the next launch starts it again.
             ("CollectMode".into(), PropValue::String("inactive-or-failed".into())),
@@ -277,20 +277,19 @@ fn daemon_for(request: &SessionRequest, connection: impl FnOnce() -> Result<zbus
     eprintln!("rustam: {} could not be started ({error}): the session starts without it", daemon.unit());
     Some(DaemonFailure { unit: daemon.unit().to_owned(), why: error.to_string() })
 }
-/// What this process knows of each daemon's starts (`Daemon as usize`): the program file its last start failed with, as
-/// that file was then. Its lock is held through a whole start, so the launches that come meanwhile wait for that start,
-/// not one of their own. A new window begins knowing nothing.
-static DAEMON_STARTS: [Mutex<Option<FileStamp>>; 2] = [Mutex::new(None), Mutex::new(None)];
-/// A program file as it is on disk: a start that failed is not made again while its file stays the same (each would wait
-/// for systemd's timeout again); a changed file (the program updated) is tried again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp { path: PathBuf, device: u64, inode: u64, size: u64, modified: (i64, i64) }
-impl FileStamp {
-    fn of(path: &Path) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self { path: path.to_owned(), device: meta.dev(), inode: meta.ino(), size: meta.size(), modified: (meta.mtime(), meta.mtime_nsec()) })
-    }
+/// What this process knows of each daemon's starts (`Daemon as usize`): whether its last start that was waited for
+/// failed. Its lock is held through a whole start, so the launches that come meanwhile wait for that start, not one of
+/// their own. The record only spares the wait: after a failure the next launches still start the unit, and the record
+/// goes at the next start that is done or once the unit is found active. A new window begins knowing nothing.
+static DAEMON_STARTS: [Mutex<bool>; 2] = [Mutex::new(false), Mutex::new(false)];
+/// Whether a daemon's start waits for the end of its job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// The result of the start job (`JobRemoved`) is waited for and given.
+    ForJob,
+    /// The start is asked for and not waited for: the last one failed, and each launch that waited would wait for
+    /// systemd's timeout again.
+    No,
 }
 /// Starts the daemon's unit unless it is active, and waits for the start job: a Codex session started before that job
 /// ended would find no server and raise one in its own unit. A job that ended otherwise than `done` is an error, and the
@@ -300,47 +299,60 @@ fn ensure_daemon_on(connection: &zbus::blocking::Connection, daemon: Daemon, pro
     // The daemon's unit takes the UTF-8 variables only: it is not a session and has no `--env-hex`.
     ensure_daemon_with(daemon, program, env::var_os("PATH"), unit_env(env::vars_os()).utf8, &DAEMON_STARTS[daemon as usize],
         || Ok(units::rows(&proxy, daemon.unit())?.iter().any(|row| row.3 == "active")),
-        |properties| start_and_wait(&proxy, daemon.unit(), units::dbus_properties(properties)?))
+        |properties, wait| start_unit(&proxy, daemon.unit(), units::dbus_properties(properties)?, wait))
 }
 /// Starts `unit` (`StartTransientUnit`; a unit that exists takes `StartUnit`, which joins the start job of another launch
-/// or, for an active unit, is done at once) and gives the result of that job (`done`, `failed`, …) once systemd removes
-/// it. The bus hands this connection the `JobRemoved` of this unit alone, asked for before the start: none of another
-/// unit's stands in the queue before the answers, and the job's own is not missed.
-fn start_and_wait(proxy: &zbus::blocking::Proxy<'_>, unit: &str, properties: Vec<(String, OwnedValue)>) -> Result<String, StartError> {
-    units::subscribed(proxy)?;
-    let removed = proxy.receive_signal_with_args("JobRemoved", &[(2, unit)]).map_err(|e| e.to_string())?;
+/// or, for an active unit, is done at once). `Wait::ForJob`: gives the result of that job (`done`, `failed`, …) once
+/// systemd removes it. The bus hands this connection the `JobRemoved` of this unit alone, asked for before the start: none
+/// of another unit's stands in the queue before the answers, and the job's own is not missed. `Wait::No`: `None` once
+/// systemd has taken the start.
+fn start_unit(proxy: &zbus::blocking::Proxy<'_>, unit: &str, properties: Vec<(String, OwnedValue)>, wait: Wait) -> Result<Option<String>, StartError> {
+    let removed = match wait {
+        Wait::ForJob => {
+            units::subscribed(proxy)?;
+            Some(proxy.receive_signal_with_args("JobRemoved", &[(2, unit)]).map_err(|e| e.to_string())?)
+        }
+        Wait::No => None,
+    };
     let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
     let job: OwnedObjectPath = match proxy.call("StartTransientUnit", &(unit, "fail", properties, aux)) {
         Ok(job) => job,
         Err(e) if unit_exists(&e) => proxy.call("StartUnit", &(unit, "fail")).map_err(|e| e.to_string())?,
         Err(e) => return Err(StartError::Message(e.to_string())),
     };
+    let Some(removed) = removed else { return Ok(None) };
     for signal in removed {
         let (_, path, _, result): (u32, OwnedObjectPath, String, String) = signal.body().deserialize().map_err(|e| e.to_string())?;
-        if path == job { return Ok(result); }
+        if path == job { return Ok(Some(result)); }
     }
     Err(StartError::Message(format!("systemd JobRemoved stream ended before the start of {unit} completed")))
 }
 /// The daemon's start with the bus calls passed in: `running` asks whether its unit is active, `start` starts the unit
-/// and gives the result of its job. `failed` is the daemon's record in `DAEMON_STARTS`: held through the start, and the
-/// file of a start whose job failed is kept there; a launch with the same file starts nothing and waits for nothing.
-fn ensure_daemon_with(daemon: Daemon, program: &str, path_var: Option<OsString>, inherited_env: Vec<(String, String)>, failed: &Mutex<Option<FileStamp>>,
-    running: impl FnOnce() -> Result<bool, StartError>, start: impl FnOnce(Vec<(String, PropValue)>) -> Result<String, StartError>) -> Result<(), StartError> {
+/// and, when asked to wait, gives the result of its job. `failed` is the daemon's record in `DAEMON_STARTS`, held through
+/// the start: a start whose job failed sets it, and while it is set a launch still starts the unit but does not wait
+/// (the session may then raise a server of its own, as without rustam). A start that is done, or a unit found active,
+/// clears it.
+fn ensure_daemon_with(daemon: Daemon, program: &str, path_var: Option<OsString>, inherited_env: Vec<(String, String)>, failed: &Mutex<bool>,
+    running: impl FnOnce() -> Result<bool, StartError>, start: impl FnOnce(Vec<(String, PropValue)>, Wait) -> Result<Option<String>, StartError>) -> Result<(), StartError> {
     // A start that panicked left nothing half-written: the record is whole either way.
     let mut failed = failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if running()? { *failed = None; return Ok(()); }
+    if running()? { *failed = false; return Ok(()); }
     let executable = daemon_executable(program, path_var)?;
-    let stamp = FileStamp::of(&executable);
-    if stamp.is_some() && *failed == stamp {
-        eprintln!("rustam: {} failed to start with this {} before: not started again until the program changes", daemon.unit(), executable.display());
-        return Ok(());
-    }
     let executable = executable.to_str().ok_or_else(|| format!("{}: path is not UTF-8", executable.display()))?;
     let environment: Vec<String> = inherited_env.into_iter().filter(|(k, _)| k != names::SESSION_ENV).map(|(k, v)| format!("{k}={v}")).collect();
-    let result = start(daemon.properties(executable.to_owned(), environment))?;
-    if result == "done" { *failed = None; return Ok(()); }
-    *failed = stamp;
-    Err(StartError::Message(format!("systemd ended its start: {result}")))
+    let properties = daemon.properties(executable.to_owned(), environment);
+    if *failed {
+        start(properties, Wait::No)?;
+        eprintln!("rustam: {} failed to start before: started again without waiting for it", daemon.unit());
+        return Ok(());
+    }
+    match start(properties, Wait::ForJob)? {
+        Some(result) if result != "done" => {
+            *failed = true;
+            Err(StartError::Message(format!("systemd ended its start: {result}")))
+        }
+        _ => Ok(()),
+    }
 }
 /// The file systemd runs: a path (`/opt/x/cc-wrapper`) as it is, made absolute; a bare name is looked up in the
 /// window's `PATH`, which systemd's own search path does not include (`~/.local/bin`).
@@ -949,15 +961,15 @@ mod tests {
             for (name, value) in &mut properties { if name == "ExecStart" { *value = PropValue::Strings(vec![sleep.into(), "60".into()]); } }
             units::dbus_properties(properties)
         };
-        let launch = |failed: &Mutex<Option<FileStamp>>| {
+        let launch = |failed: &Mutex<bool>| {
             let proxy = units::proxy(&connection).unwrap();
             let begun = std::time::Instant::now();
             let result = ensure_daemon_with(Daemon::Codex, sleep, None, Vec::new(), failed,
                 || Ok(units::rows(&proxy, &unit)?.iter().any(|row| row.3 == "active")),
-                |properties| start_and_wait(&proxy, &unit, hanging(properties)?));
+                |properties, wait| start_unit(&proxy, &unit, hanging(properties)?, wait));
             (format!("{:.1}", begun.elapsed().as_secs_f32()).parse::<f32>().unwrap(), result.is_ok())
         };
-        let together = |first: &Mutex<Option<FileStamp>>, second: &Mutex<Option<FileStamp>>| std::thread::scope(|scope| {
+        let together = |first: &Mutex<bool>, second: &Mutex<bool>| std::thread::scope(|scope| {
             let one = scope.spawn(|| launch(first));
             let two = scope.spawn(|| launch(second));
             (one.join().unwrap(), two.join().unwrap())
@@ -968,18 +980,21 @@ mod tests {
         let (three, four) = together(&Mutex::default(), &Mutex::default());
         let together_jobs = jobs_now() - sequential_jobs;
         eprintln!("without the record: one after the other {one:?} {two:?} ({sequential_jobs} jobs); at once {three:?} {four:?} ({together_jobs} jobs)");
-        // With the record: the first waits, the next does not.
+        // With the record: the first waits, the next starts the unit again and does not wait.
         let record = Mutex::default();
         let (five, six) = (launch(&record), launch(&record));
         let recorded_jobs = jobs_now() - sequential_jobs - together_jobs;
+        // The start that was not waited for ends by systemd's timeout before the next round.
+        std::thread::sleep(std::time::Duration::from_millis(5_500));
         // At once with the record: one start, both wait for it.
         let record = Mutex::default();
         let (seven, eight) = together(&record, &record);
         let joined_jobs = jobs_now() - sequential_jobs - together_jobs - recorded_jobs;
         eprintln!("with the record: one after the other {five:?} {six:?} ({recorded_jobs} jobs); at once {seven:?} {eight:?} ({joined_jobs} jobs)");
         assert!(one.0 >= 4.5 && two.0 >= 4.5 && sequential_jobs == 2, "each launch waited for a start of its own before");
-        assert!(five.0 >= 4.5 && !five.1 && six.0 < 1.0 && six.1 && recorded_jobs == 1, "a failed start is waited for once");
-        assert!(seven.0 >= 4.5 && eight.0 >= 4.5 && joined_jobs == 1 && (seven.1 != eight.1), "two launches at once wait for one start, one tells it");
+        assert!(five.0 >= 4.5 && !five.1 && six.0 < 1.0 && six.1 && recorded_jobs == 2, "a failed start is waited for once, and the next is still made");
+        assert!(seven.0 >= 4.5 && eight.0 >= 4.5 && joined_jobs == 2 && (seven.1 != eight.1),
+            "two launches at once wait for one start, one tells it; the other then starts the unit again without waiting");
     }
     #[test]
     fn a_taken_unit_name_is_told_by_the_error_name_in_any_language() {
@@ -993,7 +1008,7 @@ mod tests {
     fn the_daemon_runs_the_configured_claude_program() {
         let mut started = None;
         ensure_daemon_with(Daemon::Claude, "/opt/x/cc-wrapper", None, unit_env(vec![("PATH".into(), "/bin".into()), ("CLAUDE_X".into(), "1".into()), (names::SESSION_ENV.into(), "id".into())]).utf8,
-            &Mutex::default(), || Ok(false), |properties| { started = Some(properties); Ok("done".into()) }).unwrap();
+            &Mutex::default(), || Ok(false), |properties, _| { started = Some(properties); Ok(Some("done".into())) }).unwrap();
         let properties = started.expect("the daemon's unit was not started");
         let exec = properties.iter().find(|(name, _)| name == "ExecStart").map(|(_, value)| value.clone());
         assert_eq!(exec, Some(PropValue::Strings(vec!["/opt/x/cc-wrapper".into(), "daemon".into(), "run".into()])));
@@ -1001,7 +1016,7 @@ mod tests {
         assert_eq!(property(&properties, "Slice"), None, "Claude Code's daemon is not heavy work");
         assert_eq!(environment(&properties), vec!["PATH=/bin".to_owned()]);
         // A running daemon is left alone.
-        ensure_daemon_with(Daemon::Claude, "/opt/x/cc-wrapper", None, Vec::new(), &Mutex::default(), || Ok(true),|_| panic!("started twice")).unwrap();
+        ensure_daemon_with(Daemon::Claude, "/opt/x/cc-wrapper", None, Vec::new(), &Mutex::default(), || Ok(true),|_, _| panic!("started twice")).unwrap();
     }
     fn property(properties: &[(String, PropValue)], name: &str) -> Option<PropValue> {
         properties.iter().find(|(n, _)| n == name).map(|(_, value)| value.clone())
@@ -1010,7 +1025,7 @@ mod tests {
     fn the_codex_daemon_is_codex_app_server_in_a_unit_that_lives_with_the_server() {
         let mut started = None;
         ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, unit_env(vec![("PATH".into(), "/bin".into()), (names::SESSION_ENV.into(), "id".into())]).utf8,
-            &Mutex::default(), || Ok(false), |properties| { started = Some(properties); Ok("done".into()) }).unwrap();
+            &Mutex::default(), || Ok(false), |properties, _| { started = Some(properties); Ok(Some("done".into())) }).unwrap();
         let properties = started.expect("the daemon's unit was not started");
         assert_eq!(property(&properties, "ExecStart"), Some(PropValue::Strings(vec!["/opt/x/codex".into(), "app-server".into(), "daemon".into(), "start".into()])));
         // `daemon start` exits once the server is up: the unit follows the server it leaves, not the command, and goes
@@ -1022,67 +1037,60 @@ mod tests {
         // a `daemon start` that hangs is ended by systemd within seconds (critic 5, B1: its default of 90 s held the session)
         assert_eq!(property(&properties, "TimeoutStartUSec"), Some(PropValue::Micros(5_000_000)));
         assert_eq!(environment(&properties), vec!["PATH=/bin".to_owned()]);
-        ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, Vec::new(), &Mutex::default(), || Ok(true),|_| panic!("started twice")).unwrap();
+        ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, Vec::new(), &Mutex::default(), || Ok(true),|_, _| panic!("started twice")).unwrap();
     }
     #[test]
-    fn a_daemon_start_that_failed_is_not_waited_for_again_until_its_program_changes() {
-        // A `daemon start` that hangs held each Codex launch for systemd's timeout (5 s), one launch after another.
-        let dir = rustam_testdir::TestDir::new("launch", "daemon-failed");
-        let codex = dir.join("codex");
-        std::fs::write(&codex, "v1").unwrap();
-        let codex = codex.to_str().unwrap();
-        let failed = Mutex::default();
-        let starts = std::cell::Cell::new(0);
-        let launch = |active: bool, result: &str| ensure_daemon_with(Daemon::Codex, codex, None, Vec::new(), &failed,
-            || Ok(active), |_| { starts.set(starts.get() + 1); Ok(result.to_owned()) });
+    fn a_daemon_start_that_failed_is_still_made_but_not_waited_for_until_one_is_done_or_the_unit_is_active() {
+        // A `daemon start` that hangs held each Codex launch for systemd's timeout (5 s), one launch after another; and
+        // once one failed, the daemon was never started again in that window (critic 6, B2).
+        let starts = std::cell::RefCell::new(Vec::new());
+        let failed = Mutex::new(false);
+        let launch = |active: bool, result: &str| ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, Vec::new(), &failed,
+            || Ok(active), |_, wait| { starts.borrow_mut().push(wait); Ok((wait == Wait::ForJob).then(|| result.to_owned())) });
         assert_eq!(launch(false, "timeout"), Err(StartError::Message("systemd ended its start: timeout".into())));
-        assert_eq!(starts.get(), 1);
-        // The same program: nothing is started, nothing waited for, nothing told again.
+        assert!(*failed.lock().unwrap());
+        // The next launches start the unit all the same, wait for nothing and tell nothing again.
         assert_eq!(launch(false, "timeout"), Ok(()));
-        assert_eq!(starts.get(), 1, "the failed start was made again");
-        // The program updated: its start is tried again, and one that is done forgets the failure.
-        std::fs::write(codex, "v2, updated").unwrap();
+        assert_eq!(launch(false, "timeout"), Ok(()));
+        assert_eq!(*starts.borrow(), [Wait::ForJob, Wait::No, Wait::No], "a start after a failure is still asked for");
+        assert!(*failed.lock().unwrap(), "a start not waited for tells nothing");
+        // The unit found active (one of those starts came up, or it was raised elsewhere): the record goes, and the next
+        // start is waited for again.
+        assert_eq!(launch(true, "timeout"), Ok(()));
+        assert!(!*failed.lock().unwrap());
         assert_eq!(launch(false, "done"), Ok(()));
-        assert_eq!(starts.get(), 2);
-        assert_eq!(*failed.lock().unwrap(), None);
-        // A unit found active (raised elsewhere) forgets it too.
-        assert!(launch(false, "failed").is_err());
-        assert_eq!(launch(true, "failed"), Ok(()));
-        assert_eq!((starts.get(), failed.lock().unwrap().clone()), (3, None));
-        // A start that could not be asked (a bus error) waited for nothing: the next launch asks again.
-        let refused = ensure_daemon_with(Daemon::Codex, codex, None, Vec::new(), &failed, || Ok(false), |_| Err("no bus".into()));
-        assert_eq!((refused, failed.lock().unwrap().clone()), (Err(StartError::Message("no bus".into())), None));
+        assert_eq!((starts.borrow().last(), *failed.lock().unwrap()), (Some(&Wait::ForJob), false));
+        // A start that could not be asked (a bus error) is told, and sets nothing: it waited for nothing.
+        let refused = ensure_daemon_with(Daemon::Codex, "/opt/x/codex", None, Vec::new(), &failed, || Ok(false), |_, _| Err("no bus".into()));
+        assert_eq!((refused, *failed.lock().unwrap()), (Err(StartError::Message("no bus".into())), false));
     }
     #[test]
-    fn a_launch_during_a_daemon_start_waits_for_that_start_and_starts_none_of_its_own() {
-        let dir = rustam_testdir::TestDir::new("launch", "daemon-joined");
-        let codex = dir.join("codex");
-        std::fs::write(&codex, "v1").unwrap();
-        let codex = codex.to_str().unwrap().to_owned();
-        let failed: &'static Mutex<Option<FileStamp>> = Box::leak(Box::default());
+    fn a_launch_during_a_daemon_start_waits_for_that_start_and_after_its_failure_starts_the_unit_without_waiting() {
+        let codex = "/opt/x/codex";
+        let failed: &'static Mutex<bool> = Box::leak(Box::default());
         let log = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (begun, wait_begun) = std::sync::mpsc::channel();
         let (release, wait_release) = std::sync::mpsc::channel::<()>();
-        let first = { let (codex, log) = (codex.clone(), log.clone()); std::thread::spawn(move || {
-            ensure_daemon_with(Daemon::Codex, &codex, None, Vec::new(), failed, || Ok(false), |_| {
+        let first = { let log = log.clone(); std::thread::spawn(move || {
+            ensure_daemon_with(Daemon::Codex, codex, None, Vec::new(), failed, || Ok(false), |_, _| {
                 log.lock().unwrap().push("first starts");
                 begun.send(()).unwrap();
                 wait_release.recv().unwrap();
                 log.lock().unwrap().push("first's job ends");
-                Ok("timeout".to_owned())
+                Ok(Some("timeout".to_owned()))
             })
         }) };
         wait_begun.recv().unwrap();
         let second = { let log = log.clone(); std::thread::spawn(move || {
-            ensure_daemon_with(Daemon::Codex, &codex, None, Vec::new(), failed, || { log.lock().unwrap().push("second looks"); Ok(false) },
-                |_| { log.lock().unwrap().push("second starts"); Ok("timeout".to_owned()) })
+            ensure_daemon_with(Daemon::Codex, codex, None, Vec::new(), failed, || { log.lock().unwrap().push("second looks"); Ok(false) },
+                |_, wait| { log.lock().unwrap().push(if wait == Wait::No { "second starts, not waiting" } else { "second waits" }); Ok(None) })
         }) };
         // Time for the second launch to reach the start, were it not held.
         std::thread::sleep(std::time::Duration::from_millis(200));
         release.send(()).unwrap();
         assert!(first.join().unwrap().is_err());
         assert_eq!(second.join().unwrap(), Ok(()), "the second launch is told nothing: the first told the failure");
-        assert_eq!(*log.lock().unwrap(), ["first starts", "first's job ends", "second looks"]);
+        assert_eq!(*log.lock().unwrap(), ["first starts", "first's job ends", "second looks", "second starts, not waiting"]);
     }
     #[test]
     fn a_launch_gets_the_daemon_of_its_program() {
@@ -1136,7 +1144,11 @@ mod tests {
             let client = open().build().unwrap();
             let proxy = units::proxy(&client).unwrap();
             // The result is the started job's, read from its own `JobRemoved`, not that of another job of the unit.
-            assert_eq!(start_and_wait(&proxy, names::CODEX_DAEMON_UNIT, Vec::new()), Ok(result.to_owned()), "{tag}");
+            assert_eq!(start_unit(&proxy, names::CODEX_DAEMON_UNIT, Vec::new(), Wait::ForJob), Ok(Some(result.to_owned())), "{tag}");
+            assert_eq!(*called.lock().unwrap(), calls, "{tag}");
+            // Not waiting: the same calls, and no result.
+            called.lock().unwrap().clear();
+            assert_eq!(start_unit(&proxy, names::CODEX_DAEMON_UNIT, Vec::new(), Wait::No), Ok(None), "{tag}");
             assert_eq!(*called.lock().unwrap(), calls, "{tag}");
         }
     }
