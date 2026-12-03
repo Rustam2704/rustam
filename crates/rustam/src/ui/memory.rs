@@ -177,7 +177,7 @@ fn words_named(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Option<St
     // Paused before the fence: said first and plainly — whose, why, then the command (a narrow strip cuts the command, never
     // the why); what Resume does (the one not plain from its name) leads the second line (critic 4 C4).
     if let Some((_, c)) = m.fence_paused() {
-        let whose = c.session.as_deref().map(|id| format!("«{}» ", name(id).unwrap_or_else(|| id.to_owned()))).unwrap_or_default();
+        let whose = whose(c, name).map(|who| format!("«{who}» ")).unwrap_or_default();
         let fence = m.fence.map(|f| format!(" at {} GB", gb(f))).unwrap_or_default();
         return Some(format!("{whose}paused: rustam memory almost full · {} — Resume lets it grow until the kernel kills it{fence}; Stop ends it", c.command));
     }
@@ -247,6 +247,12 @@ fn buttons(m: &Memories) -> Vec<(Do, String, bool)> {
     out.push((Do::List, "What uses it".into(), false));
     match m.kills() { 0 => {} 1 => out.push((Do::Dismiss, "Dismiss 1 kill".into(), false)), n => out.push((Do::Dismiss, format!("Dismiss {n} kills"), false)) }
     out
+}
+/// Whose a child of the work slice is: its session's name (its id when `name` does not know it), or the Codex daemon,
+/// whose app server is the heavy work of all Codex sessions and of none (Claude Code's daemon is not in the slice).
+fn whose(c: &Consumer, name: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(id) = c.session.as_deref() { return Some(name(id).unwrap_or_else(|| id.to_owned())); }
+    (c.unit == rustam_proto::names::CODEX_DAEMON_UNIT).then(|| "Codex daemon".to_owned())
 }
 /// The words of a consumer's line: held at its cap · session · command · memory · swap · paused.
 pub fn consumer_words(c: &Consumer, session: &str) -> String {
@@ -336,7 +342,7 @@ fn list(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Node {
         height += LINE_H;
     }
     for (i, c) in m.consumers().iter().take(shown).enumerate() {
-        let session = c.session.as_deref().map(|id| name(id).unwrap_or_else(|| id.to_owned())).unwrap_or_else(|| "(no session)".to_owned());
+        let session = whose(c, name).unwrap_or_else(|| "(no session)".to_owned());
         let words = consumer_words(c, &session);
         let mut row = Node::new(Key::from_text("memory-consumer").child_number(i as u64), Kind::Row);
         row.size.w = fill(); row.size.h = fixed(LINE_H);
@@ -715,6 +721,18 @@ mod tests {
         let paused = Consumer { frozen: true, fence: Fence::Paused, ..held.clone() };
         assert_eq!(consumer_words(&paused, "x"), "paused before the fence · x · cargo test · 11.2 GB · paused");
         assert_eq!(consumer_words(&Consumer { fence: Fence::Spared, ..held }, "x"), "runs on to the fence · x · cargo test · 11.2 GB");
+    }
+    #[test]
+    fn the_codex_daemon_in_the_work_slice_is_named_as_such_not_as_no_session() {
+        let daemon = Consumer { session: None, command: "codex app-server --listen".into(), ..consumer(rustam_proto::names::CODEX_DAEMON_UNIT, "-", 2.0) };
+        let none = |_: &str| None;
+        assert_eq!(whose(&daemon, &none).as_deref(), Some("Codex daemon"));
+        assert_eq!(whose(&Consumer { unit: "rustam-other.service".into(), ..daemon.clone() }, &none), None, "another unit of no session stays nameless");
+        assert_eq!(whose(&consumer("u", "s1", 1.0), &|_| Some("Fix build".into())).as_deref(), Some("Fix build"));
+        // Paused before the fence, the strip says whose it is too.
+        let mut m = owner(Budget { current: (26.0 * GB) as u64, held: 1, frozen: 1, ..Budget::default() }, 24.5, 27.6);
+        m.set_consumers(vec![Consumer { frozen: true, fence: Fence::Paused, ..daemon }]);
+        assert!(words(&m).unwrap().starts_with("«Codex daemon» paused: "), "{:?}", words(&m));
     }
     #[test]
     fn a_child_paused_before_the_fence_is_said_plainly_with_resume_and_stop_first() {
