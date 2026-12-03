@@ -54,11 +54,12 @@ pub fn continue_in(projects: &[Project], hub: Option<(&str, Option<i64>)>, promp
 }
 
 /// The reference text of `subject` from the loaded list (`projects`, the window's own load), by the old hub's own
-/// functions. Nothing is read here.
-pub fn reference_in(projects: &[Project], subject: Subject<'_>) -> Result<String, String> {
+/// functions; a conversation is named by what the owner sees (`SessionMeta::shown_name` with its hub name `hub`,
+/// `World::hub_name`). Nothing is read here. The text is for a model: English, not translated.
+pub fn reference_in(projects: &[Project], hub: Option<(&str, Option<i64>)>, subject: Subject<'_>) -> Result<String, String> {
     match subject {
         Subject::Project(dir) => projects.iter().find(|p| p.path == dir).map(reference_text).ok_or_else(|| tr("the project is not in the list").into_owned()),
-        Subject::Session(id) => projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(session_reference_text).ok_or_else(|| tr("the conversation is not in the list").into_owned()),
+        Subject::Session(id) => projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(|s| session_reference_text(s, s.shown_name(hub))).ok_or_else(|| tr("the conversation is not in the list").into_owned()),
     }
 }
 
@@ -74,7 +75,7 @@ impl Ui {
     /// that same list, so every row it is asked for is there); a window without data (a test) asks its hook.
     fn reference_for(&mut self, subject: Subject<'_>) -> Result<String, String> {
         match &self.data {
-            Some(data) => reference_in(data.projects(), subject),
+            Some(data) => reference_in(data.projects(), match subject { Subject::Session(id) => data.hub_name(id), Subject::Project(_) => None }, subject),
             None => (self.link.hooks.reference)(subject),
         }
     }
@@ -296,7 +297,11 @@ mod tests {
         let loaded = load(paths, false);
         match subject {
             Subject::Project(dir) => loaded.projects.iter().find(|p| p.path == dir).map(reference_text).ok_or_else(|| "the project is not in the list".to_owned()),
-            Subject::Session(id) => loaded.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(session_reference_text).ok_or_else(|| "the conversation is not in the list".to_owned()),
+            Subject::Session(id) => {
+                let names = if loaded.registry_unreadable.is_none() { registry::load(&paths.config.join("projects.json")).session_names } else { Default::default() };
+                loaded.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id)
+                    .map(|s| session_reference_text(s, names.get(id).map(String::as_str).unwrap_or(&s.title))).ok_or_else(|| "the conversation is not in the list".to_owned())
+            }
         }
     }
     fn old_continue(paths: &Paths, id: &str) -> Result<(PathBuf, String), String> {
@@ -324,9 +329,13 @@ mod tests {
         world.replace(load(&paths, false));
         let project = world.projects().iter().find(|p| p.sessions.iter().any(|s| s.id == "conv-r")).expect("the test's project is listed").path.clone();
         for subject in [Subject::Project(&project), Subject::Project(Path::new("/nowhere")), Subject::Session("conv-r"), Subject::Session("nope")] {
-            assert_eq!(reference_in(world.projects(), subject), old_reference(&paths, subject), "{subject:?}");
+            let hub = if let Subject::Session(id) = subject { world.hub_name(id) } else { None };
+            assert_eq!(reference_in(world.projects(), hub, subject), old_reference(&paths, subject), "{subject:?}");
         }
-        assert!(reference_in(world.projects(), Subject::Project(&project)).unwrap().starts_with("Project Proj — "));
+        assert!(reference_in(world.projects(), None, Subject::Project(&project)).unwrap().starts_with("Project Proj — "));
+        let line = reference_in(world.projects(), world.hub_name("conv-r"), Subject::Session("conv-r")).unwrap();
+        assert_eq!(line, format!("Claude Code session \"Named\" — project {}, transcript {}", dir.display(), folder.join("conv-r.jsonl").display()), "a renamed conversation is named as the owner sees it");
+        assert!(!line.contains("hello there") && line.lines().count() == 1, "no message text");
         let prompts = crate::ui::settings::Prompts::default();
         let continued = continue_in(world.projects(), world.hub_name("conv-r"), &prompts, "conv-r");
         assert_eq!(continued, old_continue(&paths, "conv-r"));

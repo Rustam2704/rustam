@@ -111,10 +111,11 @@ pub fn reference_text(p: &Project) -> String {
     for s in p.sessions.iter().take(3) { lines.push(format!("{} — {} ({})", s.last_activity.format("%Y-%m-%d"), s.title, s.id)); }
     lines.join("\n")
 }
-pub fn session_reference_text(s: &super::types::SessionMeta) -> String {
-    let last: String = s.last_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
-    format!("Session {} ({}) in {}, last active {}: {}\nResume with: claude --resume {}",
-        s.title, s.id, s.cwd.display(), s.last_activity.format("%Y-%m-%d"), last, s.id)
+/// The reference of a conversation, for a model: one line naming it (`name`, as the owner sees it: `SessionMeta::shown_name`),
+/// its project folder and the file of its transcript. No message text and no date: the model reads the transcript itself.
+pub fn session_reference_text(s: &super::types::SessionMeta, name: &str) -> String {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("Claude Code session \"{name}\" — project {}, transcript {}", s.cwd.display(), s.path.display())
 }
 
 #[cfg(test)]
@@ -139,7 +140,15 @@ mod tests {
         assert!(value.contains("/tmp/example/work/new/RESUME.md"));
         assert!(value.contains("Latest (abc)"));
         assert!(value.lines().count() <= 12);
-        assert!(session_reference_text(&project().sessions[0]).contains("Resume with: claude --resume abc"));
+    }
+    #[test]
+    fn a_session_reference_is_one_short_line_without_the_messages() {
+        let mut meta = project().sessions[0].clone();
+        meta.last_text = "zebra quartz lantern ".repeat(40);
+        meta.title = "Generated title".into();
+        let line = session_reference_text(&meta, "Owner\nname  here");
+        assert_eq!(line, "Claude Code session \"Owner name here\" — project /tmp/example, transcript /tmp/abc.jsonl");
+        assert!(!line.contains("zebra") && !line.contains('\n') && !line.contains("Resume with"));
     }
     #[test]
     fn catalog_work_instructions_and_resume_point() {
