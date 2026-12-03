@@ -179,6 +179,14 @@ fn attached_job(program: &str) -> Option<&str> {
     words.next();
     words.next().filter(|w| *w == "attach").and_then(|_| words.next())
 }
+/// The toast of a launch's daemon that did not start: what did not start, that the session runs all the same, and who
+/// raises the daemon now.
+fn daemon_failed_words(failure: &rustam_client::launch::DaemonFailure) -> String {
+    let (daemon, raiser) = if failure.unit == rustam_proto::names::CODEX_DAEMON_UNIT { ("Codex daemon", "Codex starts its own server")
+        } else if failure.unit == rustam_proto::names::CLAUDE_DAEMON_UNIT { ("Claude Code daemon", "Claude Code starts its own daemon")
+        } else { (failure.unit.as_str(), "the program starts its own") };
+    format!("The {daemon} did not start ({}). The session started anyway: {raiser}.", failure.why)
+}
 fn clock(time: SystemTime) -> String { chrono::DateTime::<chrono::Local>::from(time).format("%d.%m %H:%M:%S").to_string() }
 fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
     match reason {
@@ -1442,6 +1450,8 @@ impl Ui {
                     },
                 }
             }
+            // The daemon a launch needed did not start; its session comes all the same.
+            SessionEvent::DaemonFailed(failure) => out.toast = Some(daemon_failed_words(failure)),
             SessionEvent::Stopped(id, result) => {
                 self.state.bars.stopping(id, false);
                 if let Err(error) = result { self.set_command_note(Some(format!("Could not stop {id}: {error}"))); }
@@ -2544,6 +2554,19 @@ mod tests {
         assert!(ui.pane.as_ref().is_some_and(|open| open.session == "n1"));
         assert_eq!(ui.link.store().unwrap().state().selected_tab.get(Path::new(P)).map(String::as_str), Some("n1"), "the file names it again");
         assert!(error_toast(&ui, "Could not start the session"));
+    }
+    /// The Codex daemon (its app server) that a Codex launch starts first did not start: the window says so in a toast (it was told
+    /// on stderr alone), and the session the launch started comes up as any other.
+    #[test]
+    fn a_daemon_that_did_not_start_is_told_in_a_toast_and_the_session_comes_all_the_same() {
+        let (mut ui, mut cx, _, _path) = window("codexd-toast", |_| {});
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
+        let failure = rustam_client::launch::DaemonFailure { unit: rustam_proto::names::CODEX_DAEMON_UNIT.into(), why: "systemd ended its start: timeout".into() };
+        ui.session_event(SessionEvent::DaemonFailed(failure), &mut cx);
+        let told = "The Codex daemon did not start (systemd ended its start: timeout). The session started anyway: Codex starts its own server.";
+        assert_eq!(ui.toasts.current(), Some((told, true)));
+        ui.session_event(SessionEvent::Added("n1".into(), welcome()), &mut cx);
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "n1" && !open.pane.is_held()), "the session came up");
     }
     /// The input-redo plugin's files (compared and written at every Claude start) are checked by the trust's worker, not
     /// on the window's thread; their folder goes with the start.
