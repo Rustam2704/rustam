@@ -183,6 +183,23 @@ pub fn splice(before: &str, after: &str, said: &str) -> (String, usize) {
 mod tests {
     use super::splice;
 
+    /// The sink is called outside the lock: a sink that ends the hold from inside (the window cancelling in its handler)
+    /// does not deadlock, and nothing is delivered after the cancel.
+    #[test]
+    fn a_sink_that_cancels_the_hold_from_inside_does_not_deadlock() {
+        use super::{Emit, Event};
+        use std::sync::{Arc, Mutex, Weak};
+        let emit = Arc::new_cyclic(|me: &Weak<Emit>| {
+            let me = me.clone();
+            Emit(Mutex::new(Some(Arc::new(move |_event: Event| {
+                if let Some(emit) = me.upgrade() { emit.cancel(); }
+            }))))
+        });
+        emit.send(Event::Done(None));
+        assert!(emit.0.lock().unwrap().is_none(), "the hold was cancelled by its sink");
+        emit.send(Event::Done(None));
+    }
+
     #[test]
     fn splice_table() {
         let cases: &[(&str, &str, &str, &str, usize)] = &[
