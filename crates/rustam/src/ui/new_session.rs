@@ -29,6 +29,7 @@ use rustam_edit::Editor;
 use super::Ui;
 use super::dialog::Dialog;
 use crate::app::Cx;
+use crate::i18n::{tr, tr_key, trf};
 
 /// The program the new session runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +47,7 @@ impl Field {
     }
 }
 /// The line under the fields of a new session (the old hub's `hint`, `new_session.rs:61`).
-pub const HINT: &str = "The session starts in the folder; the name is passed as `claude --name` and is used to @-mention this session from other sessions.";
+pub const HINT: &str = tr_key("The session starts in the folder; the name is passed as `claude --name` and is used to @-mention this session from other sessions.");
 
 /// `focus`: 0 the folder, 1 the name, 2 the program, 3 Cancel, 4 Start, `dialog::FOCUS_CHOOSE` "Choose…" of the folder.
 #[derive(Clone, Debug)]
@@ -79,8 +80,8 @@ pub struct Form {
 }
 
 /// The old hub's texts of the checks.
-const NOT_THERE: &str = "Folder does not exist";
-const NAME_RUNNING: &str = "A session with this name is already running in this folder";
+const NOT_THERE: &str = tr_key("Folder does not exist");
+const NAME_RUNNING: &str = tr_key("A session with this name is already running in this folder");
 
 /// `~` and `~/…` are the home folder (blanks around a typed path are never part of it).
 pub fn expand(raw: &str) -> PathBuf {
@@ -107,7 +108,7 @@ impl Folder {
 
 impl Form {
     pub fn new(folder: String, (counters, running): (BTreeMap<PathBuf, u64>, Vec<(PathBuf, String)>)) -> Self {
-        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], counters, running, armed: None, folder: Folder::default(), refused: None, touched: false, continues: None };
+        let mut form = Form { fields: [Field::new(tr_key("Folder"), "/path/to/project", &folder), Field::new(tr_key("Name"), tr_key("session name (for @mentions)"), "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], counters, running, armed: None, folder: Folder::default(), refused: None, touched: false, continues: None };
         let name = form.default_name(&folder);
         form.fields[1].editor.set_text(&name);
         form.fields[1].editor.select_all();
@@ -118,17 +119,17 @@ impl Form {
         form
     }
     /// The caption of Start: a folder that is not there is made by it.
-    pub fn start_label(&self) -> &'static str { if self.armed.is_some() { "Create folder and start" } else { "Start" } }
+    pub fn start_label(&self) -> &'static str { if self.armed.is_some() { tr_key("Create folder and start") } else { tr_key("Start") } }
     /// The rules the form checks by itself, in the old hub's order (the name, then the folder as a full path); passed:
     /// the folder as typed, `~` expanded.
     fn own_check(&self) -> Result<PathBuf, String> {
         let name = self.text(1);
         let name = name.trim();
-        if name.is_empty() { return Err("Name must not be empty".into()); }
-        if name.contains(char::is_whitespace) || name.contains('/') { return Err("Name must not contain spaces or '/' (it is used for @mentions)".into()); }
+        if name.is_empty() { return Err(tr("Name must not be empty").into_owned()); }
+        if name.contains(char::is_whitespace) || name.contains('/') { return Err(tr("Name must not contain spaces or '/' (it is used for @mentions)").into_owned()); }
         let typed = expand(&self.text(0));
         // an empty field or a bare name would be a folder relative to wherever the window was started from
-        if !typed.is_absolute() { return Err("Folder must be a full path (it may start with ~)".into()); }
+        if !typed.is_absolute() { return Err(tr("Folder must be a full path (it may start with ~)").into_owned()); }
         Ok(typed)
     }
     /// The caption of Start after an edit, as the old hub's folder `connect_changed` set it: a folder that is not there
@@ -218,7 +219,7 @@ impl Ui {
     }
     /// The line under the fields for what the form holds now.
     fn line_of(&self, form: &Form) -> Option<String> {
-        match self.check_new_session(form) { Found::Ready(_) => None, Found::Missing(_) => Some(NOT_THERE.to_owned()), Found::Bad(text) => Some(text) }
+        match self.check_new_session(form) { Found::Ready(_) => None, Found::Missing(_) => Some(tr(NOT_THERE).into_owned()), Found::Bad(text) => Some(text) }
     }
     /// The script's `dialog-program codex|claude`.
     pub(super) fn dialog_set_program(&mut self, program: Program) -> bool {
@@ -237,7 +238,7 @@ impl Ui {
         let mut dirs: Vec<&Path> = vec![dir.as_path(), typed.as_path()];
         dirs.extend(project.map(|p| p.dir.as_path()));
         let live_row = project.is_some_and(|p| self.model.sessions.iter().any(|s| s.project_id == p.id && s.live && s.card.is_none() && s.name == name));
-        if live_row || self.link.name_in_use(&dirs, &name) { return Found::Bad(NAME_RUNNING.into()); }
+        if live_row || self.link.name_in_use(&dirs, &name) { return Found::Bad(tr(NAME_RUNNING).into_owned()); }
         Found::Ready(Checked { project_id: project.map_or(self.state.selected_project, |p| p.id), launch_name: (!form.name_is_default()).then_some(name), dir })
     }
     /// The folder of Start is not there. As in the old hub: the folder the caption "Create folder and start" was shown
@@ -248,9 +249,9 @@ impl Ui {
         let Some(Dialog::Form(form)) = self.dialog.as_mut() else { return Err(String::new()) };
         if form.armed.as_ref() != Some(&missing) {
             form.armed = Some(missing);
-            return Err(NOT_THERE.into());
+            return Err(tr(NOT_THERE).into_owned());
         }
-        std::fs::create_dir_all(&missing).map_err(|e| format!("Could not create folder: {e}"))?;
+        std::fs::create_dir_all(&missing).map_err(|e| trf("Could not create folder: {0}", &[&e]))?;
         form.armed = None;
         Ok(())
     }
@@ -272,7 +273,7 @@ impl Ui {
         }
         // Start's outcome stays until the next edit; the line under the fields shows it at the rebuild below.
         match found {
-            Found::Missing(_) => { if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.refused = Some(NOT_THERE.into()); } }
+            Found::Missing(_) => { if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.refused = Some(tr(NOT_THERE).into_owned()); } }
             Found::Bad(message) => { if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.refused = Some(message); } }
             Found::Ready(Checked { dir, project_id, launch_name }) => {
                 self.close_dialog(cx);

@@ -33,6 +33,7 @@ use super::keyboard::Holder;
 use super::lines::{LinesField, PAD_X};
 use super::widgets::{ACCENT, BUTTON_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, TEXT, fill, fixed, text, text_button};
 use crate::app::{Board, Content, Cx, Pasted};
+use crate::i18n::{tr, trf};
 use crate::wl::input::InputEvent;
 
 /// The strip's height: the notice lane's at the top of the window (owner: "as thick as the notifications strip").
@@ -106,15 +107,15 @@ pub fn strip(look: &StripLook) -> Node {
     n.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: LANE, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(format!("{} the draft editor ({KEY_HINT})", if look.open { "Hide" } else { "Open" })), ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if look.open { tr("Hide the draft editor (Ctrl+Shift+D)") } else { tr("Open the draft editor (Ctrl+Shift+D)") }.into_owned()), ..Behave::default() };
     let content = |mut node: Node| { node.size.w = AxisRule::new(SizeRule::Content); node };
     n.children.push(content(text(strip_key().child_text("sign"), "✎", ACCENT, 14.0, false)));
-    let mut label = content(text(strip_key().child_text("label"), "Draft", TEXT, 13.0, false));
+    let mut label = content(text(strip_key().child_text("label"), tr("Draft"), TEXT, 13.0, false));
     if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.weight = 700; } }
     n.children.push(label);
     let said = match (&look.preview, &look.name) {
         (Some(preview), _) => preview.clone(),
-        (None, Some(name)) => format!("Write a reply to «{name}» here"),
+        (None, Some(name)) => trf("Write a reply to «{0}» here", &[&name]),
         (None, None) => String::new(),
     };
     let color = if look.preview.is_some() { TEXT } else { MUTED };
@@ -128,7 +129,7 @@ pub fn strip(look: &StripLook) -> Node {
 
 /// Why Send did not go: the input box of the session `name` has text already.
 fn box_has_text(name: &str) -> String {
-    format!("Not sent: the input of «{name}» already has text; Insert adds the draft at its caret, or clear it first")
+    trf("Not sent: the input of «{0}» already has text; Insert adds the draft at its caret, or clear it first", &[&name])
 }
 
 /// The first line of a draft with text, cut for the strip.
@@ -242,20 +243,20 @@ impl Ui {
         let mut edge = Node::new(edge_key(), Kind::Row);
         edge.size.w = fill(); edge.size.h = fixed(EDGE_H);
         edge.style.fill = Some(Fills { normal: EDGE, hover: Some(ACCENT), pressed: Some(ACCENT), disabled: None, selected: None });
-        edge.behave = Behave { hover: true, cursor: Cursor::ResizeVertical, tooltip: Some("Drag to change the height of the draft editor".into()), ..Behave::default() };
+        edge.behave = Behave { hover: true, cursor: Cursor::ResizeVertical, tooltip: Some(tr("Drag to change the height of the draft editor").into_owned()), ..Behave::default() };
         panel.children.push(edge);
         let mut head = Node::new(head_key(), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(HEAD_H);
         head.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
         head.style.padding = Edges { left: PAD, top: 0.0, right: 10.0, bottom: 0.0 };
         head.style.fill = Some(Fills { normal: PANEL_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-        head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(format!("Hide the draft editor (Esc, {KEY_HINT}); the text stays")), ..Behave::default() };
-        let title = match &target { Some(t) => format!("Draft for «{}»", t.name), None => "Draft".to_owned() };
+        head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tr("Hide the draft editor (Esc, Ctrl+Shift+D); the text stays").into_owned()), ..Behave::default() };
+        let title = match &target { Some(t) => trf("Draft for «{0}»", &[&t.name]), None => tr("Draft").into_owned() };
         let mut said = text(head_key().child_text("title"), title, TEXT, 13.0, true);
         if let Kind::Leaf(Leaf::Text(spec)) = &mut said.kind { for s in &mut spec.spans { s.weight = 700; } }
         said.size.w = fill();
         head.children.push(said);
-        let mut hide = text(head_key().child_text("hide"), "Hide ▾", MUTED, 12.0, false);
+        let mut hide = text(head_key().child_text("hide"), tr("Hide ▾"), MUTED, 12.0, false);
         hide.size.w = AxisRule::new(SizeRule::Content);
         head.children.push(hide);
         panel.children.push(head);
@@ -264,11 +265,11 @@ impl Ui {
         body.style.padding = Edges { left: PAD, top: 0.0, right: PAD, bottom: 0.0 };
         match target.as_ref().and_then(|t| self.drafts.fields.get(&t.session).map(|f| (t, f))) {
             Some((t, field)) => {
-                let node = field.node(field_key(), focused, &format!("Write your reply to «{}» here. Enter makes a new line; Ctrl+Enter sends it; hold Space to dictate.", t.name), TEXT_SIZE);
+                let node = field.node(field_key(), focused, &trf("Write your reply to «{0}» here. Enter makes a new line; Ctrl+Enter sends it; hold Space to dictate.", &[&t.name]), TEXT_SIZE);
                 body.children.push(self.questions.voice_meter(&t.session, &VoiceTarget::Draft, node));
             }
             None => {
-                let mut none = text(panel_key().child_text("none"), "No session is selected: choose a session in the list to write a draft for it.", MUTED, 13.0, false);
+                let mut none = text(panel_key().child_text("none"), tr("No session is selected: choose a session in the list to write a draft for it."), MUTED, 13.0, false);
                 if let Kind::Leaf(Leaf::Text(spec)) = &mut none.kind { spec.wrap = true; }
                 none.size.w = fill();
                 body.children.push(none);
@@ -282,19 +283,19 @@ impl Ui {
         let has_text = target.as_ref().is_some_and(|t| !self.draft_text(&t.session).trim().is_empty());
         let sending = self.drafts.sending.is_some();
         let (status, can) = match &target {
-            None => ("Nothing to send to".to_owned(), false),
-            Some(t) if !t.live => (format!("«{}» has ended: the draft stays here", t.name), false),
-            Some(t) if sending => (format!("Sending to «{}»…", t.name), false),
-            Some(t) if !has_text => (format!("Send pastes the draft into «{}» and presses Enter; Insert only pastes it", t.name), false),
-            Some(t) if self.draft_box_has_text(t) => (format!("«{}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)", t.name), true),
-            Some(t) => (format!("Ctrl+Enter: Send to «{}» · Ctrl+Shift+Enter: Insert · Esc: hide", t.name), true),
+            None => (tr("Nothing to send to").into_owned(), false),
+            Some(t) if !t.live => (trf("«{0}» has ended: the draft stays here", &[&t.name]), false),
+            Some(t) if sending => (trf("Sending to «{0}»…", &[&t.name]), false),
+            Some(t) if !has_text => (trf("Send pastes the draft into «{0}» and presses Enter; Insert only pastes it", &[&t.name]), false),
+            Some(t) if self.draft_box_has_text(t) => (trf("«{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)", &[&t.name]), true),
+            Some(t) => (trf("Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide", &[&t.name]), true),
         };
         let mut line = text(panel_key().child_text("status"), status, MUTED, 12.0, true);
         line.size.w = fill();
         foot.children.push(line);
         let name = target.as_ref().map_or_else(String::new, |t| t.name.clone());
-        foot.children.push(button(insert_key(), "Insert", format!("Paste the draft into «{name}»'s input without sending it (Ctrl+Shift+Enter)"), can, false));
-        foot.children.push(button(send_key(), "Send", format!("Paste the draft into «{name}» and press Enter (Ctrl+Enter)"), can, true));
+        foot.children.push(button(insert_key(), &tr("Insert"), trf("Paste the draft into «{0}»'s input without sending it (Ctrl+Shift+Enter)", &[&name]), can, false));
+        foot.children.push(button(send_key(), &tr("Send"), trf("Paste the draft into «{0}» and press Enter (Ctrl+Enter)", &[&name]), can, true));
         panel.children.push(foot);
         Some(panel)
     }
@@ -425,13 +426,13 @@ impl Ui {
     /// Nothing goes while the draft is blank or a message is on its way; a session that ended, a shell that runs a command
     /// and a terminal not shown say so, and the draft stays. True when something changed on screen.
     pub(super) fn draft_send(&mut self, submit: bool, cx: &mut Cx) -> bool {
-        let Some(target) = self.draft_target() else { self.toast_error("Not sent: no session is selected", cx); return true };
+        let Some(target) = self.draft_target() else { self.toast_error(tr("Not sent: no session is selected").into_owned(), cx); return true };
         if self.drafts.sending.is_some() { return false; }
         let text = self.draft_text(&target.session).trim_end().to_owned();
         if text.trim().is_empty() { return false; }
         let name = target.name.clone();
-        if !target.live { self.toast_error(format!("Not sent: «{name}» has ended; the draft stays here"), cx); return true; }
-        if let Some(command) = &target.busy { self.toast_error(format!("Not sent: «{name}» is running {command}; the draft stays here"), cx); return true; }
+        if !target.live { self.toast_error(trf("Not sent: «{0}» has ended; the draft stays here", &[&name]), cx); return true; }
+        if let Some(command) = &target.busy { self.toast_error(trf("Not sent: «{0}» is running {1}; the draft stays here", &[&name, &command]), cx); return true; }
         // Send would press Enter on what the owner already typed there too: one message of both he did not mean.
         if submit && self.draft_box_has_text(&target) { self.toast_error(box_has_text(&name), cx); return true; }
         if target.claude {
@@ -446,7 +447,7 @@ impl Ui {
             pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx);
             if submit { pane.press_enter(cx); }
         }).is_some();
-        if !pasted { self.toast_error(format!("Not sent: the terminal of «{name}» is not shown; the draft stays here"), cx); return true; }
+        if !pasted { self.toast_error(trf("Not sent: the terminal of «{0}» is not shown; the draft stays here", &[&name]), cx); return true; }
         self.draft_sent(&target.session, submit);
         true
     }
@@ -473,7 +474,7 @@ impl Ui {
         if answer.refused.is_none() {
             if sending.submit {
                 if self.pane.as_ref().is_some_and(|o| o.session == session) { self.with_pane(cx, |pane, cx| pane.press_enter(cx)); }
-                else { self.toast_error("The draft is in the session's input but was not sent: its tab is no longer shown", cx); }
+                else { self.toast_error(tr("The draft is in the session's input but was not sent: its tab is no longer shown").into_owned(), cx); }
             }
             self.draft_sent(session, sending.submit);
         }

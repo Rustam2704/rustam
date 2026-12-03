@@ -37,6 +37,7 @@ use super::report::Right;
 use super::text::{MeasureCache, TextMeasure, rgba};
 use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, icon_button, panel, text};
 use crate::app::Cx;
+use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
 use crate::wl::input::InputEvent;
 
@@ -75,7 +76,7 @@ const NEWER: f32 = 32.0;
 /// A message longer than this many characters shows its start until it is unfolded.
 const FOLD: usize = 1200;
 /// What the note of a message that is only in the panel adds: how to take its text (`Ui::chat_event`).
-const SELECT_HINT: &str = "Hold Shift and drag to select its text.";
+const SELECT_HINT: &str = tr_key("Hold Shift and drag to select its text.");
 /// The most blocks the panel keeps: the newest (a conversation of days has tens of thousands).
 const KEEP: usize = 20_000;
 
@@ -101,13 +102,13 @@ impl Sort {
     }
     /// Its switch's label and the label over a message of it.
     fn label(self) -> &'static str {
-        match self { Sort::You => "You", Sort::Claude => "Claude", Sort::Thinking => "Thinking", Sort::Tools => "Tool calls", Sort::Output => "Tool output", Sort::Other => "Other" }
+        match self { Sort::You => tr_key("You"), Sort::Claude => "Claude", Sort::Thinking => tr_key("Thinking"), Sort::Tools => tr_key("Tool calls"), Sort::Output => tr_key("Tool output"), Sort::Other => tr_key("Other") }
     }
     /// What its switch shows or hides.
     fn what(self) -> &'static str {
         match self {
-            Sort::You => "your messages", Sort::Claude => "Claude's answers", Sort::Thinking => "Claude's thinking (when the transcript keeps it)",
-            Sort::Tools => "the commands and tools Claude ran", Sort::Output => "what the commands and tools printed", Sort::Other => "Claude Code's notes and summaries",
+            Sort::You => tr_key("your messages"), Sort::Claude => tr_key("Claude's answers"), Sort::Thinking => tr_key("Claude's thinking (when the transcript keeps it)"),
+            Sort::Tools => tr_key("the commands and tools Claude ran"), Sort::Output => tr_key("what the commands and tools printed"), Sort::Other => tr_key("Claude Code's notes and summaries"),
         }
     }
 }
@@ -220,8 +221,8 @@ fn long(block: &Block) -> bool { block.text.chars().count() > FOLD }
 fn label_of(block: &Block) -> String {
     let sort = Sort::of(block.role);
     match block.time {
-        Some(t) => format!("{} · {}\n", sort.label(), t.with_timezone(&Local).format("%H:%M")),
-        None => format!("{}\n", sort.label()),
+        Some(t) => format!("{} · {}\n", tr(sort.label()), t.with_timezone(&Local).format("%H:%M")),
+        None => format!("{}\n", tr(sort.label())),
     }
 }
 /// The text of a message: its label line and its body's Markdown rendered (`markdown.rs`, as the reader shows it).
@@ -272,7 +273,7 @@ fn plates_of(spec: &TextSpec, at: usize, doc: &Doc, (width, scale): (i32, u32), 
 }
 /// The words of a kind's switch: a tick when it is on, its label, and how many messages of it there are (dimmer).
 fn chip_spec(sort: Sort, on: bool, count: usize) -> TextSpec {
-    let label = if on { format!("✓ {} ", sort.label()) } else { format!("{} ", sort.label()) };
+    let label = if on { format!("✓ {} ", tr(sort.label())) } else { format!("{} ", tr(sort.label())) };
     let span = |text: String, color| Span { text, color, size: 12.0, weight: 400, italic: false, image: None, family: None };
     TextSpec { spans: vec![span(label, if on { TEXT } else { MUTED }), span(count_words(count), MUTED)], wrap: false, ellipsis: false, selectable: false, caret: None }
 }
@@ -395,7 +396,7 @@ impl Chat {
                 }
             }
             News::Failed(why) if self.blocks.is_empty() => self.body = Body::Failed(why),
-            News::Failed(why) => self.note = Some(format!("The transcript can no longer be read: {why}")),
+            News::Failed(why) => self.note = Some(trf("The transcript can no longer be read: {0}", &[&why])),
         }
         self.recount();
         true
@@ -516,17 +517,17 @@ impl Chat {
         head.size.w = fill(); head.size.h = fixed(HEAD);
         head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
         head.style.padding = Edges { left: PAD + 2.0, top: 0.0, right: PAD + CARD_PAD, bottom: 0.0 };
-        let mut title = text(Key::from_text("chat-title"), "Chat", TEXT, 14.0, true);
+        let mut title = text(Key::from_text("chat-title"), tr("Chat"), TEXT, 14.0, true);
         title.size.w = content_w();
-        title.behave.tooltip = Some("The conversation with Claude Code without the work between. Click a message to see it in the terminal.".into());
+        title.behave.tooltip = Some(tr("The conversation with Claude Code without the work between. Click a message to see it in the terminal.").into_owned());
         head.children.push(title);
         // The newest messages of a long conversation are shown while the older ones are read.
-        let mut more = text(Key::from_text("chat-reading"), if self.partial { "reading the earlier messages…" } else { "" }, MUTED, 12.0, false);
+        let mut more = text(Key::from_text("chat-reading"), if self.partial { tr("reading the earlier messages…") } else { std::borrow::Cow::Borrowed("") }, MUTED, 12.0, false);
         more.size.w = fill();
         head.children.push(more);
         let mut close = icon_button(close_key(), "×");
         close.size.w = fixed(28.0); close.size.h = fixed(28.0); close.flex.justify = Justify::Center;
-        close.behave.tooltip = Some("Hide the chat".into());
+        close.behave.tooltip = Some(tr("Hide the chat").into_owned());
         head.children.push(close);
         head
     }
@@ -550,7 +551,8 @@ impl Chat {
                 chip.style.padding = Edges { left: 9.0, top: 0.0, right: CHIP_SIDES - 9.0, bottom: 0.0 };
                 chip.style.radius = CHIP / 2.0;
                 chip.style.fill = Some(super::widgets::toggle_fill(on));
-                let tooltip = format!("{} {} ({count} in this conversation)", if on { "Hide" } else { "Show" }, sort.what());
+                let what = tr(sort.what());
+                let tooltip = if on { trf("Hide {0} ({1} in this conversation)", &[&what, &count]) } else { trf("Show {0} ({1} in this conversation)", &[&what, &count]) };
                 chip.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tooltip), ..Behave::default() };
                 chip.children.push(Node::new(key.child_text("label"), Kind::Leaf(Leaf::Text(chip_spec(sort, on, count)))));
                 row.children.push(chip);
@@ -566,14 +568,14 @@ impl Chat {
         let mut line = Node::new(newer_key().child_text("line"), Kind::Row);
         line.size.w = fill(); line.size.h = fixed(NEWER);
         line.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
-        let words = if self.unseen == 1 { "↓ 1 new message".to_owned() } else { format!("↓ {} new messages", self.unseen) };
+        let words = if self.unseen == 1 { tr("↓ 1 new message").into_owned() } else { trf("↓ {0} new messages", &[&self.unseen]) };
         let mut button = Node::new(newer_key(), Kind::Row);
         button.size.w = content_w(); button.size.h = fixed(24.0);
         button.flex.align = Align::Center;
         button.style.radius = 12.0;
         button.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 };
         button.style.fill = Some(Fills { normal: rgba(32, 74, 110), hover: Some(rgba(42, 92, 136)), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
-        button.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Go to the newest message".into()), ..Behave::default() };
+        button.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(tr("Go to the newest message").into_owned()), ..Behave::default() };
         button.children.push(text(newer_key().child_text("label"), words, TEXT, 12.0, false));
         line.children.push(button);
         Some(line)
@@ -606,7 +608,7 @@ impl Chat {
         n.style.radius = 6.0;
         n.style.fill = Some(Fills { normal: plate_of(sort), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
         if self.marked == Some(card.id) { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.5 }); }
-        n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Click: show in the terminal. Shift+drag: select the text".into()), ..Behave::default() };
+        n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(tr("Click: show in the terminal. Shift+drag: select the text").into_owned()), ..Behave::default() };
         let mut words = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(spec_of(block, &doc))));
         words.size.w = fill(); words.size.h = fill();
         // Named to the selection in the panel's order: a drag selects over messages, a copy puts a line between them. The
@@ -645,7 +647,7 @@ impl Chat {
             more.style.padding = Edges { left: 4.0, top: 0.0, right: 6.0, bottom: 0.0 };
             more.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
             more.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
-            let label = if unfolded { "▴ Show less".to_owned() } else { format!("▾ Show all ({hidden} more characters)") };
+            let label = if unfolded { tr("▴ Show less").into_owned() } else { trf("▾ Show all ({0} more characters)", &[&hidden]) };
             more.children.push(text(more_key(card.id).child_text("label"), label, ACCENT, 12.0, false));
             n.children.push(more);
         }
@@ -661,10 +663,10 @@ impl Chat {
         content.size.w = fill();
         content.style.padding = Edges { left: PAD, top: 0.0, right: PAD, bottom: 0.0 };
         let words = match &self.body {
-            Body::Reading => Some("Reading the conversation…".to_owned()),
-            Body::Failed(why) => Some(format!("Could not read the conversation: {why}")),
-            Body::Ready if self.blocks.is_empty() => Some("No messages yet.".to_owned()),
-            Body::Ready if self.pager.is_empty() => Some("Every kind of message here is hidden: choose one above.".to_owned()),
+            Body::Reading => Some(tr("Reading the conversation…").into_owned()),
+            Body::Failed(why) => Some(trf("Could not read the conversation: {0}", &[&why])),
+            Body::Ready if self.blocks.is_empty() => Some(tr("No messages yet.").into_owned()),
+            Body::Ready if self.pager.is_empty() => Some(tr("Every kind of message here is hidden: choose one above.").into_owned()),
             Body::Ready => None,
         };
         if let Some(words) = words {
@@ -696,12 +698,12 @@ impl Chat {
 
 /// The button over the terminal beside «Questions» and «Reports».
 pub fn button(open: bool) -> Node {
-    let mut n = icon_button(button_key(), "Chat");
+    let mut n = icon_button(button_key(), &tr("Chat"));
     n.size.w = content_w();
     n.size.h = fixed(22.0);
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(super::widgets::toggle_fill(open));
-    n.behave.tooltip = Some(if open { "Hide the chat" } else { "Show only the conversation: your messages and Claude's answers" }.into());
+    n.behave.tooltip = Some(if open { tr("Hide the chat") } else { tr("Show only the conversation: your messages and Claude's answers") }.into_owned());
     if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
     n
 }
@@ -905,7 +907,7 @@ impl Ui {
                 if let Some(url) = self.chat.link_pressed(id) {
                     let mut command = std::process::Command::new("xdg-open");
                     command.arg(&url);
-                    if let Err(e) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { self.toast_error(format!("Could not open the link: {e}"), cx); }
+                    if let Err(e) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { self.toast_error(trf("Could not open the link: {0}", &[&e]), cx); }
                     return Some(true);
                 }
                 // A click with Ctrl on a path or an address of the message opens it, as Ctrl+click in the terminal does,
@@ -928,7 +930,7 @@ impl Ui {
         self.chat.marked = Some(id);
         let shown = self.chat_source().map(|(s, _)| s);
         let Some(lines) = self.pane.as_ref().filter(|open| Some(&open.session) == shown.as_ref()).map(|open| open.pane.all_lines()) else {
-            self.chat.note = Some("The terminal of this session is not shown.".into());
+            self.chat.note = Some(tr("The terminal of this session is not shown.").into_owned());
             return;
         };
         let messages: Vec<(Role, &str)> = self.chat.blocks.iter().map(|b| (b.role, b.text.as_str())).collect();
@@ -938,13 +940,16 @@ impl Ui {
         // A new click takes the last one's mark away, whether or not it finds its own place.
         if found.is_err() { self.with_pane(cx, |pane, cx| pane.clear_mark(cx)); }
         self.chat.note = match found {
-            Ok(place) => if self.with_pane(cx, |pane, cx| pane.show_lines(place.first, place.last, cx)) == Some(true) { None } else { Some("The terminal changed before it could scroll there.".into()) },
+            Ok(place) => if self.with_pane(cx, |pane, cx| pane.show_lines(place.first, place.last, cx)) == Some(true) { None } else { Some(tr("The terminal changed before it could scroll there.").into_owned()) },
             // The message is only here: the note says how to take its text.
-            Err(find::Missing::NotDrawn) => Some(format!("Claude Code does not draw {} in the terminal. {SELECT_HINT}", sort.what())),
-            Err(find::Missing::NotFound) => Some(format!("This message is not in the terminal's history: {}. {SELECT_HINT}", match sort {
-                Sort::Tools | Sort::Output => "Claude Code drew it folded, or the history begins after it",
-                _ => "the history begins after it (the conversation was resumed, cleared or compacted, or the history is shorter)",
-            })),
+            Err(find::Missing::NotDrawn) => Some(trf("Claude Code does not draw {0} in the terminal. {1}", &[&tr(sort.what()), &tr(SELECT_HINT)])),
+            Err(find::Missing::NotFound) => {
+                let why = match sort {
+                    Sort::Tools | Sort::Output => tr("Claude Code drew it folded, or the history begins after it"),
+                    _ => tr("the history begins after it (the conversation was resumed, cleared or compacted, or the history is shorter)"),
+                };
+                Some(trf("This message is not in the terminal's history: {0}. {1}", &[&why, &tr(SELECT_HINT)]))
+            }
         };
     }
     /// «↓ N new messages»: the view goes to the newest message.

@@ -17,14 +17,15 @@ use std::path::{Path, PathBuf};
 use super::Ui;
 use super::menu::{Act, Item};
 use crate::app::Cx;
+use crate::i18n::{tr, tr_key, tr_known};
 
 /// The old hub's texts.
-pub const GENERATE: &str = "Generate missing summaries";
-pub const CANCEL: &str = "Cancel summary generation";
-pub const COMPLETE: &str = "Summary generation complete";
-pub const CANCELLED: &str = "Summary generation cancelled";
+pub const GENERATE: &str = tr_key("Generate missing summaries");
+pub const CANCEL: &str = tr_key("Cancel summary generation");
+pub const COMPLETE: &str = tr_key("Summary generation complete");
+pub const CANCELLED: &str = tr_key("Summary generation cancelled");
 /// Why "Generate missing summaries" is off without the right to write the registry (the batch writes every summary there).
-pub const NO_SUMMARIES: &str = "Generating summaries is off: this window may not change the project list";
+pub const NO_SUMMARIES: &str = tr_key("Generating summaries is off: this window may not change the project list");
 
 /// The batch: the projects in the order the store lists them, the position of the one waited for, "Cancel" chosen.
 #[derive(Debug)]
@@ -44,14 +45,14 @@ impl Ui {
         vec![
             Item { label: GENERATE, act: (writable && !running).then_some(Act::GenerateSummaries), danger: false, why: (!writable).then_some(NO_SUMMARIES), shown: None },
             Item { label: CANCEL, act: running.then_some(Act::CancelSummaries), danger: false, why: None, shown: None },
-            Item { label: "Quit", act: Some(Act::Quit), danger: false, why: None, shown: None },
+            Item { label: tr_key("Quit"), act: Some(Act::Quit), danger: false, why: None, shown: None },
         ]
     }
     /// "Generate missing summaries": the projects with no summary of their own, one after another. Nothing when a batch
     /// runs or without the right. True when a batch started.
     pub(super) fn generate_summaries(&mut self, cx: &mut Cx) -> bool {
         if self.batch.is_some() { return false; }
-        if let Some(why) = self.why_registry_off().map(str::to_owned) { self.toast_error(why, cx); return false; }
+        if let Some(why) = self.why_registry_off().map(|why| tr_known(why).into_owned()) { self.toast_error(why, cx); return false; }
         let paths = match self.registry.sink().and_then(|sink| sink.missing_summaries().map_err(|e| e.to_string())) {
             Ok(paths) => paths,
             Err(why) => { self.toast_error(why, cx); return false; }
@@ -77,7 +78,7 @@ impl Ui {
             if b.cancelled || b.at >= b.paths.len() {
                 let cancelled = b.cancelled;
                 self.batch = None;
-                self.toast(if cancelled { CANCELLED } else { COMPLETE }, cx);
+                self.toast(tr(if cancelled { CANCELLED } else { COMPLETE }), cx);
                 return;
             }
             let (path, n, i) = (b.paths[b.at].clone(), b.paths.len(), b.at + 1);

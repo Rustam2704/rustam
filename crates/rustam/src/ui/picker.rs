@@ -20,6 +20,7 @@ use super::Ui;
 use super::account::pipe;
 use super::dialog::Dialog;
 use crate::app::Cx;
+use crate::i18n::{tr, tr_key, tr_known, trf};
 use crate::wl::Win;
 
 /// Where the answer of one request goes: the window's loop, with the request's number; and the worker's side of the
@@ -37,9 +38,12 @@ pub type PickFn = Box<dyn FnMut(Request, Reply)>;
 
 /// The real call: a worker thread waits for the portal's answer as long as the owner chooses, or until the request's
 /// owner gives it up (then the system's window is closed and the worker ends).
+/// Why a chooser failed, as the worker (English) and the window (translated by `failed`) tell it.
+const WORKER_STOPPED: &str = tr_key("the chooser's worker stopped");
+const NOT_ATTACHED: &str = tr_key("the window is not attached to its loop");
 pub fn portal_pick(request: Request, reply: Reply) {
     std::thread::spawn(move || {
-        let answer = std::panic::catch_unwind(|| portal::choose(&request, &reply.handle)).unwrap_or_else(|_| Answer::Failed("the chooser's worker stopped".into()));
+        let answer = std::panic::catch_unwind(|| portal::choose(&request, &reply.handle)).unwrap_or_else(|_| Answer::Failed(WORKER_STOPPED.into()));
         reply.send(answer);
     });
 }
@@ -82,7 +86,7 @@ trait Chooser {
 }
 impl Chooser for super::new_session::Form {
     fn choosing(&mut self) -> &mut Option<Choosing> { &mut self.choosing }
-    fn request(&self) -> Request { Request::folder("Choose the session folder", portal::start_in(&PathBuf::from(self.text(0)))) }
+    fn request(&self) -> Request { Request::folder(&tr("Choose the session folder"), portal::start_in(&PathBuf::from(self.text(0)))) }
     fn chosen(&mut self, answer: Answer) -> bool {
         match answer {
             Answer::Chosen(path) => self.put(0, &path.to_string_lossy()),
@@ -95,7 +99,7 @@ impl Chooser for super::new_session::Form {
 }
 impl Chooser for super::new_project::Form {
     fn choosing(&mut self) -> &mut Option<Choosing> { &mut self.choosing }
-    fn request(&self) -> Request { Request::folder("Choose parent folder", portal::start_in(&super::new_project::target_path(&self.text(0), ""))) }
+    fn request(&self) -> Request { Request::folder(&tr("Choose parent folder"), portal::start_in(&super::new_project::target_path(&self.text(0), ""))) }
     fn chosen(&mut self, answer: Answer) -> bool {
         match answer {
             Answer::Chosen(path) => self.put(0, &path.to_string_lossy()),
@@ -105,7 +109,7 @@ impl Chooser for super::new_project::Form {
         true
     }
 }
-fn failed(error: &str) -> String { format!("Could not open the folder chooser: {error}") }
+fn failed(error: &str) -> String { trf("Could not open the folder chooser: {0}", &[&tr_known(error)]) }
 fn chooser(dialog: Option<&mut Dialog>) -> Option<&mut dyn Chooser> {
     match dialog? {
         Dialog::Form(form) => Some(&mut **form),
@@ -122,7 +126,7 @@ impl Ui {
         let Some(form) = chooser(self.dialog.as_mut()) else { return };
         if form.choosing().is_some() { return; }
         let Some(tx) = tx else {
-            form.chosen(Answer::Failed("the window is not attached to its loop".into()));
+            form.chosen(Answer::Failed(NOT_ATTACHED.into()));
             self.rebuild(cx);
             return;
         };

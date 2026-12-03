@@ -10,6 +10,7 @@ use std::path::Path;
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 use crate::glow::{Glow, Motion};
+use crate::tr_key;
 use std::time::Duration;
 
 /// The theme name of the plain icon: the icon installed with the launcher (`dist/rustam.desktop`, `Icon=rustam`).
@@ -55,13 +56,13 @@ impl AppState {
         }
     }
 
-    /// What the tray tooltip says.
+    /// What the tray tooltip says: the English text, which the window translates when it sends it (`TrayConfig::translate`).
     pub fn describe(self) -> &'static str {
         match self {
-            Self::Quiet => "Nothing running",
-            Self::Done => "Sessions open, work finished",
-            Self::Working => "A project is working",
-            Self::Attention => "A session needs your input",
+            Self::Quiet => tr_key("Nothing running"),
+            Self::Done => tr_key("Sessions open, work finished"),
+            Self::Working => tr_key("A project is working"),
+            Self::Attention => tr_key("A session needs your input"),
         }
     }
 }

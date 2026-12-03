@@ -29,6 +29,7 @@ use crate::app::Board;
 use crate::wl::input::InputEvent;
 use super::widgets::{ACCENT, CHOICE_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, SELECTED, TEXT, fill, fixed, icon_button, panel, text};
 use crate::app::Cx;
+use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
 
 const PAD: f32 = 10.0;
@@ -316,7 +317,7 @@ impl Reports {
                             let mut node = Node::new(part_key, Kind::Row);
                             node.size.w = content_w();
                             node.style.underline = Some(Stroke { color: ACCENT, width: 1.0 });
-                            node.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(format!("Open {target}")), ..Behave::default() };
+                            node.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(trf("Open {0}", &[&target])), ..Behave::default() };
                             node.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
                             node.children.push(self.select.text(breaking(text(part_key.child_text("text"), part, ACCENT, size, false)), Join::Nothing));
                             self.links.borrow_mut().insert(part_key, target.clone());
@@ -372,7 +373,7 @@ impl Reports {
         head.style.padding = Edges { left: 4.0, top: 3.0, right: 4.0, bottom: 3.0 };
         head.style.radius = 4.0;
         head.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-        head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { "Fold" } else { "Unfold" }.into()), ..Behave::default() };
+        head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold") } else { tr("Unfold") }.into_owned()), ..Behave::default() };
         let mut mark = text(heading_key(key_session, id, s).child_text("mark"), if open { "▾" } else { "▸" }, ACCENT, 13.0, false);
         mark.size.w = fixed(12.0);
         head.children.push(mark);
@@ -417,7 +418,7 @@ impl Reports {
         let mut title = Node::new(title_key(key_session, id), Kind::Row);
         title.size.w = fill(); title.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
         if archived {
-            title.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if unfolded { "Fold" } else { "Unfold" }.into()), ..Behave::default() };
+            title.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if unfolded { tr("Fold") } else { tr("Unfold") }.into_owned()), ..Behave::default() };
             title.style.radius = 4.0;
             title.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
             let mut mark = text(title_key(key_session, id).child_text("mark"), if unfolded { "▾" } else { "▸" }, ACCENT, 14.0, false);
@@ -427,7 +428,7 @@ impl Reports {
         title.children.push(self.select.text(wrapped(title_key(key_session, id).child_text("text"), report.input.title.as_str(), ACCENT, 14.0, true), Join::Line));
         let mut remove = icon_button(remove_key(key_session, id), "×");
         remove.size.w = fixed(28.0); remove.size.h = fixed(28.0); remove.flex.justify = Justify::Center;
-        remove.behave.tooltip = Some("Remove this report".into());
+        remove.behave.tooltip = Some(tr("Remove this report").into_owned());
         title.children.push(remove);
         node.children.push(title);
         node.children.push(self.select.text(text(report_key(key_session, id).child_text("time"), when(id), MUTED, 11.0, false), Join::Line));
@@ -443,19 +444,19 @@ impl Reports {
         head.size.w = fill(); head.size.h = fixed(40.0);
         head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
         head.style.padding = Edges { left: PAD + 2.0, top: 0.0, right: PAD + CARD_PAD, bottom: 0.0 };
-        let mut title = text(Key::from_text("report-title"), "Reports", TEXT, 14.0, true);
+        let mut title = text(Key::from_text("report-title"), tr("Reports"), TEXT, 14.0, true);
         title.size.w = fill();
         head.children.push(title);
         let mut close = icon_button(close_key(), "×");
         close.size.w = fixed(28.0); close.size.h = fixed(28.0); close.flex.justify = Justify::Center;
-        close.behave.tooltip = Some("Hide the reports".into());
+        close.behave.tooltip = Some(tr("Hide the reports").into_owned());
         head.children.push(close);
         let mut content = Node::new(Key::from_text("report-content"), Kind::Col);
         content.size.w = fill(); content.flex.gap = 10.0;
         content.style.padding = Edges { left: PAD, top: 0.0, right: PAD, bottom: PAD };
         let list = self.list(session);
         match list.split_last() {
-            None => content.children.push(wrapped(Key::from_text("report-none"), "No reports from this session yet.", MUTED, 12.0, false)),
+            None => content.children.push(wrapped(Key::from_text("report-none"), tr("No reports from this session yet."), MUTED, 12.0, false)),
             Some((newest, older)) => {
                 content.children.push(self.card(session, newest, gallery));
                 if !older.is_empty() {
@@ -466,8 +467,8 @@ impl Reports {
                     band.style.padding = Edges { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 };
                     band.style.radius = 4.0;
                     band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-                    band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { "Fold the older reports" } else { "Show the older reports" }.into()), ..Behave::default() };
-                    band.children.push(text(archive_key().child_text("label"), format!("{} Archive ({})", if open { "▾" } else { "▸" }, older.len()), MUTED, 12.0, true));
+                    band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold the older reports") } else { tr("Show the older reports") }.into_owned()), ..Behave::default() };
+                    band.children.push(text(archive_key().child_text("label"), trf("{0} Archive ({1})", &[&if open { "▾" } else { "▸" }, &older.len()]), MUTED, 12.0, true));
                     content.children.push(band);
                     if open { for report in older.iter().rev() { content.children.push(self.card(session, report, gallery)); } }
                 }
@@ -483,8 +484,8 @@ impl Reports {
             band.style.padding = Edges { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 };
             band.style.radius = 4.0;
             band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-            band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { "Fold the reports of closed tabs" } else { "Show the reports of this project's closed tabs" }.into()), ..Behave::default() };
-            band.children.push(text(closed_key().child_text("label"), format!("{} From closed tabs ({})", if open { "▾" } else { "▸" }, closed.len()), MUTED, 12.0, true));
+            band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold the reports of closed tabs") } else { tr("Show the reports of this project's closed tabs") }.into_owned()), ..Behave::default() };
+            band.children.push(text(closed_key().child_text("label"), trf("{0} From closed tabs ({1})", &[&if open { "▾" } else { "▸" }, &closed.len()]), MUTED, 12.0, true));
             content.children.push(band);
             if open { for report in closed { content.children.push(self.card(&report.session, report, gallery)); } }
         }
@@ -501,8 +502,8 @@ impl Reports {
             line.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
             line.style.padding = Edges { left: PAD + 4.0, top: 0.0, right: PAD, bottom: 6.0 };
             line.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-            line.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Go to the Archive".into()), ..Behave::default() };
-            let what = if older == 1 { "1 older report ↓".to_owned() } else { format!("{older} older reports ↓") };
+            line.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(tr("Go to the Archive").into_owned()), ..Behave::default() };
+            let what = if older == 1 { tr("1 older report ↓").into_owned() } else { trf("{0} older reports ↓", &[&older]) };
             line.children.push(text(older_key().child_text("text"), what, ACCENT, 12.0, false));
             parts.push(line);
         }
@@ -521,14 +522,14 @@ fn when(id: &str) -> String {
 
 /// The button over the terminal beside «Questions»: a dot while the session has a report the owner has not seen.
 pub fn button(unread: bool, open: bool) -> Node {
-    let mut n = icon_button(button_key(), "Reports");
+    let mut n = icon_button(button_key(), &tr("Reports"));
     n.size.w = content_w();
     n.size.h = fixed(22.0);
     n.flex.gap = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
     // On exactly while the panel shows the reports; the dot of a new one is apart from it.
     n.style.fill = Some(super::widgets::toggle_fill(open));
-    n.behave.tooltip = Some(if open { "Hide the reports" } else if unread { "Show the reports: a new one came" } else { "Show the reports" }.into());
+    n.behave.tooltip = Some(if open { tr("Hide the reports") } else if unread { tr("Show the reports: a new one came") } else { tr("Show the reports") }.into_owned());
     if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
     if unread {
         let mut dot = Node::new(dot_key(), Kind::Row);
@@ -627,11 +628,11 @@ impl Ui {
             // The reports of the session not seen yet: one toast tells them all, and a later one takes its place.
             let unseen: Vec<&Report> = self.reports.list(&session).iter().filter(|r| !r.read).collect();
             let what = match unseen.as_slice() {
-                [one] => format!("Report from {}: {}", name.as_deref().unwrap_or(&session), one.input.title),
-                many => format!("{} reports from {}", many.len().max(ids.len()), name.as_deref().unwrap_or(&session)),
+                [one] => trf("Report from {0}: {1}", &[&name.as_deref().unwrap_or(&session), &one.input.title]),
+                many => trf("{0} reports from {1}", &[&many.len().max(ids.len()), &name.as_deref().unwrap_or(&session)]),
             };
             // The button names the session, not a row: the row is found when it is pressed, in whatever project it is.
-            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_panel(&session, cx); }) } });
+            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: tr("Show").into_owned(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_panel(&session, cx); }) } });
             if self.toasts.push_topic(what, button, format!("report {session}"), cx.now()) { self.rebuild(cx); }
         }
         self.rebuild(cx);
@@ -894,7 +895,7 @@ impl Ui {
     /// text has the same menu (`chat.rs`).
     pub(super) fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
         let copy = self.right_select().selected().is_some();
-        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item("Copy", super::menu::Act::ReportCopy, copy), super::menu::item("Select All", super::menu::Act::ReportSelectAll, true)], actions: false, sends: false, width: super::menu::WIDTH });
+        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item(tr_key("Copy"), super::menu::Act::ReportCopy, copy), super::menu::item(tr_key("Select All"), super::menu::Act::ReportSelectAll, true)], actions: false, sends: false, width: super::menu::WIDTH });
         self.rebuild(cx);
     }
     /// An item of the text's menu.

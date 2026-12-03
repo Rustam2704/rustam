@@ -20,6 +20,7 @@ use super::menu::{Item, Target};
 use super::text::rgba;
 use super::view::dimmed;
 use super::widgets::{MUTED, TEXT, fill, fixed, text};
+use crate::i18n::tr;
 
 /// The height of the bar (the rail's plate sits in a row of the same height).
 pub const BAR: f32 = 48.0;
@@ -177,8 +178,11 @@ impl Strip {
         }
         changed
     }
-    pub fn name(&self) -> &str { self.info.as_ref().map_or("Account", |i| i.name.as_str()) }
-    pub fn letter(&self) -> String { self.name().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "A".into()) }
+    /// The name the bar and the head show: the signed-in name, else the word "Account" in the window's language.
+    fn shown_name(&self) -> std::borrow::Cow<'_, str> {
+        match &self.info { Some(i) => std::borrow::Cow::Borrowed(i.name.as_str()), None => tr("Account") }
+    }
+    pub fn letter(&self) -> String { self.shown_name().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "A".into()) }
     fn plan(&self) -> &str { self.info.as_ref().map_or("", |i| i.plan.as_str()) }
     fn email(&self) -> &str { self.info.as_ref().map_or("", |i| i.email.as_str()) }
     /// The menu opens (true when the screen changed).
@@ -215,7 +219,7 @@ impl Strip {
     /// The bar of the project column: the plate, the name and the plan (the plan line is left out when there is none).
     /// In the rail only the plate is left.
     pub fn bar(&self, rail: bool, dot: bool) -> Node {
-        let tooltip = if self.email().is_empty() { self.name().to_string() } else { self.email().to_string() };
+        let tooltip = if self.email().is_empty() { self.shown_name().into_owned() } else { self.email().to_string() };
         let hover = Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None };
         let behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tooltip), ..Behave::default() };
         if rail {
@@ -239,7 +243,7 @@ impl Strip {
         bar.children.push(self.badge(bar_key().child_text("badge"), 28.0, dot));
         let mut labels = Node::new(bar_key().child_text("labels"), Kind::Col);
         labels.size.w = fill();
-        labels.children.push(text(bar_key().child_text("name"), self.name(), TEXT, 13.0, true));
+        labels.children.push(text(bar_key().child_text("name"), self.shown_name(), TEXT, 13.0, true));
         if !self.plan().is_empty() { labels.children.push(text(bar_key().child_text("plan"), self.plan(), MUTED, 11.0, true)); }
         bar.children.push(labels);
         // The chevron says which way the bar goes: up to open the menu, down to close it.
@@ -257,7 +261,7 @@ impl Strip {
         head.children.push(self.badge(key.child_text("badge"), 32.0, false));
         let mut labels = Node::new(key.child_text("labels"), Kind::Col);
         labels.size.w = fill();
-        labels.children.push(text(key.child_text("name"), self.name(), TEXT, 13.0, true));
+        labels.children.push(text(key.child_text("name"), self.shown_name(), TEXT, 13.0, true));
         if !self.email().is_empty() { labels.children.push(text(menu_key().child_text("email"), self.email(), MUTED, 11.0, true)); }
         head.children.push(labels);
         if !self.plan().is_empty() {
@@ -292,11 +296,11 @@ impl Strip {
         for (k, item) in window.iter().enumerate() {
             if k == 0 { panel.children.push(separator(menu_key().child_text("separator"))); }
             if starts_group(item.label) { panel.children.push(separator(menu_key().child_text("separator").child_number(k as u64))); }
-            let row = menu_row(item_key(rows.len() + k), item.label, item_icon(item.label));
+            let row = menu_row(item_key(rows.len() + k), &tr(item.label), item_icon(item.label));
             if item.act.is_some() { panel.children.push(row); continue; }
             // Dimmed to the eye; one that knows why still takes the click, to say so (as `menu.rs` `item_node`).
             let mut row = dimmed(row);
-            if let Some(why) = item.why { row.behave.disabled = false; row.behave.click = true; row.behave.tooltip = Some(why.into()); }
+            if let Some(why) = item.why { row.behave.disabled = false; row.behave.click = true; row.behave.tooltip = Some(tr(why).into_owned()); }
             panel.children.push(row);
         }
         let separators = 1 + usize::from(!window.is_empty()) + window.iter().filter(|i| starts_group(i.label)).count();
@@ -318,7 +322,7 @@ impl super::Ui {
     /// The account's own items as the window stands now: the update rows, then "Settings…".
     pub(super) fn account_rows(&self) -> Vec<Row> {
         let mut rows = self.update.rows();
-        rows.push(Row::new("Settings…", Act::Settings, "emblem-system-symbolic"));
+        rows.push(Row::new(tr("Settings…"), Act::Settings, "emblem-system-symbolic"));
         rows
     }
     /// The bar or the window of limits is open.
@@ -363,7 +367,7 @@ impl super::Ui {
         match window[k - rows.len()] {
             Item { act: Some(act), .. } => { self.account.close(); self.run_act(act, Target::Window, cx); }
             // A dimmed item that knows why says so; the menu stays (the old menu's rule, `menu.rs` `choose_item`).
-            Item { act: None, why: Some(why), .. } => self.toast(why, cx),
+            Item { act: None, why: Some(why), .. } => self.toast(tr(why), cx),
             Item { act: None, why: None, .. } => return Some(false),
         }
         Some(true)

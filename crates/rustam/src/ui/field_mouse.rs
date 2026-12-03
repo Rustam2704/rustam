@@ -168,10 +168,11 @@ impl Ui {
     /// Emoji" has no chooser here). Cut, Copy and Delete are dimmed without a selection, Select All in an empty field.
     fn open_field_menu(&mut self, f: FieldId, at: Point, cx: &mut Cx) -> bool {
         use super::menu::{Act, Menu, Target, WIDTH, item};
+        use crate::i18n::tr_key;
         let Some((editor, _)) = self.field_editor(f) else { return false };
         let (selected, any) = (editor.selected_text().is_some_and(|s| !s.is_empty()), !editor.text().is_empty());
-        let items = vec![item("Cut", Act::FieldCut, selected), item("Copy", Act::FieldCopy, selected), item("Paste", Act::FieldPaste, true),
-            item("Delete", Act::FieldDelete, selected), item("Select All", Act::FieldSelectAll, any)];
+        let items = vec![item(tr_key("Cut"), Act::FieldCut, selected), item(tr_key("Copy"), Act::FieldCopy, selected), item(tr_key("Paste"), Act::FieldPaste, true),
+            item(tr_key("Delete"), Act::FieldDelete, selected), item(tr_key("Select All"), Act::FieldSelectAll, any)];
         self.show_menu(Menu { anchor: at, around: None, target: Target::Field, items, actions: false, sends: false, width: WIDTH });
         self.rebuild(cx);
         true

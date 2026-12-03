@@ -34,13 +34,14 @@ use super::view::{Held, selected_card, selected_terminal};
 use crate::app::Cx;
 use crate::wl::Win;
 use calloop::LoopHandle;
+use crate::i18n::{tr, tr_key, trf};
 
 /// Columns, rows and cell size of a terminal that was never shown.
 const DEFAULT_SIZE: (u16, u16, u16, u16) = (138, 53, 10, 20);
 /// How long after the last change the state file is written (the old hub's `schedule_save`: 500 ms, moved by each change).
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// What the row of a dead tab's reader says under its name (the old hub's reader tab).
-pub const READ_ONLY: &str = "Read-only";
+pub const READ_ONLY: &str = tr_key("Read-only");
 /// The smallest window the window itself allows (`set_min_size` of `wl/window.rs`).
 const MIN_WINDOW: [u32; 2] = [crate::wl::MIN_SIZE.0, crate::wl::MIN_SIZE.1];
 
@@ -94,8 +95,8 @@ impl Default for Hooks {
     fn default() -> Self {
         // The window gives the plugin hook its folders (`Ui::with_places`, `live_data`); a bare `Hooks` has none.
         Self { plugin: std::sync::Arc::new(|| None), start: Box::new(rustam_client::launch::start_session_nowait), journal: Box::new(rustam_client::journal::read_session), send: None, stop: Box::new(rustam_client::units::stop_session),
-            reference: Box::new(|_| Err("the window has no data source".to_owned())),
-            continued: Box::new(|_| Err("the window has no data source".to_owned())),
+            reference: Box::new(|_| Err(tr("the window has no data source").into_owned())),
+            continued: Box::new(|_| Err(tr("the window has no data source").into_owned())),
             focus: Box::new(rustam_client::focus::activate_window_for),
             pick: Box::new(super::picker::portal_pick),
             reconnect: None,
@@ -125,7 +126,7 @@ impl Waiting {
     /// page at once and started the process behind it): the launch name, working, in the start's project. Its second
     /// line says the start (`data::STARTING`): nothing runs yet, and what the program does comes with its session.
     fn row(&self) -> SessionRow {
-        SessionRow { id: stable_id(self.shown()), project_id: self.project_id, name: self.launch_name.clone(), subtitle: super::data::STARTING.into(), live: true, status: Status::Working,
+        SessionRow { id: stable_id(self.shown()), project_id: self.project_id, name: self.launch_name.clone(), subtitle: tr(super::data::STARTING).into_owned(), live: true, status: Status::Working,
             time: String::new(), terminal: Some(self.shown().to_owned()), card: None, own: None, transcript: None, claude: None, foreign_pid: None }
     }
 }
@@ -142,21 +143,21 @@ impl Dead {
     }
     fn card(&self, claude_bin: &str) -> Card {
         let tab = &self.tab;
-        let mut lines = vec![format!("program: {}", tab.program), format!("folder: {}", tab.project.display())];
+        let mut lines = vec![trf("program: {0}", &[&tab.program]), trf("folder: {0}", &[&tab.project.display()])];
         match &self.record {
-            None => lines.push("reading the journal…".into()),
+            None => lines.push(tr("reading the journal…").into_owned()),
             Some(Ok(Some(r))) => {
                 lines.push(match &r.ended {
                     Some((time, reason)) => format!("{}: {}", clock(*time), reason_words(reason, r.state.as_ref())),
-                    None => "cut off with no end record (a reboot or a crash)".into(),
+                    None => tr("cut off with no end record (a reboot or a crash)").into_owned(),
                 });
                 if let Some((time, alive)) = &r.alive {
                     let names: Vec<_> = alive.processes.iter().map(|p| p.comm.as_str()).collect();
-                    lines.push(if names.is_empty() { format!("last process list, {}: empty", clock(*time)) } else { format!("last process list, {}: {}", clock(*time), names.join(", ")) });
+                    lines.push(if names.is_empty() { trf("last process list, {0}: empty", &[&clock(*time)]) } else { trf("last process list, {0}: {1}", &[&clock(*time), &names.join(", ")]) });
                 }
             }
-            Some(Ok(None)) => lines.push("no records in the journal".into()),
-            Some(Err(error)) => lines.push(format!("no records in the journal (could not read the journal: {error})")),
+            Some(Ok(None)) => lines.push(tr("no records in the journal").into_owned()),
+            Some(Err(error)) => lines.push(trf("no records in the journal (could not read the journal: {0})", &[&error])),
         }
         let id = self.resume_id();
         let screen = match &self.record { Some(Ok(Some(r))) => r.last_screen.as_ref().map(|s| super::model::ScreenRef::new(&tab.session, s).with_font_scale(self.font_scale)), _ => None };
@@ -182,21 +183,21 @@ fn attached_job(program: &str) -> Option<&str> {
 /// The toast of a launch's daemon that did not start: what did not start, that the session runs all the same, and who
 /// raises the daemon now.
 fn daemon_failed_words(failure: &rustam_client::launch::DaemonFailure) -> String {
-    let (daemon, raiser) = if failure.unit == rustam_proto::names::CODEX_DAEMON_UNIT { ("Codex daemon", "Codex starts its own server")
-        } else if failure.unit == rustam_proto::names::CLAUDE_DAEMON_UNIT { ("Claude Code daemon", "Claude Code starts its own daemon")
-        } else { (failure.unit.as_str(), "the program starts its own") };
-    format!("The {daemon} did not start ({}). The session started anyway: {raiser}.", failure.why)
+    let (daemon, raiser): (std::borrow::Cow<str>, std::borrow::Cow<str>) = if failure.unit == rustam_proto::names::CODEX_DAEMON_UNIT { (tr("Codex daemon"), tr("Codex starts its own server"))
+        } else if failure.unit == rustam_proto::names::CLAUDE_DAEMON_UNIT { (tr("Claude Code daemon"), tr("Claude Code starts its own daemon"))
+        } else { (failure.unit.as_str().into(), tr("the program starts its own")) };
+    trf("The {0} did not start ({1}). The session started anyway: {2}.", &[&daemon, &failure.why, &raiser])
 }
 fn clock(time: SystemTime) -> String { chrono::DateTime::<chrono::Local>::from(time).format("%d.%m %H:%M:%S").to_string() }
 fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
     match reason {
         "ProgramExited" => match state {
-            Some(ProgramState::Exited { code: Some(code), .. }) => format!("the program exited with code {code}"),
-            Some(ProgramState::Exited { code: None, signal: Some(signal) }) => format!("the program was killed by signal {signal}"),
-            _ => "the program exited".into(),
+            Some(ProgramState::Exited { code: Some(code), .. }) => trf("the program exited with code {0}", &[code]),
+            Some(ProgramState::Exited { code: None, signal: Some(signal) }) => trf("the program was killed by signal {0}", &[signal]),
+            _ => tr("the program exited").into_owned(),
         },
-        "KilledAll" => "ended together with its processes".into(),
-        "ViewedAfterExit" => "the program exited, the window saw it".into(),
+        "KilledAll" => tr("ended together with its processes").into_owned(),
+        "ViewedAfterExit" => tr("the program exited, the window saw it").into_owned(),
         other => other.into(),
     }
 }
@@ -292,7 +293,7 @@ impl Link {
     pub(super) fn starting(&self) -> Option<&str> { self.waiting.as_ref().map(Waiting::shown) }
     /// Why nothing can start now: an earlier launch is unresolved, or the window has no state file (the sample).
     pub(super) fn cannot_start(&self) -> Option<&'static str> {
-        if self.waiting.is_some() { Some("An earlier session is still starting") } else if self.store.is_none() { Some("This window has no state file: sessions cannot be started here") } else { None }
+        if self.waiting.is_some() { Some(tr_key("An earlier session is still starting")) } else if self.store.is_none() { Some(tr_key("This window has no state file: sessions cannot be started here")) } else { None }
     }
     /// A launch name that a tab of the state file still has in one of these folders and whose session is not dead.
     pub(super) fn name_in_use(&self, dirs: &[&Path], name: &str) -> bool {
@@ -456,7 +457,7 @@ impl Ui {
             if let Some(c) = conversation.as_deref() {
                 if live_reader_row(model, c).is_some() { continue; }
                 let reader = model.sessions.iter().find(|s| s.terminal.is_some() && s.claude.as_deref() == Some(c) && s.transcript.is_some()).map(|live| SessionRow {
-                    id: stable_id(&reader_session(c)), project_id: live.project_id, name: live.name.clone(), subtitle: READ_ONLY.into(), live: true, status: Status::Gone,
+                    id: stable_id(&reader_session(c)), project_id: live.project_id, name: live.name.clone(), subtitle: tr(READ_ONLY).into_owned(), live: true, status: Status::Gone,
                     time: String::new(), terminal: None, card: None, own: None, transcript: live.transcript.clone(), claude: Some(c.to_string()), foreign_pid: None });
                 if let Some(reader) = reader { model.readers.insert(reader.id); model.sessions.push(reader); continue; }
             }
@@ -464,7 +465,7 @@ impl Ui {
             // `/rename` in Claude Code), else by the name the tab was started with.
             let name = self.data.as_ref().map_or_else(|| dead.tab.launch_name.clone(), |data| data.tab_name(conversation.as_deref(), &dead.tab.launch_name));
             let card = Card { title: name.clone(), ..dead.card(&self.settings.claude_bin) };
-            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name, subtitle: super::data::ENDED.into(),
+            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name, subtitle: tr(super::data::ENDED).into_owned(),
                 live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(card), own: None, transcript: None, claude: None, foreign_pid: None });
         }
         self.order_tabs(model);
@@ -492,7 +493,7 @@ impl Ui {
                 .and_then(|c| reader_place.get(&(row.project_id, c.clone())).copied());
             // The reader of a dead tab is that tab: an open row, "Read-only" under its name (the old hub's reader tab,
             // `workspace.rs:415`).
-            if own.is_none() && read.is_some() { row.live = true; row.subtitle = READ_ONLY.into(); readers.push(row.id); }
+            if own.is_none() && read.is_some() { row.live = true; row.subtitle = tr(READ_ONLY).into_owned(); readers.push(row.id); }
             let project = rank.get(&row.project_id).copied().unwrap_or(usize::MAX);
             let key = match own.or(read) { Some((position, index)) => (project, 0, position, index), None => (project, 1, 0, i) };
             (key, row)
@@ -612,7 +613,7 @@ impl Ui {
         let Some(store) = self.link.store.as_mut() else { return false };
         match store.flush() {
             Ok(written) => { self.link.notes.write = None; self.refresh_note(); written }
-            Err(error) => { self.link.notes.write = Some(format!("Could not write the state file: {error}")); self.refresh_note(); false }
+            Err(error) => { self.link.notes.write = Some(trf("Could not write the state file: {0}", &[&error])); self.refresh_note(); false }
         }
     }
     /// The save time, when one waits (one of the times the window reads, `Ui::due`).
@@ -1017,7 +1018,7 @@ impl Ui {
         self.asks_lost(id);
         if let Some((_, _, reader)) = self.link.reader_sent.take_if(|(s, _, _)| s == id) {
             self.reader.compose_failed(reader);
-            out.toast = Some(format!("The message may not have reached the session: {why}"));
+            out.toast = Some(trf("The message may not have reached the session: {0}", &[&why]));
             out.changed = true;
         }
     }
@@ -1122,7 +1123,7 @@ impl Ui {
         crate::timing::mark(format_args!("launch: begin {program:?}"));
         let ids = match rustam_client::launch::start_ids() {
             Ok(ids) => ids,
-            Err(error) => { self.link.notes.launch = Some(format!("Could not start the session: {error}")); self.refresh_note(); self.toast_error(format!("Could not start the session: {error}"), cx); return true; }
+            Err(error) => { self.link.notes.launch = Some(trf("Could not start the session: {0}", &[&error])); self.refresh_note(); self.toast_error(trf("Could not start the session: {0}", &[&error]), cx); return true; }
         };
         self.link.notes.launch = None;
         // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
@@ -1188,7 +1189,7 @@ impl Ui {
     }
     /// A failed trust write is the launch note; the start goes on (as in the old hub).
     fn trusted(&mut self, dir: &Path, result: io::Result<bool>) {
-        if let Err(error) = result { self.link.notes.launch = Some(format!("Could not record folder trust for {}: {error}", dir.display())); }
+        if let Err(error) = result { self.link.notes.launch = Some(trf("Could not record folder trust for {0}: {1}", &[&dir.display(), &error])); }
     }
     /// The start of the session the window waits for (`link.waiting` gets its ticket). It goes to the client's worker
     /// over the window's own bus connection and the window's loop goes on; the answer is `SessionEvent::Started` of this
@@ -1227,13 +1228,13 @@ impl Ui {
         let foreign = self.model.sessions.iter().filter(|r| r.terminal.is_none() && r.claude.as_deref() == Some(conversation)).find_map(|r| r.foreign_pid)
             .filter(|pid| rustam_data::sys::proc::alive(*pid, None));
         if let Some(pid) = foreign {
-            let show = super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui, _| { ui.show_window_of(pid); }) };
-            self.toast_button_with(format!("This conversation is running in another terminal (pid {pid})"), false, Some(show), cx);
+            let show = super::toast::ToastButton { label: tr("Show").into_owned(), action: Box::new(move |ui, _| { ui.show_window_of(pid); }) };
+            self.toast_button_with(trf("This conversation is running in another terminal (pid {0})", &[&pid]), false, Some(show), cx);
             return true;
         }
         let bg = self.running_bg().into_iter().find(|b| b.session_id.as_deref() == Some(conversation)).map(|b| b.id);
         if let Some(bg_id) = bg {
-            self.toast(format!("This conversation is running as background session {bg_id}"), cx);
+            self.toast(trf("This conversation is running as background session {0}", &[&bg_id]), cx);
             return true;
         }
         false
@@ -1331,7 +1332,7 @@ impl Ui {
             }
             SessionEvent::StartFailed(job) => {
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.is_job(*job)) {
-                    self.launch_failed(&waiting, format!("Could not start the session: {}", StartError::JobFailed), &mut out);
+                    self.launch_failed(&waiting, trf("Could not start the session: {0}", &[&StartError::JobFailed]), &mut out);
                 }
             }
             // The unit is up and its socket did not take this window: a start waited for is over; a session shown says
@@ -1340,7 +1341,7 @@ impl Ui {
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
                     // As in the old hub, a session this window started does not run on without its tab (its spawn callback
                     // stops a process whose tab is gone: "do not leave an orphan"): its unit is stopped.
-                    self.launch_failed(&waiting, format!("Could not connect to the new session: {reason}; its unit is stopped"), &mut out);
+                    self.launch_failed(&waiting, trf("Could not connect to the new session: {0}; its unit is stopped", &[&reason]), &mut out);
                     self.stop_unit(id);
                 } else if self.model.sessions.iter().any(|s| s.terminal.as_deref() == Some(id.as_str())) {
                     self.state.bars.lost(id, reason);
@@ -1352,7 +1353,7 @@ impl Ui {
             // goes with its unit (`Removed`).
             SessionEvent::Disconnected { id, reason, ending } => {
                 if self.state.bars.disconnected(id, reason, !*ending) { self.after_close_dropped(id); }
-                self.answers_lost(id, &format!("the connection closed ({reason})"), &mut out);
+                self.answers_lost(id, &trf("the connection closed ({0})", &[&reason]), &mut out);
                 out.changed = true;
             }
             // The session manager left the bus: a line in the window's log; nothing here waits on it (a start on its way
@@ -1374,7 +1375,7 @@ impl Ui {
             // The answer to the budget given: its failure is said (the slice then runs on without it, or not at all).
             SessionEvent::BudgetSet(result) => {
                 out.changed |= self.state.memory.set_raising(false);
-                if let Err(why) = result { eprintln!("rustam: memory budget: {why}"); out.toast = Some(format!("Could not set the memory budget: {why}")); }
+                if let Err(why) = result { eprintln!("rustam: memory budget: {why}"); out.toast = Some(trf("Could not set the memory budget: {0}", &[&why])); }
             }
             // The work slice's reading: the strip, the list and the rows' marks change when what they show did.
             SessionEvent::Budget(budget) => out.changed |= self.memory_told(*budget, None),
@@ -1385,12 +1386,12 @@ impl Ui {
             SessionEvent::Removed(id, last) => {
                 // A start whose session ended before this window was attached to it (A4-01): the launch is over.
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
-                    self.launch_failed(&waiting, "Could not start the session: it ended before it came up".to_owned(), &mut out);
+                    self.launch_failed(&waiting, tr("Could not start the session: it ended before it came up").into_owned(), &mut out);
                 }
-                self.answers_lost(id, "the session ended", &mut out);
+                self.answers_lost(id, &tr("the session ended"), &mut out);
                 // A paste its terminal asked and the board has not answered goes with the session (`Askers::session_gone`).
                 if self.pastes.session_gone(id) && out.toast.is_none() {
-                    out.toast = Some(super::conversation::paste_not_reached(&self.paste_tab_name(id), "the session ended"));
+                    out.toast = Some(super::conversation::paste_not_reached(&self.paste_tab_name(id), &tr("the session ended")));
                 }
                 let by_owner = self.state.bars.closed_by_owner(id);
                 self.state.bars.forget(id);
@@ -1450,7 +1451,7 @@ impl Ui {
                         }
                     },
                     Err(error) => if let Some(waiting) = self.link.waiting.take_if(|w| w.ticket == *ticket && w.session.is_none()) {
-                        self.launch_failed(&waiting, format!("Could not start the session: {error}"), &mut out);
+                        self.launch_failed(&waiting, trf("Could not start the session: {0}", &[&error]), &mut out);
                     },
                 }
             }
@@ -1458,12 +1459,12 @@ impl Ui {
             SessionEvent::DaemonFailed(failure) => out.toast = Some(daemon_failed_words(failure)),
             SessionEvent::Stopped(id, result) => {
                 self.state.bars.stopping(id, false);
-                if let Err(error) = result { self.set_command_note(Some(format!("Could not stop {id}: {error}"))); }
+                if let Err(error) = result { self.set_command_note(Some(trf("Could not stop {0}: {1}", &[&id, &error]))); }
                 // A unit of the work slice (`memory.rs` "Stop") leaves the list; the list is read again.
                 self.memory_stopped(id, result.is_ok());
                 out.changed = true;
             }
-            SessionEvent::Focused(result) => self.set_command_note(result.as_ref().err().map(|e| format!("Could not bring the window forward: {e}"))),
+            SessionEvent::Focused(result) => self.set_command_note(result.as_ref().err().map(|e| trf("Could not bring the window forward: {0}", &[e]))),
             // The journal's record of a dead tab: its card says it, and the strip over its last screen knows its conversation.
             SessionEvent::Journal(id, record) => {
                 // The conversation the session ran, as the session itself journaled it when it learned it: the reader of

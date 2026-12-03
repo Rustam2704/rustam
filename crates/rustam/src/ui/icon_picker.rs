@@ -23,6 +23,7 @@ use super::text::rgba;
 use super::view::project_key;
 use super::widgets::{ACCENT, MUTED, fixed, text_button};
 use crate::app::{Cx, Pasted};
+use crate::i18n::{tr, tr_key, trf};
 use crate::wl::input::InputEvent;
 
 // Verified with ls /usr/share/icons/Adwaita/symbolic/*/<name>.svg for every entry (81 found). — the old hub's set.
@@ -70,13 +71,13 @@ pub const PROJECT_EMOJI: &[(&str, &str)] = &[
 ];
 
 /// The texts of the old hub.
-const SEARCH_PLACEHOLDER: &str = "Search icons or emoji";
-const CUSTOM_PLACEHOLDER: &str = "Paste an emoji and press Enter";
+const SEARCH_PLACEHOLDER: &str = tr_key("Search icons or emoji");
+const CUSTOM_PLACEHOLDER: &str = tr_key("Paste an emoji and press Enter");
 /// The custom emoji field holds at most this many characters (`set_max_length(12)`).
 const CUSTOM_MAX: usize = 12;
-const NOT_LOCAL: &str = "Choose a local image file";
-const READ_ONLY: &str = "Registry is read-only";
-const NOT_IMAGE: &str = "Choose a PNG, SVG, or JPEG image";
+const NOT_LOCAL: &str = tr_key("Choose a local image file");
+const READ_ONLY: &str = tr_key("Registry is read-only");
+const NOT_IMAGE: &str = tr_key("Choose a PNG, SVG, or JPEG image");
 
 /// The sizes of the old hub's popover: 12 px around, 8 between the parts, a grid of 8 per line in 390 x 310 with 4
 /// between the buttons, 34 px icons.
@@ -222,7 +223,7 @@ pub(super) fn search_icons(n: &mut Node, key: Key, filled: bool) {
     n.children.insert(0, super::theme_icons::symbol(key.child_text("icon"), "system-search-symbolic", "⌕", MUTED));
     if filled {
         let mut clear = super::theme_icons::symbol(clear_key(key), "edit-clear-symbolic", "✕", MUTED);
-        clear.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some("Clear".into()), ..Behave::default() };
+        clear.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tr("Clear").into_owned()), ..Behave::default() };
         n.children.push(clear);
     }
 }
@@ -281,20 +282,20 @@ fn branch(p: &Popup, window: f32) -> Node {
     col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(p.at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
-    col.children.push(search_field(search_key(), m.grid, &p.search, p.field == Field::Search, SEARCH_PLACEHOLDER));
+    col.children.push(search_field(search_key(), m.grid, &p.search, p.field == Field::Search, &tr(SEARCH_PLACEHOLDER)));
     let mut tabs = Node::new(Key::from_text("icon-tabs"), Kind::Row);
     tabs.size.w = fixed(m.grid); tabs.size.h = fixed(LINE);
     tabs.flex = Flex { justify: Justify::Center, ..Flex::default() };
-    tabs.children = vec![tab(Page::Icons, "Icons", p.page), tab(Page::Emoji, "Emoji", p.page)];
+    tabs.children = vec![tab(Page::Icons, &tr("Icons"), p.page), tab(Page::Emoji, &tr("Emoji"), p.page)];
     col.children.push(tabs);
     col.children.push(grid(p.page, &p.search.text(), m));
-    col.children.push(field(custom_key(), &p.custom, p.field == Field::Custom, CUSTOM_PLACEHOLDER, m.grid));
+    col.children.push(field(custom_key(), &p.custom, p.field == Field::Custom, &tr(CUSTOM_PLACEHOLDER), m.grid));
     // Side by side as the old hub's two buttons; one under the other, each as wide as the popover, where they do not fit.
     let mut actions = Node::new(Key::from_text("icon-actions"), if m.stacked { Kind::Col } else { Kind::Row });
     actions.size.w = fixed(m.grid); actions.size.h = fixed(if m.stacked { 2.0 * LINE + ACTION_GAP } else { LINE });
     actions.flex.gap = ACTION_GAP;
-    for (key, label) in [(file_key(), "Image file…"), (reset_key(), "Reset to initials")] {
-        let mut b = text_button(key, label);
+    for (key, label) in [(file_key(), tr("Image file…")), (reset_key(), tr("Reset to initials"))] {
+        let mut b = text_button(key, &label);
         b.size.w = fixed(if m.stacked { m.grid } else { ACTION_W }); b.size.h = fixed(LINE);
         actions.children.push(b);
     }
@@ -375,7 +376,7 @@ impl Ui {
     /// The badge `icon` written for the project in `dir`; written, the chooser closes. An error is the old hub's
     /// message "Could not set icon: …" and the chooser stays.
     fn icon_apply(&mut self, dir: &Path, icon: Option<String>, cx: &mut Cx) -> bool {
-        if self.registry_call("Could not set icon", cx, |sink| sink.set_icon(dir, icon)) { self.icon_close(cx); }
+        if self.registry_call(&tr("Could not set icon"), cx, |sink| sink.set_icon(dir, icon)) { self.icon_close(cx); }
         true
     }
     /// A click in the popup; `None` when the key is not one of its parts.
@@ -414,11 +415,11 @@ impl Ui {
     }
     /// "Image file…": the system's file chooser (the old hub's title and filter); its answer comes to `icon_answer`.
     fn icon_ask_file(&mut self, dir: PathBuf, cx: &mut Cx) {
-        let filter = Filter { name: "Images (PNG, SVG, JPEG)".into(), patterns: ["image/png", "image/svg+xml", "image/jpeg"].into_iter().map(|m| Pattern::Mime(m.into())).collect() };
-        match self.pick_ask(Request::file("Choose project icon", None, vec![filter])) {
+        let filter = Filter { name: tr("Images (PNG, SVG, JPEG)").into_owned(), patterns: ["image/png", "image/svg+xml", "image/jpeg"].into_iter().map(|m| Pattern::Mime(m.into())).collect() };
+        match self.pick_ask(Request::file(&tr("Choose project icon"), None, vec![filter])) {
             // A request asked before is replaced: its owner's side goes, so its system window is closed.
             Some((id, owner)) => self.icon_picker.waiting = Some((id, dir, owner)),
-            None => self.toast_error("Could not open the file chooser: the window is not attached to its loop", cx),
+            None => self.toast_error(tr("Could not open the file chooser: the window is not attached to its loop"), cx),
         }
     }
     /// The file chooser's answer to the request this chooser waits for (see `picker.rs`).
@@ -433,12 +434,12 @@ impl Ui {
     fn icon_file(&mut self, dir: &Path, answer: Answer, cx: &mut Cx) {
         let source = match answer {
             Answer::Cancelled => return,
-            Answer::Failed(error) if error.starts_with("not a file URI") => return self.toast_error(NOT_LOCAL, cx),
-            Answer::Failed(error) => return self.toast_error(format!("Could not open the file chooser: {error}"), cx),
+            Answer::Failed(error) if error.starts_with("not a file URI") => return self.toast_error(tr(NOT_LOCAL), cx),
+            Answer::Failed(error) => return self.toast_error(trf("Could not open the file chooser: {0}", &[&error]), cx),
             Answer::Chosen(path) => path,
         };
-        let Some(icons) = self.registry.icons_dir().map(Path::to_path_buf).filter(|_| self.registry_writable()) else { return self.toast_error(READ_ONLY, cx) };
-        let Some(ext) = image_ext(&source) else { return self.toast_error(NOT_IMAGE, cx) };
+        let Some(icons) = self.registry.icons_dir().map(Path::to_path_buf).filter(|_| self.registry_writable()) else { return self.toast_error(tr(READ_ONLY), cx) };
+        let Some(ext) = image_ext(&source) else { return self.toast_error(tr(NOT_IMAGE), cx) };
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         // A file of any size: copied on the registry's worker; its answer is `icon_copied` (at once without a loop).
         let project = dir.to_path_buf();
@@ -449,7 +450,7 @@ impl Ui {
     pub(super) fn icon_copied(&mut self, dir: &Path, result: Result<PathBuf, String>, cx: &mut Cx) {
         match result {
             Ok(target) => { self.icon_apply(dir, Some(format!("file:{}", target.display())), cx); }
-            Err(e) => self.toast_error(format!("Could not copy image: {e}"), cx),
+            Err(e) => self.toast_error(trf("Could not copy image: {0}", &[&e]), cx),
         }
     }
     /// Enter in the custom field: a value with no blank is written as an emoji (the old hub's rule).

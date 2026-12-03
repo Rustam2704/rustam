@@ -20,6 +20,7 @@ use super::text::rgba;
 use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, text};
 use crate::app::Cx;
 use crate::wl::input::Modifiers;
+use crate::i18n::tr;
 
 pub const WIDTH: f32 = 420.0;
 /// The form of a new session holds paths: it is wider.
@@ -442,8 +443,8 @@ fn chooser_row(f: &Field, focus: usize, k: usize) -> Node {
     let mut row = Node::new(dialog_key().child_text("field-row").child_number(0), Kind::Row);
     row.size.w = fill(); row.size.h = fixed(FIELD_H);
     row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
-    row.children.push(field(field_n_key(0), focus == 0, &f.editor, f.placeholder));
-    row.children.push(button(k, "Choose…", false, focus == FOCUS_CHOOSE));
+    row.children.push(field(field_n_key(0), focus == 0, &f.editor, &tr(f.placeholder)));
+    row.children.push(button(k, &tr("Choose…"), false, focus == FOCUS_CHOOSE));
     row
 }
 /// The dialog as a modal branch over the root, in the upper third of the window, centred across.
@@ -464,7 +465,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, true));
             col.children.push(wrapped(dialog_key().child_text("label"), label.as_str(), MUTED));
             col.children.push(field(field_key(), *focus == 0, editor, ""));
-            buttons.push(button(0, "Cancel", false, *focus == 1));
+            buttons.push(button(0, &tr("Cancel"), false, *focus == 1));
             buttons.push(button(1, ok_label, false, *focus == 2));
         }
         // The page stays drawn under the question "Empty the hub trash?" (`settings_dialog::question_branch`); while it is
@@ -473,27 +474,27 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             let asking = page.asking.is_some();
             if page.list_busy || page.listing.is_some() {
                 col.children.push(scrolled(super::settings_dialog::restore_content(page), viewport, scale120));
-                buttons.push(button(0, "Cancel", false, page.focus == 0));
-                let restore = button(1, "Restore", false, page.focus == 1);
+                buttons.push(button(0, &tr("Cancel"), false, page.focus == 0));
+                let restore = button(1, &tr("Restore"), false, page.focus == 1);
                 buttons.push(if page.selected.is_some() { restore } else { super::view::dimmed(restore) });
             } else {
                 col.children.push(scrolled(super::settings_dialog::content(page), viewport, scale120));
-                let empty = button(0, "Empty…", true, !asking && page.focus == 0);
+                let empty = button(0, &tr("Empty…"), true, !asking && page.focus == 0);
                 buttons.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
-                let restore = button(2, "Restore…", false, !asking && page.focus == 2);
+                let restore = button(2, &tr("Restore…"), false, !asking && page.focus == 2);
                 buttons.push(if page.can_restore() { restore } else { super::view::dimmed(restore) });
-                buttons.push(button(1, "Close", false, !asking && page.focus == 1));
+                buttons.push(button(1, &tr("Close"), false, !asking && page.focus == 1));
             }
         },
         Dialog::Form(form) => {
-            col.children.push(text(dialog_key().child_text("title"), "New session", TEXT, 16.0, false));
+            col.children.push(text(dialog_key().child_text("title"), tr("New session"), TEXT, 16.0, false));
             for (k, f) in form.fields.iter().enumerate() {
-                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), f.label, MUTED, 12.0, false));
+                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), tr(f.label), MUTED, 12.0, false));
                 // The folder and its "Choose…" (button 4) stand in one row.
-                if k == 0 { col.children.push(chooser_row(f, form.focus, 4)); } else { col.children.push(field(field_n_key(k), form.focus == k, &f.editor, f.placeholder)); }
+                if k == 0 { col.children.push(chooser_row(f, form.focus, 4)); } else { col.children.push(field(field_n_key(k), form.focus == k, &f.editor, &tr(f.placeholder))); }
             }
-            col.children.push(wrapped(dialog_key().child_text("hint"), super::new_session::HINT, MUTED));
-            col.children.push(text(dialog_key().child_text("label-program"), "Program", MUTED, 12.0, false));
+            col.children.push(wrapped(dialog_key().child_text("hint"), &tr(super::new_session::HINT), MUTED));
+            col.children.push(text(dialog_key().child_text("label-program"), tr("Program"), MUTED, 12.0, false));
             let mut choices = flow(dialog_key().child_text("program"), vec![
                 choice(2, "Claude Code", form.program == Program::Claude, form.focus == 2 && form.program == Program::Claude),
                 choice(3, "Codex", form.program == Program::Codex, form.focus == 2 && form.program == Program::Codex),
@@ -506,31 +507,31 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 e.size.w = fill();
                 col.children.push(e);
             }
-            buttons.push(button(0, "Cancel", false, form.focus == 3));
-            buttons.push(suggested(button(1, form.start_label(), false, form.focus == 4)));
+            buttons.push(button(0, &tr("Cancel"), false, form.focus == 3));
+            buttons.push(suggested(button(1, &tr(form.start_label()), false, form.focus == 4)));
         }
         Dialog::NewProject(form) => {
-            col.children.push(text(dialog_key().child_text("title"), "New project", TEXT, 16.0, false));
+            col.children.push(text(dialog_key().child_text("title"), tr("New project"), TEXT, 16.0, false));
             for (k, f) in form.fields.iter().enumerate() {
-                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), f.label, MUTED, 12.0, false));
+                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), tr(f.label), MUTED, 12.0, false));
                 // Each field stands in a row of its own: "Choose…" of the parent folder goes beside it.
                 let mut row = Node::new(dialog_key().child_text("field-row").child_number(k as u64), Kind::Row);
                 row.size.w = fill(); row.size.h = fixed(FIELD_H);
                 row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
-                row.children.push(field(field_n_key(k), form.focus == k, &f.editor, f.placeholder));
-                if k == 0 { row.children.push(button(3, "Choose…", false, form.focus == FOCUS_CHOOSE)); }
+                row.children.push(field(field_n_key(k), form.focus == k, &f.editor, &tr(f.placeholder)));
+                if k == 0 { row.children.push(button(3, &tr("Choose…"), false, form.focus == FOCUS_CHOOSE)); }
                 col.children.push(row);
             }
             col.children.push(wrapped(dialog_key().child_text("preview"), &form.preview, MUTED));
-            col.children.push(check(2, "Start a session", form.start_session, form.focus == 2));
+            col.children.push(check(2, &tr("Start a session"), form.start_session, form.focus == 2));
             if let Some(note) = &form.note {
                 col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { super::widgets::DANGER } else { TEXT }));
             }
             if let Some(why) = &form.denied {
                 col.children.push(wrapped(dialog_key().child_text("denied"), why, rgba(240, 138, 60)));
             }
-            buttons.push(button(0, "Cancel", false, form.focus == 3));
-            let create = suggested(button(1, form.create_label(), false, form.focus == 4));
+            buttons.push(button(0, &tr("Cancel"), false, form.focus == 3));
+            let create = suggested(button(1, &tr(form.create_label()), false, form.focus == 4));
             buttons.push(if form.denied.is_some() { super::view::dimmed(create) } else { create });
         }
     }

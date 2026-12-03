@@ -1,6 +1,7 @@
 //! What the window (`Ui`) does with the reader: the events it gives it, the clicks on its buttons, sending, the scripts'
 //! steps, the pointer on its text and fields, and the input method at its caret.
 use super::*;
+use crate::i18n::{tr, tr_known, trf};
 
 /// Ctrl+Shift with `=` / `+` (or the keypad's plus): 1; with `-` / `_` (keypad minus): -1; with Backspace: 0. `keys` are the keysym as typed,
 /// the key without Shift and the Latin key of the same place (for a layout that is not Latin).
@@ -162,7 +163,7 @@ impl Ui {
         match if again { self.reader.again() } else { self.reader.refresh() } {
             Refresh::Busy => false,
             Refresh::Asked => true,
-            Refresh::Unchanged => { self.toast("Nothing new in this conversation", cx); true }
+            Refresh::Unchanged => { self.toast(tr("Nothing new in this conversation"), cx); true }
         }
     }
     /// "Actions": the six items of the row's menu that act on the conversation, in a menu under the button.
@@ -194,13 +195,13 @@ impl Ui {
         if let Some(done) = running.and_then(|c| self.reader_send_live(row, &c, text.clone(), cx)) { return done; }
         if self.link.is_waiting() { return false; }
         let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == row).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else {
-            self.toast_error("This conversation has no id to resume", cx);
+            self.toast_error(tr("This conversation has no id to resume"), cx);
             return true;
         };
-        let Some(dir) = self.project_dir(project_id) else { self.toast_error("The project has no folder", cx); return true };
+        let Some(dir) = self.project_dir(project_id) else { self.toast_error(tr("The project has no folder"), cx); return true };
         self.launch_program(vec![self.settings.claude_bin.clone()], dir, project_id, None, Some(conversation), None, false, Some(text), cx);
         if !self.reader_start_sent(row) {
-            let why = self.state.note.clone().unwrap_or_else(|| "the session was not started".to_owned());
+            let why = self.state.note.clone().unwrap_or_else(|| tr("the session was not started").into_owned());
             self.toast_error(why, cx);
         }
         true
@@ -216,7 +217,7 @@ impl Ui {
                 Err(why) => {
                     // nothing is pasted: the node that asked replaces nothing
                     if self.pane.as_ref().is_some_and(|open| open.session == session) { self.with_pane(cx, |pane, _| pane.picture_not_saved()); }
-                    self.toast_error(why, cx);
+                    self.toast_error(tr_known(&why).into_owned(), cx);
                 }
             }
         }
@@ -232,7 +233,7 @@ impl Ui {
         }
         if !self.live_targets().iter().any(|(_, terminal, _)| terminal == session) {
             let name = self.paste_tab_name(session);
-            self.toast_error(format!("The paste did not reach {name}: its tab is closed (the picture is saved as {})", path.display()), cx);
+            self.toast_error(trf("The paste did not reach {0}: its tab is closed (the picture is saved as {1})", &[&name, &path.display()]), cx);
             return;
         }
         self.paste_into_left_terminal(session, crate::term::picture_path_text(path), true, cx);

@@ -18,6 +18,7 @@ use rustam_data::store::{BgSession, LiveSession, Project, SessionMeta, read_live
 use rustam_data::watch::{Event, Watch};
 use crate::wl::Win;
 use super::UiStats;
+use crate::i18n::{tr, tr_key, trf};
 use super::model::{BgRow, Model, OwnState, PermissionAsk, ProjectRow, SessionRow, Status};
 use super::search::{Index, ProjectText, SessionText};
 
@@ -31,10 +32,10 @@ fn path_id(path: &Path) -> u64 { stable_id(&path.display().to_string()) }
 pub fn ago(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
     let s = (now - then).num_seconds();
     match s {
-        i64::MIN..=59 => "now".into(),
-        60..=3599 => format!("{}m", s / 60),
-        3600..=86_399 => format!("{}h", s / 3600),
-        86_400..=604_799 => format!("{}d", s / 86_400),
+        i64::MIN..=59 => tr("now").into_owned(),
+        60..=3599 => trf("{0}m", &[&(s / 60)]),
+        3600..=86_399 => trf("{0}h", &[&(s / 3600)]),
+        86_400..=604_799 => trf("{0}d", &[&(s / 86_400)]),
         _ => then.format("%b %-d").to_string(),
     }
 }
@@ -46,7 +47,7 @@ fn clip(text: &str, max: usize) -> String {
 /// path, a project without a summary says how to get one, any other its summary.
 fn project_subtitle(path: &Path, summary: &str, home: Option<&str>) -> String {
     if home.is_some_and(|h| !h.is_empty() && path == Path::new(h)) { path.display().to_string() }
-    else if summary.trim().is_empty() { "No summary yet — Regenerate with Claude".to_string() }
+    else if summary.trim().is_empty() { tr("No summary yet — Regenerate with Claude").into_owned() }
     else { clip(summary, 120) }
 }
 fn home_short(path: &Path) -> String {
@@ -199,7 +200,7 @@ pub(super) fn permission_words(msg: &str) -> String {
     let line = msg.split_whitespace().collect::<Vec<_>>().join(" ");
     let asked = line.strip_prefix("approve ").unwrap_or(&line);
     let asked = asked.strip_prefix("Bash: ").unwrap_or(asked);
-    if asked.is_empty() { "a tool".into() } else { clip(asked, 300) }
+    if asked.is_empty() { tr("a tool").into_owned() } else { clip(asked, 300) }
 }
 fn rustam_dot(info: &SessionInfo) -> Option<Status> { session_dot(program_turn(info), &info.agents) }
 /// The work of a running program, one rule for every program (lead's decision w9-dot, owner 26.11, TASK.md 39: blue
@@ -218,11 +219,11 @@ fn program_turn(info: &SessionInfo) -> Option<Status> {
     }
 }
 /// What the second line of a fresh Claude Code session says while it waits for its first prompt.
-pub const FIRST_PROMPT: &str = "waiting for a prompt";
+pub const FIRST_PROMPT: &str = tr_key("waiting for a prompt");
 /// What the second line of a running program says when nothing more is known; a shell's command follows it by name.
-pub const RUNNING: &str = "running";
+pub const RUNNING: &str = tr_key("running");
 /// What the second line of a shell says while the shell holds its terminal.
-pub const AT_THE_PROMPT: &str = "at the prompt";
+pub const AT_THE_PROMPT: &str = tr_key("at the prompt");
 /// What a rustam session's program does, in words: the one source of the row's second line and of the bar above the
 /// terminal (p-crit4 B2: the bar said "running" while the row said "at the prompt"). A running shell says what its session
 /// sees of its terminal (`shell_words`), any other program its state (`program_words`).
@@ -237,13 +238,13 @@ fn shell_words(own: &OwnState) -> Option<String> {
     // The name follows who holds the terminal, the work follows the output (w10-dot2): "running cat" with no work is
     // cat waiting for input.
     Some(match (activity.working, &activity.command) {
-        (_, Some(command)) => format!("{RUNNING} {command}"),
-        (true, None) => RUNNING.into(),
-        (false, None) => AT_THE_PROMPT.into(),
+        (_, Some(command)) => trf("running {0}", &[command]),
+        (true, None) => tr(RUNNING).into_owned(),
+        (false, None) => tr(AT_THE_PROMPT).into_owned(),
     })
 }
 /// The second line of a tab that is starting, until its session comes (`launch.rs` `Waiting::row`).
-pub const STARTING: &str = "starting";
+pub const STARTING: &str = tr_key("starting");
 /// A running Claude Code at rest — no stream status, or one that says no turn runs, waits or is done (its "idle" at the
 /// start) — waits for the owner, as one whose turn is over does (lead's decision B1, w7-livefix): neither must read as
 /// the blue of work (owner 26.11, TASK.md 39: blue is a turn or background work). Claude Code is known by its session id
@@ -254,17 +255,17 @@ fn waits_for_first_prompt(info: &SessionInfo) -> bool {
         && (info.claude_session_id.is_some() || info.program.as_deref() == Some("claude"))
 }
 /// The one word of a row whose program ended (the old hub's "Session ended" of the strip, in a subtitle).
-pub const ENDED: &str = "ended";
+pub const ENDED: &str = tr_key("ended");
 /// What the program of a rustam session is doing, in words.
 pub fn program_words(state: Option<&ProgramState>) -> String {
     match state {
-        Some(ProgramState::Running) => RUNNING.into(),
-        Some(ProgramState::CloseRequested) => "asked to close".into(),
-        Some(ProgramState::Leftover) => "processes left".into(),
-        Some(ProgramState::Exited { code: Some(code), .. }) => format!("exited with code {code}"),
-        Some(ProgramState::Exited { code: None, signal: Some(signal) }) => format!("killed by signal {signal}"),
-        Some(ProgramState::Exited { code: None, signal: None }) => ENDED.into(),
-        None => "state unknown".into(),
+        Some(ProgramState::Running) => tr(RUNNING).into_owned(),
+        Some(ProgramState::CloseRequested) => tr("asked to close").into_owned(),
+        Some(ProgramState::Leftover) => tr("processes left").into_owned(),
+        Some(ProgramState::Exited { code: Some(code), .. }) => trf("exited with code {0}", &[code]),
+        Some(ProgramState::Exited { code: None, signal: Some(signal) }) => trf("killed by signal {0}", &[signal]),
+        Some(ProgramState::Exited { code: None, signal: None }) => tr(ENDED).into_owned(),
+        None => tr("state unknown").into_owned(),
     }
 }
 impl World {
@@ -308,10 +309,10 @@ impl World {
     }
     /// The time of the row of the rustam session `id`: how long ago it last changed.
     fn changed_ago(&self, id: &str, now: DateTime<Utc>) -> String { self.changed.get(id).map(|t| ago(now, *t)).unwrap_or_default() }
-    pub fn sessions_failed(&mut self, error: &str) { self.sessions_error = Some(format!("rustam sessions are unavailable: {error}")); }
+    pub fn sessions_failed(&mut self, error: &str) { self.sessions_error = Some(trf("rustam sessions are unavailable: {0}", &[&error])); }
     pub fn replace(&mut self, l: Loaded) {
         self.seen = l.live.iter().map(|s| (s.session_id.clone(), s.status.clone())).collect();
-        self.note = l.registry_unreadable.as_ref().map(|e| format!("Could not read the registry: {e}"));
+        self.note = l.registry_unreadable.as_ref().map(|e| trf("Could not read the registry: {0}", &[e]));
         self.registry_unreadable = l.registry_unreadable;
         let before = self.config.as_ref().and_then(|(c, _)| c.load_error.as_ref());
         if let Some(problem) = l.config.load_error.as_ref().filter(|p| before != Some(*p)) { self.config_problem = Some(problem.clone()); }
@@ -410,7 +411,7 @@ impl World {
     }
     /// The problem of `config.toml` not said yet, once.
     pub fn take_config_problem(&mut self) -> Option<String> { self.config_problem.take() }
-    pub fn failed(&mut self, error: &str) { self.note = Some(format!("Could not load: {error}")); self.loaded = true; }
+    pub fn failed(&mut self, error: &str) { self.note = Some(trf("Could not load: {0}", &[&error])); self.loaded = true; }
     pub fn loaded(&self) -> bool { self.loaded }
     pub fn live(&self) -> &[LiveSession] { &self.live }
     /// The folder a conversation (Claude Code's id) was held in, as the store's list says (`SessionMeta::cwd`).
@@ -568,13 +569,13 @@ impl World {
 
 /// The row of a rustam session that has no transcript in the store (yet): its name is the title, else the program.
 fn own_row(id: &str, info: &SessionInfo, project_id: u64, time: String) -> SessionRow {
-    let name = info.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).or(info.program.as_deref()).map_or_else(|| "session".to_string(), |n| clip(n, 80));
+    let name = info.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).or(info.program.as_deref()).map_or_else(|| tr("session").into_owned(), |n| clip(n, 80));
     let status = match (rustam_dot(info), &info.program_state) {
         (Some(s), _) => s,
         (None, Some(ProgramState::Exited { .. })) => Status::Gone,
         _ => Status::Idle,
     };
-    let subtitle = with_marks(waits_for_first_prompt(info).then(|| FIRST_PROMPT.to_string()), info);
+    let subtitle = with_marks(waits_for_first_prompt(info).then(|| tr(FIRST_PROMPT).into_owned()), info);
     SessionRow { id: stable_id(id), project_id, name, subtitle, live: true, status, time, terminal: Some(id.to_string()), card: None, own: Some(own_state(info)), transcript: None, claude: None, foreign_pid: None }
 }
 fn own_state(info: &SessionInfo) -> OwnState {
@@ -592,8 +593,8 @@ fn with_marks(text: Option<String>, info: &SessionInfo) -> String {
             if !text.is_empty() { parts.push(text); }
         }
     }
-    if !info.agents.by_id.is_empty() { parts.push(format!("agents: {}", info.agents.by_id.len())); }
-    if !info.agents.tasks.is_empty() { parts.push(format!("tasks: {}", info.agents.tasks.len())); }
+    if !info.agents.by_id.is_empty() { parts.push(trf("agents: {0}", &[&info.agents.by_id.len()])); }
+    if !info.agents.tasks.is_empty() { parts.push(trf("tasks: {0}", &[&info.agents.tasks.len()])); }
     parts.join(" · ")
 }
 
@@ -687,11 +688,11 @@ impl Data {
     pub fn generation(&self) -> u64 { self.world.generation }
     /// Send a message to a session through the window's observer connection.
     pub fn send(&self, id: &str, message: rustam_proto::frame::Message) -> Result<(), String> {
-        self.sessions.as_ref().ok_or_else(|| "sessions are unavailable".to_string())?.send(id, message)
+        self.sessions.as_ref().ok_or_else(|| tr("sessions are unavailable").into_owned())?.send(id, message)
     }
     /// Attach the window's observer to a session once more (after `Disconnected` or `ConnectFailed`): one try.
     pub fn reconnect(&self, id: &str) -> Result<(), String> {
-        self.sessions.as_ref().ok_or_else(|| "sessions are unavailable".to_string())?.reconnect(id)
+        self.sessions.as_ref().ok_or_else(|| tr("sessions are unavailable").into_owned())?.reconnect(id)
     }
     /// The window's connection to the sessions, for the calls that must not wait (start, stop, journal, focus: the
     /// answers come as session news); `None` when the session bus could not be reached.

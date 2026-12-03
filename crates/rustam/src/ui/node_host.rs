@@ -18,6 +18,7 @@
 //! The state stays with each window (its menu, its toasts, its tree, its pointer's route, its node's time): these take
 //! it by reference (`Overlays` is a window's own fields lent for one call), or the window owns one of the type
 //! (`PointerRoute`).
+use crate::i18n::tr_known;
 use std::time::{Duration, Instant};
 use rustam_tree::{Button, Color, Key, Laid, Outcome, Point, TreeState, diff_scrolled};
 use crate::anim::Players;
@@ -146,7 +147,7 @@ impl Overlays<'_> {
         let item = menu::item_at(menu, key)?;
         let Some(act) = item.act else {
             let Some(why) = item.why else { return Some(Picked::Changed(false)) };
-            self.toasts.push_with(why, false, None, now);
+            self.toasts.push_with(tr_known(why).into_owned(), false, None, now);
             return Some(Picked::Changed(true));
         };
         let target = menu.target;

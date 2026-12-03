@@ -9,6 +9,7 @@
 //! - a field of the window (`Content::event` claims the rest): only while that same field still has the keyboard;
 //!   a field that is gone (a dialog closed, the tab left) loses the answer quietly, and its record goes then.
 
+use crate::i18n::tr;
 use std::collections::HashMap;
 
 use crate::app::{Board, Content, Cx, PasteMark, Pasted};
@@ -111,7 +112,7 @@ impl Ui {
                 self.reader_wake(cx);
                 (None, true)
             }
-            Pasted::Image => { self.toast_error(crate::term::PICTURE_UNREADABLE, cx); (None, true) }
+            Pasted::Image => { self.toast_error(tr(crate::term::PICTURE_UNREADABLE).into_owned(), cx); (None, true) }
             Pasted::Empty => (None, true),
         };
         let Some(text) = text else { return };
@@ -124,14 +125,14 @@ impl Ui {
     pub(super) fn paste_into_left_terminal(&mut self, session: &str, text: String, terminal: bool, cx: &mut Cx) {
         let name = self.paste_tab_name(session);
         if !self.live_targets().iter().any(|(_, t, _)| t == session) {
-            self.toast_error(super::conversation::paste_not_reached(&name, "its tab is closed"), cx);
+            self.toast_error(super::conversation::paste_not_reached(&name, &tr("its tab is closed")), cx);
             return;
         }
         if let Err(why) = self.paste_for_tab(session, &name, text, terminal) { self.toast_error(why, cx); }
     }
     /// The name of the tab of `session` as its row shows it ("its tab" once the row is gone too).
     pub(super) fn paste_tab_name(&self, session: &str) -> String {
-        self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session)).map_or_else(|| "its tab".to_owned(), |s| s.name.clone())
+        self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session)).map_or_else(|| tr("its tab").into_owned(), |s| s.name.clone())
     }
 }
 

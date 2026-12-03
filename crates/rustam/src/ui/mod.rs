@@ -1229,7 +1229,7 @@ impl Content for Ui {
         self.chat_attach(handle);
         self.gallery.attach(handle);
         if self.data.is_some() {
-            if let Some(why) = self.account.ask(&self.places) { self.toast_error(format!("Could not read the account: {why}"), cx); }
+            if let Some(why) = self.account.ask(&self.places) { self.toast_error(crate::i18n::trf("Could not read the account: {0}", &[&why]), cx); }
             self.usage.startup(cx.now());
             // A window of real data asks what it is (a release of the install, a developer build, neither) and checks once.
             self.update = update::Update::live();

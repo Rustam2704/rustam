@@ -15,6 +15,7 @@ use super::input::cell_at;
 use super::open::{Answer, Job, Opener, PathText, Search};
 use super::{Pane, PaneState, Pending, glyphs_at};
 use crate::app::{Board, Cx, Pasted};
+use crate::i18n::tr_key;
 use crate::wl::input::InputEvent;
 
 /// What kitty sends for Shift+Enter: Claude Code treats it as a newline. (original :9)
@@ -53,9 +54,9 @@ const BTN_RIGHT: u32 = 0x111;
 pub(super) const BTN_MIDDLE: u32 = 0x112;
 
 /// Ctrl+Shift+A found the input box with nothing typed in it. (original `select_input_box`, :311)
-pub const INPUT_BOX_EMPTY: &str = "The input box is empty";
+pub const INPUT_BOX_EMPTY: &str = tr_key("The input box is empty");
 /// A paste found a picture on the board of a type the window cannot read.
-pub const PICTURE_UNREADABLE: &str = "Could not read the image: its type is not supported";
+pub const PICTURE_UNREADABLE: &str = tr_key("Could not read the image: its type is not supported");
 
 /// The items of the terminal's context menu. (original `show_context_menu`, :451-487; the path's items are open-path's
 /// own menu: "Open", "Show in file manager", "Copy path")
@@ -595,11 +596,11 @@ impl Pane {
             Answer::Say(text) => self.local.asks.push(Ask::Say(text)),
             Answer::Menu { at, serial, target: Some(target) } if serial == self.local.menu_serial => {
                 let web = WEB_WORDS.iter().any(|w| target.path.starts_with(w));
-                let mut items = vec![("Open", MenuAct::Open, true)];
+                let mut items = vec![(tr_key("Open"), MenuAct::Open, true)];
                 if !web {
-                    items.push(("Show in file manager", MenuAct::ShowLocation, true));
+                    items.push((tr_key("Show in file manager"), MenuAct::ShowLocation, true));
                 }
-                items.push((if web { "Copy link" } else { "Copy path" }, MenuAct::CopyPath, true));
+                items.push((if web { tr_key("Copy link") } else { tr_key("Copy path") }, MenuAct::CopyPath, true));
                 self.local.menu_target = Some(target);
                 self.local.asks.push(Ask::MenuMore { at, items });
             }
@@ -1064,9 +1065,9 @@ impl Pane {
         self.local.asks.push(Ask::Menu {
             at,
             items: vec![
-                ("Copy", MenuAct::Copy, self.core.has_selection()),
-                ("Paste", MenuAct::Paste, true),
-                ("Select all", MenuAct::SelectAll, true),
+                (tr_key("Copy"), MenuAct::Copy, self.core.has_selection()),
+                (tr_key("Paste"), MenuAct::Paste, true),
+                (tr_key("Select all"), MenuAct::SelectAll, true),
             ],
         });
         if !texts.is_empty() {

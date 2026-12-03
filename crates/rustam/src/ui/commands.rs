@@ -19,6 +19,7 @@ use std::rc::Rc;
 use rustam_instance::{Answer, Command, Request};
 use super::Ui;
 use crate::app::{Cx, HandOverAsk};
+use crate::i18n::{tr_key, trf};
 
 /// How the commands look up the environment (the install's folders): the process's own, or a test's.
 pub(super) type Env = Box<dyn Fn(&str) -> Option<std::ffi::OsString>>;
@@ -156,10 +157,10 @@ impl Ui {
     /// the window. The one place that tells it (a hand-over asks it, so will the Update row).
     pub fn busy(&self) -> Option<&'static str> {
         let saved = super::settings_dialog::PromptFields::new(&self.settings);
-        if self.dialog.as_ref().is_some_and(|dialog| dialog.holds_typed_text(&saved)) { return Some("a dialog with unsent text is open"); }
-        if self.questions.dictating() { return Some("a dictation is running"); }
+        if self.dialog.as_ref().is_some_and(|dialog| dialog.holds_typed_text(&saved)) { return Some(tr_key("a dialog with unsent text is open")); }
+        if self.questions.dictating() { return Some(tr_key("a dictation is running")); }
         // the batch, or one summary asked for a single project: a generator's answer comes back to this window only
-        if self.batch.is_some() || self.overview.summaries.any_running() { return Some("summaries are being generated"); }
+        if self.batch.is_some() || self.overview.summaries.any_running() { return Some(tr_key("summaries are being generated")); }
         None
     }
     /// Whether `id` is an installed build: the folder `versions/<id>` of the install holds its `rustam`. `Err`: the text the
@@ -211,7 +212,7 @@ impl Ui {
                 Err(why) => { self.toast_error(why, cx); return true; }
             },
             None => {
-                self.set_command_note(Some(format!("Project not found: {}", path.display())));
+                self.set_command_note(Some(trf("Project not found: {0}", &[&path.display()])));
                 return true;
             }
         };
@@ -257,9 +258,8 @@ impl Ui {
             (Some(terminal), _) if running => {
                 // A close that cannot start is told (as an unknown tab is), and nothing else changes.
                 if let Some(why) = self.close_refusal(&terminal) {
-                    let why = format!("The tab {id} cannot be closed now: {why}");
-                    self.toast_error(why.clone(), cx);
-                    return Err(why);
+                    self.toast_error(trf("The tab {0} cannot be closed now: {1}", &[&id, &why]), cx);
+                    return Err(format!("The tab {id} cannot be closed now: {why}"));
                 }
                 if self.state.selected_project != project_id && self.select_project(project_id, cx) { self.persist_project(); }
                 self.select_session(row_id, cx);
@@ -271,20 +271,19 @@ impl Ui {
         }
     }
     fn no_such_tab(&mut self, id: &str, cx: &mut Cx) -> Result<(), String> {
-        let why = format!("No tab with id {id}");
-        self.toast_error(why.clone(), cx);
-        Err(why)
+        self.toast_error(trf("No tab with id {0}", &[&id]), cx);
+        Err(format!("No tab with id {id}"))
     }
     /// Register the folder of `--open-new` with the window's one registry owner, as the dialog of a new project does (its
     /// texts); the id the project gets in the model (`data::stable_id` of the canonical path), or why it cannot be one.
     /// Making a missing folder (with the folders above it, as the old hub's `create_dir_all`) is part of the same act and
     /// of the same right: without the right, or for a folder that cannot be a project, nothing is made.
     fn register_folder(&mut self, path: &std::path::Path) -> Result<u64, String> {
-        let registry = self.registry.sink().map_err(|e| format!("Could not register project: {e}"))?;
-        if let Some(reason) = registry.registration_blocker(path) { return Err(format!("Cannot be a project: {reason}")); }
-        std::fs::create_dir_all(path).map_err(|e| format!("Could not create folder: {e}"))?;
+        let registry = self.registry.sink().map_err(|e| trf("Could not register project: {0}", &[&e]))?;
+        if let Some(reason) = registry.registration_blocker(path) { return Err(trf("Cannot be a project: {0}", &[&reason])); }
+        std::fs::create_dir_all(path).map_err(|e| trf("Could not create folder: {0}", &[&e]))?;
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        registry.register_project(&path).map_err(|e| format!("Could not register project: {e}"))?;
+        registry.register_project(&path).map_err(|e| trf("Could not register project: {0}", &[&e]))?;
         Ok(super::data::stable_id(&path.display().to_string()))
     }
 }

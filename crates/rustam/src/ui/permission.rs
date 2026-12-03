@@ -25,6 +25,7 @@ use super::model::{Model, PermissionAsk};
 use super::text::rgba;
 use super::widgets::{fill, fixed, text};
 use crate::app::Cx;
+use crate::i18n::{tr, trf, tr_key};
 
 /// The height of the notice lane and of the strip in it. The lane is a row of the window at all times, so the strip takes
 /// no room from anything when it comes (critic p-perm-crit B1: a strip that pushed the columns down changed the terminal's
@@ -39,7 +40,7 @@ const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
 /// The strip under the pointer while it opens the list, and its count while the list is open: a darker red.
 const STRIP_HOVER: Color = Color { r: 140, g: 18, b: 24, a: 255 };
 /// What a click on the strip does while more than one ask waits.
-const LIST_TIP: &str = "Show all that wait";
+const LIST_TIP: &str = tr_key("Show all that wait");
 /// The ground of a row whose session asks: red, darker than the strip, so its name stays readable.
 const ROW_GROUND: Color = Color { r: 92, g: 16, b: 20, a: 255 };
 
@@ -56,7 +57,7 @@ pub fn oldest(model: &Model) -> Option<(&str, &PermissionAsk)> {
 fn name_of(model: &Model, id: &str) -> String {
     let Some(row) = model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)) else { return format!("«{id}»") };
     match model.projects.iter().find(|p| p.id == row.project_id) {
-        Some(project) => format!("«{}» in {}", row.name, project.name),
+        Some(project) => trf("«{0}» in {1}", &[&row.name, &project.name]),
         None => format!("«{}»", row.name),
     }
 }
@@ -64,7 +65,7 @@ fn name_of(model: &Model, id: &str) -> String {
 pub fn words(model: &Model) -> Option<(String, Option<String>)> {
     let (id, ask) = oldest(model)?;
     let more = model.permission.len() - 1;
-    Some((format!("{} asks permission: {}", name_of(model, id), ask.what), (more > 0).then(|| format!("+{more} more waiting"))))
+    Some((trf("{0} asks permission: {1}", &[&name_of(model, id), &ask.what]), (more > 0).then(|| trf("+{0} more waiting", &[&more]))))
 }
 
 /// The strip over the whole window while any session asks. `None` while none does.
@@ -83,13 +84,13 @@ pub fn strip(model: &Model) -> Option<Node> {
     // pointer, the pointer is the hand, as over the other wide places a click acts on (a message of the Chat panel, a
     // link of a report), and the count with its "▾" says what the click does in its tooltip.
     if more.is_some() {
-        n.behave = rustam_tree::Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Hand, tooltip: Some(LIST_TIP.into()), ..rustam_tree::Behave::default() };
+        n.behave = rustam_tree::Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Hand, tooltip: Some(tr(LIST_TIP).into_owned()), ..rustam_tree::Behave::default() };
         if let Some(fills) = &mut n.style.fill { fills.hover = Some(STRIP_HOVER); }
     }
     let mut said = text(strip_key().child_text("words"), &line, WHITE, 13.0, true);
     if let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut said.kind { for s in &mut spec.spans { s.weight = 700; } }
     // over the words, which fill most of the strip, the tooltip says what the click does too
-    said.behave.tooltip = Some(if more.is_some() { format!("{line}\n{LIST_TIP}") } else { line });
+    said.behave.tooltip = Some(if more.is_some() { format!("{line}\n{}", tr(LIST_TIP)) } else { line });
     n.children.push(said);
     if let Some(more) = more {
         // "▾": the count opens a list (the strip is its button).
@@ -98,12 +99,12 @@ pub fn strip(model: &Model) -> Option<Node> {
         // While the list is open under it the count is lit (`menu::light` takes the hover fill): a darker red, not the
         // window's hover colour.
         count.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(STRIP_HOVER), pressed: None, disabled: None, selected: None });
-        count.behave.tooltip = Some(LIST_TIP.into());
+        count.behave.tooltip = Some(tr(LIST_TIP).into_owned());
         count.style.radius = 4.0;
         count.style.padding = Edges { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 };
         n.children.push(count);
     }
-    let mut show = super::widgets::text_button(show_key(), "Show");
+    let mut show = super::widgets::text_button(show_key(), &tr("Show"));
     show.size.w = AxisRule::new(SizeRule::Content); show.size.h = fixed(22.0);
     show.flex.justify = Justify::Center;
     show.style.padding = Edges { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 };
@@ -111,7 +112,7 @@ pub fn strip(model: &Model) -> Option<Node> {
     if let Some(label) = show.children.first_mut() && let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut label.kind {
         for s in &mut spec.spans { s.color = RED; s.weight = 700; }
     }
-    show.behave.tooltip = Some("Go to the session that waits longest".into());
+    show.behave.tooltip = Some(tr("Go to the session that waits longest").into_owned());
     n.children.push(show);
     Some(n)
 }
@@ -220,9 +221,12 @@ impl Alerts {
         for child in self.paused.iter().filter(|p| !before.contains(p)) { Self::post_paused(sink, child, model); }
     }
     fn post_paused(sink: &Sink, child: &rustam_client::sessions::PausedChild, model: &Model) {
-        let whose = child.session.as_deref().map(|id| format!(" in {}", name_of(model, id))).unwrap_or_default();
-        sink.show(&fence_key(&child.unit), &format!("rustam paused{whose}: {}", child.command),
-            "rustam memory is almost full. Resume lets it grow until the kernel kills it at the memory limit; Stop ends it now.");
+        let summary = match child.session.as_deref() {
+            Some(id) => trf("rustam paused in {0}: {1}", &[&name_of(model, id), &child.command]),
+            None => trf("rustam paused: {0}", &[&child.command]),
+        };
+        sink.show(&fence_key(&child.unit), &summary,
+            &tr("rustam memory is almost full. Resume lets it grow until the kernel kills it at the memory limit; Stop ends it now."));
     }
     /// Make the desktop say what the model says now.
     fn sync(&mut self, model: &Model) {
@@ -237,7 +241,7 @@ impl Alerts {
             if self.told.get(id) == Some(&ask.order) && !changed { continue; }
             self.told.insert(id.clone(), ask.order);
             if front { continue; }
-            sink.show(id, &format!("{} asks permission", name_of(model, id)), &ask.what);
+            sink.show(id, &trf("{0} asks permission", &[&name_of(model, id)]), &ask.what);
             self.posted.insert(id.clone(), (ask.order, ask.what.clone()));
         }
     }
@@ -271,6 +275,7 @@ impl Ui {
         });
         match rustam_tray::notify::Notifier::new(handle, "rustam", "rustam", None, ledger, move |id, token| shows.borrow_mut().push((id, token))) {
             Ok(n) => {
+                let n = n.translating(|text| tr(text).into_owned());
                 self.alerts.sink = Some(Sink::Bus(n));
                 self.alerts.sync(&self.model);
                 let paused = std::mem::take(&mut self.alerts.paused);

@@ -54,6 +54,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration as Interval, Instant, SystemTime};
+use crate::i18n::tr_key;
 use crate::term::Look;
 use calloop::{LoopHandle, channel};
 use unicode_segmentation::UnicodeSegmentation;
@@ -143,9 +144,9 @@ const SEND_W: f32 = 72.0;
 const SEND_H: f32 = 32.0;
 const COMPOSE_GAP: f32 = 8.0;
 /// The hint of the composer of a stored conversation: Send starts a session that resumes it.
-const HINT: &str = "Message — sending resumes this session";
+const HINT: &str = tr_key("Message — sending resumes this session");
 /// The hint when a tab of this window runs the conversation: Send puts the text into that session's input box.
-const HINT_RUNNING: &str = "Message — goes to the running session's input";
+const HINT_RUNNING: &str = tr_key("Message — goes to the running session's input");
 const TEXT_SIZE: f32 = 13.0;
 pub(in crate::ui) const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
 

@@ -19,9 +19,10 @@ use super::view::{SEARCH_SCROLL, plain_row};
 use super::widgets::{ACCENT, MUTED, fill, fixed, project_row, row_item, text};
 use super::{Holder, Ui};
 use crate::app::{Cx, Pasted};
+use crate::i18n::{tr, trf, tr_key};
 use crate::wl::input::InputEvent;
 
-const PLACEHOLDER: &str = "Search projects and sessions";
+const PLACEHOLDER: &str = tr_key("Search projects and sessions");
 /// The height of a result row and of a group header (the rows of the lists).
 const ROW: f32 = 40.0;
 const HEADER: f32 = 28.0;
@@ -102,7 +103,7 @@ fn header(key: &str, label: &str) -> (f32, Node) {
 pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(u64, u64)], open: bool) -> Vec<(f32, Node)> {
     if picks.is_empty() && delegates.is_empty() {
         // The data is still coming: nothing is known to be missing yet. The model arriving rebuilds these rows from the query held.
-        let (key, label) = if model.loading { ("search-loading", "Loading…") } else { ("search-none", "Nothing found") };
+        let (key, label) = if model.loading { ("search-loading", tr("Loading…")) } else { ("search-none", tr("Nothing found")) };
         let mut n = text(Key::from_text(key), label, MUTED, 11.0, true);
         n.size.h = fixed(ROW); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
         return vec![(ROW, n)];
@@ -116,13 +117,13 @@ pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(
         match *pick {
             Pick::Project(id) => {
                 let Some(p) = projects.get(&id) else { continue };
-                if !std::mem::replace(&mut shown.0, true) { out.push(header("search-projects-header", "Projects")); }
+                if !std::mem::replace(&mut shown.0, true) { out.push(header("search-projects-header", &tr("Projects"))); }
                 // The badge of the project's own row in the list (same function), so the picture / initials match.
                 out.push((ROW, project_row(pick.key(), p, selected)));
             }
             Pick::Session { project, row } => {
                 let Some(s) = sessions.get(&row) else { continue };
-                if !std::mem::replace(&mut shown.1, true) { out.push(header("search-sessions-header", "Sessions")); }
+                if !std::mem::replace(&mut shown.1, true) { out.push(header("search-sessions-header", &tr("Sessions"))); }
                 let place = projects.get(&project).map_or("", |p| p.name.as_str());
                 let subtitle = if s.time.is_empty() { place.to_string() } else { format!("{place} · {}", s.time) };
                 out.push((ROW, row_item(pick.key(), &s.name, &subtitle, "", s.status, selected, false)));
@@ -130,10 +131,10 @@ pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(
         }
     }
     if delegates.is_empty() { return out; }
-    if !shown.1 { out.push(header("search-sessions-header", "Sessions")); }
+    if !shown.1 { out.push(header("search-sessions-header", &tr("Sessions"))); }
     // The old hub's fold here is a `gtk::Expander` (`sidebar.rs:525`): its arrow is the theme's `pan-end-symbolic` /
     // `pan-down-symbolic` before the words; the glyph stands in where no theme has it.
-    let mut fold = plain_row(delegates_group_key(), &format!("Delegate runs ({})", delegates.len()), None);
+    let mut fold = plain_row(delegates_group_key(), &trf("Delegate runs ({0})", &[&delegates.len()]), None);
     let (arrow, glyph) = if open { ("pan-down-symbolic", "▾") } else { ("pan-end-symbolic", "▸") };
     fold.children.insert(0, super::theme_icons::symbol(delegates_group_key().child_text("arrow"), arrow, glyph, super::widgets::TEXT));
     fold.flex.gap = 6.0;
@@ -189,7 +190,7 @@ pub fn field_node(search: &Search, focused: bool) -> Node {
     // an input method's preview); with the keyboard the caret stands before it.
     let (spans, caret) = if search.editor.text().is_empty() && search.editor.preedit().is_none() {
         let caret = focused.then_some(rustam_tree::Caret { span: 0, at: 0, color: ACCENT, size: 11.0, scroll: None, selection: None });
-        (vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }], caret)
+        (vec![Span { text: tr(PLACEHOLDER).into_owned(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }], caret)
     } else {
         let (spans, caret) = edit_spans_with(&search.editor, 11.0, if focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
         (spans, Some(caret))

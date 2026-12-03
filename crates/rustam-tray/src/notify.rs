@@ -15,6 +15,7 @@ use std::{
     path::PathBuf,
 };
 
+use crate::tr_key;
 use calloop::{
     LoopHandle,
     channel::{self, Event},
@@ -31,7 +32,7 @@ const PATH: &str = "/org/freedesktop/Notifications";
 
 /// What the worker is told.
 enum Msg {
-    Show { key: String, summary: String, body: String },
+    Show { key: String, summary: String, body: String, action: String },
     Close { key: String },
     Signal(Signal),
     Quit,
@@ -49,6 +50,8 @@ enum Signal {
 /// a window could not close (it was killed, it fell) is in its ledger, and the next notifier with the same ledger closes it.
 pub struct Notifier {
     queue: Sender<Msg>,
+    /// Turns the label of the "Show" action into the window's language; runs on the caller's thread.
+    translate: fn(&'static str) -> String,
     /// Takes the channel source out of the loop.
     unhook: Option<Box<dyn FnOnce()>>,
 }
@@ -112,12 +115,20 @@ impl Notifier {
             .spawn(move || worker.run(&inbox))
             .map_err(|e| e.to_string())?;
         let handle = handle.clone();
-        Ok(Notifier { queue, unhook: Some(Box::new(move || handle.remove(source))) })
+        Ok(Notifier { queue, translate: |text| text.to_owned(), unhook: Some(Box::new(move || handle.remove(source))) })
+    }
+
+    /// The label of the notification's action goes through `translate` (the window's language); without it, English.
+    #[must_use]
+    pub fn translating(mut self, translate: fn(&'static str) -> String) -> Self {
+        self.translate = translate;
+        self
     }
 
     /// Post the notification of `key` (a session id), or update it when it has one.
     pub fn show(&self, key: &str, summary: &str, body: &str) {
-        let _ = self.queue.send(Msg::Show { key: key.to_owned(), summary: summary.to_owned(), body: body.to_owned() });
+        let action = (self.translate)(tr_key("Show"));
+        let _ = self.queue.send(Msg::Show { key: key.to_owned(), summary: summary.to_owned(), body: body.to_owned(), action });
     }
 
     /// Close the notification of `key`, if it has one.
@@ -186,7 +197,7 @@ impl Worker {
         self.write_ledger();
         while let Ok(msg) = inbox.recv() {
             match msg {
-                Msg::Show { key, summary, body } => { self.show(key, &summary, &body); self.write_ledger(); }
+                Msg::Show { key, summary, body, action } => { self.show(key, &summary, &body, &action); self.write_ledger(); }
                 Msg::Close { key } => {
                     if let Some(id) = self.forget_key(&key) {
                         self.close_id(id);
@@ -222,11 +233,11 @@ impl Worker {
         }
     }
 
-    fn show(&mut self, key: String, summary: &str, body: &str) {
+    fn show(&mut self, key: String, summary: &str, body: &str, action: &str) {
         let replaces = self.ids.get(&key).copied().unwrap_or(0);
         let hints: HashMap<&str, Value<'_>> =
             HashMap::from([("urgency", Value::U8(2)), ("desktop-entry", Value::from(self.desktop_entry.as_str()))]);
-        let actions = vec!["default", "Show", "show", "Show"];
+        let actions = vec!["default", action, "show", action];
         let reply = self.connection.call_method(
             Some(SERVICE),
             PATH,

@@ -14,9 +14,10 @@ use rustam_data::store::registry::{reference_text, session_reference_text};
 use super::Ui;
 use super::menu::Target;
 use crate::app::{Board, Cx};
+use crate::i18n::{tr, tr_key, trf};
 
 /// The original's `NotSent::NoSession` message (`sessions.rs:180`).
-pub const NO_SESSION: &str = "Select a live session first";
+pub const NO_SESSION: &str = tr_key("Select a live session first");
 
 /// A text this window asked a session to paste, until the session answers.
 #[derive(Debug)]
@@ -26,7 +27,7 @@ pub struct Ask { id: u64, session: String, name: String, tell: Tell }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tell { Sent, Quiet, Paste }
 /// The toast of a paste that did not reach the terminal of the tab named `name`.
-pub(super) fn paste_not_reached(name: &str, why: &str) -> String { format!("The paste did not reach {name}: {why}") }
+pub(super) fn paste_not_reached(name: &str, why: &str) -> String { trf("The paste did not reach {0}: {1}", &[&name, &why]) }
 /// What the window keeps of "send to a session": the live session selected last (the original's `last_live`), the
 /// requests waiting for their answers, and the number of the last request.
 #[derive(Debug, Default)]
@@ -47,7 +48,7 @@ pub type ContinueFn = Box<dyn FnMut(&str) -> Result<(PathBuf, String), String>>;
 /// the original's text `sessions.rs:697` by default) with its name (`SessionMeta::shown_name`), the id and the
 /// transcript. Nothing is read here.
 pub fn continue_in(projects: &[Project], hub: Option<(&str, Option<i64>)>, prompts: &super::settings::Prompts, id: &str) -> Result<(PathBuf, String), String> {
-    let meta = projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or("the conversation is not in the list")?;
+    let meta = projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or_else(|| tr("the conversation is not in the list").into_owned())?;
     let name = meta.shown_name(hub);
     Ok((meta.cwd.clone(), prompts.continue_text(name, &meta.id, &meta.path)))
 }
@@ -56,8 +57,8 @@ pub fn continue_in(projects: &[Project], hub: Option<(&str, Option<i64>)>, promp
 /// functions. Nothing is read here.
 pub fn reference_in(projects: &[Project], subject: Subject<'_>) -> Result<String, String> {
     match subject {
-        Subject::Project(dir) => projects.iter().find(|p| p.path == dir).map(reference_text).ok_or_else(|| "the project is not in the list".to_owned()),
-        Subject::Session(id) => projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(session_reference_text).ok_or_else(|| "the conversation is not in the list".to_owned()),
+        Subject::Project(dir) => projects.iter().find(|p| p.path == dir).map(reference_text).ok_or_else(|| tr("the project is not in the list").into_owned()),
+        Subject::Session(id) => projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(session_reference_text).ok_or_else(|| tr("the conversation is not in the list").into_owned()),
     }
 }
 
@@ -87,24 +88,24 @@ impl Ui {
     fn reference_of(&mut self, target: Target) -> Result<String, String> {
         match target {
             Target::Project(id) => {
-                let dir = self.model.projects.iter().find(|p| p.id == id).map(|p| p.dir.clone()).filter(|d| !d.as_os_str().is_empty()).ok_or("the project has no folder")?;
+                let dir = self.model.projects.iter().find(|p| p.id == id).map(|p| p.dir.clone()).filter(|d| !d.as_os_str().is_empty()).ok_or_else(|| tr("the project has no folder").into_owned())?;
                 self.reference_for(Subject::Project(&dir))
             }
             Target::Session(id) => {
-                let conversation = self.conversation_of(id).ok_or("the session has no conversation yet")?;
+                let conversation = self.conversation_of(id).ok_or_else(|| tr("the session has no conversation yet").into_owned())?;
                 self.reference_for(Subject::Session(&conversation))
             }
-            Target::Background(_) => Err("a background job has no reference".to_owned()),
-            Target::Window | Target::Notices => Err("the window has no reference".to_owned()),
-            Target::Terminal => Err("the terminal has no reference".to_owned()),
-            Target::Reader | Target::Report | Target::Image | Target::Field => Err("the text has no reference".to_owned()),
+            Target::Background(_) => Err(tr("a background job has no reference").into_owned()),
+            Target::Window | Target::Notices => Err(tr("the window has no reference").into_owned()),
+            Target::Terminal => Err(tr("the terminal has no reference").into_owned()),
+            Target::Reader | Target::Report | Target::Image | Target::Field => Err(tr("the text has no reference").into_owned()),
         }
     }
     /// "Copy reference": the text goes to the clipboard.
     pub(super) fn copy_reference(&mut self, target: Target, cx: &mut Cx) {
         match self.reference_of(target) {
-            Ok(text) => { cx.copy(Board::Clipboard, text); self.toast("Reference copied", cx); }
-            Err(why) => self.toast_error(format!("No reference: {why}"), cx),
+            Ok(text) => { cx.copy(Board::Clipboard, text); self.toast(tr("Reference copied"), cx); }
+            Err(why) => self.toast_error(trf("No reference: {0}", &[&why]), cx),
         }
     }
     /// "Send reference to current session" (the menus of a saved conversation and the reader's "Actions"): the text
@@ -118,7 +119,7 @@ impl Ui {
     /// `Err` is the message of why nothing was asked. (original `send_to_current`, `sessions.rs:461`)
     pub(super) fn paste_reference(&mut self, target: Target, announce: bool) -> Result<String, String> {
         let (session, name) = self.current_live().ok_or(NO_SESSION)?;
-        let text = self.reference_of(target).map_err(|why| format!("No reference: {why}"))?;
+        let text = self.reference_of(target).map_err(|why| trf("No reference: {0}", &[&why]))?;
         self.paste_to(&session, &name, text, announce)?;
         Ok(name)
     }
@@ -154,7 +155,7 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
     /// from the answer to another paste into the same session. `Err` when the request could not be sent.
     pub(super) fn paste_to(&mut self, session: &str, name: &str, text: String, announce: bool) -> Result<u64, String> {
         let tell = if announce { Tell::Sent } else { Tell::Quiet };
-        self.ask_paste(session, name, text, tell, false, false).map_err(|why| format!("{NO_SESSION}: {why}"))
+        self.ask_paste(session, name, text, tell, false, false).map_err(|why| format!("{}: {why}", tr(NO_SESSION)))
     }
     /// The window's own paste (Ctrl+V and its kin) for the terminal of `session`, whose tab was left before the board
     /// was read (`ui/paste.rs`): `terminal` — into the terminal as its shown node would paste it (text, a saved picture's
@@ -167,7 +168,7 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
     /// the session keeps it until its input box is ready (`wait: true`, the original's `paste_when_input_ready`). Like
     /// the original, an acceptance says nothing; a refusal comes back with the session's reason. `Ok`: the request's number.
     pub(super) fn paste_when_ready(&mut self, session: &str, text: String) -> Result<u64, String> {
-        self.ask_paste(session, session, text, Tell::Quiet, true, false).map_err(|why| format!("{NO_SESSION}: {why}"))
+        self.ask_paste(session, session, text, Tell::Quiet, true, false).map_err(|why| format!("{}: {why}", tr(NO_SESSION)))
     }
     /// One request to paste; `wait`: the session waits for its input box instead of refusing at once; `terminal`: into
     /// the terminal, not the box (`rustam_proto::Paste::terminal`). `Ok`: its number; `Err`: why it was not sent.
@@ -178,7 +179,7 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
         let sent = match (&mut self.link.hooks.send, &self.data) {
             (Some(send), _) => send(session, ask),
             (None, Some(data)) => data.send(session, ask),
-            (None, None) => Err("sessions are unavailable".to_string()),
+            (None, None) => Err(tr("sessions are unavailable").into_owned()),
         };
         sent?;
         self.sending.asks.push(Ask { id, session: session.to_owned(), name: name.to_owned(), tell });
@@ -187,8 +188,8 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
     /// The page's "Send to session" for one live session (the only one, or the one chosen from the list): the project's
     /// reference goes to it, "Sent to {name — folder}" when it took it. (original `project_page.rs:547-558`)
     pub(super) fn send_project_to(&mut self, project: u64, row: u64, cx: &mut Cx) {
-        let Some((_, session, label)) = self.live_targets().into_iter().find(|(r, ..)| *r == row) else { self.toast_error(NO_SESSION, cx); return };
-        let sent = self.reference_of(Target::Project(project)).map_err(|why| format!("No reference: {why}")).and_then(|text| self.paste_to(&session, &label, text, true).map(drop));
+        let Some((_, session, label)) = self.live_targets().into_iter().find(|(r, ..)| *r == row) else { self.toast_error(tr(NO_SESSION), cx); return };
+        let sent = self.reference_of(Target::Project(project)).map_err(|why| trf("No reference: {0}", &[&why])).and_then(|text| self.paste_to(&session, &label, text, true).map(drop));
         if let Err(why) = sent { self.toast_error(why, cx); }
     }
     /// The session can answer nothing more through this window's connection (it went, or the connection closed): its
@@ -205,7 +206,7 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
         match (answer.refused, ask.tell) {
             (Some(why), Tell::Paste) => self.toast_error(paste_not_reached(&ask.name, &why), cx),
             (Some(why), _) => self.toast_error(why, cx),
-            (None, Tell::Sent) => self.toast(format!("Sent to {}", ask.name), cx),
+            (None, Tell::Sent) => self.toast(trf("Sent to {0}", &[&ask.name]), cx),
             (None, Tell::Quiet | Tell::Paste) => {}
         }
     }
@@ -224,7 +225,7 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
         let Some(conversation) = self.conversation_of(id) else { return };
         match self.continued_for(&conversation) {
             Ok((folder, _)) => { self.open_new_dialog_at(folder.display().to_string(), Some(conversation), cx); }
-            Err(why) => self.toast_error(format!("Could not continue: {why}"), cx),
+            Err(why) => self.toast_error(trf("Could not continue: {0}", &[&why]), cx),
         }
     }
     /// Start of the dialog opened by "Continue in new session…" (the start was just asked for): the text of the
@@ -233,13 +234,13 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
     pub(super) fn continue_at_start(&mut self, conversation: &str, cx: &mut Cx) {
         match self.continued_for(conversation) {
             Ok((_, text)) => self.paste_when_up(text),
-            Err(why) => self.toast_error(format!("Could not continue: {why}"), cx),
+            Err(why) => self.toast_error(trf("Could not continue: {0}", &[&why]), cx),
         }
     }
     /// The model can still name a transcript after its file went away; check it at the action.
     pub(super) fn transcript_available(&mut self, id: u64, cx: &mut Cx) -> bool {
         if self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.transcript.as_deref()).is_some_and(Path::is_file) { return true; }
-        self.toast_error("Transcript is not available yet", cx);
+        self.toast_error(tr("Transcript is not available yet"), cx);
         false
     }
     /// "Show location": the folder of the transcript opens in the file manager.
@@ -249,7 +250,7 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
         let mut command = std::process::Command::new("xdg-open");
         command.arg(folder);
         let result = (self.link.hooks.spawn)(self.handle.as_ref(), command);
-        self.set_command_note(result.err().map(|e| format!("Could not open the folder: {e}")));
+        self.set_command_note(result.err().map(|e| trf("Could not open the folder: {0}", &[&e])));
     }
     /// The answer of the rename dialog: the name goes to the registry when this window may write it. Written, it is the
     /// name of the conversation at once: the window's copy of the registry's names takes it (`Data::named`) and the
@@ -258,7 +259,7 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
     pub(super) fn rename_conversation(&mut self, target: Target, name: String, cx: &mut Cx) {
         let Target::Session(id) = target else { return };
         if let Some(why) = self.rename_off() { self.toast_error(why, cx); return; }
-        let Some(conversation) = self.conversation_of(id) else { self.toast_error("The session has no conversation to name yet", cx); return };
+        let Some(conversation) = self.conversation_of(id) else { self.toast_error(tr("The session has no conversation to name yet"), cx); return };
         let shown = name.clone();
         if !self.registry_write("name", cx, |sink| sink.set_session_name(&conversation, name)) { return; }
         if let Some(data) = self.data.as_mut() {
@@ -270,7 +271,7 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
             if let Some((socket, sessions, pid)) = peer { (self.link.hooks.rename_live)(socket, sessions, pid, shown); }
             self.apply_model(model, cx);
         }
-        self.toast("Renamed", cx);
+        self.toast(tr("Renamed"), cx);
     }
     // The question and the answer of "Delete…" are in `delete.rs` (one for an open session and a saved conversation, as
     // the original's `delete_dialog`).

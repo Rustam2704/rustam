@@ -11,6 +11,7 @@
 //! the socket as standard input, writes `R` when its window is drawn and one of its sessions is attached (a window on the way
 //! back: when it is drawn), and, once the bus has given it the name, makes itself the installed build and writes `C` (`F`
 //! when it could not).
+use crate::i18n::trf;
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -103,9 +104,9 @@ pub fn failed_details(id: &str, own_label: &str, why: Option<&str>, unit: Option
         let first: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
         lines.push(format!("{first}{}.", chars.as_str()));
     }
-    lines.push(format!("Still running rustam {own_label}."));
-    if let Some(unit) = unit { lines.push(format!("Its output: journalctl --user -u {unit}")); }
-    (format!("rustam {id} did not start"), lines.join("\n"))
+    lines.push(trf("Still running rustam {0}.", &[&own_label]));
+    if let Some(unit) = unit { lines.push(trf("Its output: journalctl --user -u {0}", &[&unit])); }
+    (trf("rustam {0} did not start", &[&id]), lines.join("\n"))
 }
 
 /// The variable that names this window's own build to the next one (nothing when it cannot be written as JSON).
@@ -331,7 +332,7 @@ pub(crate) fn dup_socket(fd: RawFd) -> Result<UnixStream, String> {
 
 /// The line the window that came back shows (and prints) when `id` did not come up.
 pub fn failed_line(id: &str) -> String {
-    format!("rustam {id} did not start \u{2014} still on {}", crate::ui::update::name(&rustam_proto::build::Build::own()))
+    trf("rustam {0} did not start — still on {1}", &[&id, &crate::ui::update::name(&rustam_proto::build::Build::own())])
 }
 
 /// The line the window shows once it has come up after a hand-over from the build `from`: newer, older, or the same or
@@ -339,9 +340,9 @@ pub fn failed_line(id: &str) -> String {
 pub fn arrival_line(from: &rustam_proto::build::Build, own: &rustam_proto::build::Build) -> String {
     let label = crate::ui::update::name(own);
     match own.age(from) {
-        Some(std::cmp::Ordering::Greater) => format!("Updated to rustam {label}"),
-        Some(std::cmp::Ordering::Less) => format!("Went back to rustam {label}"),
-        _ => format!("Restarted on rustam {label}"),
+        Some(std::cmp::Ordering::Greater) => trf("Updated to rustam {0}", &[&label]),
+        Some(std::cmp::Ordering::Less) => trf("Went back to rustam {0}", &[&label]),
+        _ => trf("Restarted on rustam {0}", &[&label]),
     }
 }
 

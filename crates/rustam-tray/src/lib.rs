@@ -27,6 +27,10 @@ use glow::until_change;
 use icon::{APP_ID, Painter, SIDE};
 use item::{Item, ItemConfig};
 
+/// Marks an English text that is shown to the owner and translated later, where the window sends it (`TrayConfig::translate`,
+/// `Notifier::translating`). The identity; the catalog test finds the marked literals by the name.
+pub const fn tr_key(text: &'static str) -> &'static str { text }
+
 /// What the tray item is called and drawn with.
 #[derive(Clone, Debug)]
 pub struct TrayConfig {
@@ -42,6 +46,9 @@ pub struct TrayConfig {
     pub side: u32,
     /// The icon drawn over the glow; `None`: the built-in `assets/app-icon-96.png`.
     pub icon_png: Option<PathBuf>,
+    /// Turns a tooltip text (its English `tr_key` literal) into the window's language; called on the thread that
+    /// sends it. The default keeps the English text.
+    pub translate: fn(&'static str) -> String,
 }
 
 impl TrayConfig {
@@ -53,6 +60,7 @@ impl TrayConfig {
             bus_name: None,
             side: SIDE,
             icon_png: None,
+            translate: |text| text.to_owned(),
         }
     }
 }
@@ -74,11 +82,12 @@ struct Clock<'l, D> {
     plain: String,
     sink: Sink<'l>,
     shown: Option<Shown>,
+    translate: fn(&'static str) -> String,
 }
 
 impl<'l, D: 'l> Clock<'l, D> {
     fn new(handle: LoopHandle<'l, D>, painter: Painter, plain: String, sink: Sink<'l>) -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(Self { handle, painter, plain, sink, shown: None }))
+        Rc::new(RefCell::new(Self { handle, painter, plain, sink, shown: None, translate: |text| text.to_owned() }))
     }
 
     /// Send the picture the shown state has at this moment, unless it is the one already sent.
@@ -90,7 +99,8 @@ impl<'l, D: 'l> Clock<'l, D> {
         }
         let state = shown.state;
         let picture = self.painter.picture(state, frame, &self.plain);
-        (self.sink)(picture, state.describe());
+        let tip = (self.translate)(state.describe());
+        (self.sink)(picture, &tip);
     }
 
     /// How long until the picture of the shown state changes; `None`: it never does, no deadline is needed.
@@ -179,6 +189,7 @@ impl<'l, D: 'l> Tray<'l, D> {
             .map_err(|e| e.to_string())?;
         let painter = Painter::load(config.side, config.icon_png.as_deref());
         let clock = Clock::new(handle.clone(), painter, config.icon_name, Box::new(move |p, t| item.show(p, t)));
+        clock.borrow_mut().translate = config.translate;
         Ok(Self { clock, handle: handle.clone(), activations })
     }
 

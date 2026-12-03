@@ -1,17 +1,18 @@
 //! The conversation read (`Ready`) and what is in the tree of it (`Frame`): its paragraphs, the pager, the "Tool output"
 //! switch, the search, and the nodes of the reader's work area.
 use super::*;
+use crate::i18n::{tr, tr_key, trf};
 use crate::ui::markdown::{self, Doc};
 
 fn name_of(role: Role) -> Option<&'static str> {
-    match role { Role::User => Some("You"), Role::Assistant => Some("Claude"), Role::ToolResult => Some("Tool output"), Role::System => Some("System"), Role::Summary => Some("Summary"), Role::Output => Some("Output"), Role::Thinking => Some("Thinking"), Role::Tool => None }
+    match role { Role::User => Some(tr_key("You")), Role::Assistant => Some("Claude"), Role::ToolResult => Some(tr_key("Tool output")), Role::System => Some(tr_key("System")), Role::Summary => Some(tr_key("Summary")), Role::Output => Some(tr_key("Output")), Role::Thinking => Some(tr_key("Thinking")), Role::Tool => None }
 }
 fn label_color(role: Role) -> Color {
     match role { Role::User => ACCENT, Role::Assistant => TEXT, _ => MUTED }
 }
 /// The label line of a paragraph as the old hub's text has it: the role and the local time, then a new line; none for a tool call.
 fn label_of(block: &Block) -> Option<String> {
-    let name = name_of(block.role)?;
+    let name = tr(name_of(block.role)?);
     Some(block.time.map_or_else(|| format!("{name}\n"), |t| format!("{name} · {}\n", t.with_timezone(&Local).format("%H:%M"))))
 }
 /// A paragraph as shown: its label line (empty for a tool call) and its text's Markdown rendered (`markdown.rs`, as the chat
@@ -293,7 +294,7 @@ impl Ready {
         let mut measure = |item: &Item, w: i32| m.text(&spec_of(&blocks[item.id as usize], size, family).0, Some(w), scale).h;
         self.pager.reveal_hit(hit, self.viewport, &mut measure);
     }
-    pub(super) fn counter(&self) -> String { format!("{} of {}", self.pager.current_hit().map_or(0, |c| c + 1), self.pager.hits().len()) }
+    pub(super) fn counter(&self) -> String { trf("{0} of {1}", &[&self.pager.current_hit().map_or(0, |c| c + 1), &self.pager.hits().len()]) }
     /// The place of the view now: the end when it stands at the end (a conversation that grew meanwhile is seen at its new end),
     /// else the paragraph at the top. A place not laid out yet stays what it is.
     fn place_now(&self) -> Place {
@@ -428,7 +429,7 @@ impl Host {
         let reader = self.open.as_ref()?;
         let focus = held.unwrap_or(Focus::Text);
         let (find, counter, tools, note) = match &reader.body {
-            Body::Ready(r) => (Some(&r.find), (!r.query.is_empty()).then(|| r.counter()), r.tools, r.truncated.then(|| format!("Showing the first {} blocks of {} lines", spaced(LIMIT), r.total_lines))),
+            Body::Ready(r) => (Some(&r.find), (!r.query.is_empty()).then(|| r.counter()), r.tools, r.truncated.then(|| trf("Showing the first {0} blocks of {1} lines", &[&spaced(LIMIT), &r.total_lines]))),
             _ => (None, None, false, None),
         };
         let ready = match &reader.body { Body::Ready(r) => Some(&**r), _ => None };
@@ -451,8 +452,8 @@ impl Host {
             work.children.push(line);
         }
         match &reader.body {
-            Body::Loading => work.children.push(message("Loading…")),
-            Body::Failed(error) => work.children.push(message(&format!("Could not read transcript: {error}"))),
+            Body::Loading => work.children.push(message(&tr("Loading…"))),
+            Body::Failed(error) => work.children.push(message(&trf("Could not read transcript: {0}", &[&error]))),
             Body::Ready(ready) => work.children.push(scroll(&ready.frame, state)),
         }
         if !matches!(reader.body, Body::Ready(_)) {
@@ -492,7 +493,7 @@ fn header(head: &Head, ready: Option<&Ready>) -> Node {
     let mut parts: Vec<String> = head.claude_title.iter().cloned().chain([head.cwd.clone()]).collect();
     if let Some(r) = ready {
         if let Some(time) = r.blocks.iter().rev().find_map(|b| b.time) { parts.push(time.with_timezone(&Local).format("%Y-%m-%d").to_string()); }
-        parts.push(format!("{} messages", r.blocks.iter().filter(|b| matches!(b.role, Role::User | Role::Assistant)).count()));
+        parts.push(trf("{0} messages", &[&r.blocks.iter().filter(|b| matches!(b.role, Role::User | Role::Assistant)).count()]));
     }
     n.children.push(text_node(Key::from_text("reader-title"), head.title.clone(), TEXT, 15.0, true));
     n.children.push(text_node(Key::from_text("reader-subtitle"), subtitle(&parts), MUTED, 11.0, true));
@@ -509,7 +510,7 @@ fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool
     use super::super::widgets::{CHOICE_BG, HOVER, PRESSED, SELECTED};
     button.style.fill = Some(Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: Some(SELECTED) });
     button.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, ..Behave::default() };
-    button.children.push(text_node(key.child_text("label"), label, TEXT, 12.0, false));
+    button.children.push(text_node(key.child_text("label"), tr(label), TEXT, 12.0, false));
     if works { button } else { dimmed(button) }
 }
 /// The width of the search's counter ("1082 of 1090" at 12 px, and its room while there is no query).
@@ -534,18 +535,18 @@ fn bar(c: &Controls) -> Node {
     n.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: PAD, top: 6.0, right: PAD, bottom: 6.0 };
     let (counter, searching) = (c.counter.clone(), c.searching);
-    n.children.push(button(resume_key(), "Resume", 72.0, false, c.resumable));
+    n.children.push(button(resume_key(), tr_key("Resume"), 72.0, false, c.resumable));
     // The old hub's refresh, previous and top are the theme's icons alone with these tooltips (`transcript_page.rs:34-39`).
-    let icon = |button: Node, name: &str, tip: &str| {
+    let icon = |button: Node, name: &str, tip: &'static str| {
         let mut n = super::theme_icons::with_symbol(button, name);
-        n.size.w = fixed(32.0); n.style.padding.left = 0.0; n.behave.tooltip = Some(tip.into());
+        n.size.w = fixed(32.0); n.style.padding.left = 0.0; n.behave.tooltip = Some(tr(tip).into_owned());
         n
     };
     // The labels are the glyphs that stand in where no theme has the icon.
-    n.children.push(icon(button(refresh_key(), "↻", 32.0, false, true), "view-refresh-symbolic", "Read the conversation from disk again"));
-    if c.previous { n.children.push(icon(button(previous_key(), "←", 32.0, false, true), "go-previous-symbolic", "Previous transcript")); }
-    n.children.push(button(Key::from_text(READER_TOOLS), "Tool output", 112.0, c.tools, true));
-    n.children.push(icon(button(top_key(), "⤒", 32.0, false, c.ready), "go-top-symbolic", "Scroll to the beginning"));
+    n.children.push(icon(button(refresh_key(), "↻", 32.0, false, true), "view-refresh-symbolic", tr_key("Read the conversation from disk again")));
+    if c.previous { n.children.push(icon(button(previous_key(), "←", 32.0, false, true), "go-previous-symbolic", tr_key("Previous transcript"))); }
+    n.children.push(button(Key::from_text(READER_TOOLS), tr_key("Tool output"), 112.0, c.tools, true));
+    n.children.push(icon(button(top_key(), "⤒", 32.0, false, c.ready), "go-top-symbolic", tr_key("Scroll to the beginning")));
     // The buttons between Resume and the search are a flow one line high in a clip (as the terminal bar's icons, `bar.rs`):
     // in a narrow page they give way from the last (the beginning, Tool output, previous, refresh), and Resume, the search,
     // its counter and the session actions stay in the bar while they fit.
@@ -558,7 +559,7 @@ fn bar(c: &Controls) -> Node {
     n.children.push(lead_clip);
     n.children.extend(c.buttons.iter().cloned());
     // The old hub's session actions are a menu button with the theme's `view-more-symbolic` alone (`transcript_page.rs:41`).
-    let actions = icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", "Session actions");
+    let actions = icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", tr_key("Session actions"));
     // A narrow page keeps ⋯ instead of the search; while the search has the keyboard (Ctrl+F) the field takes the whole
     // bar (Resume, the buttons and ⋯ give way: beside them it would be too narrow to show a letter), so the keys are typed
     // where they show. Esc gives the bar back as it was.
@@ -589,13 +590,13 @@ fn bar(c: &Controls) -> Node {
             field.children.push(line);
         }
         // The old hub's hint (`transcript_page.rs`: `set_placeholder_text(Some("Find"))`).
-        None => field.children.push(text_node(find_text_key(), "Find", MUTED, FIND_SIZE, true)),
+        None => field.children.push(text_node(find_text_key(), tr("Find"), MUTED, FIND_SIZE, true)),
     }
     // A GTK search entry's clear icon (`edit-clear-symbolic`) at its right end while it holds text; a click empties it.
     // It sits inside the field, whose width does not change: only the text's room narrows, as in the entry.
     if c.find.is_some_and(|e| !e.is_empty()) {
         let mut clear = super::super::theme_icons::symbol(find_clear_key(), "edit-clear-symbolic", "✕", MUTED);
-        clear.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some("Clear".into()), ..Behave::default() };
+        clear.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tr("Clear").into_owned()), ..Behave::default() };
         field.children.push(clear);
     }
     n.children.push(field);
