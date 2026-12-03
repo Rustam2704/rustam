@@ -68,6 +68,13 @@ pub fn stop(connection: &zbus::blocking::Connection, name: &str) -> Result<(), S
 /// The interface of a service unit that holds how its main process ended.
 const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
 const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+/// The interface every unit has, with its `LoadState`.
+const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
+
+/// A unit whose end can be watched is `loaded`; any other state (`not-found` for one already collected) is an error.
+fn loaded(unit: &str, state: &str) -> Result<(), String> {
+    if state == "loaded" { Ok(()) } else { Err(format!("{unit} is {state}: its end can no longer be told")) }
+}
 
 /// How the main process of a unit ended, as its manager tells it: `code` is `ExecMainCode` (the `si_code` of the end:
 /// 1 exited, 2 killed by a signal, 3 killed and dumped core), `status` is `ExecMainStatus` (the exit code, or the signal),
@@ -117,6 +124,13 @@ pub fn watch_end(connection: &Bus, unit: &str) -> Result<EndWatch, String> {
         let reply = connection.call_method(Some(units::BUS), path.as_str(), Some(PROPERTIES_IFACE), "Get", &(SERVICE_IFACE, name)).map_err(|e| format!("{unit}: {e}"))?;
         reply.body().deserialize().map_err(|e| e.to_string())
     };
+    // A unit already collected is not an error of the call: asked for, systemd loads a stub of it (`not-found`) whose main
+    // process never ran, and no signal would ever name its end. Its end can no longer be told: an error, as the doc says.
+    let state = connection.call_method(Some(units::BUS), path.as_str(), Some(PROPERTIES_IFACE), "Get", &(UNIT_IFACE, "LoadState"))
+        .map_err(|e| format!("{unit}: {e}"))
+        .and_then(|reply| reply.body().deserialize::<OwnedValue>().map_err(|e| e.to_string()))
+        .and_then(|value| String::try_from(value).map_err(|e| e.to_string()))?;
+    loaded(unit, &state)?;
     let int = |name: &str| get(name).and_then(|value| i32::try_from(value).map_err(|e| e.to_string()));
     let code = int("ExecMainCode")?;
     let ended = if code == 0 { None } else {
@@ -164,6 +178,26 @@ mod tests {
     fn os(text: &str) -> OsString { OsString::from(text) }
     fn find<'a>(properties: &'a [(String, PropValue)], name: &str) -> &'a PropValue {
         &properties.iter().find(|(key, _)| key == name).unwrap_or_else(|| panic!("no {name}")).1
+    }
+
+    #[test]
+    fn only_a_loaded_unit_can_be_watched() {
+        assert!(loaded("w.service", "loaded").is_ok());
+        for state in ["not-found", "error", "masked", "merged", "stub", "bad-setting"] {
+            assert!(loaded("w.service", state).unwrap_err().contains(state), "{state}");
+        }
+    }
+
+    /// A unit that is gone (collected after its end, or never there) cannot be watched: systemd answers its properties
+    /// with a stub's (`ExecMainCode` 0), so a watch over it would wait for an end no signal names. Needs the user's
+    /// manager: `cargo test -p rustam-client gone_unit -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_gone_unit_is_an_error_not_a_watch_that_never_ends() {
+        let bus = connect().unwrap();
+        let unit = format!("rustam-test-gone-{}.service", std::process::id());
+        let error = watch_end(&bus, &unit).err().expect("a gone unit is an error");
+        assert!(error.contains("not-found"), "{error}");
     }
 
     #[test]
