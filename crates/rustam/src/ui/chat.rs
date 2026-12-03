@@ -146,6 +146,8 @@ pub struct Chat {
     unfolded: BTreeSet<u64>,
     /// Why the last click found no place in the terminal.
     note: Option<String>,
+    /// Why the transcript can no longer be read, once blocks were shown: kept as the reason, said in the note line where it is drawn.
+    lost: Option<String>,
     /// The message clicked last (outlined).
     marked: Option<u64>,
     /// The view goes to the end at the next layout (the conversation was just read).
@@ -191,7 +193,7 @@ struct Parked {
 impl Default for Chat {
     fn default() -> Self {
         Self { opened: BTreeSet::new(), showing: false, sorts: DEFAULT_SORTS, source: None, follow: None, generation: 0, tx: None, inbox: Rc::default(),
-            body: Body::Reading, blocks: Vec::new(), first: 0, pager: Pager::new(0, 0), unfolded: BTreeSet::new(), note: None, marked: None,
+            body: Body::Reading, blocks: Vec::new(), first: 0, pager: Pager::new(0, 0), unfolded: BTreeSet::new(), note: None, lost: None, marked: None,
             to_end: false, frame: Frame::default(), scale: 0, width: 0, viewport: 0, keys_at_press: None, select_only: false, note_h: 0, counts: [0; SORTS.len()], rows: Vec::new(),
             select: ReadSelect::default(), parsed: RefCell::default(), session: None, parked: HashMap::new(), partial: false, unseen: 0 }
     }
@@ -350,6 +352,7 @@ impl Chat {
         // The parses are of this conversation's ids: another one's are other messages.
         self.parsed.get_mut().clear();
         self.note = None;
+        self.lost = None;
         self.marked = None;
         self.unseen = 0;
         self.to_end = false;
@@ -396,7 +399,7 @@ impl Chat {
                 }
             }
             News::Failed(why) if self.blocks.is_empty() => self.body = Body::Failed(why),
-            News::Failed(why) => self.note = Some(trf("The transcript can no longer be read: {0}", &[&why])),
+            News::Failed(why) => self.lost = Some(why),
         }
         self.recount();
         true
@@ -441,7 +444,7 @@ impl Chat {
         if text_w != self.width { self.width = text_w; self.pager.set_width(text_w); }
         let m = TextMeasure::new(cx, cache);
         // The note line is as high as its words wrapped at the panel's width: all of it is read.
-        let note = self.note.as_deref().map_or(0, |note| m.text(&note_spec(note), Some(px(width - 2.0 * PAD - 2.0, scale).max(1)), scale).h + px(NOTE_PAD, scale));
+        let note = self.note_words().map_or(0, |note| m.text(&note_spec(&note), Some(px(width - 2.0 * PAD - 2.0, scale).max(1)), scale).h + px(NOTE_PAD, scale));
         self.note_h = note;
         // The switches of the kinds present, packed into rows as wide as the panel (each as wide as its words).
         let room = px(width - 2.0 * PAD, scale);
@@ -580,12 +583,18 @@ impl Chat {
         line.children.push(button);
         Some(line)
     }
+    /// The words of the note line: the note a click made (already said), else the reason the transcript is lost, said now.
+    fn note_words(&self) -> Option<String> {
+        self.note.clone().or_else(|| self.lost.as_deref().map(|why| trf("The transcript can no longer be read: {0}", &[&why])))
+    }
+    /// The window's language changed: the note a click made is dropped (a new click makes it again, in the new language).
+    pub(super) fn language_changed(&mut self) { self.note = None; }
     fn note_line(&self) -> Option<Node> {
-        let note = self.note.as_deref()?;
+        let note = self.note_words()?;
         let mut line = Node::new(note_key(), Kind::Col);
         line.size.w = fill(); line.size.h = fixed(logical(self.note_h, self.frame.scale.max(1)));
         line.style.padding = Edges { left: PAD + 2.0, top: 2.0, right: PAD, bottom: NOTE_PAD - 2.0 };
-        let mut words = Node::new(note_key().child_text("text"), Kind::Leaf(Leaf::Text(note_spec(note))));
+        let mut words = Node::new(note_key().child_text("text"), Kind::Leaf(Leaf::Text(note_spec(&note))));
         words.size.w = fill(); words.size.h = fill();
         line.children.push(words);
         Some(line)

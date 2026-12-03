@@ -72,8 +72,12 @@ pub struct Toasts {
     queue: VecDeque<Entry>, shown: Option<Shown>,
     /// The line of a window that takes over from another build ("Updated to rustam …"), until the hand-over comes to it
     /// (`Content::took_over`).
-    arrival: Option<String>,
+    arrival: Option<(rustam_proto::build::Build, rustam_proto::build::Build)>,
+    /// A build that did not come up, until the first load of `config.toml` has said the window's language (`Ui::start_failed_waits`).
+    failed: Option<Failed>,
 }
+/// What the toast of a build that did not come up says (`Ui::toast_start_failed`).
+pub(super) struct Failed { id: String, why: Option<String>, unit: Option<String> }
 
 impl Toasts {
     /// A new toast without a button (the window's own toasts go through `push_with`).
@@ -262,11 +266,22 @@ impl super::Ui {
     }
     /// The line a window that takes over shows once the hand-over has come to it: kept, not shown. A window that is shown
     /// and then refused never says it (critic 6, C1).
-    pub fn arrival_waits(&mut self, line: String) { self.toasts.arrival = Some(line); }
+    /// The builds are kept, the words are made when the line is shown (`takeover::arrival_line`), in the window's language by then.
+    pub fn arrival_waits(&mut self, from: rustam_proto::build::Build, own: rustam_proto::build::Build) { self.toasts.arrival = Some((from, own)); }
+    /// The window came back because build `id` did not come up: its toast is said once the window knows its language (the
+    /// first load of `config.toml`, `wake`); a window without data says it now.
+    pub fn start_failed_waits(&mut self, id: &str, why: Option<&str>, unit: Option<&str>, cx: &mut crate::app::Cx) {
+        let failed = Failed { id: id.to_owned(), why: why.map(str::to_owned), unit: unit.map(str::to_owned) };
+        if self.data.is_some() { self.toasts.failed = Some(failed); } else { self.toast_start_failed(&failed.id, failed.why.as_deref(), failed.unit.as_deref(), cx); }
+    }
+    /// The first load of `config.toml` came: the toast that waited for the language is said.
+    pub(super) fn said_failed(&mut self, cx: &mut crate::app::Cx) {
+        if let Some(failed) = self.toasts.failed.take() { self.toast_start_failed(&failed.id, failed.why.as_deref(), failed.unit.as_deref(), cx); }
+    }
     /// The hand-over came to this window (`R` written, the name is its own: `takeover::Child::take_arrived`): the line that
     /// waited is shown now.
     pub(super) fn arrived(&mut self, cx: &mut crate::app::Cx) {
-        if let Some(line) = self.toasts.arrival.take() { self.toast_long(line, cx); }
+        if let Some((from, own)) = self.toasts.arrival.take() { self.toast_long(crate::takeover::arrival_line(&from, &own), cx); }
     }
     /// A step of the download of an update (`Toasts::push_step`).
     pub(super) fn toast_step(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) {
@@ -319,10 +334,24 @@ mod tests {
     }
     fn secs(n: u64) -> Duration { Duration::from_secs(n) }
 
+    /// The line keeps the two builds, not words: the window learns its language after the line is made, and says it in that one.
+    #[test]
+    fn the_line_of_a_window_that_takes_over_is_said_in_the_language_it_has_when_it_is_shown() {
+        let (mut ui, mut cx) = ui();
+        let build = |version: &str| rustam_proto::build::Build { version: version.into(), release: true, ..rustam_proto::build::Build::own() };
+        ui.arrival_waits(build("0.3.0"), build("0.4.0"));
+        crate::i18n::set(crate::i18n::Lang::Ru);
+        ui.took_over(&mut cx);
+        let said = ui.toasts.current().map(|(text, _)| text.to_owned());
+        crate::i18n::set(crate::i18n::Lang::En);
+        assert!(said.as_deref().is_some_and(|text| text.starts_with("Обновлено до rustam")), "{said:?}");
+    }
+
     #[test]
     fn the_line_of_a_window_that_takes_over_waits_until_the_hand_over_has_come_to_it() {
         let (mut ui, mut cx) = ui();
-        ui.arrival_waits("Updated to rustam 0.4.0".into());
+        let build = |version: &str| rustam_proto::build::Build { version: version.into(), release: true, ..rustam_proto::build::Build::own() };
+        ui.arrival_waits(build("0.3.0"), build("0.4.0"));
         assert!(ui.toasts.current().is_none(), "shown, not yet the window: nothing is said");
         ui.took_over(&mut cx);
         assert_eq!(ui.toasts.current(), Some(("Updated to rustam 0.4.0", false)));

@@ -54,6 +54,14 @@ impl Sink {
             Self::Record(log) => log.borrow_mut().push(state),
         }
     }
+    /// The window's language changed: the item's tooltip is made again.
+    fn retranslate(&self) {
+        match self {
+            Self::Item(tray) => tray.retranslate(),
+            #[cfg(test)]
+            Self::Record(log) => { let last = log.borrow().last().copied(); if let Some(state) = last { log.borrow_mut().push(state); } }
+        }
+    }
 }
 pub struct Link { sink: Sink }
 
@@ -79,6 +87,10 @@ impl Ui {
     /// The model changed: the tray gets the summary; it changes the icon only when the summary is another one.
     pub(super) fn sync_tray(&mut self) {
         if let Some(link) = &self.tray { link.sink.set(summary(&self.model)); }
+    }
+    /// The language changed (`set_language`): the tray tells its tooltip again, translated now.
+    pub(super) fn retranslate_tray(&mut self) {
+        if let Some(link) = &self.tray { link.sink.retranslate(); }
     }
     #[cfg(test)]
     pub fn record_tray(&mut self) -> std::rc::Rc<std::cell::RefCell<Vec<AppState>>> {
@@ -129,6 +141,19 @@ mod tests {
         for (model, want, why) in table { assert_eq!(summary(&model), want, "{why}"); }
     }
 
+    /// A new language of the window: the tray tells its tooltip again (the item's own tooltip is translated by the tray
+    /// where it sends it, `config`), and a window with no tray has nothing to tell.
+    #[test]
+    fn a_new_language_tells_the_tray_its_tooltip_again() {
+        let mut ui = Ui::new(Model::default(), Default::default(), Default::default(), Vec::new());
+        let mut cx = crate::app::Cx::default();
+        ui.set_language(crate::i18n::Lang::Ru, &mut cx);
+        let log = ui.record_tray();
+        let before = log.borrow().len();
+        ui.set_language(crate::i18n::Lang::Uk, &mut cx);
+        crate::i18n::set(crate::i18n::Lang::En);
+        assert_eq!(log.borrow().len(), before + 1);
+    }
     #[test]
     fn the_window_hands_the_tray_the_summary_of_every_model_and_keeps_no_copy_of_it() {
         // The one copy of what the icon shows is the tray's (`rustam-tray`: the same state again changes nothing

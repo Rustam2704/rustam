@@ -1257,8 +1257,9 @@ impl Content for Ui {
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) {
             let language = self.settings.language;
             self.config_taken(&config);
+            self.said_failed(cx);
             // the language of the file is not the one the window drew in: everything is drawn again
-            if self.settings.language != language { self.rebuild(cx); }
+            if self.settings.language != language { self.language_changed(cx); }
             // the open terminal looks in the roots of the settings it was made with no more
             if let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) {
                 let roots = self.search_roots(&session);

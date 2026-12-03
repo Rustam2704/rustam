@@ -245,6 +245,16 @@ impl Ready {
         self.reshow();
         if at_end { self.pager.scroll_to_end(self.viewport); }
     }
+    /// The window's language changed: the label line of each paragraph ("You", "Output", …, `label_of`) is made of other words,
+    /// so the specs and heights made before are not taken again (as for another font) and the selection, which counts its
+    /// places in the label and the text together, goes.
+    pub(super) fn language_changed(&mut self) {
+        self.texts += 1;
+        self.pager.forget_heights();
+        self.pending.clear();
+        self.chosen = None;
+        self.drag = None;
+    }
     /// The logical px of the text now.
     fn size(&self) -> f32 { text_px(self.pt, self.zoom) }
     /// The reader shows no thinking (the chat panel's filter does): a block of it is never a paragraph here.
@@ -1361,6 +1371,22 @@ mod tests {
         }
         assert!(!ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "it scrolled");
         assert_eq!((ui.painted.made(), ready_of(&ui).measured), (made, measured), "nothing laid out or measured again");
+    }
+    /// A reader opened in English and a switch to Russian: the label lines of the paragraphs ("You", "Claude") are made again,
+    /// not kept in the old language by the specs of the frame before.
+    #[test]
+    fn the_label_lines_of_the_paragraphs_follow_the_language() {
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(Rc::new(RefCell::new(fonts)), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        open(&mut ui, &mut cx, transcript());
+        let labels = |ui: &Ui| -> Vec<String> { ready_of(ui).frame.paras.iter().map(|p| p.spec.spans.iter().map(|s| s.text.as_str()).collect::<String>()).collect() };
+        assert!(labels(&ui).iter().any(|t| t.starts_with("You")), "{:?}", labels(&ui));
+        ui.set_language(crate::i18n::Lang::Ru, &mut cx);
+        let now = labels(&ui);
+        crate::i18n::set(crate::i18n::Lang::En);
+        assert!(now.iter().any(|t| t.starts_with("Вы")) && !now.iter().any(|t| t.starts_with("You")), "{now:?}");
     }
     /// A wheel step makes the spec of no paragraph that stays in the window (each spec clones the paragraph's text): only a
     /// paragraph measured for the first time gets one. The same file read again with another text gives its paragraph the new text.

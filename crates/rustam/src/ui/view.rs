@@ -535,7 +535,9 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     out.push(session_shape(row_item(Key::from_text("overview"), &tr("Overview"), "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
-        let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
+        // The row keeps the English words of the rows the window makes itself (`launch.rs`); they are said in the window's language here.
+        let subtitle = crate::i18n::tr_known(&s.subtitle);
+        let mut item = row_item(session_key(s.id), &s.name, &subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
         // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
         // A row shown by a name keeps Claude Code's title on the tooltip's second line (`Model::titles`).
         item.behave.tooltip = Some(match model.titles.get(&s.id) { Some(title) => format!("{}\n{title}", s.name), None => s.name.clone() });
