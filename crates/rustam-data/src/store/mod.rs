@@ -355,8 +355,16 @@ impl Store {
         if home.as_ref().is_some_and(|h| h.starts_with(&path)) || roots.iter().any(|r| r.starts_with(&path)) {
             return Some("This folder contains the home directory or a config root; it cannot be moved to the Trash".into());
         }
-        if self.projects.iter().any(|p| p.path != path && p.path.starts_with(&path)) {
-            return Some("Other projects live inside this folder; it cannot be moved to the Trash".into());
+        // named, so the owner sees which ones hold the folder (the folders under it, as the path shows them)
+        let mut inside: Vec<String> = self.projects.iter().filter(|p| p.path != path && p.path.starts_with(&path))
+            .filter_map(|p| p.path.strip_prefix(&path).ok().map(|rel| rel.display().to_string())).collect();
+        if !inside.is_empty() {
+            inside.sort();
+            const SHOWN: usize = 5;
+            let more = inside.len().saturating_sub(SHOWN);
+            inside.truncate(SHOWN);
+            let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
+            return Some(format!("Other projects live inside this folder ({}{tail}); it cannot be moved to the Trash", inside.join(", ")));
         }
         None
     }
@@ -854,6 +862,22 @@ pub(crate) mod tests {
         for p in ["/tmp", "/var/tmp", "/usr"] { assert!(store.project_delete_blocker(Path::new(p)).is_some(), "{p}"); }
         fs::create_dir_all(dir.join(".config")).unwrap();
         assert!(store.project_delete_blocker(&fs::canonicalize(dir.join(".config")).unwrap()).is_some());
+    }
+
+    #[test]
+    fn delete_blocker_names_the_projects_inside() {
+        let dir = crate::test_dir::TestDir::new("store", "blocker-names-inside");
+        let outer = fs::canonicalize({ fs::create_dir_all(dir.join("outer/wt/b")).unwrap(); dir.join("outer") }).unwrap();
+        fs::create_dir_all(outer.join("wt/a")).unwrap();
+        let config = Config { roots: vec![], exclude: vec![], ..Config::default() };
+        let mut store = Store { places: places(&dir), config, registry: registry::Registry::default(), projects: vec![],
+            live: vec![], bg: vec![], registry_path: dir.join("projects.json"), catalog_path: dir.join("PROJECTS.md") };
+        for p in [outer.clone(), outer.join("wt/b"), outer.join("wt/a")] { store.register_project(&p).unwrap(); }
+        assert_eq!(store.project_delete_blocker(&outer).as_deref(),
+            Some("Other projects live inside this folder (wt/a, wt/b); it cannot be moved to the Trash"));
+        for n in 0..6 { let p = outer.join(format!("x{n}")); fs::create_dir_all(&p).unwrap(); store.register_project(&p).unwrap(); }
+        assert_eq!(store.project_delete_blocker(&outer).as_deref(),
+            Some("Other projects live inside this folder (wt/a, wt/b, x0, x1, x2 and 3 more); it cannot be moved to the Trash"));
     }
 
     #[test]

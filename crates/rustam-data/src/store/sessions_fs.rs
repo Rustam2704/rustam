@@ -137,6 +137,18 @@ fn unchanged(source: &Path, seen: &Seen) -> io::Result<()> {
     Err(io::Error::other("The session was written to meanwhile; nothing was removed. Close the session first"))
 }
 
+/// The folder a project's transcripts really are in. Claude Code writes through a link that stands for the project's
+/// folder of transcripts (one made for a folder to share another one's history), so the session is wherever the link
+/// leads: the steps after this work on the real folder, and the link itself stays as it is. A link that leads nowhere
+/// is said as such.
+fn real_transcript_dir(dir: &Path) -> io::Result<PathBuf> {
+    if !fs::symlink_metadata(dir)?.file_type().is_symlink() { return Ok(dir.to_path_buf()); }
+    let real = fs::canonicalize(dir)
+        .map_err(|e| io::Error::other(format!("The transcript folder {} is a link that leads nowhere: {e}", dir.display())))?;
+    if !real.is_dir() { return Err(io::Error::other(format!("The transcript folder {} is a link to something that is not a folder", dir.display()))); }
+    Ok(real)
+}
+
 pub fn validate(places: &crate::load::Places, session: &SessionMeta, bg_ids: &[String]) -> io::Result<Validated> {
     validate_with(places, session, bg_ids, true)
 }
@@ -177,8 +189,7 @@ fn validate_with(places: &crate::load::Places, session: &SessionMeta, bg_ids: &[
     if session.id.is_empty() || !session.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(io::Error::other("Invalid session ID"));
     }
-    let source_dir = claude_dir(places).join("projects").join(encode(&session.cwd));
-    if fs::symlink_metadata(&source_dir)?.file_type().is_symlink() { return Err(io::Error::other("Project transcript directory symlink is unsupported")); }
+    let source_dir = real_transcript_dir(&claude_dir(places).join("projects").join(encode(&session.cwd)))?;
     let jsonl = source_dir.join(format!("{}.jsonl", session.id));
     if fs::symlink_metadata(&jsonl)?.file_type().is_symlink() { return Err(io::Error::other("Transcript symlink is unsupported")); }
     if !jsonl.is_file() || fs::canonicalize(&jsonl)? != fs::canonicalize(&session.path)? {
@@ -346,8 +357,8 @@ fn move_validated(session: &SessionMeta, target: &Path, checked: &Validated,
     let Validated { source, sibling, .. } = checked;
     if !target.is_dir() || target == session.cwd { return Err(io::Error::other("Choose another project")); }
     let _change = Change;
-    let dir = projects_root.join(encode(target));
-    if dir.exists() && fs::symlink_metadata(&dir)?.file_type().is_symlink() { return Err(io::Error::other("Target transcript directory symlink is unsupported")); }
+    let named = projects_root.join(encode(target));
+    let dir = if fs::symlink_metadata(&named).is_ok() { real_transcript_dir(&named)? } else { named };
     let dest = dir.join(format!("{}.jsonl", session.id));
     let dest_sibling = dir.join(&session.id);
     if dest.exists() || dest_sibling.exists() { return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Session already exists in target")); }
@@ -834,6 +845,48 @@ mod tests {
             assert!(res.is_ok());
         }
 
+    }
+
+    /// A project's folder of transcripts that is a link to another folder (made outside the hub, so that a project
+    /// shares another one's history): the session is deleted where the link leads, the link and the other folder's
+    /// sessions stay; a move into such a project writes where the link leads.
+    #[test]
+    fn linked_transcript_folder_deletes_and_receives_through_the_link() {
+        let root = crate::test_dir::TestDir::new("sessions-fs", "linked-transcript-folder");
+        let places = crate::load::Places::under(&root);
+        let projects = root.join("claude/projects");
+        let cwd = root.join("linked"); fs::create_dir_all(&cwd).unwrap();
+        let other = root.join("other"); fs::create_dir_all(&other).unwrap();
+        let real = projects.join(encode(&other)); fs::create_dir_all(&real).unwrap();
+        let link = projects.join(encode(&cwd));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let line = |cwd: &Path| format!("{{\"cwd\":\"{}\",\"type\":\"user\",\"timestamp\":\"2026-10-30T00:00:00Z\",\"message\":{{\"content\":\"x\"}}}}\n", cwd.display());
+        fs::write(real.join("other-id.jsonl"), line(&other)).unwrap();
+        let transcript = real.join("linked-id.jsonl");
+        fs::write(&transcript, line(&cwd)).unwrap();
+        fs::create_dir_all(real.join("linked-id")).unwrap(); fs::write(real.join("linked-id/tool.txt"), "kept").unwrap();
+        set_old_mtime(&transcript);
+        // listed through the link, as the scan finds it
+        let mut meta = super::super::index::parse_session(&link.join("linked-id.jsonl")).unwrap();
+        meta.path = link.join("linked-id.jsonl");
+        let trashed = delete_to_trash_with_bg(&places, &meta, &[]).unwrap();
+        assert!(!transcript.exists() && !real.join("linked-id").exists(), "the session is gone where the link leads");
+        assert!(trashed.join("linked-id.jsonl").exists() && trashed.join("linked-id/tool.txt").exists());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
+        assert!(real.join("other-id.jsonl").exists(), "the other project's session stays");
+        // a move into the linked project lands in the real folder, through the link
+        let third = root.join("third"); fs::create_dir_all(&third).unwrap();
+        fs::create_dir_all(projects.join(encode(&third))).unwrap();
+        let mover = projects.join(encode(&third)).join("mover-id.jsonl");
+        fs::write(&mover, line(&third)).unwrap();
+        let moving = super::super::index::parse_session(&mover).unwrap();
+        let dest = move_validated(&moving, &cwd, &checked(&mover, &projects.join(encode(&third)).join("mover-id")), &projects, &trash_root(&places)).unwrap();
+        assert_eq!(dest, real.join("mover-id.jsonl"));
+        assert!(fs::read_to_string(&dest).unwrap().contains(&format!("\"cwd\":\"{}\"", cwd.display())));
+        // a link that leads nowhere is said as such
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), &link).unwrap();
+        assert!(validate(&places, &meta, &[]).unwrap_err().to_string().contains("leads nowhere"));
     }
 }
 
