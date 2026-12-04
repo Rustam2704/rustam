@@ -1,29 +1,29 @@
 //! Closes the owner asks for where the tab's bar is not seen: "Close all sessions" of a project, and "Close" of a
 //! session's menu for a tab that is not the one shown. Each tab closes as its own "Close" does (`bar.rs`): a running
-//! session is asked who is alive and closes when only its program is; when more lives, the bar keeps its choice.
-//! What this adds is that the owner sees that choice: one window names every such session and what still runs in it,
-//! with "Kill all and close", "Close programs only" and "Leave open".
+//! session is asked who is alive and closes when only its program is; when more lives, its bar keeps the choice. What
+//! this adds is that the owner sees that choice: one window names every such session, and every session whose program
+//! already left processes behind, with what still runs in it: "Leave open", "Close programs only", "Kill all and close"
+//! (the bar's own acts).
 //!
 //! Who owns what:
-//! - the tabs the question "Close all sessions of …?" was asked about: `CloseAll::asked` (the answer closes those, not
-//!   a tab opened while the question was on screen);
-//! - the sessions such a close asked who is alive and waits for: `waiting` (set when the question went out, cleared
-//!   by the answer, the end of the connection or the session's end);
-//! - tabs still starting when the close was asked: `starting`; each is asked when its program runs, or forgotten when
-//!   it ends or never comes up;
-//! - the sessions whose answer found more than the program alive: `held`, until the window shows them (`shown`); the
-//!   bar's own state (`Entry::choice`) stays the truth of whether a choice is still open;
-//! - what could not be asked: `refused`, said in one toast once nothing is waited for.
-use std::collections::HashSet;
-use rustam_client::sessions::SessionEvent;
-use rustam_proto::ProgramState;
+//! - whether a session's close was asked from where its bar is not seen, and whether it waits to be named in the
+//!   window: its bar entry (`Entry::watched`, `Entry::held`, `bar.rs`), which goes with the session and its connection;
+//!   nothing here keeps a second list of sessions in flight;
+//! - the tabs the question "Close all sessions of …?" was asked about: `CloseAll::asked` (its answer closes those, not a
+//!   tab opened while the question was on screen);
+//! - the sessions the window on screen names: `CloseAll::shown`, for its answer; a window that is not on screen any more
+//!   names nothing.
+//!
+//! The window shows when a held session appears (the session news, `close_rows`) and no other dialog is open; else when
+//! that dialog closes (`Ui::dialog_reacted`). A tab still starting is not asked: it has no program to ask yet, and the
+//! toast of what was not closed names it.
 use super::Ui;
 use super::bar;
 use super::dialog::{Button, Dialog, DialogAct};
-use super::toast::ToastButton;
 use super::view::ended;
 use crate::app::Cx;
 use crate::i18n::{tr, trf};
+use rustam_proto::ProgramState;
 
 /// The owner's choice for the sessions that still run more than their program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,19 +35,23 @@ const NAMED: usize = 8;
 #[derive(Debug, Default)]
 pub struct CloseAll {
     asked: Option<(u64, Vec<u64>)>,
-    waiting: HashSet<String>,
-    starting: HashSet<String>,
-    held: Vec<String>,
     shown: Vec<String>,
-    refused: Vec<(String, String)>,
+}
+
+/// The program of the row is known and has not exited: something in the session runs (its program, or what it left).
+fn runs(s: &super::model::SessionRow) -> bool {
+    s.terminal.is_some() && s.own.as_ref().is_some_and(|o| !matches!(o.state, Some(ProgramState::Exited { .. })))
+}
+fn left_behind(s: &super::model::SessionRow) -> bool {
+    matches!(s.own.as_ref().and_then(|o| o.state.as_ref()), Some(ProgramState::Leftover))
 }
 
 impl Ui {
-    /// "Close all sessions" of a project's menu. With a session that runs (or starts), one question first: closing stops
-    /// their programs, the conversations stay. With only ended tabs, cards and readers, they go at once.
+    /// "Close all sessions" of a project's menu. With a session that runs, one question first: closing stops their
+    /// programs, the conversations stay. With only ended tabs, cards and readers, they go at once.
     pub(super) fn ask_close_project(&mut self, id: u64, cx: &mut Cx) {
         let rows: Vec<u64> = self.model.project_tabs(id).map(|s| s.id).collect();
-        let running = self.model.project_tabs(id).filter(|s| s.terminal.is_some() && !ended(s)).count();
+        let running = self.model.project_tabs(id).filter(|s| runs(s)).count();
         if running == 0 { self.close_rows(&rows, cx); return; }
         let Some(name) = self.model.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()) else { return };
         let body = if running == 1 { tr("1 session runs in it. Its program stops; the conversation stays and can be resumed.").into_owned() }
@@ -64,91 +68,46 @@ impl Ui {
         let Some((_, rows)) = self.close_all.asked.take().filter(|(project, _)| *project == id) else { return };
         self.close_rows(&rows, cx);
     }
-    /// Close the tabs `rows` as each one's own "Close" does, and watch the running ones' answers.
+    /// Close the tabs `rows` from where their bars are not seen: a running session is asked who is alive (watched), a
+    /// session whose program left processes behind waits for the window, an ended session, a dead tab's card and a
+    /// reader tab go. What cannot be asked now is said in one toast, every one with its reason.
     pub(super) fn close_rows(&mut self, rows: &[u64], cx: &mut Cx) {
+        let mut refused: Vec<String> = Vec::new();
         for &row in rows {
             let Some(s) = self.model.sessions.iter().find(|s| s.id == row) else { continue };
-            let (terminal, card, running, known, name) = (s.terminal.clone(), s.card.as_ref().map(|c| c.session.clone()), !ended(s), s.own.is_some(), s.name.clone());
+            let (terminal, card, name) = (s.terminal.clone(), s.card.as_ref().map(|c| c.session.clone()), s.name.clone());
+            let (starting, leftover, running) = (s.terminal.is_some() && s.own.is_none(), left_behind(s), !ended(s));
             match (terminal, card) {
-                // a start on its way: asked when its program runs
-                (Some(terminal), _) if running && !known => { self.close_all.starting.insert(terminal); }
-                (Some(terminal), _) if running => self.ask_watched(&terminal, name),
+                (Some(_), _) if starting => refused.push(format!("{name}: {}", tr("it is still starting"))),
+                (Some(terminal), _) if leftover => self.state.bars.hold(&terminal),
+                (Some(terminal), _) if running => if let Err(why) = self.bar_ask_close(&terminal) { refused.push(format!("{name}: {why}")) },
                 (Some(session), _) | (None, Some(session)) => { self.close_nonlive(None, Some(&session), cx); }
                 (None, None) => { self.close_reader(row, cx); }
             }
         }
-        self.close_all_settle(cx);
+        if !refused.is_empty() { self.toast_error(trf("Not closed now: {0}", &[&refused.join("; ")]), cx); }
+        self.held_due(cx);
         self.rebuild(cx);
     }
-    fn ask_watched(&mut self, terminal: &str, name: String) {
-        match self.bar_ask_close(terminal) {
-            Ok(()) => { self.close_all.waiting.insert(terminal.to_owned()); }
-            Err(why) => self.close_all.refused.push((name, why)),
-        }
-    }
-    fn name_of(&self, terminal: &str) -> String {
-        self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(terminal)).map_or_else(|| terminal.to_owned(), |s| s.name.clone())
-    }
-    /// The session news, after the bar took it (`launch.rs`): the answers, ends and starts of the sessions watched here.
-    pub(super) fn close_all_news(&mut self, events: &[SessionEvent], cx: &mut Cx) {
-        if self.close_all.waiting.is_empty() && self.close_all.starting.is_empty() { return; }
-        for event in events {
-            match event {
-                SessionEvent::Alive(id, _) if self.close_all.waiting.remove(id) => {
-                    if self.state.bars.get(id).is_some_and(|e| e.choice) { self.close_all.held.push(id.clone()); }
-                    else if !self.state.bars.is_closing(id) { let name = self.name_of(id); self.close_all.refused.push((name, tr("the close could not be sent").into_owned())); }
-                }
-                SessionEvent::Disconnected { id, reason, .. } | SessionEvent::ConnectFailed(id, reason) => {
-                    if self.close_all.waiting.remove(id) | self.close_all.starting.remove(id) {
-                        let name = self.name_of(id);
-                        self.close_all.refused.push((name, trf("the connection closed ({0})", &[reason])));
-                    }
-                }
-                SessionEvent::Added(id, welcome) => self.started_while_closing(id, welcome.state.as_ref()),
-                SessionEvent::Changed(id, info) => self.started_while_closing(id, info.program_state.as_ref()),
-                SessionEvent::Removed(id, _) => { self.close_all.waiting.remove(id); self.close_all.starting.remove(id); }
-                _ => {}
-            }
-        }
-        self.close_all_settle(cx);
-    }
-    /// A tab that was starting when it was asked to close: its program runs now, so it is asked; one that ended is done.
-    fn started_while_closing(&mut self, id: &str, state: Option<&ProgramState>) {
-        if !self.close_all.starting.contains(id) { return; }
-        match state {
-            Some(ProgramState::Running) => { self.close_all.starting.remove(id); let name = self.name_of(id); self.ask_watched(id, name); }
-            Some(ProgramState::Exited { .. } | ProgramState::Leftover | ProgramState::CloseRequested) => { self.close_all.starting.remove(id); }
-            None => {}
-        }
-    }
-    /// Once nothing is waited for: what could not be asked, in one toast; the sessions still running more, in one window
-    /// (or, when another dialog is open, a toast whose button shows it).
-    fn close_all_settle(&mut self, cx: &mut Cx) {
-        if !self.close_all.waiting.is_empty() { return; }
-        let refused = std::mem::take(&mut self.close_all.refused);
-        if !refused.is_empty() {
-            let lines: Vec<String> = refused.iter().map(|(name, why)| format!("{name}: {why}")).collect();
-            self.toast_error(trf("Not closed now: {0}", &[&lines.join("; ")]), cx);
-        }
-        if self.close_all.held.is_empty() { return; }
+    /// The window, when a session waits to be named in it and no other dialog is open (one that is, is answered first:
+    /// its closing calls this again). The window on screen is shown again with the new ones added.
+    pub(super) fn held_due(&mut self, cx: &mut Cx) {
+        if self.state.bars.held().next().is_none() { return; }
         let ours = matches!(&self.dialog, Some(Dialog::Alert { buttons, .. }) if buttons.iter().any(|b| matches!(b.act, DialogAct::Held(_))));
-        if self.dialog.is_some() && !ours {
-            let count = self.close_all.held.len();
-            let label = tr("Show").into_owned();
-            self.toast_button_with(trf("Processes still run in {0} sessions", &[&count]), true, Some(ToastButton { label, action: Box::new(|ui, cx| ui.show_held(cx)) }), cx);
-            return;
-        }
-        self.show_held(cx);
-    }
-    /// The window of the sessions that still run more than their program; the ones whose choice was taken meanwhile (on
-    /// their bar) are left out.
-    fn show_held(&mut self, cx: &mut Cx) {
+        if self.dialog.is_some() && !ours { return; }
+        // a window that is gone (answered, Esc) names nothing any more
+        if !ours { self.close_all.shown.clear(); }
         let mut ids = std::mem::take(&mut self.close_all.shown);
-        ids.append(&mut self.close_all.held);
-        let mut seen = HashSet::new();
-        ids.retain(|id| seen.insert(id.clone()) && self.state.bars.get(id).is_some_and(|e| e.choice && e.open));
-        if ids.is_empty() { return; }
-        let mut lines: Vec<String> = ids.iter().take(NAMED).map(|id| format!("• {}: {}", self.name_of(id), self.alive_line(id))).collect();
+        let mut held: Vec<String> = self.state.bars.held().map(str::to_owned).collect();
+        held.sort();
+        for id in held {
+            self.state.bars.unhold(&id);
+            if !ids.contains(&id) { ids.push(id); }
+        }
+        // a choice taken meanwhile on its own bar, or a session gone, is not named
+        ids.retain(|id| self.still_held(id));
+        if ids.is_empty() { if ours { self.close_dialog(cx); } return; }
+        let mut lines: Vec<String> = ids.iter().take(NAMED).map(|id| format!("• {}: {}", self.held_name(id), self.alive_line(id))).collect();
         if ids.len() > NAMED { lines.push(trf("and {0} more", &[&(ids.len() - NAMED)])); }
         let body = format!("{}\n\n{}", tr("Besides the program, these still run. Killing them may lose their unsaved work."), lines.join("\n"));
         let title = if ids.len() == 1 { tr("Processes still run in 1 session").into_owned() } else { trf("Processes still run in {0} sessions", &[&ids.len()]) };
@@ -160,10 +119,25 @@ impl Ui {
         self.close_all.shown = ids;
         self.open_dialog(Dialog::alert(title, body, buttons), cx);
     }
-    /// The owner's choice in that window: each session shown gets it, as from its own bar (`bar::Act`).
+    /// The session still has its choice open on its bar, or its program left processes behind.
+    fn still_held(&self, id: &str) -> bool {
+        let Some(row) = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)) else { return false };
+        left_behind(row) || self.state.bars.get(id).is_some_and(|e| e.choice && e.open)
+    }
+    fn held_name(&self, id: &str) -> String {
+        self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).map_or_else(|| id.to_owned(), |s| s.name.clone())
+    }
+    /// The owner's choice in the window: each session it named gets the act its own bar has for it now (a session whose
+    /// program already exited has no "Close programs only"; "Leave open" takes back a running one's choice).
     pub(super) fn held_answered(&mut self, act: HeldAct, cx: &mut Cx) {
-        let act = match act { HeldAct::KillAll => bar::Act::EndAll, HeldAct::ClosePrograms => bar::Act::CloseProgram, HeldAct::Leave => bar::Act::Cancel };
-        for id in std::mem::take(&mut self.close_all.shown) { self.bar_do_on(&id, act, cx); }
+        for id in std::mem::take(&mut self.close_all.shown) {
+            let act = match act {
+                HeldAct::KillAll => bar::Act::EndAll,
+                HeldAct::ClosePrograms => bar::Act::CloseProgram,
+                HeldAct::Leave => bar::Act::Cancel,
+            };
+            self.bar_do_on(&id, act, cx);
+        }
         self.rebuild(cx);
     }
 }

@@ -629,7 +629,7 @@ impl Ui {
             Reaction::Stay(false) => {}
             // An edit: the rebuild runs the checks of the new session's form (`recheck_new_session`, their one path).
             Reaction::Stay(true) => { self.rebuild(cx); }
-            Reaction::Close => { self.close_dialog(cx); self.rebuild(cx); }
+            Reaction::Close => { self.close_dialog(cx); self.held_due(cx); self.rebuild(cx); }
             Reaction::Scroll(to) => { if self.dialog_scroll(to) { self.rebuild(cx); } }
             // The form checks first: on an error it stays open with the message, so it is not closed before.
             Reaction::Run(DialogAct::NewSession, _) => self.submit_new_session(cx),
@@ -641,7 +641,7 @@ impl Ui {
             Reaction::Run(DialogAct::Language(lang), _) => self.set_language(lang, cx),
             Reaction::Run(DialogAct::ListTrash, _) => self.list_trash_now(cx),
             Reaction::Run(DialogAct::RestoreTrash, _) => self.restore_trash_now(cx),
-            Reaction::Run(act, answer) => { self.close_dialog(cx); self.run_dialog(act, answer, cx); self.rebuild(cx); }
+            Reaction::Run(act, answer) => { self.close_dialog(cx); self.run_dialog(act, answer, cx); self.held_due(cx); self.rebuild(cx); }
         }
     }
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {

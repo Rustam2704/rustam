@@ -168,7 +168,11 @@ enum Then { #[default] Show, Close }
 /// `stops`: the processes of the list whose "Stop" went out; the session's next list (sent when the process is gone)
 /// clears them.
 /// `mem`: what each process of the last answer holds (resident, swap), read when the answer came.
-pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then, pub lost: Option<String>, pub stopping: bool, pub stops: Vec<u32>, pub mem: HashMap<u32, (u64, u64)> }
+/// `watched`: the close in flight was asked from where this bar is not seen ("Close all sessions", the menu of a tab
+/// not shown, `close_all.rs`); `held`: such a close found more than the program alive (or the program had left
+/// processes behind), and the session waits to be named in the window of `close_all.rs`, which takes the mark when it
+/// shows it. Both go with the entry (`forget`) and with the connection (`disconnected`).
+pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then, pub lost: Option<String>, pub stopping: bool, pub stops: Vec<u32>, pub mem: HashMap<u32, (u64, u64)>, watched: bool, pub held: bool }
 
 #[derive(Debug, Default)]
 /// `closed`: the sessions this window told to end (`End`, the owner's "Close", "Close program", "Kill all"); a session of
@@ -177,8 +181,6 @@ pub struct Bars { by: HashMap<String, Entry>, leftover: HashSet<String>, closed:
 impl Bars {
     /// The owner's end of `id` went out.
     pub(super) fn closing(&mut self, id: &str) { self.closed.insert(id.to_string()); }
-    /// The owner's end of `id` went out and the session has not gone yet.
-    pub fn is_closing(&self, id: &str) -> bool { self.closed.contains(id) }
     /// The session `id` went: true when it went because the owner ended it from this window (the mark is taken).
     pub fn closed_by_owner(&mut self, id: &str) -> bool { self.closed.remove(id) }
     pub fn get(&self, id: &str) -> Option<&Entry> { self.by.get(id) }
@@ -196,6 +198,8 @@ impl Bars {
         let entry = self.by.entry(id.to_string()).or_default();
         let asked = std::mem::take(&mut entry.inflight);
         let single = alive.processes.len() <= 1 && alive.agents.by_id.is_empty() && alive.agents.tasks.is_empty();
+        let watched = std::mem::take(&mut entry.watched);
+        if asked && watched && entry.then == Then::Close && !single { entry.held = true; }
         entry.mem = mem;
         entry.last = Some(alive);
         entry.stops.clear();
@@ -206,6 +210,14 @@ impl Bars {
             (Then::Close, false) => { entry.open = true; entry.choice = true; None }
         }
     }
+    /// A close asked from where the bar is not seen went out (`Ui::bar_ask_close`).
+    fn watch(&mut self, id: &str) { if let Some(entry) = self.by.get_mut(id) { entry.watched = true; } }
+    /// A session whose program left processes behind, closed from where its bar is not seen: named in the window.
+    pub(super) fn hold(&mut self, id: &str) { self.by.entry(id.to_string()).or_default().held = true; }
+    /// The sessions waiting to be named in the window of `close_all.rs`.
+    pub fn held(&self) -> impl Iterator<Item = &str> { self.by.iter().filter(|(_, e)| e.held).map(|(id, _)| id.as_str()) }
+    /// The window named `id`: the mark is taken.
+    pub(super) fn unhold(&mut self, id: &str) { if let Some(entry) = self.by.get_mut(id) { entry.held = false; } }
     fn hide(&mut self, id: &str) -> bool {
         match self.by.get_mut(id) {
             Some(entry) if entry.open || entry.choice => { entry.open = false; entry.choice = false; true }
@@ -221,6 +233,7 @@ impl Bars {
         let Some(entry) = entry else { return false };
         let closing = std::mem::take(&mut entry.inflight) && entry.then == Then::Close;
         if closing { entry.choice = false; }
+        (entry.watched, entry.held) = (false, false);
         if alive { entry.lost = Some(reason.to_string()); }
         closing
     }
@@ -796,13 +809,13 @@ impl Ui {
         if let Some(why) = self.close_refusal(id) { return Err(why); }
         match self.bar_ask_quiet(id, Then::Close) {
             (_, Some(failure)) => Err(failure),
-            (true, None) => Ok(()),
+            (true, None) => { self.state.bars.watch(id); Ok(()) }
             (false, None) => Err(tr("the question who is alive is already on its way").into_owned()),
         }
     }
     /// What is alive in the session's last answer, in one line: the processes by name, then the agents and tasks.
     pub(super) fn alive_line(&self, id: &str) -> String {
-        let Some(alive) = self.state.bars.get(id).and_then(|e| e.last.as_ref()) else { return String::new() };
+        let Some(alive) = self.state.bars.get(id).and_then(|e| e.last.as_ref()) else { return tr("its program has left processes behind").into_owned() };
         let mut parts: Vec<String> = alive.processes.iter().map(|p| if p.comm.is_empty() { format!("pid {}", p.pid) } else { p.comm.clone() }).collect();
         if !alive.agents.by_id.is_empty() { parts.push(trf("agents: {0}", &[&alive.agents.by_id.len()])); }
         if !alive.agents.tasks.is_empty() { parts.push(trf("tasks: {0}", &[&alive.agents.tasks.len()])); }

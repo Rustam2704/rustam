@@ -516,6 +516,7 @@ folder: {0}	тека: {0}
 held at {0} GB	утримується на {0} ГБ
 it is not a PNG, JPEG, GIF, WebP or BMP picture	це не зображення PNG, JPEG, GIF, WebP чи BMP
 it is over 64 MiB	більше 64 МіБ
+it is still starting	вона ще запускається
 its program has exited	її програма завершилася
 its program has left processes behind	її програма залишила по собі процеси
 its tab	його вкладка
@@ -566,7 +567,6 @@ swap {0} of {1} GB	підкачка {0} з {1} ГБ
 task {0} · {1}	завдання {0} · {1}
 tasks: {0}	завдань: {0}
 the chooser's worker stopped	робочий потік вибору зупинився
-the close could not be sent	не вдалося надіслати закриття
 the commands and tools Claude ran	команди та інструменти, які запускав Claude
 the connection closed ({0})	з’єднання закрилося ({0})
 the conversation is not in the list	розмови немає в списку
