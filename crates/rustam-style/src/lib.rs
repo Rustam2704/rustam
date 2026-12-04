@@ -63,17 +63,29 @@ impl Color {
     }
 }
 
-pub const fn hex(v: u32) -> Color {
+const fn hex(v: u32) -> Color {
     Color { r: (v >> 24) as u8, g: (v >> 16) as u8, b: (v >> 8) as u8, a: v as u8 }
 }
 
 const fn opaque(v: u32) -> Color { hex((v << 8) | 255) }
 
+/// How a colour is worked out when the file does not give it. One enum serves both tables.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Relation { Is(Base), Mix(Base, Base), Fixed }
+pub enum Relation {
+    /// Base colours only: one of the three a style stands on.
+    Root,
+    Is(Base),
+    Mix(Base, Base),
+    Fixed,
+    /// Not derived, but it has two built-in values: the default on a dark ground and `light` on a light one.
+    /// `ground` is the base colour whose lightness decides.
+    Polar(Base, Color),
+    /// Black or white, whichever reads better over the base colour (the larger WCAG contrast ratio).
+    Contrast(Base),
+}
 
 macro_rules! base_table {
-    ($( $variant:ident, $section:literal, $key:literal, $default:expr, $meaning:literal; )*) => {
+    ($( $variant:ident, $section:literal, $key:literal, $default:expr, $relation:expr, $meaning:literal; )*) => {
         #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
         #[repr(usize)]
         pub enum Base { $( $variant, )* }
@@ -83,30 +95,33 @@ macro_rules! base_table {
             pub const fn section(self) -> &'static str { match self { $(Self::$variant => $section,)* } }
             pub const fn key(self) -> &'static str { match self { $(Self::$variant => $key,)* } }
             pub const fn default(self) -> Color { match self { $(Self::$variant => $default,)* } }
+            pub const fn relation(self) -> Relation { match self { $(Self::$variant => $relation,)* } }
             pub const fn meaning(self) -> &'static str { match self { $(Self::$variant => $meaning,)* } }
         }
     };
 }
 
+// A base colour a file does not give is worked out by its relation from the file's roots (`resolve_base`): a relation
+// may name only a root, and `Polar` only a root or `TerminalBackground` (which stands before `TerminalText`).
 base_table! {
-    Background, "base", "background", opaque(0x000000), "The ground of the window and of the session column";
-    Surface, "base", "surface", opaque(0x0E1114), "The ground of the panels";
-    Raised, "base", "raised", opaque(0x181D21), "The ground of menus, dialogs and popups";
-    Text, "base", "text", opaque(0xD8D8D8), "The text";
-    Muted, "base", "muted", opaque(0x8A8A8A), "The dimmed text";
-    Accent, "base", "accent", opaque(0x1BA7E9), "The accent: the chosen, the suggested, the links";
-    Edge, "base", "edge", opaque(0x3A4249), "The thin edges of fields, popups and buttons";
-    Danger, "base", "danger", opaque(0xF06A60), "The red of an error and of a dangerous item";
-    Alert, "base", "alert", opaque(0xC41E24), "The strong red of a strip that asks for attention";
-    Warn, "base", "warn", opaque(0xF08A3C), "The orange of a warning";
-    Ok, "base", "ok", opaque(0x52C878), "The green of a thing done";
-    Busy, "base", "busy", opaque(0xE8C547), "The yellow of a thing at work";
-    Selection, "base", "selection", opaque(0x3584E4), "The colour under selected text";
-    OnAccent, "base", "on_accent", opaque(0x000000), "The text over an accent fill";
-    OnStrong, "base", "on_strong", opaque(0xFFFFFF), "The text and the marks over a strong coloured fill";
-    Shadow, "base", "shadow", opaque(0x000000), "The shade laid over the window under a dialog or a picture";
-    TerminalBackground, "terminal", "background", opaque(0x000000), "The ground of the terminal";
-    TerminalText, "terminal", "text", opaque(0x348CD2), "The plain text of the terminal";
+    Background, "base", "background", opaque(0x000000), Relation::Root, "The ground of the window and of the session column";
+    Surface, "base", "surface", opaque(0x0E1114), Relation::Mix(Base::Background, Base::Text), "The ground of the panels";
+    Raised, "base", "raised", opaque(0x181D21), Relation::Mix(Base::Background, Base::Text), "The ground of menus, dialogs and popups";
+    Text, "base", "text", opaque(0xD8D8D8), Relation::Root, "The text";
+    Muted, "base", "muted", opaque(0x8A8A8A), Relation::Mix(Base::Background, Base::Text), "The dimmed text";
+    Accent, "base", "accent", opaque(0x1BA7E9), Relation::Root, "The accent: the chosen, the suggested, the links";
+    Edge, "base", "edge", opaque(0x3A4249), Relation::Mix(Base::Background, Base::Text), "The thin edges of fields, popups and buttons";
+    Danger, "base", "danger", opaque(0xF06A60), Relation::Polar(Base::Background, opaque(0xC92A2A)), "The red of an error and of a dangerous item";
+    Alert, "base", "alert", opaque(0xC41E24), Relation::Fixed, "The strong red of a strip that asks for attention";
+    Warn, "base", "warn", opaque(0xF08A3C), Relation::Polar(Base::Background, opaque(0xC2410C)), "The orange of a warning";
+    Ok, "base", "ok", opaque(0x52C878), Relation::Polar(Base::Background, opaque(0x2B8A3E)), "The green of a thing done";
+    Busy, "base", "busy", opaque(0xE8C547), Relation::Polar(Base::Background, opaque(0xB7791F)), "The yellow of a thing at work";
+    Selection, "base", "selection", opaque(0x3584E4), Relation::Fixed, "The colour under selected text";
+    OnAccent, "base", "on_accent", opaque(0x000000), Relation::Contrast(Base::Accent), "The text over an accent fill";
+    OnStrong, "base", "on_strong", opaque(0xFFFFFF), Relation::Fixed, "The text and the marks over a strong coloured fill";
+    Shadow, "base", "shadow", opaque(0x000000), Relation::Fixed, "The shade laid over the window under a dialog or a picture";
+    TerminalBackground, "terminal", "background", opaque(0x000000), Relation::Is(Base::Background), "The ground of the terminal";
+    TerminalText, "terminal", "text", opaque(0x348CD2), Relation::Polar(Base::TerminalBackground, opaque(0x1B5E9E)), "The plain text of the terminal";
 }
 
 macro_rules! role_table {
@@ -154,7 +169,7 @@ role_table! {
     Hover, "colors", "hover", opaque(0x1C323E), Relation::Mix(Base::Raised, Base::Accent), "A button, a menu item or a choice under the pointer";
     Pressed, "colors", "pressed", opaque(0x144157), Relation::Mix(Base::Surface, Base::Accent), "A pressed button, menu item or choice";
     Selected, "colors", "selected", opaque(0x0D3449), Relation::Mix(Base::Background, Base::Accent), "A selected row, a chosen choice";
-    RowHover, "colors", "row_hover", opaque(0x1C2B32), Relation::Mix(Base::Raised, Base::Accent), "A flat row under the pointer";
+    RowHover, "colors", "row_hover", opaque(0x1C2B32), Relation::Mix(Base::Surface, Base::Accent), "A flat row under the pointer";
     RowPressed, "colors", "row_pressed", opaque(0x183A4B), Relation::Mix(Base::Surface, Base::Accent), "A pressed flat row";
     Choice, "colors", "choice", opaque(0x121C22), Relation::Mix(Base::Surface, Base::Accent), "A choice that is not chosen";
     ChosenHover, "colors", "chosen_hover", opaque(0x184C66), Relation::Mix(Base::Surface, Base::Accent), "A chosen choice under the pointer";
@@ -193,10 +208,10 @@ role_table! {
     UsageTrack, "colors", "usage_track", opaque(0x2A2A2A), Relation::Mix(Base::Background, Base::Text), "The track of a usage ring and bar";
     BarStrip, "colors", "bar_strip", opaque(0x1C242C), Relation::Mix(Base::Raised, Base::Edge), "The strip of the bar over the terminal";
     AskSend, "colors", "ask_send", opaque(0x0B4A68), Relation::Mix(Base::Background, Base::Accent), "A question's Send";
-    AskSendAll, "colors", "ask_send_all", opaque(0x126EA0), Relation::Mix(Base::Background, Base::Accent), "The set's Send all";
-    AskSendAllHover, "colors", "ask_send_all_hover", opaque(0x1984BD), Relation::Mix(Base::Background, Base::Accent), "Send all under the pointer";
-    AskDismissAll, "colors", "ask_dismiss_all", opaque(0x3A4752), Relation::Mix(Base::Raised, Base::Edge), "The set's Dismiss all";
-    AskDismissAllHover, "colors", "ask_dismiss_all_hover", opaque(0x485764), Relation::Mix(Base::Edge, Base::Text), "Dismiss all under the pointer";
+    AskSendAll, "colors", "ask_send_all", opaque(0x126EA0), Relation::Mix(Base::Shadow, Base::Accent), "The set's Send all";
+    AskSendAllHover, "colors", "ask_send_all_hover", opaque(0x1984BD), Relation::Mix(Base::Shadow, Base::Accent), "Send all under the pointer";
+    AskDismissAll, "colors", "ask_dismiss_all", opaque(0x3A4752), Relation::Mix(Base::Shadow, Base::Muted), "The set's Dismiss all";
+    AskDismissAllHover, "colors", "ask_dismiss_all_hover", opaque(0x485764), Relation::Mix(Base::Shadow, Base::Muted), "Dismiss all under the pointer";
     ChatNote, "colors", "chat_note", opaque(0xE6AA5A), Relation::Mix(Base::Warn, Base::Busy), "A note of the chat panel";
     ChatPlateYou, "colors", "chat_plate_you", opaque(0x102A3A), Relation::Mix(Base::Surface, Base::Accent), "The plate under the owner's message";
     ChatPlateClaude, "colors", "chat_plate_claude", opaque(0x181D22), Relation::Is(Base::Raised), "The plate under the agent's message";
@@ -210,21 +225,21 @@ role_table! {
     GalleryLight, "colors", "gallery_light", opaque(0xE8ECEF), Relation::Is(Base::OnStrong), "The marks over a picture shown large";
     MemoryAmber, "colors", "memory_amber", opaque(0xF0B040), Relation::Mix(Base::Warn, Base::Busy), "The amber of the memory strip";
     MemoryStrip, "colors", "memory_strip", opaque(0x2A1F0C), Relation::Mix(Base::Background, Base::Warn), "The ground of the memory strip";
-    MemoryText, "colors", "memory_text", opaque(0xBE9650), Relation::Mix(Base::Background, Base::Busy), "The text of the memory strip";
-    NoticeStrip, "colors", "notice_strip", opaque(0x545A62), Relation::Mix(Base::Edge, Base::Muted), "The grey notice strip";
-    NoticeStripHover, "colors", "notice_strip_hover", opaque(0x42474E), Relation::Mix(Base::Edge, Base::Muted), "The grey strip under the pointer";
-    NoticeButtonHover, "colors", "notice_button_hover", opaque(0xE2E6EA), Relation::Mix(Base::OnStrong, Base::Edge), "The grey strip's button under the pointer";
-    NoticeButtonPressed, "colors", "notice_button_pressed", opaque(0xCCD1D6), Relation::Mix(Base::OnStrong, Base::Edge), "The grey strip's pressed button";
+    MemoryText, "colors", "memory_text", opaque(0xBE9650), Relation::Mix(Base::Shadow, Base::Busy), "The text of the memory strip";
+    NoticeStrip, "colors", "notice_strip", opaque(0x545A62), Relation::Is(Base::Muted), "The grey notice strip";
+    NoticeStripHover, "colors", "notice_strip_hover", opaque(0x42474E), Relation::Is(Base::Muted), "The grey strip under the pointer";
+    NoticeButtonHover, "colors", "notice_button_hover", opaque(0xE2E6EA), Relation::Mix(Base::OnStrong, Base::Shadow), "The grey strip's button under the pointer";
+    NoticeButtonPressed, "colors", "notice_button_pressed", opaque(0xCCD1D6), Relation::Mix(Base::OnStrong, Base::Shadow), "The grey strip's pressed button";
     StripButton, "colors", "strip_button", opaque(0xFFFFFF), Relation::Is(Base::OnStrong), "The button of a notice strip";
     PermitStrip, "colors", "permit_strip", opaque(0xC41E24), Relation::Is(Base::Alert), "The red strip of a session that asks";
-    PermitStripHover, "colors", "permit_strip_hover", opaque(0x8C1218), Relation::Mix(Base::Background, Base::Alert), "The red strip under the pointer";
+    PermitStripHover, "colors", "permit_strip_hover", opaque(0x8C1218), Relation::Mix(Base::Shadow, Base::Alert), "The red strip under the pointer";
     PermitRow, "colors", "permit_row", opaque(0x5C1014), Relation::Mix(Base::Background, Base::Alert), "The row of a session that asks";
     PermitButtonHover, "colors", "permit_button_hover", opaque(0xFFE1E1), Relation::Mix(Base::OnStrong, Base::Alert), "The red strip's button under the pointer";
     PermitButtonPressed, "colors", "permit_button_pressed", opaque(0xF0C8C8), Relation::Mix(Base::OnStrong, Base::Alert), "The red strip's pressed button";
     PermitBadge, "colors", "permit_badge", opaque(0xEB3434), Relation::Mix(Base::Alert, Base::Danger), "The count of sessions that ask";
     IconPlate, "colors", "icon_plate", opaque(0x213843), Relation::Mix(Base::Raised, Base::Accent), "The plate under a letter icon without a colour of its own";
     IconGround, "colors", "icon_ground", opaque(0x141414), Relation::Mix(Base::Background, Base::Text), "The round plate under a project's emoji";
-    IconLetter, "colors", "icon_letter", opaque(0xE3EFF5), Relation::Is(Base::OnStrong), "The letter of a letter icon without a colour of its own";
+    IconLetter, "colors", "icon_letter", opaque(0xE3EFF5), Relation::Is(Base::Text), "The letter of a letter icon without a colour of its own";
     ScrollSlider, "colors", "scroll_slider", opaque(0xFFFFFF), Relation::Is(Base::Text), "The slider of a list's scroll bar";
     ScrollOutline, "colors", "scroll_outline", opaque(0x00000C), Relation::Is(Base::Background), "The outline of a list's scroll slider";
     Plate1, "colors", "plate_1", opaque(0x5E81AC), Relation::Fixed, "A project's letter icon, colour 1 of 9";
@@ -238,11 +253,11 @@ role_table! {
     Plate9, "colors", "plate_9", opaque(0x788278), Relation::Fixed, "A project's letter icon, colour 9 of 9";
     TermBackground, "terminal", "background", opaque(0x000000), Relation::Is(Base::TerminalBackground), "The ground of the terminal";
     TermText, "terminal", "text", opaque(0x348CD2), Relation::Is(Base::TerminalText), "The plain text of the terminal";
-    TermCursor, "terminal", "cursor", opaque(0xF3F3F3), Relation::Fixed, "The block cursor";
-    TermCursorText, "terminal", "cursor_text", opaque(0x0C0C0C), Relation::Fixed, "The letter under the block cursor";
-    TermSelection, "terminal", "selection", opaque(0xF3F3F3), Relation::Fixed, "The ground of selected text";
-    TermSelectionText, "terminal", "selection_text", opaque(0x0C0C0C), Relation::Fixed, "Selected text";
-    TermHighlight, "terminal", "highlight", hex(0xF3F3F347), Relation::Fixed, "The veil over the highlighted input box";
+    TermCursor, "terminal", "cursor", opaque(0xF3F3F3), Relation::Polar(Base::TerminalBackground, opaque(0x0C0C0C)), "The block cursor";
+    TermCursorText, "terminal", "cursor_text", opaque(0x0C0C0C), Relation::Polar(Base::TerminalBackground, opaque(0xF3F3F3)), "The letter under the block cursor";
+    TermSelection, "terminal", "selection", opaque(0xF3F3F3), Relation::Polar(Base::TerminalBackground, opaque(0x0C0C0C)), "The ground of selected text";
+    TermSelectionText, "terminal", "selection_text", opaque(0x0C0C0C), Relation::Polar(Base::TerminalBackground, opaque(0xF3F3F3)), "Selected text";
+    TermHighlight, "terminal", "highlight", hex(0xF3F3F347), Relation::Polar(Base::TerminalBackground, hex(0x0C0C0C30)), "The veil over the highlighted input box";
     TermMark, "terminal", "mark", opaque(0x4070A8), Relation::Fixed, "The tint of marked lines";
     TermBarTrough, "terminal", "bar_trough", opaque(0x000000), Relation::Is(Base::TerminalBackground), "The trough of the terminal's scroll bar";
     TermBarLine, "terminal", "bar_line", opaque(0x1F1F1F), Relation::Mix(Base::TerminalBackground, Base::Muted), "The line beside the terminal's scroll bar";
@@ -250,22 +265,22 @@ role_table! {
     TermBarSliderHover, "terminal", "bar_slider_hover", opaque(0x5A6068), Relation::Mix(Base::Edge, Base::Muted), "The slider under the pointer";
     TermStatus, "terminal", "status", opaque(0x1C2430), Relation::Mix(Base::Raised, Base::Edge), "The status line at the terminal's bottom";
     TermStatusText, "terminal", "status_text", opaque(0xE6EFF5), Relation::Is(Base::Text), "The text of the status line";
-    Ansi0, "terminal", "ansi_0", opaque(0x000000), Relation::Fixed, "ANSI 0, black";
-    Ansi1, "terminal", "ansi_1", opaque(0xB21227), Relation::Fixed, "ANSI 1, red";
-    Ansi2, "terminal", "ansi_2", opaque(0x119618), Relation::Fixed, "ANSI 2, green";
-    Ansi3, "terminal", "ansi_3", opaque(0xAE910B), Relation::Fixed, "ANSI 3, yellow";
-    Ansi4, "terminal", "ansi_4", opaque(0x0036CF), Relation::Fixed, "ANSI 4, blue";
-    Ansi5, "terminal", "ansi_5", opaque(0x7B1994), Relation::Fixed, "ANSI 5, magenta";
-    Ansi6, "terminal", "ansi_6", opaque(0x348CD2), Relation::Fixed, "ANSI 6, cyan";
-    Ansi7, "terminal", "ansi_7", opaque(0xB8BCC3), Relation::Fixed, "ANSI 7, white";
-    Ansi8, "terminal", "ansi_8", opaque(0x6A6F75), Relation::Fixed, "ANSI 8, bright black";
-    Ansi9, "terminal", "ansi_9", opaque(0xD04558), Relation::Fixed, "ANSI 9, bright red";
-    Ansi10, "terminal", "ansi_10", opaque(0x14B716), Relation::Fixed, "ANSI 10, bright green";
-    Ansi11, "terminal", "ansi_11", opaque(0xE0DEA0), Relation::Fixed, "ANSI 11, bright yellow";
-    Ansi12, "terminal", "ansi_12", opaque(0x3571F1), Relation::Fixed, "ANSI 12, bright blue";
-    Ansi13, "terminal", "ansi_13", opaque(0xA20599), Relation::Fixed, "ANSI 13, bright magenta";
-    Ansi14, "terminal", "ansi_14", opaque(0x58C5CC), Relation::Fixed, "ANSI 14, bright cyan";
-    Ansi15, "terminal", "ansi_15", opaque(0xDADEE5), Relation::Fixed, "ANSI 15, bright white";
+    Ansi0, "terminal", "ansi_0", opaque(0x000000), Relation::Polar(Base::TerminalBackground, opaque(0x1F2328)), "ANSI 0, black";
+    Ansi1, "terminal", "ansi_1", opaque(0xB21227), Relation::Polar(Base::TerminalBackground, opaque(0xCF222E)), "ANSI 1, red";
+    Ansi2, "terminal", "ansi_2", opaque(0x119618), Relation::Polar(Base::TerminalBackground, opaque(0x116329)), "ANSI 2, green";
+    Ansi3, "terminal", "ansi_3", opaque(0xAE910B), Relation::Polar(Base::TerminalBackground, opaque(0x9A6700)), "ANSI 3, yellow";
+    Ansi4, "terminal", "ansi_4", opaque(0x0036CF), Relation::Polar(Base::TerminalBackground, opaque(0x0969DA)), "ANSI 4, blue";
+    Ansi5, "terminal", "ansi_5", opaque(0x7B1994), Relation::Polar(Base::TerminalBackground, opaque(0x8250DF)), "ANSI 5, magenta";
+    Ansi6, "terminal", "ansi_6", opaque(0x348CD2), Relation::Polar(Base::TerminalBackground, opaque(0x1B7C83)), "ANSI 6, cyan";
+    Ansi7, "terminal", "ansi_7", opaque(0xB8BCC3), Relation::Polar(Base::TerminalBackground, opaque(0x6E7781)), "ANSI 7, white";
+    Ansi8, "terminal", "ansi_8", opaque(0x6A6F75), Relation::Polar(Base::TerminalBackground, opaque(0x57606A)), "ANSI 8, bright black";
+    Ansi9, "terminal", "ansi_9", opaque(0xD04558), Relation::Polar(Base::TerminalBackground, opaque(0xA40E26)), "ANSI 9, bright red";
+    Ansi10, "terminal", "ansi_10", opaque(0x14B716), Relation::Polar(Base::TerminalBackground, opaque(0x1A7F37)), "ANSI 10, bright green";
+    Ansi11, "terminal", "ansi_11", opaque(0xE0DEA0), Relation::Polar(Base::TerminalBackground, opaque(0x7D4E00)), "ANSI 11, bright yellow";
+    Ansi12, "terminal", "ansi_12", opaque(0x3571F1), Relation::Polar(Base::TerminalBackground, opaque(0x218BFF)), "ANSI 12, bright blue";
+    Ansi13, "terminal", "ansi_13", opaque(0xA20599), Relation::Polar(Base::TerminalBackground, opaque(0xA475F9)), "ANSI 13, bright magenta";
+    Ansi14, "terminal", "ansi_14", opaque(0x58C5CC), Relation::Polar(Base::TerminalBackground, opaque(0x3192AA)), "ANSI 14, bright cyan";
+    Ansi15, "terminal", "ansi_15", opaque(0xDADEE5), Relation::Polar(Base::TerminalBackground, opaque(0x8C959F)), "ANSI 15, bright white";
 }
 
 impl Role {
@@ -280,10 +295,38 @@ impl Role {
     pub fn rgba(self) -> [u8; 4] { self.color().rgba() }
 }
 
-fn derived(role: Role, base: &[Color; Base::COUNT]) -> Color {
-    let default = role.default();
-    let rgb: [u8; 3] = match role.relation() {
-        Relation::Fixed => return default,
+/// A ground is light when its weighted brightness is above the middle.
+fn is_light(color: Color) -> bool {
+    0.299 * f64::from(color.r) + 0.587 * f64::from(color.g) + 0.114 * f64::from(color.b) > 127.5
+}
+
+/// The WCAG relative luminance of a colour.
+fn luminance(color: Color) -> f64 {
+    let [r, g, b] = color.rgb().map(|c| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// The WCAG contrast ratio of two colours (1 to 21).
+fn contrast_ratio(a: Color, b: Color) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Works a colour out by its relation from the resolved base colours (`default` is the table's built-in value).
+fn derived(default: Color, relation: Relation, base: &[Color; Base::COUNT]) -> Color {
+    let rgb: [u8; 3] = match relation {
+        Relation::Fixed | Relation::Root => return default,
+        Relation::Polar(ground, light) => return if is_light(base[ground as usize]) { light } else { default },
+        Relation::Contrast(over) => {
+            let over = base[over as usize];
+            let black = Color { r: 0, g: 0, b: 0, a: 255 };
+            let white = Color { r: 255, g: 255, b: 255, a: 255 };
+            let pick = if contrast_ratio(black, over) >= contrast_ratio(white, over) { black } else { white };
+            return pick.with_alpha(default.a);
+        }
         Relation::Is(anchor) => {
             let old = anchor.default().rgb();
             let new = base[anchor as usize].rgb();
@@ -308,6 +351,20 @@ fn derived(role: Role, base: &[Color; Base::COUNT]) -> Color {
         }
     };
     Color { r: rgb[0], g: rgb[1], b: rgb[2], a: default.a }
+}
+
+/// The base colours in force: the roots first (given or default), then every other one, which is the file's value or
+/// is worked out from the roots by its relation, as a role is.
+fn resolve_base(given: &[Option<Color>; Base::COUNT]) -> [Color; Base::COUNT] {
+    let mut out = Base::ALL.map(Base::default);
+    for base in Base::ALL.into_iter().filter(|b| b.relation() == Relation::Root) {
+        out[base as usize] = given[base as usize].unwrap_or(base.default());
+    }
+    // `TerminalBackground` stands before `TerminalText` in the table, so the one that `Polar` names is ready.
+    for base in Base::ALL.into_iter().filter(|b| b.relation() != Relation::Root) {
+        out[base as usize] = given[base as usize].unwrap_or_else(|| derived(base.default(), base.relation(), &out));
+    }
+    out
 }
 
 macro_rules! picture_table {
@@ -406,6 +463,7 @@ impl Style {
             }
         };
         let mut overrides: [Option<Color>; Role::COUNT] = [None; Role::COUNT];
+        let mut given: [Option<Color>; Base::COUNT] = [None; Base::COUNT];
         for (section, value) in parsed {
             if section == "name" {
                 if let Some(name) = value.as_str() { style.name = name.into(); }
@@ -453,14 +511,17 @@ impl Style {
                     problems.push(invalid(&section, original_key, value, "is not a colour (#RGB, #RRGGBB or #RRGGBBAA)"));
                     continue;
                 };
-                for base in bases { style.base[base as usize] = color; }
+                for base in bases { given[base as usize] = Some(color); }
                 let explicit_alpha = raw.trim().len() == 9;
                 for role in roles {
                     overrides[role as usize] = Some(if explicit_alpha { color } else { color.with_alpha(role.default().a) });
                 }
             }
         }
-        for role in Role::ALL { style.roles[role as usize] = overrides[role as usize].unwrap_or_else(|| derived(role, &style.base)); }
+        style.base = resolve_base(&given);
+        for role in Role::ALL {
+            style.roles[role as usize] = overrides[role as usize].unwrap_or_else(|| derived(role.default(), role.relation(), &style.base));
+        }
         (style, problems)
     }
 
@@ -487,6 +548,11 @@ impl Style {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => { problems.push(Problem::File { file_name, reason: error.to_string() }); continue; }
                 };
+                // Only a regular file is opened: a FIFO or a device would never end (a link to a regular file is fine).
+                if !metadata.is_file() {
+                    problems.push(Problem::File { file_name, reason: "not a regular file".into() });
+                    continue;
+                }
                 if metadata.len() > 8 * 1024 * 1024 {
                     problems.push(Problem::File { file_name, reason: "larger than 8 MiB".into() });
                     continue;
@@ -570,16 +636,21 @@ pub fn starter(name: &str) -> String {
     let mut text = String::from("# A Rustam style. Saving this file applies it at once.\n# Remove a colour line to work it out from the base colours.\n# Colours: #RGB, #RRGGBB or #RRGGBBAA.\n");
     let quoted = toml::Value::String(name.into()).to_string();
     let _ = write!(text, "name = {quoted}\n\n[base]\n");
+    let mut commented = false;
     for base in Base::ALL.into_iter().filter(|b| b.section() == "base") {
-        let _ = writeln!(text, "{} = \"{}\" # {}", base.key(), base.default().to_hex(), base.meaning());
+        // Only the three roots are written out: every other colour is worked out from them until the user sets it.
+        let root = base.relation() == Relation::Root;
+        if !root && !commented {
+            text.push_str("# Remove the `#` to set a colour yourself; a commented colour is worked out from background, text and accent.\n");
+            commented = true;
+        }
+        let _ = writeln!(text, "{}{} = \"{}\" # {}", if root { "" } else { "# " }, base.key(), base.default().to_hex(), base.meaning());
     }
-    text.push_str("\n[terminal]\n");
+    text.push_str("\n[terminal]\n# Remove the `#` to set a colour yourself; a commented colour is worked out from the colours above; on a light ground the terminal takes its light set.\n");
     for role in Role::ALL.into_iter().filter(|r| r.section() == "terminal") {
         let meaning = Base::ALL.into_iter().find(|b| b.section() == "terminal" && b.key() == role.key())
             .map_or(role.meaning(), Base::meaning);
-        // A terminal colour that hangs on another one stays a comment: written out it would stop following it.
-        let own = matches!(role.relation(), Relation::Fixed) || matches!(role, Role::TermBackground | Role::TermText);
-        let _ = writeln!(text, "{}{} = \"{}\" # {}", if own { "" } else { "# " }, role.key(), role.default().to_hex(), meaning);
+        let _ = writeln!(text, "# {} = \"{}\" # {}", role.key(), role.default().to_hex(), meaning);
     }
     text.push_str("\n[colors]\n");
     for role in Role::ALL.into_iter().filter(|r| r.section() == "colors") {
