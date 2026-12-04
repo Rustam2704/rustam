@@ -251,3 +251,86 @@ fn residuals() {
         println!("{} {:.2}", role.key(), residual);
     }
 }
+
+/// The rule the whole crate stands on, kept by a test: outside this crate no colour of the window is written as
+/// numbers. A colour written so would stay the same under every style, and a user's style would show a patch of the
+/// built-in look after an update. A new colour is a new line of the role table (`role_table!`), named where it is used
+/// (`Role::X.color()`). What the scan takes for a colour and is none goes into `NOT_COLOURS` with its reason.
+#[test]
+fn no_colour_is_written_as_numbers_outside_this_crate() {
+    /// (the end of the file's path, a piece of the line): numbers that are no colour.
+    const NOT_COLOURS: &[(&str, &str)] = &[
+        ("rustam-glyphs/src/drawing.rs", "[64,128,192]"),                              // the three densities of the shade glyphs
+        ("rustam/src/app.rs", "[[1u8, 2, 3, 4], [0xF0, 0x0F, 0xAA, 0x55]]"),           // the stamps of a buffer check
+        ("rustam/src/ui/settings_dialog.rs", "vec![0, 2, 1]"),                         // an order of fields
+        ("rustam-term/src/lib.rs", "[0, 1, 2].map("),                                  // the three channels
+    ];
+    /// Files that are no part of the window a user sees.
+    const NOT_THE_WINDOW: &[&str] = &["rustam/src/demo.rs"]; // the developer's animation demo
+    fn number(token: &str) -> Option<u32> {
+        let token = token.trim().trim_end_matches("u8");
+        let value = match token.strip_prefix("0x") { Some(hex) => u32::from_str_radix(hex, 16).ok()?, None => token.parse().ok()? };
+        (value <= 255).then_some(value)
+    }
+    fn numbers(list: &str) -> Option<Vec<u32>> { list.split(',').map(number).collect() }
+    /// Why the line holds a colour written as numbers, or `None`.
+    fn colour_in(line: &str) -> Option<&'static str> {
+        let mut rest = line;
+        while let Some(at) = rest.find("Color {") {
+            let body = rest[at + 7..].split('}').next().unwrap_or("");
+            let fields: Vec<&str> = body.split(',').map(str::trim).collect();
+            let values: Option<Vec<u32>> = fields.iter().zip(["r:", "g:", "b:", "a:"]).map(|(field, name)| number(field.strip_prefix(name)?)).collect();
+            if fields.len() == 4 && values.as_ref().is_some_and(|v| v.len() == 4 && v.iter().any(|&n| n != 0)) { return Some("a Color of numbers"); }
+            if fields.first().and_then(|f| f.strip_prefix("r:")).and_then(number).is_some() && values.is_none() { return Some("a Color with a numeric channel"); }
+            rest = &rest[at + 7..];
+        }
+        for name in ["rgba(", "rgb("] {
+            let mut rest = line;
+            while let Some(at) = rest.find(name) {
+                let before = rest[..at].chars().next_back();
+                let after = rest[at + name.len()..].trim_start().chars().next();
+                if !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') && after.is_some_and(|c| c.is_ascii_digit()) { return Some("rgb(…) of numbers"); }
+                rest = &rest[at + name.len()..];
+            }
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find('[') {
+            let inside = rest[at + 1..].split([']', '[']).next().unwrap_or("");
+            if rest[at + 1 + inside.len()..].starts_with(']') && let Some(values) = numbers(inside) && (values.len() == 3 || values.len() == 4) && values.iter().any(|&n| n != 0) { return Some("an array of three or four numbers"); }
+            rest = &rest[at + 1..];
+        }
+        None
+    }
+    fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() { if name != "tests" && name != "target" { sources(&path, out); } }
+            else if name.ends_with(".rs") && !name.contains("test") { out.push(path); }
+        }
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the crates folder").to_path_buf();
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&crates).expect("the crates folder").flatten() {
+        if entry.file_name() != "rustam-style" { sources(&entry.path().join("src"), &mut files); }
+    }
+    files.sort();
+    assert!(files.len() > 100, "the scan found the workspace's sources ({} files)", files.len());
+    let mut found = Vec::new();
+    for file in files {
+        let shown = file.strip_prefix(&crates).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+        if NOT_THE_WINDOW.iter().any(|end| shown.ends_with(end)) { continue; }
+        let Ok(text) = fs::read_to_string(&file) else { continue };
+        for (n, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            // the tests of a file stand at its end: what they expect is written as numbers on purpose
+            if trimmed.ends_with('{') && trimmed.contains("mod ") && trimmed.contains("test") { break; }
+            if trimmed.starts_with("//") { continue; }
+            let Some(why) = colour_in(trimmed) else { continue };
+            if NOT_COLOURS.iter().any(|(end, piece)| shown.ends_with(end) && trimmed.contains(piece)) { continue; }
+            found.push(format!("{shown}:{}: {why}: {}", n + 1, trimmed.chars().take(140).collect::<String>()));
+        }
+    }
+    assert!(found.is_empty(), "colours written as numbers outside rustam-style — name a role instead (a new one is a new line of `role_table!`), or add the line to NOT_COLOURS if it is no colour:\n{}", found.join("\n"));
+}

@@ -1875,6 +1875,7 @@ dependencies = [
  "rustam-panel",
  "rustam-proto",
  "rustam-state",
+ "rustam-style",
  "rustam-term",
  "rustam-testdir",
  "rustam-tray",
