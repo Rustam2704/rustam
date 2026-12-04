@@ -17,7 +17,7 @@ use super::menu::{Act, Item, Menu, NO_DELETE, Target, WIDTH};
 use super::model::SessionRow;
 use super::selection::Pick;
 use super::view::{is_open, session_key};
-use super::widgets::{ACCENT, fill, fixed};
+use super::widgets::{fill, fixed};
 use crate::app::Cx;
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::input::{InputEvent, Modifiers};
@@ -34,7 +34,7 @@ pub(super) fn tick(mut row: Node, h: f32) -> Node {
     let key = row.key.child_text("tick");
     let mut strip = Node::new(key.child_text("strip"), Kind::Col);
     strip.size.w = fixed(STRIP); strip.size.h = fixed(h - 1.0);
-    strip.style.fill = Some(Fills { normal: ACCENT, hover: None, pressed: None, disabled: None, selected: None });
+    strip.style.fill = Some(Fills { normal: rustam_style::Role::Accent.color(), hover: None, pressed: None, disabled: None, selected: None });
     let mut lane = Node::new(key.child_text("lane"), Kind::Row);
     lane.size.w = fill(); lane.size.h = fill();
     // The strip lies over the row and takes no press: a click on it is the row's.
