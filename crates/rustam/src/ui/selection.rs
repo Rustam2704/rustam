@@ -2,10 +2,41 @@
 //! transcript is read in place of its card. One writer, `Ui::reselect`: what a change takes off the screen is left at the
 //! change itself — the field of the project's page loses the keyboard and is saved (`Ui::overview_leave`) — not by a later
 //! look at what the screen shows, and never by a rebuild.
+//!
+//! Beside the chosen row stands the set of rows ticked for an act on all of them (Ctrl+click, Shift+click; the acts are
+//! `multisel.rs`): `ViewState::marks`, written only by the `marks_*` functions below. It lives within the shown project: another
+//! project empties it (`reselect`), and a model that has no more of a ticked row drops it from the set as the model is shown
+//! (`apply_model` → `marks_follow_model`), not by a later look.
+use std::collections::BTreeSet;
 use super::Ui;
+use super::keyboard::Holder;
 use super::model::Model;
-use super::view::{SESSION_SCROLL, is_open};
+use super::view::{SESSION_SCROLL, is_open, session_ring};
 use crate::app::Cx;
+use crate::wl::input::InputEvent;
+
+/// The ticked rows of the session column, and the row a Shift+click counts from (the row last clicked plainly or with Ctrl;
+/// without a set it is the chosen row). Written only by the `marks_*` functions of `Ui`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Marks { rows: BTreeSet<u64>, anchor: Option<u64> }
+impl Marks {
+    pub fn contains(&self, id: u64) -> bool { self.rows.contains(&id) }
+    pub fn len(&self) -> usize { self.rows.len() }
+    pub fn is_empty(&self) -> bool { self.rows.is_empty() }
+    /// The ticked rows by id, for the tests.
+    #[cfg(test)]
+    pub fn ids(&self) -> Vec<u64> { self.rows.iter().copied().collect() }
+}
+/// What a click on a row of the session column does to the set, by the modifiers held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// No modifier: the row is shown, the set is let go.
+    Show,
+    /// Ctrl: the row joins the set or leaves it; the shown row stays.
+    Toggle,
+    /// Shift: the rows from the anchor to this one, as the column shows them.
+    Range,
+}
 
 /// The three parts of the choice, as `ViewState` keeps them (`selected_project`, `selected_session`, `reading`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,10 +61,58 @@ impl Ui {
             self.state.selected_project = to.project;
             self.state.selected_session = to.session;
             self.state.reading = to.reading;
-            if to.project != from.project { self.state.delegates_open = false; self.state.project_in_all = false; self.state.tree.scroll.remove(&SESSION_SCROLL); }
+            if to.project != from.project { self.state.delegates_open = false; self.state.project_in_all = false; self.state.marks = Marks::default(); self.state.tree.scroll.remove(&SESSION_SCROLL); }
         }
         self.overview_leave(cx);
         to != from
+    }
+    /// The modifiers held now say what a click on a row does to the set (the window's one copy of them, `FieldMouse`).
+    pub(super) fn pick_by_mods(&self) -> Pick {
+        if self.fields.ctrl() { Pick::Toggle } else if self.fields.shift() { Pick::Range } else { Pick::Show }
+    }
+    /// A click on the row `id` of the shown project, as `pick` says. True when the set changed.
+    pub(super) fn marks_pick(&mut self, id: u64, pick: Pick) -> bool {
+        let before = self.state.marks.clone();
+        match pick {
+            Pick::Show => self.state.marks = Marks::default(),
+            Pick::Toggle => {
+                let marks = &mut self.state.marks;
+                if !marks.rows.remove(&id) { marks.rows.insert(id); }
+                marks.anchor = (!marks.rows.is_empty()).then_some(id);
+            }
+            Pick::Range => {
+                // Only the rows the column shows count (a folded section is skipped); the chosen row is the anchor of a set
+                // that is not there yet.
+                let ring = session_ring(&self.model, &self.state);
+                let anchor = self.state.marks.anchor.filter(|_| !self.state.marks.is_empty()).or(self.state.selected_session);
+                let at = |row: Option<u64>| row.and_then(|row| ring.iter().position(|r| *r == row));
+                self.state.marks = match (at(anchor), at(Some(id))) {
+                    (Some(from), Some(to)) => Marks { rows: ring[from.min(to)..=from.max(to)].iter().copied().collect(), anchor: Some(ring[from]) },
+                    _ => Marks { rows: BTreeSet::from([id]), anchor: Some(id) },
+                };
+            }
+        }
+        self.state.marks != before
+    }
+    /// Let the set go. True when there was one.
+    pub(super) fn marks_clear(&mut self) -> bool { !std::mem::take(&mut self.state.marks).is_empty() }
+    /// A new model is shown: a row of the set that is not a row of the shown project in it any more leaves the set.
+    pub(super) fn marks_follow_model(&mut self) {
+        let mut marks = std::mem::take(&mut self.state.marks);
+        let here = |id: u64| self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project);
+        marks.rows.retain(|id| here(*id));
+        marks.anchor = marks.anchor.filter(|id| !marks.rows.is_empty() && here(*id));
+        self.state.marks = marks;
+    }
+    /// Esc with a set, while no layer is open and no field has the keyboard (the layers took the key before this place):
+    /// the set goes, and the key is the window's — its release too, as for the bar's Esc. False without a set.
+    pub(super) fn marks_escape(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        let InputEvent::Key { raw, keysym: 0xff1b, pressed: true, mods, .. } = ev else { return false };
+        if self.state.marks.is_empty() || mods.shift || mods.ctrl || mods.alt || mods.logo || !matches!(self.keys, Holder::Window | Holder::Terminal) { return false; }
+        if !self.swallowed.contains(raw) { self.swallowed.push(*raw); }
+        self.marks_clear();
+        self.rebuild(cx);
+        true
     }
     /// A move of the selection the window made by itself, not at the owner's hand (the owner's clicks and keys are his
     /// own news): one line in the window's journal — what was chosen, what is now, and why — so the next jump is seen at

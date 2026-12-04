@@ -11,6 +11,7 @@
 1 older report ↓	1 старый отчёт ↓
 1 question from {0}	1 вопрос от {0}
 1 running session was started by an older rustam and will not be shown by {0} until it is ended and resumed. It keeps running.	1 работающая сессия запущена более старым rustam и не будет показана в {0}, пока её не завершат и не возобновят. Она продолжает работать.
+1 of them runs. Its program stops; the conversation stays and can be resumed.	Из них работает 1. Её программа остановится; разговор останется, его можно продолжить.
 1 session runs in it. Its program stops; the conversation stays and can be resumed.	В нём работает 1 сессия. Её программа остановится; разговор останется, его можно продолжить.
 5h	5 ч
 A developer build installed by xtask ({0}).	Сборка для разработчика, установленная через xtask ({0}).
@@ -63,6 +64,8 @@ Claude+GPT Week	Claude+GPT, неделя
 Clear	Очистить
 Click: show in the terminal. Shift+drag: select the text	Щелчок: показать в терминале. Shift+перетаскивание: выделить текст
 Close	Закрыть
+Close 1 session	Закрыть 1 сессию
+Close 1 session?	Закрыть 1 сессию?
 Close all	Закрыть все
 Close all sessions	Закрыть все сессии
 Close all sessions of {0}?	Закрыть все сессии проекта {0}?
@@ -70,6 +73,8 @@ Close its sessions first	Сначала закройте его сессии
 Close program	Закрыть программу
 Close programs only	Закрыть только программы
 Close the session first	Сначала закройте сессию
+Close {0} sessions	Закрыть сессии: {0}
+Close {0} sessions?	Закрыть сессии: {0}?
 Closed sessions	Закрытые сессии
 Codex daemon	Демон Codex
 Codex starts its own server	Codex сам запускает свой сервер
@@ -148,6 +153,10 @@ Delete project {0}?	Удалить проект {0}?
 Delete session “{0}”?	Удалить сессию «{0}»?
 Deleted and moved sessions	Удалённые и перемещённые сессии
 Delete…	Удалить…
+Delete {0} sessions?	Удалить сессии: {0}?
+Delete {0}…	Удалить: {0}…
+Deleted {0}.	Удалено: {0}.
+Each is moved to {0} and disappears from /resume. A running session is closed first.	Каждая перемещается в {0} и исчезает из /resume. Работающая сессия сначала закрывается.
 Deleting is off: this window may not change the project list	Удаление отключено: это окно не может менять список проектов
 Details	Подробности
 Discard	Отбросить
@@ -521,6 +530,7 @@ it is still starting	она ещё запускается
 its program has exited	её программа завершилась
 its program has left processes behind	её программа оставила после себя процессы
 its tab	его вкладка
+its conversation file is not known	файл разговора неизвестен
 its tab is closed	его вкладка закрыта
 killed by signal {0}	убита сигналом {0}
 last process list, {0}: empty	последний список процессов, {0}: пуст
@@ -586,7 +596,8 @@ the project has no folder	у проекта нет папки
 the project is not in the list	проекта нет в списке
 the question who is alive is already on its way	проверка, какие сессии живы, уже идёт
 the session ended	сессия завершилась
-the session has no conversation yet	у сессии ещё нет разговора
+the session is gone	сессии больше нет
+the session has no conversation yetу сессии ещё нет разговора
 the session is closing	сессия закрывается
 the session was not started	сессия не запущена
 the state of its program is not known yet	состояние её программы пока неизвестно
@@ -609,7 +620,10 @@ your messages	ваши сообщения
 {0} From closed tabs ({1})	{0} Из закрытых вкладок ({1})
 {0} asks permission	{0} просит разрешения
 {0} asks permission: {1}	{0} просит разрешения: {1}
-{0} commands held	Удерживается команд: {0}
+{0} not deleted: {1}	Не удалено ({0}): {1}
+{0} of them run. Their programs stop; the conversations stay and can be resumed.	Из них работают: {0}. Их программы остановятся; разговоры останутся, их можно продолжить.
+{0} will be deleted once closed.	Будет удалено после закрытия: {0}.
+{0} commands heldУдерживается команд: {0}
 {0} copies ({1}) are removed for good.	Копий: {0} ({1}) будут удалены навсегда.
 {0} copies · {1} · {2}	копий: {0} · {1} · {2}
 {0} messages	Сообщений: {0}

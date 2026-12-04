@@ -77,7 +77,14 @@ impl Stops {
 
 /// After the session `session` has ended, its conversation `conversation` goes to the hub's trash.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct AfterClose { session: String, conversation: String }
+struct AfterClose {
+    session: String,
+    conversation: String,
+    /// One of several rows deleted together: its end says nothing when it moved well (`Ui::delete_rows` said it).
+    quiet: bool,
+}
+/// A row deleted: its conversation is in the trash now (where), or it will go when its session has closed.
+enum Gone { Now(PathBuf), Waits }
 
 #[derive(Default)]
 pub struct Deleting {
@@ -143,33 +150,74 @@ impl Ui {
     /// program ended and a saved conversation go now. The right is checked here and again by the registry.
     pub(super) fn delete_conversation(&mut self, target: Target, cx: &mut Cx) {
         let Target::Session(id) = target else { return };
-        if let Some(why) = self.registry.why_delete_off().map(|why| crate::i18n::tr_known(why).into_owned()) { self.toast_error(why, cx); return; }
-        let Some(row) = self.model.sessions.iter().find(|s| s.id == id) else { return };
+        if !self.model.sessions.iter().any(|s| s.id == id) { return; }
+        match self.delete_row(id, false, cx) {
+            Ok(Gone::Now(moved)) => self.toast(trf("Moved to {0}", &[&moved.display()]), cx),
+            Ok(Gone::Waits) => {}
+            Err(why) => self.toast_error(why, cx),
+        }
+    }
+    /// The deletion of one row, for the «Delete» button and for the ticked rows (`delete_rows`): what it refuses is its
+    /// `Err`, in the words the single deletion shows. `quiet`: the row is one of several, so the deletion that waits for
+    /// its session's end does not say "Moved to" by itself when it comes (`delete_rows` has said it).
+    fn delete_row(&mut self, id: u64, quiet: bool, cx: &mut Cx) -> Result<Gone, String> {
+        if let Some(why) = self.registry.why_delete_off().map(|why| crate::i18n::tr_known(why).into_owned()) { return Err(why); }
+        let Some(row) = self.model.sessions.iter().find(|s| s.id == id) else { return Err(tr("the session is gone").into_owned()) };
         let (terminal, running) = (row.terminal.clone(), !ended(row));
-        let Some(conversation) = self.conversation_of(id) else { self.toast_error(tr("The session has no conversation to delete"), cx); return };
-        if self.held_by_background(&conversation) { self.toast_error(tr(BACKGROUND), cx); return; }
+        let Some(conversation) = self.conversation_of(id) else { return Err(tr("The session has no conversation to delete").into_owned()) };
+        if self.held_by_background(&conversation) { return Err(tr(BACKGROUND).into_owned()); }
         match terminal {
-            Some(session) if running => { if !self.close_then_delete(&session, &conversation, cx) { self.toast_error(tr(NOT_NOW), cx); } }
-            Some(session) => self.trash_closed(&session, &conversation, cx),
+            Some(session) if running => if self.close_then_delete(&session, &conversation, quiet, cx) { Ok(Gone::Waits) } else { Err(tr(NOT_NOW).into_owned()) },
+            Some(session) => self.trash_closed(&session, &conversation, cx).map(Gone::Now).map_err(|why| trf("Session closed, not deleted: {0}", &[&why])),
             None => {
                 let bg = self.running_bg();
-                let mut moved = PathBuf::new();
-                if self.registry_call(&tr("Could not delete"), cx, |sink| sink.delete_session(&conversation, false, &bg).map(|path| moved = path)) {
-                    self.close_nonlive(Some(&conversation), None, cx);
-                    if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
-                    self.toast(trf("Moved to {0}", &[&moved.display()]), cx);
+                let deleted = match self.registry.sink() { Ok(sink) => sink.delete_session(&conversation, false, &bg).map_err(|e| e.to_string()), Err(why) => Err(why) };
+                match deleted {
+                    Ok(moved) => {
+                        self.close_nonlive(Some(&conversation), None, cx);
+                        if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
+                        Ok(Gone::Now(moved))
+                    }
+                    Err(why) => Err(format!("{}: {}", tr("Could not delete"), crate::i18n::tr_known(&why))),
                 }
             }
         }
     }
+    /// «Delete N» of the ticked rows (`multisel.rs`): each is deleted as its single «Delete» does it, with its checks and what
+    /// it refuses; the result is one message — how many went, how many wait for their session to close, and which were
+    /// not deleted, each with its reason.
+    pub(super) fn delete_rows(&mut self, rows: &[u64], cx: &mut Cx) {
+        if let Some(why) = self.registry.why_delete_off().map(|why| crate::i18n::tr_known(why).into_owned()) { self.toast_error(why, cx); return; }
+        let (mut now, mut waits, mut refused) = (0, 0, Vec::new());
+        for &id in rows {
+            let Some(row) = self.model.sessions.iter().find(|s| s.id == id) else { continue };
+            let name = row.name.clone();
+            // The menu dims «Delete…» of a saved conversation whose file is not known; it is refused here for the same reason.
+            if row.terminal.is_none() && row.card.is_none() && row.transcript.is_none() {
+                refused.push(format!("{name}: {}", tr("its conversation file is not known")));
+                continue;
+            }
+            match self.delete_row(id, true, cx) {
+                Ok(Gone::Now(_)) => now += 1,
+                Ok(Gone::Waits) => waits += 1,
+                Err(why) => refused.push(format!("{name}: {why}")),
+            }
+        }
+        let mut told = Vec::new();
+        if now > 0 { told.push(trf("Deleted {0}.", &[&now])); }
+        if waits > 0 { told.push(trf("{0} will be deleted once closed.", &[&waits])); }
+        if !refused.is_empty() { told.push(trf("{0} not deleted: {1}", &[&refused.len(), &refused.join("; ")])); }
+        if told.is_empty() { return; }
+        if refused.is_empty() { self.toast(told.join(" "), cx); } else { self.toast_error(told.join(" "), cx); }
+    }
     /// Ask the session to close, as "Close" does; true when the question went out, and then (only then) the conversation
     /// waits for the session's end. False when the session cannot be asked now (starting, closing, a question in flight).
-    fn close_then_delete(&mut self, session: &str, conversation: &str, cx: &mut Cx) -> bool {
+    fn close_then_delete(&mut self, session: &str, conversation: &str, quiet: bool, cx: &mut Cx) -> bool {
         if !self.bar_do_on_reporting(session, super::bar::Act::Close, false, cx) { return false; }
         // A question that could not be sent is dropped by the bar at once: nothing waits then.
         if !self.state.bars.get(session).is_some_and(|e| e.inflight) { return false; }
         self.deleting.after_close.retain(|a| a.session != session);
-        self.deleting.after_close.push(AfterClose { session: session.to_owned(), conversation: conversation.to_owned() });
+        self.deleting.after_close.push(AfterClose { session: session.to_owned(), conversation: conversation.to_owned(), quiet });
         true
     }
     /// The close of `session` was refused or could not be asked: nothing is deleted, nothing waits.
@@ -180,21 +228,23 @@ impl Ui {
         for session in events.iter().filter_map(ended_by) {
             let Some(at) = self.deleting.after_close.iter().position(|a| a.session == session) else { continue };
             let wait = self.deleting.after_close.remove(at);
-            self.trash_closed(&wait.session, &wait.conversation, cx);
+            match self.trash_closed(&wait.session, &wait.conversation, cx) {
+                Ok(path) => if !wait.quiet { self.toast(trf("Moved to {0}", &[&path.display()]), cx); },
+                Err(why) => self.toast_error(trf("Session closed, not deleted: {0}", &[&why]), cx),
+            }
         }
     }
     /// The session `session` is closed and its program has exited: its conversation goes to the hub's trash (the
     /// original's `trash_closed`) and its tab goes; on success the other tabs of the conversation that run nothing go too.
-    fn trash_closed(&mut self, session: &str, conversation: &str, cx: &mut Cx) {
+    /// Where it went, or why not (the tab goes either way); the caller says it.
+    fn trash_closed(&mut self, session: &str, conversation: &str, cx: &mut Cx) -> Result<PathBuf, String> {
         let bg = self.running_bg();
         let deleted = match self.registry.sink() { Ok(sink) => sink.delete_session(conversation, true, &bg).map_err(|e| e.to_string()), Err(why) => Err(why) };
-        match deleted {
-            Ok(path) => { self.close_nonlive(Some(conversation), Some(session), cx); self.toast(trf("Moved to {0}", &[&path.display()]), cx); }
-            Err(why) => { self.close_nonlive(None, Some(session), cx); self.toast_error(trf("Session closed, not deleted: {0}", &[&why]), cx); }
-        }
+        self.close_nonlive(deleted.is_ok().then_some(conversation), Some(session), cx);
         // Deleted or not, the lists say what is on disk now (the old hub reloads in both cases).
         if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
         self.rebuild(cx);
+        deleted
     }
 
     // ---- a project ----

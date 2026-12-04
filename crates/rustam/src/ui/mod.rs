@@ -44,6 +44,7 @@ mod picker;
 mod paste;
 mod icon_picker;
 mod move_picker;
+mod multisel;
 mod header_menu;
 mod quick_ref;
 mod reader;
@@ -204,11 +205,15 @@ impl Ui {
     }
     fn click_session(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let (id, has_terminal) = self.model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| (s.id, s.terminal.is_some()))?;
+        // Ctrl and Shift tick rows and show nothing; no modifier shows the row and lets the set go (`selection.rs`).
+        let pick = self.pick_by_mods();
+        let ticked = self.marks_pick(id, pick);
+        if pick != selection::Pick::Show { return Some(Clicked::changed(ticked)); }
         self.owner_chose();
         // A saved conversation opens as its reader tab, as the old hub's history row (`read_saved`).
         let opened = self.read_saved(id);
         let moved = self.select_session(id, cx);
-        let mut changed = moved || opened;
+        let mut changed = moved || opened || ticked;
         if moved { self.persist_tab(); }
         // The hidden columns stood over the work area for this choice: the chosen tab takes their place (`fold.rs`).
         if std::mem::take(&mut self.state.columns_over) { changed = true; }
@@ -509,6 +514,7 @@ impl Ui {
         // The project the dialog just made, once the model holds it.
         self.resolve_new_project(cx);
         self.keep_chosen_row(&before, cx);
+        self.marks_follow_model();
         let restored = self.resolve_want(cx);
         self.sync_pane(restored.unwrap_or(false));
         // The tab of the last run takes the keyboard as the old hub's selected page did (`select_page` → `focus_page`):
@@ -1080,7 +1086,7 @@ impl Ui {
             if self.report_event(&ev, cx) { return; }
             if self.chat_event(&ev, cx) { return; }
             if self.reader_key(&ev, cx) { return; }
-            if self.bar_enter(&ev, cx) || self.bar_escape(&ev, cx) { return; }
+            if self.bar_enter(&ev, cx) || self.bar_escape(&ev, cx) || self.marks_escape(&ev, cx) { return; }
         }
         let menu = !matches!(self.keyboard(), Keyboard::Has(_));
         // The pointer, the fingers and a drop go by the route's rules (the same as in `--attach`): inside the terminal's
