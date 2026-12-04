@@ -422,6 +422,8 @@ pub struct Style {
     id: String,
     dir: Option<PathBuf>,
     base: [Color; Base::COUNT],
+    /// Which base colours the file gives (the others are worked out from its roots).
+    given: [bool; Base::COUNT],
     roles: [Color; Role::COUNT],
     pictures: [Option<Arc<[u8]>>; Picture::COUNT],
     roundness: f32,
@@ -433,7 +435,7 @@ impl Style {
     pub fn builtin() -> Self {
         Self {
             name: "Default".into(), id: "default".into(), dir: None,
-            base: Base::ALL.map(Base::default), roles: Role::ALL.map(Role::default),
+            base: Base::ALL.map(Base::default), given: [false; Base::COUNT], roles: Role::ALL.map(Role::default),
             pictures: std::array::from_fn(|_| None), roundness: 1.0,
             font_window: None, font_terminal: None,
         }
@@ -519,6 +521,7 @@ impl Style {
             }
         }
         style.base = resolve_base(&given);
+        style.given = given.map(|g| g.is_some());
         for role in Role::ALL {
             style.roles[role as usize] = overrides[role as usize].unwrap_or_else(|| derived(role.default(), role.relation(), &style.base));
         }
@@ -575,6 +578,8 @@ impl Style {
     pub fn dir(&self) -> Option<&Path> { self.dir.as_deref() }
     pub fn color(&self, role: Role) -> Color { self.roles[role as usize] }
     pub fn base(&self, base: Base) -> Color { self.base[base as usize] }
+    /// Whether the file gives this base colour (`false`: it is worked out from the file's roots).
+    pub fn base_given(&self, base: Base) -> bool { self.given[base as usize] }
     pub fn picture(&self, picture: Picture) -> Option<Arc<[u8]>> { self.pictures[picture as usize].clone() }
     pub fn roundness(&self) -> f32 { self.roundness }
     pub fn font_window(&self) -> Option<&str> { self.font_window.as_deref() }

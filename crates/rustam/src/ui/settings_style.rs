@@ -64,6 +64,8 @@ pub struct StyleView {
     pub problems: Vec<String>,
     /// The base colours of the style in force, in the order of `Base::ALL`.
     pub colours: Vec<Color>,
+    /// Per base colour: it is worked out from the style's roots, the file does not give it.
+    pub auto: Vec<bool>,
 }
 impl StyleView {
     /// The style in force is one of the folder: its file is the one the editor writes.
@@ -342,7 +344,8 @@ pub fn content(page: &Page) -> Vec<Node> {
     out.push(text(key.child_text("colours"), tr("Base colours"), Role::TextMuted.color(), 12.0, false));
     for (i, base) in Base::ALL.into_iter().enumerate() {
         let colour = view.colours.get(i).copied().unwrap_or_else(|| base.default());
-        out.push(swatch_row(i, base, colour, focus(FOCUS_SWATCH + i), page.palette.as_ref().is_some_and(|p| p.base == base)));
+        let auto = view.auto.get(i).copied().unwrap_or(false);
+        out.push(swatch_row(i, base, colour, auto, focus(FOCUS_SWATCH + i), page.palette.as_ref().is_some_and(|p| p.base == base)));
     }
     out.push(super::dialog::wrapped_sized(key.child_text("more-note"), &tr("The other colours, the pictures, the font and the roundness are set in the file."), Role::TextMuted.color(), 12.0));
     out.push(flowed(key.child_text("more"), vec![super::dialog::button_with(file_key(), &tr("More colours: edit style.toml"), false, focus(FOCUS_FILE))]));
@@ -350,7 +353,7 @@ pub fn content(page: &Page) -> Vec<Node> {
 }
 
 /// A row of the editor: the coloured square, what the colour is for, its value. The whole row is the click.
-fn swatch_row(i: usize, base: Base, colour: Color, focused: bool, open: bool) -> Node {
+fn swatch_row(i: usize, base: Base, colour: Color, auto: bool, focused: bool, open: bool) -> Node {
     let mut row = Node::new(swatch_key(i), Kind::Row);
     row.size.w = fill();
     row.size.h = AxisRule { rule: SizeRule::Content, min: Some(30.0), max: None };
@@ -369,6 +372,8 @@ fn swatch_row(i: usize, base: Base, colour: Color, focused: bool, open: bool) ->
     row.children.push(chip);
     row.children.push(super::dialog::wrapped_sized(swatch_key(i).child_text("name"), &tr(meaning(base)), Role::Text.color(), 13.0));
     row.children.push(text(swatch_key(i).child_text("value"), hex_of(colour.rgb()), Role::TextMuted.color(), 12.0, false));
+    // a colour the file does not give follows the style's roots: the word after the hex says so
+    if auto { row.children.push(text(swatch_key(i).child_text("auto"), tr("auto"), Role::TextMuted.color(), 12.0, false)); }
     row
 }
 
@@ -417,6 +422,7 @@ impl Ui {
             list: self.style_owner.listed().iter().map(|l| (l.id.clone(), l.name.clone())).collect(),
             problems: self.style_owner.problems().iter().map(super::style_owner::problem_words).collect(),
             colours: Base::ALL.iter().map(|b| style.base(*b)).collect(),
+            auto: Base::ALL.iter().map(|b| !style.base_given(*b)).collect(),
         }
     }
     /// The open page takes the styles as they are now (called by every rebuild, so the page is never a copy that lags).

@@ -156,7 +156,9 @@ impl Ui {
             }
         }
         let unreadable = problems.iter().any(|p| matches!(p, Problem::File { file_name, .. } if file_name == "style.toml"));
-        let name = style.name().to_owned();
+        // a style that has no folder is named by the id asked for, not by the built-in look that stands in for it
+        let missing = !id.is_empty() && (!is_folder_name(&id) || !dir.is_dir());
+        let name = if missing { id.clone() } else { style.name().to_owned() };
         self.style_owner.wanted = id.clone();
         if let Some(watch) = &self.style_owner.watch { watch.set_wanted(&id); }
         self.style_owner.problems = problems;
@@ -167,9 +169,12 @@ impl Ui {
         true
     }
     /// The toast of a load with problems: the style's name and the first problem in words, once for the same problems.
+    /// A load whose problems are all "no such key" or "no such section" (a role an update removed) says nothing: the
+    /// problems stay in the list for the settings page.
     fn style_said(&mut self, name: &str) {
         let owner = &mut self.style_owner;
-        let Some(first) = owner.problems.first() else { owner.said = None; return };
+        let only_unknown = owner.problems.iter().all(|p| matches!(p, Problem::UnknownKey { .. } | Problem::UnknownSection { .. }));
+        let Some(first) = owner.problems.first().filter(|_| !only_unknown) else { owner.said = None; return };
         let text = trf("Style {0}: {1}", &[&name, &problem_words(first)]);
         if owner.said.as_deref() != Some(&text) { owner.said = Some(text.clone()); owner.say = Some(text); }
     }
@@ -350,6 +355,23 @@ mod tests {
         ui.config_taken(&Config { style: "../x".into(), ..Config::default() });
         assert_eq!(ui.style_owner.problems().len(), 1);
         drop(dir);
+    }
+
+    #[test]
+    fn the_toast_of_a_missing_style_names_the_id_and_unknown_keys_alone_say_nothing() {
+        let (mut ui, _cx, _dir) = rig("toast");
+        ui.config_taken(&Config { style: "gone".into(), ..Config::default() });
+        let said = ui.style_owner.say.take().expect("a missing style is told");
+        assert!(said.contains("gone") && !said.contains("Default"), "{said}");
+        // a role an update removed, and a section it removed: in the list for the settings page, no toast
+        write_style(&ui, "old", "[colors]\nremoved_role = \"#123456\"\n[ghost]\nx = 1\n");
+        ui.config_taken(&Config { style: "old".into(), ..Config::default() });
+        assert_eq!(ui.style_owner.problems().len(), 2);
+        assert!(ui.style_owner.say.is_none());
+        // a real problem next to them is still told
+        write_style(&ui, "bad", "[colors]\nhover = \"#12\"\nremoved_role = \"#123456\"\n");
+        ui.config_taken(&Config { style: "bad".into(), ..Config::default() });
+        assert!(ui.style_owner.say.is_some());
     }
 
     #[test]
