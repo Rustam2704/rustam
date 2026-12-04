@@ -21,10 +21,6 @@ const RADIUS: u32 = 4;
 /// The shortest slider, logical px: four times the theme's `min-height` of 8 (the owner's word 26.11: easy to take with
 /// the pointer). The travel (lane − length) stands for the whole history (`drag_offset`).
 const MIN_LEN: u32 = 32;
-const TROUGH: [u8; 4] = [0x00, 0x00, 0x00, 255];
-const LINE_COLOUR: [u8; 4] = [0x1f, 0x1f, 0x1f, 255];
-const SLIDER_COLOUR: [u8; 4] = [0x3a, 0x40, 0x48, 255];
-const SLIDER_HOT: [u8; 4] = [0x5a, 0x60, 0x68, 255];
 /// GTK's paging while the trough is held (`gtkrange.c`, `gtk_range_add_step_timer`): a page at the press, then
 /// `initial_timeout` after `TIMEOUT_INITIAL` = 500 ms starts a `TIMEOUT_REPEAT` = 250 ms timer whose every run is a
 /// page. So the second page comes 750 ms after the press, and one every 250 ms after it until the release.
@@ -156,11 +152,11 @@ pub(super) fn warp_offset(strip: Rect, view: View, scale120: u32, y: f64) -> usi
 
 /// Draw the strip: the trough, its line on the left, the slider.
 pub(super) fn paint(canvas: &mut Canvas<'_>, strip: Rect, view: View, scale120: u32) {
-    canvas.fill_rect(strip, TROUGH);
+    canvas.fill_rect(strip, rustam_style::Role::TermBarTrough.rgba());
     let line = edge_px(LINE, scale120) as i32;
-    canvas.fill_rect(Rect::new(strip.x0, strip.y0, (strip.x0 + line).min(strip.x1), strip.y1), LINE_COLOUR);
+    canvas.fill_rect(Rect::new(strip.x0, strip.y0, (strip.x0 + line).min(strip.x1), strip.y1), rustam_style::Role::TermBarLine.rgba());
     if let Some(thumb) = thumb(strip, view, scale120) {
-        let colour = if view.hot { SLIDER_HOT } else { SLIDER_COLOUR };
+        let colour = if view.hot { rustam_style::Role::TermBarSliderHover.rgba() } else { rustam_style::Role::TermBarSlider.rgba() };
         canvas.rounded_rect(thumb, edge_px(RADIUS, scale120), colour, colour, 0.0);
     }
 }

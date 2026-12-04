@@ -277,11 +277,11 @@ fn the_picture_holds_terminal_colours_in_the_canvas_order() {
         <[u8; 4]>::try_from(&image.in_order()[at..at + 4]).unwrap()
     };
     let rgba = |c: [u8; 3]| [c[0], c[1], c[2], 255];
-    assert_eq!(mid(0), rgba(palette::ANSI[1]), "red");
-    assert_eq!(mid(1), rgba(palette::ANSI[2]), "green");
-    assert_eq!(mid(2), rgba(palette::ANSI[4]), "blue");
+    assert_eq!(mid(0), rgba(rustam_style::Role::ansi(1).rgb()), "red");
+    assert_eq!(mid(1), rgba(rustam_style::Role::ansi(2).rgb()), "green");
+    assert_eq!(mid(2), rgba(rustam_style::Role::ansi(4).rgb()), "blue");
     assert_eq!(mid(3), [255, 128, 0, 255], "orange background");
-    assert_eq!(mid(5), rgba(palette::BG), "default background");
+    assert_eq!(mid(5), rgba(rustam_style::Role::TermBackground.rgb()), "default background");
 }
 
 #[test]
@@ -1174,16 +1174,16 @@ fn ctrl_shift_a_lays_the_old_hubs_translucent_layer_over_the_box_rows() {
     let row = p.box_rect(3, 3);
     assert_eq!(cx.take_marks(Rect::new(0, 0, 4000, 4000)), vec![row], "the box row is drawn again");
     let lit = paint(&mut p, &mut fonts);
-    let bg = palette::BG;
-    let a = u16::from(palette::BOX_HIGHLIGHT[3]);
-    let laid = |c: u8| ((u16::from(palette::BOX_HIGHLIGHT[0]) * a + u16::from(c) * (255 - a) + 127) / 255) as u8;
+    let bg = rustam_style::Role::TermBackground.rgb();
+    let a = u16::from(rustam_style::Role::TermHighlight.rgba()[3]);
+    let laid = |c: u8| ((u16::from(rustam_style::Role::TermHighlight.rgba()[0]) * a + u16::from(c) * (255 - a) + 127) / 255) as u8;
     assert_eq!(px(&before, x, in_box)[..3], bg, "black before");
     assert_eq!(px(&lit, x, in_box)[..3], [laid(bg[0]), laid(bg[1]), laid(bg[2])], "#F3F3F3 at 28 % over black");
     assert_eq!(px(&lit, x, above), px(&before, x, above), "the row above is untouched");
     // the letters keep their own colour under the layer: no cell of the box is painted as a selection
     // (left of the caret: the block caret at column 13 is #F3F3F3 itself)
     let caret_x = 13 * p.image.cell_w as usize;
-    assert!((0..caret_x).all(|x| px(&lit, x, in_box)[..3] != palette::SELECTION_BG), "no opaque selection colour");
+    assert!((0..caret_x).all(|x| px(&lit, x, in_box)[..3] != rustam_style::Role::TermSelection.rgb()), "no opaque selection colour");
     p.event(key('x'), &mut cx);
     assert!(cx.take_marks(Rect::new(0, 0, 4000, 4000)).contains(&row), "the row is drawn again when it goes");
     assert_eq!(paint(&mut p, &mut fonts), before);

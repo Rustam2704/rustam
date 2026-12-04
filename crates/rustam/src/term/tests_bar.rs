@@ -291,9 +291,9 @@ fn bold_text_keeps_its_colour() {
     out(&mut p, &mut cx, b"\x1b[1;31mR\x1b[0m\x1b[1mD\x1b[0m\x1b[31mr");
     let row = p.core.row(0);
     assert!(row[0].bold && row[1].bold && !row[2].bold);
-    assert_eq!(row[0].fg, palette::ANSI[1], "bold red stays red, not bright red");
-    assert_eq!(row[2].fg, palette::ANSI[1]);
-    assert_eq!(row[1].fg, palette::FG, "bold in the default colour stays the default colour");
+    assert_eq!(row[0].fg, rustam_style::Role::ansi(1).rgb(), "bold red stays red, not bright red");
+    assert_eq!(row[2].fg, rustam_style::Role::ansi(1).rgb());
+    assert_eq!(row[1].fg, rustam_style::Role::TermText.rgb(), "bold in the default colour stays the default colour");
 }
 
 #[test]

@@ -15,7 +15,7 @@ const REDRAW: &[u8] = include_bytes!("data/narrow-part2-31x21.bin");
 const WIDE: &[u8] = include_bytes!("data/wide-107x43.bin");
 
 fn core(cols: u16, rows: u16) -> TermCore {
-    let palette = Palette { fg: [255; 3], bg: [0; 3], cursor: [255; 3], selection_fg: [0; 3], selection_bg: [255; 3], ansi: [[0; 3]; 16] };
+    let palette = Palette { fg: [255; 3], bg: [0; 3], cursor: [255; 3], selection_fg: [0; 3], selection_bg: [255; 3], mark: [64, 112, 168], ansi: [[0; 3]; 16] };
     TermCore::new(cols, rows, 10_000, palette)
 }
 

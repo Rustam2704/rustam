@@ -1063,7 +1063,8 @@ impl Pane {
     }
 
     fn paint(&self, canvas: &mut Canvas<'_>, status: Option<&str>) {
-        let bg = [palette::BG[0], palette::BG[1], palette::BG[2], 255];
+        let [r, g, b] = rustam_style::Role::TermBackground.rgb();
+        let bg = [r, g, b, 255];
         let scale = self.scale120;
         let rect = self.rect;
         let strip = scrollbar::strip(rect, scale);
@@ -1093,7 +1094,7 @@ impl Pane {
         self.stats.bump(&self.stats.0.copied, copied as u64);
         // the input box highlighted by Ctrl+Shift+A: a translucent layer over its rows, as the old hub draws it
         if let Some(sel) = self.local.box_sel.as_ref() {
-            canvas.fill_rect(self.box_rect(sel.first, sel.last).intersect(image), palette::BOX_HIGHLIGHT);
+            canvas.fill_rect(self.box_rect(sel.first, sel.last).intersect(image), rustam_style::Role::TermHighlight.rgba());
         }
         // Ctrl over what a click opens: a line under its cells in each cell's text colour, as VTE underlines a match
         if let Some(hover) = self.local.hover.as_ref().filter(|h| h.found) {
@@ -1110,7 +1111,7 @@ impl Pane {
         scrollbar::paint(canvas, strip, self.bar, scale);
         if let Some(text) = status {
             let bar = Rect::new(rect.x0, (rect.y1 - edge_px(24, scale) as i32).max(rect.y0), rect.x1, rect.y1);
-            canvas.fill_rect(bar, [28, 36, 48, 255]);
+            canvas.fill_rect(bar, rustam_style::Role::TermStatus.rgba());
             // A strip narrower than its line (the pane beside a right panel) ends it in "…", not mid-word at its edge.
             let (style, pad) = (label_style(14.0), edge_px(10, scale) as i32);
             let text = crate::ui::text::shorten(text, strip.x0 - bar.x0 - 2 * pad, |s| canvas.measure_text(s, &style).w as i32);
@@ -1123,7 +1124,7 @@ fn label_style(size_px: f32) -> TextStyle {
     TextStyle {
         family: "DejaVu Sans".into(),
         size_px,
-        colour: [230, 239, 245, 255],
+        colour: rustam_style::Role::TermStatusText.rgba(),
         tabular_figures: false,
         bold: false,
         italic: false,

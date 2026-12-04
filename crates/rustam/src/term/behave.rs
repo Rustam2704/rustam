@@ -470,7 +470,7 @@ pub(super) struct Local {
     /// A double / triple click or a Shift+click: the selection stays when the button goes up without a move.
     keep: bool,
     /// The input box Ctrl+Shift+A highlighted: its screen rows and typed text (the original's `BoxSelection`). Not a
-    /// selection of the core: the pane lays `palette::BOX_HIGHLIGHT` over these rows when it paints.
+    /// selection of the core: the pane lays the role `TermHighlight` over these rows when it paints.
     pub(super) box_sel: Option<BoxSelection>,
     /// Screen rows (inclusive) whose highlight came or went since the pane last marked them for drawing; `settle`
     /// marks them.
