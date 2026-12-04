@@ -1,6 +1,5 @@
 use rustam_tree::{Align, AnimSpec, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, Justify, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, visible_range};
 use super::model::Status;
-use super::text::rgba;
 
 /// The ring of the focus the keyboard walk shows (libadwaita's `:focus-visible` of a row, a button, an entry: an outline
 /// `2px`, `color-mix(in srgb, var(--accent-color) 50%, transparent)`, offset `-2px`, so inside the node's edge): the
@@ -40,7 +39,7 @@ pub fn divider(key: Key) -> Node {
     n.behave = Behave { drag: true, cursor: Cursor::ResizeHorizontal, ..Behave::default() };
     let mut line = Node::new(key.child_text("line"), Kind::Col);
     line.size.w = fixed(1.0); line.size.h = fill();
-    line.style.fill = Some(Fills { normal: rgba(40, 45, 50), hover: None, pressed: None, disabled: None, selected: None });
+    line.style.fill = Some(Fills { normal: rustam_style::Role::Separator.color(), hover: None, pressed: None, disabled: None, selected: None });
     n.children.push(line); n
 }
 pub fn icon_button(key: Key, label: &str) -> Node {
@@ -66,7 +65,7 @@ pub fn fit_label(mut button: Node, least: f32) -> Node {
 pub fn text_button(key: Key, label: &str) -> Node {
     let mut n = icon_button(key, label);
     n.size.w = fixed(170.0); n.style.padding.left = 12.0;
-    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave.tooltip = None;
     n
 }
@@ -87,7 +86,7 @@ pub fn section_band(key: Key, section: super::icons::Section, name: &str) -> Nod
     n.size.w = fill(); n.size.h = fixed(HEAD_H);
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     // `.section-band { background-color: #161616 }`, `#242424` under the pointer.
-    n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: Some(rgba(0x24, 0x24, 0x24)), pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::SectionHeader.color(), hover: Some(rustam_style::Role::SectionHeaderHover.color()), pressed: None, disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(name.into()), ..Behave::default() };
     let mut picture = Node::new(key.child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: section.source(), tint: None, round: false })));
     picture.size.w = fixed(SECTION_PX); picture.size.h = fixed(SECTION_PX);
@@ -95,14 +94,14 @@ pub fn section_band(key: Key, section: super::icons::Section, name: &str) -> Nod
     n
 }
 pub fn status_color(status: Status) -> Color {
-    match status { Status::Working => rgba(232, 197, 71), Status::Blocked => rgba(240, 138, 60), Status::Done => rgba(82, 200, 120), Status::Gone => rgba(105, 111, 117), Status::Idle => rgba(27, 167, 233) }
+    match status { Status::Working => rustam_style::Role::StatusWorking.color(), Status::Blocked => rustam_style::Role::StatusBlocked.color(), Status::Done => rustam_style::Role::StatusDone.color(), Status::Gone => rustam_style::Role::StatusGone.color(), Status::Idle => rustam_style::Role::StatusIdle.color() }
 }
 fn rail_row(key: Key, title: &str, selected: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fill(); n.size.h = fixed(ROW_H);
     n.flex = Flex { gap: 2.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 6.0, top: 3.0, right: 2.0, bottom: 3.0 };
-    n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: Some(rgba(13, 52, 73)) });
+    n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rustam_style::Role::RowHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: Some(rustam_style::Role::Selected.color()) });
     n.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, tab_stop: true, tooltip: Some(title.into()), ..Behave::default() };
     n
 }
@@ -246,7 +245,7 @@ pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: S
     n.size.w = fill(); n.size.h = fixed(ROW_H);
     n.flex = Flex { gap: 7.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 6.0, top: 3.0, right: 8.0, bottom: 3.0 };
-    n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: Some(rgba(13, 52, 73)) });
+    n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rustam_style::Role::RowHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: Some(rustam_style::Role::Selected.color()) });
     n.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, tab_stop: true, ..Behave::default() };
     let mut icon = Node::new(key.child_text("icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Theme(title.into()), tint: None, round: true })));
     icon.size.w = fixed(32.0); icon.size.h = fixed(32.0);

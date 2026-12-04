@@ -27,7 +27,6 @@ use super::Ui;
 use super::menu::Target;
 use super::model::ProjectRow;
 use super::reader::{EDGE_STEP, ViewPointer, view_spot};
-use super::text::rgba;
 use super::view::dimmed;
 use super::widgets::{fill, fixed, panel, text, text_button};
 use crate::app::{Board, Cx, Pasted};
@@ -37,7 +36,6 @@ use crate::wl::input::{InputEvent, Modifiers};
 
 /// The room kept between the caret's line and the page's edge when the page scrolls to the caret, logical points.
 const CARET_MARGIN: f32 = 4.0;
-const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field { Title, Summary }
@@ -210,7 +208,7 @@ fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
     // The old hub's label of a button ends in "…" when the button is narrower than it (`project_page.rs:105-108`): a
     // flow narrows a button wider than its line (`flow`). The owner's word of 25.11: cut with "…", as the old hub.
     if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = true; label.size.w = fill(); }
-    n.style.fill = Some(Fills { normal: if on { rgba(13, 52, 73) } else { rgba(18, 28, 34) }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: if on { rustam_style::Role::Selected.color() } else { rustam_style::Role::Choice.color() }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave.selected = on;
     match off {
         None => n,
@@ -274,7 +272,7 @@ fn framed(key: Key, (spans, caret): (Vec<Span>, Option<Caret>), wrap: bool, focu
     n.size.w = fill();
     n.style.radius = 6.0;
     n.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 };
-    n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: None, pressed: None, disabled: None, selected: None });
     // The title being edited is the old hub's GtkEntry: with the keyboard, libadwaita's `entry:focus-within` outline (2 px,
     // the accent at 50 %, inside the edge — `FOCUS_RING`). The summary's frame keeps its own accent edge.
     let edge = match (focused, wrap) { (true, false) => super::widgets::focus_ring(), (true, true) => Stroke { color: rustam_style::Role::Accent.color(), width: 2.0 }, (false, _) => Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 } };
@@ -339,7 +337,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     controls.size.w = AxisRule::new(SizeRule::Content);
     head.children.push(controls);
     col.children.push(head);
-    if let Some(phrase) = off { col.children.push(wrapped(off_key(), tr_known(phrase), WARN, 12.0)); }
+    if let Some(phrase) = off { col.children.push(wrapped(off_key(), tr_known(phrase), rustam_style::Role::Warn.color(), 12.0)); }
 
     let mut place = row("ov-place", 8.0);
     let mut path = text(path_key(), p.path.as_str(), rustam_style::Role::Accent.color(), 13.0, true);
@@ -350,7 +348,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     path.size.w = AxisRule::new(SizeRule::Content);
     path.style.padding = Edges { left: PATH_PLATE_PAD, top: 1.0, right: PATH_PLATE_PAD, bottom: 1.0 };
     path.style.radius = 4.0;
-    path.style.fill = Some(Fills { normal: super::reader::CLEAR, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
+    path.style.fill = Some(Fills { normal: super::reader::CLEAR, hover: Some(rustam_style::Role::RowHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: None });
     path.behave.click = true; path.behave.hover = true; path.behave.cursor = rustam_tree::Cursor::Arrow;
     place.children.push(path);
     let mut spacer = Node::new(Key::from_text("ov-place-spacer"), Kind::Row);
@@ -426,7 +424,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     scroll.size.w = fill(); scroll.size.h = fill();
     scroll.children.push(col);
     let mut work = panel(Key::from_text("work-panel"), None, vec![scroll]);
-    work.style.fill = Some(Fills { normal: rgba(9, 13, 17), hover: None, pressed: None, disabled: None, selected: None });
+    work.style.fill = Some(Fills { normal: rustam_style::Role::WorkGround.color(), hover: None, pressed: None, disabled: None, selected: None });
     work
 }
 

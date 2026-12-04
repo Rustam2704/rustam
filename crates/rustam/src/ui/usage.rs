@@ -151,7 +151,7 @@ pub struct Arc { start: u16, len: u16, color: [u8; 3] }
 
 /// The colour of a level of use: up to 25 blue, 50 green, 75 yellow, above red.
 fn level(percent: f64) -> [u8; 3] {
-    if percent <= 25.0 { [27, 167, 233] } else if percent <= 50.0 { [82, 200, 120] } else if percent <= 75.0 { [232, 197, 71] } else { [229, 72, 77] }
+    if percent <= 25.0 { rustam_style::Role::UsageLow.rgb() } else if percent <= 50.0 { rustam_style::Role::UsageMid.rgb() } else if percent <= 75.0 { rustam_style::Role::UsageHigh.rgb() } else { rustam_style::Role::UsageFull.rgb() }
 }
 /// The colour of a model's own limit (Fable) and of its part of Claude's week: its level's colour lightened, so that its
 /// part of the week never reads as one bar with the rest when both are at the same level (the owner, 26.11: two red parts
@@ -206,7 +206,7 @@ fn render(arcs: &[Arc], px: u32) -> Option<Pixmap> {
     let size = px as f32;
     let width = size * 3.5 / RING;
     let (centre, radius) = (size / 2.0, (size - width) / 2.0);
-    stroke_arc(&mut pixmap, centre, radius, width, 0.0, 1.0, [42, 42, 42]);
+    stroke_arc(&mut pixmap, centre, radius, width, 0.0, 1.0, rustam_style::Role::UsageTrack.rgb());
     for arc in arcs { stroke_arc(&mut pixmap, centre, radius, width, f32::from(arc.start) / 1000.0, f32::from(arc.len) / 1000.0, arc.color); }
     Some(pixmap)
 }
@@ -523,7 +523,7 @@ impl Usage {
         let mut track = Node::new(key.child_text("track"), Kind::Row);
         track.size.w = fixed(columns.bar); track.size.h = fixed(6.0); track.style.radius = 3.0;
         if let Some(percent) = pool.used_percent {
-            track.style.fill = Some(Fills { normal: rgba(42, 42, 42), hover: None, pressed: None, disabled: None, selected: None });
+            track.style.fill = Some(Fills { normal: rustam_style::Role::UsageTrack.color(), hover: None, pressed: None, disabled: None, selected: None });
             track.flex.gap = BAR_GAP;
             let week = percent.clamp(0.0, 100.0);
             let parts = match model_split(pools).filter(|_| is_week) {
@@ -628,7 +628,7 @@ impl Usage {
         button.size.w = fixed(76.0); button.size.h = fixed(26.0);
         button.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         button.style.radius = 6.0;
-        button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+        button.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
         button.children.push(text(refresh_key().child_text("label"), tr("Refresh"), rustam_style::Role::Text.color(), 12.0, false));
         row.children.push(button);

@@ -17,7 +17,6 @@ use rustam_data::store::account;
 use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Measure, Node, Overlay, Side, Stroke};
 use crate::wl::Win;
 use super::menu::{Item, Target};
-use super::text::rgba;
 use super::view::dimmed;
 use super::widgets::{fill, fixed, text};
 use crate::i18n::tr;
@@ -37,9 +36,6 @@ const HEAD: f32 = 52.0;
 const PAD: f32 = 6.0;
 /// What a line of the menu takes besides its label: the left padding, the icon, the gap after it and the right padding.
 const ROW_PAD: f32 = 10.0 + super::theme_icons::SIZE + 10.0 + 8.0;
-const MENU_BG: Color = Color { r: 22, g: 26, b: 30, a: 255 };
-/// The bar while its menu is open (its hover colour, kept).
-const BAR_OPEN: Color = Color { r: 28, g: 43, b: 50, a: 255 };
 
 pub fn bar_key() -> Key { Key::from_text("account-bar") }
 pub fn menu_key() -> Key { Key::from_text("account-menu") }
@@ -211,7 +207,7 @@ impl Strip {
         badge.size.w = fixed(side); badge.size.h = fixed(side);
         badge.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         badge.style.radius = side / 2.0;
-        badge.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: None, pressed: None, disabled: None, selected: None });
+        badge.style.fill = Some(Fills { normal: rustam_style::Role::Selected.color(), hover: None, pressed: None, disabled: None, selected: None });
         let letter = text(key.child_text("letter"), self.letter(), rustam_style::Role::Text.color(), 13.0, false);
         if !dot { badge.children.push(letter); return badge; }
         let mut centre = Node::new(key.child_text("centre"), Kind::Row);
@@ -225,7 +221,7 @@ impl Strip {
         mark.size.w = fixed(DOT); mark.size.h = fixed(DOT);
         mark.style.radius = DOT / 2.0;
         mark.style.fill = Some(Fills { normal: rustam_style::Role::Accent.color(), hover: None, pressed: None, disabled: None, selected: None });
-        mark.style.stroke = Some(Stroke { color: MENU_BG, width: 1.5 });
+        mark.style.stroke = Some(Stroke { color: rustam_style::Role::MenuGround.color(), width: 1.5 });
         corner.children.push(mark);
         badge.children.push(centre);
         badge.children.push(corner);
@@ -235,7 +231,7 @@ impl Strip {
     /// In the rail only the plate is left.
     pub fn bar(&self, rail: bool, dot: bool) -> Node {
         let tooltip = if self.email().is_empty() { self.shown_name().into_owned() } else { self.email().to_string() };
-        let hover = Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None };
+        let hover = Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::RowHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: None };
         let behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tooltip), ..Behave::default() };
         if rail {
             let mut row = Node::new(rail_key(), Kind::Row);
@@ -253,7 +249,7 @@ impl Strip {
         bar.size.w = fill(); bar.size.h = fixed(BAR);
         bar.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
         bar.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
-        bar.style.fill = Some(if self.open { Fills { normal: BAR_OPEN, ..hover } } else { hover });
+        bar.style.fill = Some(if self.open { Fills { normal: rustam_style::Role::RowHover.color(), ..hover } } else { hover });
         bar.behave = behave;
         bar.children.push(self.badge(bar_key().child_text("badge"), 28.0, dot));
         let mut labels = Node::new(bar_key().child_text("labels"), Kind::Col);
@@ -299,7 +295,7 @@ impl Strip {
         panel.size.w = fill();
         panel.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
         panel.style.radius = 10.0;
-        panel.style.fill = Some(Fills { normal: MENU_BG, hover: None, pressed: None, disabled: None, selected: None });
+        panel.style.fill = Some(Fills { normal: rustam_style::Role::MenuGround.color(), hover: None, pressed: None, disabled: None, selected: None });
         panel.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
         panel.children.push(self.head());
         panel.children.push(separator(menu_key().child_text("separator-head")));
