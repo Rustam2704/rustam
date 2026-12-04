@@ -646,7 +646,10 @@ impl Ui {
             // Esc on the window of sessions still running is its "Leave open" (`close_all.rs`): their choices are taken back.
             Reaction::Close => {
                 let held = self.held_window_open();
+                // The question of "New style…" closed the settings page to stand in its place; without an answer the page comes back.
+                let style_name = matches!(&self.dialog, Some(Dialog::Prompt { act: DialogAct::NewStyle, .. }));
                 self.close_dialog(cx);
+                if style_name { self.open_settings(cx); }
                 if held { self.held_answered(super::close_all::HeldAct::Leave, cx); }
                 self.held_due(cx);
                 self.rebuild(cx);
@@ -670,7 +673,11 @@ impl Ui {
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
         match act {
             DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::Language(_) | DialogAct::Style(_) | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose => {}
-            DialogAct::NewStyle => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.style_create(name.trim(), cx); },
+            DialogAct::NewStyle => match answer.filter(|name| !name.trim().is_empty()) {
+                Some(name) => self.style_create(name.trim(), cx),
+                // an empty name makes nothing; the page comes back as after Cancel
+                None => self.open_settings(cx),
+            },
             DialogAct::UpdateNow => self.update_download_now(cx),
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
