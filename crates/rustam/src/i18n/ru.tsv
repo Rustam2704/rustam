@@ -62,6 +62,7 @@ Claude's thinking (when the transcript keeps it)	размышления Claude (
 Claude+GPT 5h	Claude+GPT 5 ч
 Claude+GPT Week	Claude+GPT, неделя
 Clear	Очистить
+Clear selection	Снять выделение
 Click: show in the terminal. Shift+drag: select the text	Щелчок: показать в терминале. Shift+перетаскивание: выделить текст
 Close	Закрыть
 Close 1 session	Закрыть 1 сессию
@@ -381,6 +382,7 @@ Scroll to the beginning	К началу
 Search icons or emoji	Поиск значков и эмодзи
 Search projects	Поиск проектов
 Search projects and sessions	Поиск проектов и сессий
+Select	Выбрать
 Select All	Выделить всё
 Select a live session first	Сначала выберите работающую сессию
 Select all	Выделить всё

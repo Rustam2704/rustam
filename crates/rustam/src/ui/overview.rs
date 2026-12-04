@@ -774,7 +774,7 @@ impl Ui {
                 // the place is found in the layout on screen.
                 self.begin_edit(Field::Summary, cx);
                 let Some((byte, rows)) = self.summary_spot(p, cx) else { return false };
-                let (now, shift) = (cx.now(), self.fields.shift());
+                let (now, shift) = (cx.now(), self.press_kind());
                 let Some(edit) = self.overview.edit.as_mut() else { return false };
                 edit.pointer.press(&mut edit.editor, (byte, &rows), (*x, *y), now, shift);
                 self.rebuild(cx);

@@ -66,9 +66,25 @@ impl Ui {
         self.overview_leave(cx);
         to != from
     }
-    /// The modifiers held now say what a click on a row does to the set (the window's one copy of them, `FieldMouse`).
+    /// The modifiers held now say what a click on a row does to the set (the window's one copy of them, `FieldMouse`). A
+    /// finger has no Ctrl: while a set is there (begun by the row menu's "Select"), its click ticks the row or lets it go,
+    /// as Ctrl+click; the pointer's plain click shows the row as before.
     pub(super) fn pick_by_mods(&self) -> Pick {
-        if self.fields.ctrl() { Pick::Toggle } else if self.fields.shift() { Pick::Range } else { Pick::Show }
+        let finger_ticks = self.by_finger() && !self.state.marks.is_empty();
+        if self.fields.ctrl() || finger_ticks { Pick::Toggle } else if self.fields.shift() { Pick::Range } else { Pick::Show }
+    }
+    /// "Select" of the menu of the row `id`: it joins the set as by Ctrl+click (a row in it already stays). True when the
+    /// set changed.
+    pub(super) fn marks_select(&mut self, id: u64) -> bool { !self.state.marks.contains(id) && self.marks_pick(id, Pick::Toggle) }
+    /// A finger's press somewhere that is no row of the session column, while a set is there and no menu or dialog is open
+    /// (their own presses are theirs: an item of the set's menu acts on the set): the set goes, as Esc lets it go. Seen
+    /// before any part of the window takes the press (`Ui::event_inner`); takes nothing. The pointer's presses leave it.
+    pub(super) fn marks_finger_elsewhere(&mut self, ev: &InputEvent, cx: &mut Cx) {
+        let InputEvent::PointerButton { x, y, button: 0x110, pressed: true } = *ev else { return };
+        if !self.by_finger() || self.state.marks.is_empty() || self.menu.is_some() || self.dialog.is_some() { return; }
+        let hit = rustam_tree::hit(&self.laid, self.point(x, y));
+        let on_row = self.model.sessions.iter().any(|s| hit.contains(&super::view::session_key(s.id)));
+        if !on_row && self.marks_clear() { self.rebuild(cx); }
     }
     /// A click on the row `id` of the shown project, as `pick` says. True when the set changed.
     pub(super) fn marks_pick(&mut self, id: u64, pick: Pick) -> bool {

@@ -90,7 +90,7 @@ impl Ui {
                 // A press on a paragraph gives the text the keyboard and begins a selection there.
                 let on_text = self.reader.ready().is_some_and(|r| r.frame.paras.iter().any(|p| hit.contains(&para_key(p.id))));
                 let moved = moved | (on_text && self.reader_keys(Focus::Text));
-                let mods = (self.fields.shift(), self.fields.ctrl());
+                let mods = (self.press_kind(), self.fields.ctrl());
                 let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), cx.now(), mods));
                 if moved || chose { self.rebuild(cx); }
                 return false;
@@ -332,9 +332,9 @@ impl Ui {
     /// A press of the left button on the search field at the device point `p` (`at`: logical): its caret goes under the pointer,
     /// or two and three clicks select (`FieldPointer::press`). True when the reader is ready.
     fn reader_find_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
-        let (shift, pos) = (self.fields.shift(), self.find_pos_at(p, cx).unwrap_or(Pos::START));
+        let (press, pos) = (self.press_kind(), self.find_pos_at(p, cx).unwrap_or(Pos::START));
         let Some(ready) = self.reader.ready_mut() else { return false };
-        ready.find_pointer.press(&mut ready.find, pos, at, cx.now(), shift);
+        ready.find_pointer.press(&mut ready.find, pos, at, cx.now(), press);
         true
     }
     /// A press of the left button on the composer at the device point `p` (`at`: logical): the field takes the keyboard (its caret
@@ -342,7 +342,7 @@ impl Ui {
     /// (`Composer::press`). The place is found in the field's text as laid out now (its content box, scrolled). True when a
     /// reader is open.
     fn reader_compose_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
-        let (scale, shift, now) = (self.state.scale120, self.fields.shift(), cx.now());
+        let (scale, shift, now) = (self.state.scale120, self.press_kind(), cx.now());
         let text = self.laid.get(compose_text_key()).map(|i| i.inner);
         if !self.reader.is_open() { return false; }
         self.give_keys(super::super::Holder::Reader(Focus::Compose));
@@ -395,6 +395,13 @@ impl Ui {
     }
     /// Whether the text the reader's menu (`Target::Reader`) was opened on is still shown.
     pub(in crate::ui) fn reader_menu_holds(&self) -> bool { self.reader.ready().is_some() }
+    /// The boxes of the text's selection as laid out on screen now (device pixels of the window, each cut by what shows
+    /// it): where a menu over it points (`touch_text.rs`).
+    pub(in crate::ui) fn reader_selection_boxes(&self) -> Vec<RectPx> {
+        let Some(ready) = self.reader.ready() else { return Vec::new() };
+        ready.frame.paras.iter().flat_map(|p| (0..p.chosen.len()).map(move |i| para_key(p.id).child_text("chosen-box").child_number(i as u64)))
+            .filter_map(|key| self.laid.get(key)).filter(|i| !i.culled).map(|i| i.rect.intersect(i.clip)).collect()
+    }
     /// An item of the text's menu: Copy is Ctrl+C, Select All is Ctrl+A.
     pub(in crate::ui) fn reader_menu_act(&mut self, act: Act, cx: &mut Cx) {
         match act {

@@ -840,7 +840,7 @@ impl Ui {
                 let p = self.point(*x, *y);
                 if !rustam_tree::hit(&self.laid, p).contains(&panel_key()) { return false; }
                 match *button {
-                    0x110 => { if self.chat.select.press(&self.laid, p, (*x, *y), cx.now(), scale, self.chat.select_only, cx) { self.rebuild(cx); } false }
+                    0x110 => { if self.chat.select.press(&self.laid, p, ((*x, *y), cx.now(), self.press_kind()), scale, self.chat.select_only, cx) { self.rebuild(cx); } false }
                     0x111 => { self.open_report_menu(p, cx); true }
                     _ => false,
                 }

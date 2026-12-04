@@ -402,7 +402,7 @@ impl Ui {
         let Some(path) = self.picture_at(p) else { return false };
         self.gallery.menu = Some(path);
         let items = vec![item(tr_key("Copy image"), Act::CopyImage, true), item(tr_key("Copy path"), Act::CopyImagePath, true)];
-        self.show_menu(Menu { anchor: p, around: None, target: Target::Image, items, actions: false, sends: false, width: WIDTH });
+        self.show_menu(Menu { anchor: p, around: None, target: Target::Image, items, actions: false, sends: false, width: WIDTH, finger: false });
         self.rebuild(cx);
         true
     }

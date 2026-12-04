@@ -236,7 +236,7 @@ impl Pane {
             let selected = !busy && self.select_word_at(self.pointer);
             self.touch.fingers[k].gesture = if selected { Gesture::Select } else { Gesture::Idle };
             if !selected && !busy {
-                self.context_menu();
+                self.context_menu_placed(None, true);
             }
         }
     }
@@ -284,7 +284,7 @@ impl Pane {
         let over = self.selection_box();
         let point = if over.is_some() { down } else { at };
         self.pointer = self.device(point.0, point.1);
-        self.context_menu_placed(over);
+        self.context_menu_placed(over, true);
     }
 
     /// The selection's box on screen (device pixels of the window) and the middle of its top edge, where the menu over

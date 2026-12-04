@@ -1256,7 +1256,7 @@ impl Ui {
                 let Some(spot) = self.questions.field_in(&session, &hits) else { return false };
                 let before = self.ask_spot();
                 self.ask_focus(Some(spot));
-                let (now, shift, scale) = (cx.now(), self.fields.shift(), self.state.scale120);
+                let (now, shift, scale) = (cx.now(), self.press_kind(), self.state.scale120);
                 if let InputEvent::PointerButton { button: 0x110, .. } = ev && let Some(key) = self.questions.field_key_of(&session, spot) && let Some(field) = self.questions.field_mut(&session, spot) {
                     field.press(&self.root, &self.laid, key, p, (*x, *y), now, shift, scale, cx);
                 }

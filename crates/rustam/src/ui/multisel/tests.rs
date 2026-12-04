@@ -139,20 +139,20 @@ fn the_menu_of_the_set_counts_what_is_ticked_and_a_row_outside_lets_it_go() {
     run(&mut r, "menu session 2");
     let menu = r.ui.menu.as_ref().unwrap();
     assert_eq!(menu.target, Target::Marked);
-    assert_eq!(shown_items(&r), ["Close 2 sessions", "Delete 3…"], "two of the three are open tabs");
+    assert_eq!(shown_items(&r), ["Close 2 sessions", "Clear selection", "Delete 3…"], "two of the three are open tabs");
     assert_eq!(menu.items[0].act, Some(Act::CloseMarked));
-    assert!(menu.items[1].danger && menu.items[1].act.is_none() && menu.items[1].why.is_some(), "a window without the right: dimmed, says why");
+    assert!(menu.items[2].danger && menu.items[2].act.is_none() && menu.items[2].why.is_some(), "a window without the right: dimmed, says why");
     assert!(menu.items.iter().all(|i| !["Copy reference", "Rename…", "Continue in new session…", "Close", "Delete…"].contains(&i.label)), "none of the one-row items");
     // with the right to delete
     r.ui.registry = Gate::granted(Box::new(|| Err("not opened".into()))).with_delete();
     run(&mut r, "menu-close;menu session 2");
-    assert_eq!(r.ui.menu.as_ref().unwrap().items[1].act, Some(Act::DeleteMarked));
+    assert_eq!(r.ui.menu.as_ref().unwrap().items[2].act, Some(Act::DeleteMarked));
     // only saved rows: nothing to close
     run(&mut r, "menu-close;ctrl-click-session 1;ctrl-click-session 2");
     assert_eq!(ticked(&r), vec![7]);
     run(&mut r, "ctrl-click-session 5");
     run(&mut r, "menu session 4");
-    assert_eq!(shown_items(&r), ["Delete 2…"], "no open tab ticked: no close item");
+    assert_eq!(shown_items(&r), ["Clear selection", "Delete 2…"], "no open tab ticked: no close item");
     // a row outside the set: the set goes, the row's own menu opens
     run(&mut r, "menu-close;menu session 2");
     assert_eq!(r.ui.menu.as_ref().unwrap().target, Target::Session(5));

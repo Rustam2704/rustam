@@ -116,7 +116,7 @@ impl Ui {
                 let Some(f) = self.field_at(p) else { return false };
                 // The place in the text as it is drawn now, before the field takes the keyboard.
                 let Some(pos) = self.field_place(f, p, cx) else { return false };
-                let (now, shift) = (cx.now(), self.fields.shift);
+                let (now, shift) = (cx.now(), self.press_kind());
                 self.with_field_pointer(f, |pointer, editor, focused| {
                     // A field without the keyboard is drawn from its start: the text it is given scrolls from there.
                     if !focused { editor.set_scroll(0); }
@@ -167,15 +167,20 @@ impl Ui {
     /// The menu of the field `f` at the device point `at`: GtkText's Cut, Copy, Paste, Delete and Select All (its "Insert
     /// Emoji" has no chooser here). Cut, Copy and Delete are dimmed without a selection, Select All in an empty field.
     fn open_field_menu(&mut self, f: FieldId, at: Point, cx: &mut Cx) -> bool {
-        use super::menu::{Act, Menu, Target, WIDTH, item};
-        use crate::i18n::tr_key;
         let Some((editor, _)) = self.field_editor(f) else { return false };
         let (selected, any) = (editor.selected_text().is_some_and(|s| !s.is_empty()), !editor.text().is_empty());
+        self.open_text_field_menu((selected, any), at, cx);
+        true
+    }
+    /// The fields' menu at the device point `at`, for the field that has the keyboard: `selected` — it has a selection,
+    /// `any` — it has text. A field of lines held by a finger gets it too (`touch_text.rs`).
+    pub(super) fn open_text_field_menu(&mut self, (selected, any): (bool, bool), at: Point, cx: &mut Cx) {
+        use super::menu::{Act, Menu, Target, WIDTH, item};
+        use crate::i18n::tr_key;
         let items = vec![item(tr_key("Cut"), Act::FieldCut, selected), item(tr_key("Copy"), Act::FieldCopy, selected), item(tr_key("Paste"), Act::FieldPaste, true),
             item(tr_key("Delete"), Act::FieldDelete, selected), item(tr_key("Select All"), Act::FieldSelectAll, any)];
-        self.show_menu(Menu { anchor: at, around: None, target: Target::Field, items, actions: false, sends: false, width: WIDTH });
+        self.show_menu(Menu { anchor: at, around: None, target: Target::Field, items, actions: false, sends: false, width: WIDTH, finger: false });
         self.rebuild(cx);
-        true
     }
     /// The script's `field-menu`: the right button in the middle of the text of the search field (`None`) or of the dialog's
     /// field `k`, through the window's pointer path.

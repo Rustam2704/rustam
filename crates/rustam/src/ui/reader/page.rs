@@ -46,7 +46,8 @@ pub(super) fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (T
     let color = match block.role { Role::User | Role::Assistant => TEXT, _ => MUTED };
     let base = markdown::Base { size, color, family: family.cloned(), italic: matches!(block.role, Role::System | Role::Summary) };
     spans.extend(markdown::spans(&markdown::parse(&block.text), &base));
-    (TextSpec { spans, wrap: true, ellipsis: false, selectable: false, caret: None }, body_at)
+    // The conversation's text may be selected (a finger held on it takes a word, `touch_text.rs`).
+    (TextSpec { spans, wrap: true, ellipsis: false, selectable: true, caret: None }, body_at)
 }
 
 /// The colour under the selected text.
@@ -109,7 +110,7 @@ pub(super) struct Ask { pub(super) id: u64, pub(super) key: u64, pub(super) spec
 /// One paragraph in the tree: its text, its height, the boxes of the hits and of the selection under its text.
 /// `body_at`: where the text begins in the spec's joined string (`spec_of`). `preview`: a long paragraph whose layout is on its
 /// way: the spec is the start of its text (`preview_of`), and the boxes come with the layout.
-pub(super) struct Para { pub(super) id: u64, pub(super) spec: TextSpec, body_at: usize, height: i32, boxes: Vec<Box4>, chosen: Vec<(i32, i32, i32, i32)>, pub(super) preview: bool }
+pub(super) struct Para { pub(super) id: u64, pub(super) spec: TextSpec, body_at: usize, height: i32, boxes: Vec<Box4>, pub(super) chosen: Vec<(i32, i32, i32, i32)>, pub(super) preview: bool }
 /// What is in the tree now: the paragraphs of the window and the room before and after them. `texts`: the `Ready::texts` its
 /// paragraphs' specs were made for; the next layout takes the spec of a paragraph still in the window from here.
 #[derive(Default)]

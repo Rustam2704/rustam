@@ -15,7 +15,7 @@ use super::Ui;
 use super::dialog::{Button, Dialog, DialogAct};
 use super::menu::{Act, Item, Menu, NO_DELETE, Target, WIDTH};
 use super::model::SessionRow;
-use super::selection::Pick;
+use super::selection::{Marks, Pick};
 use super::view::{is_open, session_key};
 use super::widgets::{ACCENT, fill, fixed};
 use crate::app::Cx;
@@ -45,6 +45,14 @@ pub(super) fn tick(mut row: Node, h: f32) -> Node {
     stack.children = vec![row, lane];
     stack
 }
+/// The items of the menu of `target` as the set `marks` stands: the "Select" of a ticked session row is dimmed (the row is
+/// in the set already). The menu's items are made from the model (`menu::items_of`); the set is the window's.
+pub(super) fn with_marks(mut items: Vec<Item>, target: Target, marks: &Marks) -> Vec<Item> {
+    if let Target::Session(id) = target && marks.contains(id) {
+        for it in items.iter_mut().filter(|it| it.act == Some(Act::Select)) { it.act = None; }
+    }
+    items
+}
 /// The strip of the ticked row `id`, for the tests and the stand.
 #[cfg(test)]
 pub(super) fn strip_key(id: u64) -> Key { session_key(id).child_text("tick").child_text("strip") }
@@ -67,11 +75,12 @@ impl Ui {
         let items = self.marked_items();
         if items.is_empty() { return false; }
         let around = self.laid.get(key).map(|i| (key, i.rect));
-        self.show_menu(Menu { anchor: at, around, target: Target::Marked, items, actions: false, sends: false, width: WIDTH });
+        self.show_menu(Menu { anchor: at, around, target: Target::Marked, items, actions: false, sends: false, width: WIDTH, finger: false });
         true
     }
-    /// The items of the menu of the set: "Close N sessions" (N: the ticked rows that are open tabs; none without one) and the
-    /// red "Delete N…" (dimmed with its reason without the right to delete, as the single one). Empty under two ticked rows.
+    /// The items of the menu of the set: "Close N sessions" (N: the ticked rows that are open tabs; none without one),
+    /// "Clear selection", which lets the set go (a finger has no Esc), and, last, the red "Delete N…" (dimmed with its
+    /// reason without the right to delete, as the single one). Empty under two ticked rows.
     pub(super) fn marked_items(&self) -> Vec<Item> {
         let rows = self.marked_rows();
         if rows.len() < 2 { return Vec::new(); }
@@ -82,6 +91,7 @@ impl Ui {
             items.push(Item { label: tr_key("Close {0} sessions"), act: Some(Act::CloseMarked), danger: false, why: None, shown: Some(shown) });
         }
         let delete = self.rights().delete;
+        items.push(super::menu::item(tr_key("Clear selection"), Act::ClearMarks, true));
         items.push(Item { label: tr_key("Delete {0}…"), act: delete.then_some(Act::DeleteMarked), danger: true, why: (!delete).then_some(NO_DELETE), shown: Some(trf("Delete {0}…", &[&rows.len()])) });
         items
     }

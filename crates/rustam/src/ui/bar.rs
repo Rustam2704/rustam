@@ -1560,7 +1560,7 @@ mod tests {
         let menu = ui.menu.clone().expect("the row's menu");
         assert_eq!(menu.target, Target::Session(9));
         let labels: Vec<&str> = menu.items.iter().map(|i| i.label).collect();
-        assert_eq!(labels, ["Close", "Copy reference", "Continue in new session…", "Rename…", "Move to project…", "Delete…"]);
+        assert_eq!(labels, ["Close", "Copy reference", "Continue in new session…", "Rename…", "Move to project…", "Delete…", "Select"]);
         let on = |label: &str| menu.items.iter().find(|i| i.label == label).is_some_and(|i| i.act.is_some());
         assert!(on("Close") && on("Rename…"));
         // its Close: the card goes as by Discard

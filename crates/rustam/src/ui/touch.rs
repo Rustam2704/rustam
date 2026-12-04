@@ -120,14 +120,17 @@ pub(super) struct Touch {
     rest: f64,
     /// The pointer's events being handled now were made by a finger (`Ui::by_finger`).
     by_finger: bool,
+    /// A finger held on text: its word press, its view and its step past the view's edge (`touch_text.rs`).
+    pub(super) text: super::touch_text::TouchText,
     /// What `Ui::by_finger` said at each click the tree made (`Ui::apply`), for the tests.
     #[cfg(test)]
     pub(super) clicks: Vec<bool>,
 }
 
 impl Touch {
-    /// The next time of a finger: its pressed look or its long touch (the fourth consumer of the loop's one slot).
-    pub(super) fn due(&self) -> Option<Instant> { self.fingers.iter().flat_map(|f| [f.press_due, f.long_due]).flatten().min() }
+    /// The next time of a finger: its pressed look, its long touch or the next step of a finger on text past its view's edge
+    /// (the fourth consumer of the loop's one slot).
+    pub(super) fn due(&self) -> Option<Instant> { self.fingers.iter().flat_map(|f| [f.press_due, f.long_due]).flatten().chain(self.text.due()).min() }
     /// Any other input ends a glide.
     pub(super) fn stop_glide(&mut self) { self.glide = None; self.rest = 0.0; }
     fn index(&self, id: i32) -> Option<usize> { self.fingers.iter().position(|f| f.id == id) }
@@ -205,6 +208,8 @@ impl Ui {
         if let Some(hold) = finger.hold {
             // A row that may be dragged: the finger that goes on after its menu takes it in the hand.
             if hold == (Hold::Menu { drags: true }) && gone > DRAG_AFTER_MENU && !held { self.take_in_hand(i, cx); }
+            // The finger on text drags its selection.
+            if hold == Hold::Text { self.touch_text_move((x, y), cx.now(), cx); }
             return;
         }
         if finger.axis.is_none() {
@@ -246,6 +251,8 @@ impl Ui {
             if grab.tap && tap { self.pointer_click(finger.down, LEFT, cx); }
             return;
         }
+        // The finger on text lifts: its menu over the selection.
+        if finger.hold == Some(Hold::Text) { self.touch_text_lift(at, cx); }
         if finger.hold.is_some() { return; }
         match finger.axis {
             Some(Axis::UpDown) if finger.scrolls => {
@@ -272,6 +279,7 @@ impl Ui {
         if finger.pressing { self.unshow_press(cx); }
         // What a cancelled finger held is let go where it was last: the width it reached stays.
         if let Some(grab) = finger.grab { self.pointer_lift((finger.at.0 + grab.offset.0, finger.at.1 + grab.offset.1), cx); }
+        if finger.hold == Some(Hold::Text) { self.touch_text_cancel(finger.at, cx); }
         if finger.scrolls { self.touch.rest = 0.0; }
     }
 
@@ -329,6 +337,8 @@ impl Ui {
             let hold = self.hold(at, cx);
             if let Some(i) = self.touch.index(id) { self.touch.fingers[i].hold = Some(hold); }
         }
+        // A finger on text standing past its view's edge: the next step of the scroll.
+        self.touch_text_edge(now, cx);
     }
 
     /// The target of a finger held at `at`, decided once in this order: text under it (`touch_text_hold`), the menu of
@@ -357,14 +367,13 @@ impl Ui {
         self.apply(out, cx);
     }
     /// The pointer's events a finger makes go the pointer's route marked as the finger's.
-    fn finger_pointer(&mut self, ev: InputEvent, cx: &mut Cx) {
+    pub(super) fn finger_pointer(&mut self, ev: InputEvent, cx: &mut Cx) {
         let was = std::mem::replace(&mut self.touch.by_finger, true);
         self.event_inner(ev, cx);
         self.touch.by_finger = was;
     }
     /// The pointer's event being handled was made by a finger (a tap, a hold, a drag of `touch.rs`): what the pointer
     /// does differently for a finger asks this.
-    #[cfg_attr(not(test), allow(dead_code, reason = "the selection by finger of the next wave reads it"))]
     pub(super) fn by_finger(&self) -> bool { self.touch.by_finger }
 
     /// The script's finger (`touch-down`, `touch-move`, `touch-up`): the same route as the real one, the time is the

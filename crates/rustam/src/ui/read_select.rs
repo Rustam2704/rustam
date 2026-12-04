@@ -16,7 +16,7 @@ use std::time::Instant;
 use rustam_tree::{Caret, Color, Key, Kind, Laid, Leaf, Node, Point, RectPx, Span, TextSpec};
 use crate::app::Cx;
 use crate::panel_render::text::TextStyle;
-use super::reader::{CLICK_SLOP, MULTI_CLICK, spot_in, word_at};
+use super::reader::{CLICK_SLOP, MULTI_CLICK, Press, spot_in, word_at};
 use super::text;
 use super::widgets::SELECTION_BG;
 
@@ -81,6 +81,8 @@ impl ReadSelect {
     pub(in crate::ui) fn text_mapped(&self, node: Node, join: Join, copy: CopyOf) -> Node { self.named(node, join, Some(copy)) }
     fn named(&self, mut node: Node, join: Join, copy: Option<CopyOf>) -> Node {
         let Kind::Leaf(Leaf::Text(spec)) = &mut node.kind else { return node };
+        // A text of the selection may be selected (a finger held on it takes a word, `touch_text.rs`).
+        spec.selectable = true;
         self.next.borrow_mut().push(Piece { key: node.key, spec: spec.clone(), join, copy });
         let Some((a, b)) = self.ordered() else { return node };
         let Some(rank) = self.rank.borrow().get(&node.key).copied() else { return node };
@@ -160,18 +162,20 @@ impl ReadSelect {
     /// beside the texts (in a message's margin, between two messages) starts at the nearest place of them (`end_at`), as
     /// a press on a text does. True when what is shown changed.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::ui) fn press(&mut self, laid: &Laid, p: Point, at: (f64, f64), now: Instant, scale: u32, near: bool, cx: &Cx) -> bool {
+    pub(in crate::ui) fn press(&mut self, laid: &Laid, p: Point, (at, now, press): ((f64, f64), Instant, Press), scale: u32, near: bool, cx: &Cx) -> bool {
         let had = self.ordered().is_some();
         self.pressed = self.end_at(laid, p, scale, cx, !near);
         let Some(end) = self.pressed else {
             self.chosen.set(None); self.drag.set(None); self.clicks = None;
             return had;
         };
+        // A finger's hold takes the word at once and is no click of a run (`Press::Word`); the panel has no Shift+click.
         let count = match self.clicks {
+            _ if press == Press::Word => 2,
             Some((t, q, key, n)) if key == end.key && now.saturating_duration_since(t) <= MULTI_CLICK && (q.0 - at.0).abs() <= CLICK_SLOP && (q.1 - at.1).abs() <= CLICK_SLOP => if n >= 3 { 1 } else { n + 1 },
             _ => 1,
         };
-        self.clicks = Some((now, at, end.key, count));
+        if press != Press::Word { self.clicks = Some((now, at, end.key, count)); }
         let unit = Unit::of(count);
         let part = self.part(end, unit);
         self.chosen.set(Some(part));

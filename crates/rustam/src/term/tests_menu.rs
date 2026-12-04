@@ -245,7 +245,7 @@ fn a_long_touch_on_a_blank_cell_opens_the_menu_and_its_lift_is_no_click() {
     p.timer(due, &mut cx);
     assert!(!p.core.has_selection(), "nothing to select there");
     let asks = p.take_asks();
-    assert!(matches!(asks.as_slice(), [Ask::Menu { at: point, over: None, .. }] if *point == (at.0 as i32, at.1 as i32)), "{asks:?}");
+    assert!(matches!(asks.as_slice(), [Ask::Menu { at: point, over: None, finger: true, .. }] if *point == (at.0 as i32, at.1 as i32)), "{asks:?}");
     assert!(cx.take_timer().is_none(), "the time is spent");
     p.event(finger(TouchPhase::Move, (at.0 + 30.0, at.1 + 30.0), 1600), &mut cx);
     p.event(finger(TouchPhase::Up, (at.0 + 30.0, at.1 + 30.0), 1700), &mut cx);
@@ -280,7 +280,7 @@ fn a_long_touch_on_a_word_selects_it_the_drag_extends_by_words_and_the_lift_open
     assert!(!p.take_tapped(), "and does not ask for the keyboard");
     assert_eq!(cx.take_copies(), vec![(Board::Primary, "/tmp/a.rs now\nand more".to_string())]);
     let asks = p.take_asks();
-    let Some(Ask::Menu { at: point, over: Some(over), items }) = asks.first() else { panic!("{asks:?}") };
+    let Some(Ask::Menu { at: point, over: Some(over), items, finger: true }) = asks.first() else { panic!("{asks:?}") };
     let (w, h) = (m.cell_w as i32, m.cell_h as i32);
     assert_eq!(*over, RectPx { x: 0, y: 0, w: 40 * w, h: 2 * h }, "two rows: the box of the whole rows");
     assert_eq!(*point, (20 * w, 0), "the middle of its top edge");

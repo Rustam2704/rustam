@@ -1037,6 +1037,8 @@ impl Ui {
         // A press elsewhere takes the Reports panel's selection away, before any part takes the press (`report.rs`).
         self.report_select_elsewhere(&ev, cx);
         self.chat_select_elsewhere(&ev, cx);
+        // A finger's press off the session rows lets the ticked set go (`selection.rs`).
+        self.marks_finger_elsewhere(&ev, cx);
         // A press on the chat panel or its button: the terminal keeps its keyboard (`chat.rs`).
         self.chat_press(&ev);
         // Any other input ends the glide of the finger on the lists.

@@ -349,7 +349,7 @@ impl Ui {
         if items.len() < 2 { return false; }
         let grey = super::notices::strip_key();
         let from = [strip_key().child_text("more"), strip_key(), grey.child_text("more"), grey].into_iter().find_map(|key| self.laid.get(key).map(|item| (key, item.rect)));
-        self.show_menu(super::menu::Menu { anchor: rustam_tree::Point { x: 0, y: 0 }, around: from, target: super::menu::Target::Notices, items, actions: false, sends: false, width: super::menu::WIDTH });
+        self.show_menu(super::menu::Menu { anchor: rustam_tree::Point { x: 0, y: 0 }, around: from, target: super::menu::Target::Notices, items, actions: false, sends: false, width: super::menu::WIDTH, finger: false });
         true
     }
     /// A line of the list chosen: the session of the ask of that place, when it still waits.

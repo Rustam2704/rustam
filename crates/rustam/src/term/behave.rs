@@ -83,8 +83,9 @@ pub enum Ask {
     Say(String),
     /// The context menu at a point (device pixels of the window): each item's label, act and whether it works. `over`:
     /// the selection a finger made and lifted from (device pixels of the window) — the menu stands over it, pointing at
-    /// it, not at the point; `None` for the right button and a long touch on a blank cell.
-    Menu { at: (i32, i32), over: Option<RectPx>, items: Vec<(&'static str, MenuAct, bool)> },
+    /// it, not at the point; `None` for the right button and a long touch on a blank cell. `finger`: a finger asked for
+    /// it (a long touch, the lift of its selection): the window makes its items a fingertip high (`Menu::finger`).
+    Menu { at: (i32, i32), over: Option<RectPx>, items: Vec<(&'static str, MenuAct, bool)>, finger: bool },
     /// More items for the node's context menu opened at `at`, when it is still open: the path's items, which come
     /// after the menu, with the worker's answer. A menu that closed, or another one, takes nothing.
     MenuMore { at: (i32, i32), items: Vec<(&'static str, MenuAct, bool)> },
@@ -786,7 +787,7 @@ impl Pane {
             return;
         }
         if menu {
-            self.context_menu_for(vec![PathText::plain(text)], None);
+            self.context_menu_for(vec![PathText::plain(text)], None, false);
         } else {
             self.start_job(Job::Open(PathText::plain(text)));
         }
@@ -1019,7 +1020,7 @@ impl Pane {
                 let ((col, row), _) = self.cell_and_half(self.pointer);
                 if let Some(text) = self.pointer_target(row as u16, col as u16) {
                     self.drop_box_selection();
-                    self.context_menu_for(vec![text], None);
+                    self.context_menu_for(vec![text], None, false);
                 }
                 true
             }
@@ -1048,24 +1049,25 @@ impl Pane {
 
     /// The menu at the pointer for the text under it, else the selected text. (original :429-487)
     pub(super) fn context_menu(&mut self) {
-        self.context_menu_placed(None);
+        self.context_menu_placed(None, false);
     }
 
     /// `context_menu`, standing at `over` instead of the pointer when given: the point the menu is anchored at and the
-    /// box of the selection it points at (the menu of a finger lifted from its selection, `term/touch.rs`).
-    pub(super) fn context_menu_placed(&mut self, over: Option<((i32, i32), RectPx)>) {
+    /// box of the selection it points at (the menu of a finger lifted from its selection, `term/touch.rs`). `finger`: a
+    /// finger asks for it (`Ask::Menu`).
+    pub(super) fn context_menu_placed(&mut self, over: Option<((i32, i32), RectPx)>, finger: bool) {
         // any press takes the input box highlight away (:161-162); it is not a selection of the original
         self.drop_box_selection();
         let ((col, row), _) = self.cell_and_half(self.pointer);
         let selected = self.core.selection_text().map(|t| lines_without_indent(&t)).filter(|t| !t.is_empty());
         let texts = self.pointer_target(row as u16, col as u16).into_iter().chain(selected.map(PathText::plain)).collect();
-        self.context_menu_for(texts, over);
+        self.context_menu_for(texts, over, finger);
     }
 
     /// The menu at the pointer at once — Copy, Paste and Select all do not wait for the disk — and, for the first of
     /// `texts` that names a path or an address, the path's items later: the worker resolves the texts (the disk is its)
     /// and its answer adds them to this menu (`opened`). Each menu has its number: only the last one's answer counts.
-    fn context_menu_for(&mut self, texts: Vec<PathText>, over: Option<((i32, i32), RectPx)>) {
+    fn context_menu_for(&mut self, texts: Vec<PathText>, over: Option<((i32, i32), RectPx)>, finger: bool) {
         let (at, over) = match over {
             Some((at, rect)) => (at, Some(rect)),
             None => ((self.pointer.0.round() as i32, self.pointer.1.round() as i32), None),
@@ -1081,6 +1083,7 @@ impl Pane {
                 (tr_key("Paste"), MenuAct::Paste, true),
                 (tr_key("Select all"), MenuAct::SelectAll, true),
             ],
+            finger,
         });
         if !texts.is_empty() {
             self.start_job(Job::Menu { at, serial, texts });

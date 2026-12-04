@@ -382,7 +382,7 @@ impl Ui {
                 let Some(session) = session else { return true };
                 self.give_keys(Holder::Draft);
                 if let InputEvent::PointerButton { button: 0x110, .. } = ev {
-                    let (now, shift, scale) = (cx.now(), self.fields.shift(), self.state.scale120);
+                    let (now, shift, scale) = (cx.now(), self.press_kind(), self.state.scale120);
                     let (root, laid) = (&self.root, &self.laid);
                     if let Some(field) = self.drafts.fields.get_mut(&session) { field.press(root, laid, field_key(), p, (*x, *y), now, shift, scale, cx); }
                 }

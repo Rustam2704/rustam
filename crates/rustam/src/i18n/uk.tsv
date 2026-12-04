@@ -62,6 +62,7 @@ Claude's thinking (when the transcript keeps it)	роздуми Claude (якщо
 Claude+GPT 5h	Claude+GPT 5 год
 Claude+GPT Week	Claude+GPT, тиждень
 Clear	Очистити
+Clear selection	Зняти виділення
 Click: show in the terminal. Shift+drag: select the text	Клік: показати в терміналі. Shift+перетягування: позначити текст
 Close	Закрити
 Close 1 session	Закрити 1 сесію
@@ -381,6 +382,7 @@ Scroll to the beginning	На початок
 Search icons or emoji	Пошук значків і емодзі
 Search projects	Пошук проєктів
 Search projects and sessions	Пошук проєктів і сесій
+Select	Вибрати
 Select All	Виділити все
 Select a live session first	Спершу виберіть працюючу сесію
 Select all	Виділити все

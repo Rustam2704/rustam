@@ -26,6 +26,8 @@ use crate::i18n::{tr, tr_key, trf};
 
 pub const WIDTH: f32 = 230.0;
 pub const ROW: f32 = 30.0;
+/// The height of an item of a menu a finger opened (`Menu::finger`): a row a fingertip hits without its neighbour.
+pub const FINGER_ROW: f32 = 40.0;
 const PAD: f32 = 4.0;
 /// The padding of an item's label: 10 before it and 8 after it (`item_node`).
 const LABEL_PAD: f32 = 18.0;
@@ -40,6 +42,9 @@ pub enum Act {
     CloseAll,
     /// The items of the menu of the ticked rows (`Target::Marked`, `multisel.rs`): close the open ones among them, delete them.
     CloseMarked, DeleteMarked,
+    /// "Select" of a session row's menu: the row joins the ticked set as Ctrl+click ticks it (`selection.rs`; dimmed on a
+    /// row already ticked); "Clear selection" of the set's menu lets the set go.
+    Select, ClearMarks,
     /// One live session of the page's "Send to session" list (its row): the reference of the menu's project goes there.
     SendTo(u64),
     /// The items of the menu of the window's header (`header_menu.rs`).
@@ -105,11 +110,16 @@ pub struct Menu {
     /// The menu's width (logical): as wide as its widest item, at least `WIDTH`, as GTK's popover of the old hub takes
     /// its content's width (`fit`, before every layout; the window's width limits it, `width`).
     pub width: f32,
+    /// A finger opened it (a hold, the lift of a finger's selection): its items are `FINGER_ROW` high, not `ROW`. Set
+    /// when it is shown (`Ui::show_menu` from the finger's events, the terminal's `Ask::Menu`), kept while it is open.
+    pub finger: bool,
 }
 impl Menu {
+    /// The height of its items (logical).
+    pub fn row(&self) -> f32 { if self.finger { FINGER_ROW } else { ROW } }
     /// The width of the widest item as the tree measures its label, with the item's padding and the menu's.
     pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
-        let widest = self.items.iter().enumerate().filter_map(|(k, it)| match &item_node(k, it, WIDTH).children.first()?.kind {
+        let widest = self.items.iter().enumerate().filter_map(|(k, it)| match &item_node(k, it, (WIDTH, ROW)).children.first()?.kind {
             Kind::Leaf(Leaf::Text(spec)) => Some(measure.text(spec, None, scale120).w),
             _ => None,
         }).max().unwrap_or(0);
@@ -215,6 +225,7 @@ fn session_items(s: &SessionRow, reader: bool, rights: Rights, unreadable: bool)
             move_to(s, rights),
             // An open session: its conversation must be known (the original's menu has it for a row with an id).
             delete_item(s.claude.is_some(), rights),
+            select_item(),
         ]
     } else {
         // A reader tab (the open row that says "Read-only") has "Close", then the saved conversation's menu (the old hub's
@@ -231,9 +242,14 @@ fn session_items(s: &SessionRow, reader: bool, rights: Rights, unreadable: bool)
             item(tr_key("Show location"), Act::ShowLocation, s.transcript.is_some()),
             move_to(s, rights),
             delete_conversation(s, rights),
+            select_item(),
         ]).collect()
     })
 }
+/// "Select" of a session row, the last item (the rows' items keep their places): it ticks the row as Ctrl+click does, the
+/// way a finger starts a set (a finger's tap on a row then ticks it or lets it go while the set is there,
+/// `Ui::pick_by_mods`). Dimmed on a ticked row (`multisel::with_marks`).
+fn select_item() -> Item { item(tr_key("Select"), Act::Select, true) }
 fn background_items(b: &BgRow) -> Vec<Item> {
     vec![item(tr_key("Attach"), Act::Attach, !b.job.is_empty()), item(tr_key("Stop background job"), Act::StopJob, !b.job.is_empty())]
 }
@@ -280,13 +296,13 @@ fn px(logical: f32, scale120: u32) -> i32 { (logical * scale120 as f32 / 120.0).
 fn height(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
     // The lane's list shows `permission::LIST_ROWS` lines at a time, the rest scrolls (owner 28.11).
     let rows = if menu.target == Target::Notices { menu.items.len().min(super::permission::LIST_ROWS) } else { menu.items.len() };
-    rows_height(rows, viewport, scale120)
+    rows_height(rows, menu.row(), viewport, scale120)
 }
-/// The height (logical) of a menu of `rows` items in the window `viewport`.
-fn rows_height(rows: usize, viewport: SizePx, scale120: u32) -> f32 {
-    let full = 2.0 * PAD + ROW * rows as f32;
+/// The height (logical) of a menu of `rows` items `row` high in the window `viewport`.
+fn rows_height(rows: usize, row: f32, viewport: SizePx, scale120: u32) -> f32 {
+    let full = 2.0 * PAD + row * rows as f32;
     let room = viewport.h as f32 * 120.0 / scale120 as f32 - 2.0 * EDGE;
-    full.min(room.max(2.0 * PAD + ROW))
+    full.min(room.max(2.0 * PAD + row))
 }
 /// The menu's width (logical): its own (`Menu::fit`), or the window's width less `EDGE` on each side when that is
 /// narrower (the labels then end in "…"); never less than a row's padding.
@@ -325,18 +341,19 @@ pub const ARROW_H: f32 = 12.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pointer { side: Side, arrow_x: i32 }
 fn pointer(menu: &Menu, viewport: SizePx, scale120: u32) -> Option<Pointer> {
-    let (_, node) = menu.around?;
+    let (owner, node) = menu.around?;
     let size = size(menu, viewport, scale120);
     let (arrow_w, arrow_h) = (px(ARROW_W, scale120), px(ARROW_H, scale120));
     // The terminal's menu over a finger's selection is decided for all the items it may get (`TERM_ITEMS`), so the
-    // path's items that come later do not move it to the other side; it stands above the selection first, as the touch
-    // menus of text do (the finger is under it), and under it when there is no room above.
+    // path's items that come later do not move it to the other side. A menu over a finger's selection (the terminal's,
+    // the text's of the window, `selection_key`) stands above it first, as the touch menus of text do (the finger is
+    // under it), and under it when there is no room above.
     let terminal = menu.target == Target::Terminal;
-    let h = if terminal { px(rows_height(menu.items.len().max(TERM_ITEMS), viewport, scale120), scale120) } else { size.h };
+    let h = if terminal { px(rows_height(menu.items.len().max(TERM_ITEMS), menu.row(), viewport, scale120), scale120) } else { size.h };
     let tall = h + arrow_h;
     let below = node.y + node.h + tall <= viewport.h;
     let above = node.y - tall >= 0;
-    let side = if terminal {
+    let side = if owner == selection_key() {
         if above || !below { Side::Above } else { Side::Below }
     } else if below || !above { Side::Below } else { Side::Above };
     let middle = node.x + node.w / 2;
@@ -359,11 +376,11 @@ fn light(node: &mut Node, owner: Key) -> bool {
     node.children.iter_mut().any(|c| light(c, owner))
 }
 
-/// `width`: the menu's (logical).
-fn item_node(k: usize, it: &Item, width: f32) -> Node {
+/// `width`, `row`: the menu's and its items' height (logical).
+fn item_node(k: usize, it: &Item, (width, row): (f32, f32)) -> Node {
     let key = item_key_of(k, it);
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fixed(width - 2.0 * PAD); n.size.h = fixed(ROW);
+    n.size.w = fixed(width - 2.0 * PAD); n.size.h = fixed(row);
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
@@ -400,7 +417,8 @@ fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node 
     col.style.radius = 8.0;
     col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
-    let entries = menu.items.iter().enumerate().map(|(k, it)| (ROW, item_node(k, it, w))).collect();
+    let row = menu.row();
+    let entries = menu.items.iter().enumerate().map(|(k, it)| (row, item_node(k, it, (w, row)))).collect();
     col.children.push(vscroll(scroll_key(), entries, offset_px, px(h - 2.0 * PAD, scale120), scale120));
     // The branch: the box, and over it the arrow on the side of the node (painted after the box, so it covers the box's
     // edge under its base). The tree places every child of a stack over its whole box; the paddings put each in its place.
@@ -430,10 +448,10 @@ fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node 
 }
 /// A key while a menu is open: Up and Down move its items by a row, Page Up and Page Down by what is seen, Home and End
 /// to the ends. The move is the tree's own wheel at the middle of the items, so the offset and its limits stay the
-/// tree's. True when the items moved.
-pub fn scroll_by_key(tree: &mut TreeState, laid: &Laid, keysym: u32, scale120: u32) -> bool {
+/// tree's. True when the items moved. `row`: the open menu's (`Menu::row`).
+pub fn scroll_by_key(tree: &mut TreeState, laid: &Laid, keysym: u32, row: f32, scale120: u32) -> bool {
     let Some(rect) = laid.get(scroll_key()).map(|i| i.rect) else { return false };
-    let row = px(ROW, scale120);
+    let row = px(row, scale120);
     let dy = match keysym {
         0xff52 => -row, 0xff54 => row,
         0xff55 => -rect.h, 0xff56 => rect.h,
@@ -450,17 +468,18 @@ pub fn scroll_by_key(tree: &mut TreeState, laid: &Laid, keysym: u32, scale120: u
 pub fn term_menu(at: (i32, i32), over: Option<RectPx>, items: Vec<(&'static str, crate::term::MenuAct, bool)>) -> Menu {
     let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
     let around = over.map(|rect| (selection_key(), rect));
-    Menu { anchor: Point { x: at.0, y: at.1 }, around, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH }
+    Menu { anchor: Point { x: at.0, y: at.1 }, around, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH, finger: false }
 }
-/// The key the terminal's menu over a selection is opened from (`term_menu`): not a node of the tree.
-fn selection_key() -> Key { menu_key().child_text("term-selection") }
+/// The key a menu over a finger's selection is opened from (`term_menu`, the window's text, `touch_text.rs`): not a node
+/// of the tree.
+pub(super) fn selection_key() -> Key { menu_key().child_text("term-selection") }
 /// The most items the terminal's menu gets: Copy, Paste, Select all, and the path's three that may come later.
 const TERM_ITEMS: usize = 6;
 /// The side of its point the terminal's menu stands on: below, or above when the menu with all the items it may get
 /// (`TERM_ITEMS`) does not fit below and does above — the tree's own flip, decided for the whole menu at once, so the
 /// path's items that come later do not move it to the other side.
 fn term_side(menu: &Menu, viewport: SizePx, scale120: u32) -> Side {
-    let h = px(rows_height(menu.items.len().max(TERM_ITEMS), viewport, scale120), scale120);
+    let h = px(rows_height(menu.items.len().max(TERM_ITEMS), menu.row(), viewport, scale120), scale120);
     let (below, above) = (menu.anchor.y + h <= viewport.h, menu.anchor.y - h >= 0);
     if below || !above { Side::Below } else { Side::Above }
 }
@@ -510,12 +529,18 @@ impl Ui {
         // let go and that row's own menu opens (`multisel.rs`).
         if let Target::Session(id) = target && self.marks_before_menu(id) { return self.open_marked_menu(key, at); }
         let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
+        let items = super::multisel::with_marks(items, target, &self.state.marks);
         let around = self.laid.get(key).map(|i| (key, i.rect));
-        self.show_menu(Menu { anchor: at, around, target, items, actions: false, sends: false, width: WIDTH });
+        self.show_menu(Menu { anchor: at, around, target, items, actions: false, sends: false, width: WIDTH, finger: false });
         true
     }
-    /// Every menu of this window opens here, the same way as in the window of `--attach` (`node_host::show_menu`).
-    pub(super) fn show_menu(&mut self, menu: Menu) { super::node_host::show_menu(&mut self.menu, &mut self.state.tree, menu); }
+    /// Every menu of this window opens here, the same way as in the window of `--attach` (`node_host::show_menu`). A menu
+    /// a finger's event opens (a hold's right button, the lift of a finger's selection: `Ui::by_finger`) is made for the
+    /// finger (`Menu::finger`); the pointer's as it was.
+    pub(super) fn show_menu(&mut self, menu: Menu) {
+        let finger = menu.finger || self.by_finger();
+        super::node_host::show_menu(&mut self.menu, &mut self.state.tree, Menu { finger, ..menu });
+    }
     /// This window's overlays (its menu, its toasts, its tree's state, its pointer's route) lent for one call to the
     /// rules both windows share (`node_host::Overlays`).
     pub(super) fn overlays(&mut self) -> super::node_host::Overlays<'_> {
@@ -527,14 +552,14 @@ impl Ui {
         let items = send_items(self.live_targets());
         if items.len() < 2 { return false; }
         let around = self.laid.get(super::overview::send_key()).map(|i| (super::overview::send_key(), i.rect));
-        self.show_menu(Menu { anchor: at, around, target: Target::Project(project), items, actions: false, sends: true, width: WIDTH });
+        self.show_menu(Menu { anchor: at, around, target: Target::Project(project), items, actions: false, sends: true, width: WIDTH, finger: false });
         true
     }
     /// The reader's "Actions" button: the menu of the conversation's actions opens at the point.
     pub(super) fn open_actions(&mut self, row: u64, at: Point) -> bool {
         let Some(items) = actions_of(&self.model, row, self.rights()) else { return false };
         let around = self.laid.get(super::reader::actions_key()).map(|i| (super::reader::actions_key(), i.rect));
-        self.show_menu(Menu { anchor: at, around, target: Target::Session(row), items, actions: true, sends: false, width: WIDTH });
+        self.show_menu(Menu { anchor: at, around, target: Target::Session(row), items, actions: true, sends: false, width: WIDTH, finger: false });
         true
     }
     /// What the registry gate says the owner may do now.
@@ -582,7 +607,7 @@ impl Ui {
         }
         let items = match (menu.actions, menu.target) {
             (true, Target::Session(row)) => actions_of(&self.model, row, rights),
-            _ => items_of(&self.model, menu.target, rights),
+            _ => items_of(&self.model, menu.target, rights).map(|items| super::multisel::with_marks(items, menu.target, &self.state.marks)),
         };
         match items { Some(items) => menu.items = items, None => self.menu = None }
     }
@@ -631,6 +656,8 @@ impl Ui {
             (Act::CloseAll, Target::Project(id)) => self.ask_close_project(id, cx),
             (Act::CloseMarked, Target::Marked) => self.ask_close_marked(cx),
             (Act::DeleteMarked, Target::Marked) => self.ask_delete_marked(cx),
+            (Act::ClearMarks, Target::Marked) => { self.marks_clear(); }
+            (Act::Select, Target::Session(id)) => { self.marks_select(id); }
             (Act::StopJob, Target::Background(id)) => self.stop_background(id, cx),
             (Act::Rename, Target::Session(id)) => {
                 let Some(name) = self.model.sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()) else { return };
@@ -695,7 +722,7 @@ impl Ui {
     /// (dimmed without a selection), Select All. A menu already open is replaced, as for the rows.
     pub(super) fn open_reader_menu(&mut self, at: Point, copy: bool, cx: &mut Cx) {
         let items = vec![item(tr_key("Copy"), Act::ReaderCopy, copy), item(tr_key("Select All"), Act::ReaderSelectAll, true)];
-        self.show_menu(Menu { anchor: at, around: None, target: Target::Reader, items, actions: false, sends: false, width: WIDTH });
+        self.show_menu(Menu { anchor: at, around: None, target: Target::Reader, items, actions: false, sends: false, width: WIDTH, finger: false });
         self.rebuild(cx);
     }
     /// The script's `term-menu X Y`: the right button at the point (X, Y) of the terminal (points from its top left
@@ -900,8 +927,9 @@ mod tests {
         assert_eq!(names(&menu), ["Copy", "Paste", "Select all", "Open", "Show in file manager", "Copy path"]);
         // laid out in a window: the items stand above the selection, nothing of the tree is lit by its key
         let (mut ui, mut cx, t) = with_term();
-        let sel = RectPx { x: t.x + 100, y: t.y + 200, w: 60, h: 20 };
-        ui.pane_asked(crate::term::Ask::Menu { at: (sel.x + 30, sel.y), over: Some(sel), items: base() }, &mut cx);
+        // a finger's menu: six rows of a fingertip need this much room above
+        let sel = RectPx { x: t.x + 100, y: t.y + 320, w: 60, h: 20 };
+        ui.pane_asked(crate::term::Ask::Menu { at: (sel.x + 30, sel.y), over: Some(sel), items: base(), finger: true }, &mut cx);
         let body = ui.laid.get(body_key()).expect("the menu is laid out").rect;
         assert!(body.bottom() <= sel.y, "above the selection: {body:?} {sel:?}");
         let arrow = ui.laid.get(menu_key().child_text("arrow")).expect("the arrow").rect;
@@ -962,7 +990,7 @@ mod tests {
         let k = menu.items.iter().position(|i| i.label == "Send reference to current session").expect("the item");
         let cache = super::super::text::MeasureCache::default();
         let measure = super::super::text::TextMeasure::new(&r.cx, &cache);
-        let label = match &item_node(k, &menu.items[k], WIDTH).children[0].kind { Kind::Leaf(Leaf::Text(spec)) => measure.text(spec, None, 120).w, _ => unreachable!() };
+        let label = match &item_node(k, &menu.items[k], (WIDTH, ROW)).children[0].kind { Kind::Leaf(Leaf::Text(spec)) => measure.text(spec, None, 120).w, _ => unreachable!() };
         let (m, item) = (menu_rect(&r), r.ui.laid.get(item_key(k)).unwrap().rect);
         assert!(label as f32 + LABEL_PAD + 2.0 * PAD > WIDTH, "the label is wider than the old fixed menu: {label}");
         assert!(m.w as f32 >= label as f32 + LABEL_PAD + 2.0 * PAD && item.right() <= m.right(), "the item fits the menu: {m:?} {item:?}");
@@ -1157,7 +1185,7 @@ mod tests {
         open_at(&mut r, project_key(0), 100, 100);
         open_at(&mut r, session_key(2), 300, 200);
         assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Session(2))));
-        assert_eq!(rows(&r), 10, "only the second menu is in the tree");
+        assert_eq!(rows(&r), 11, "only the second menu is in the tree");
         let (x, y) = centre(&r, project_key(0));
         right_click(&mut r, x, y);
         assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 9);
@@ -1194,7 +1222,7 @@ mod tests {
         let mut r = rig("close-session");
         assert_eq!(r.ui.state.selected_session, None, "the row is not selected: the menu acts on its own row");
         open_at(&mut r, session_key(1), 300, 200);
-        assert_eq!(rows(&r), 6);
+        assert_eq!(rows(&r), 7);
         let (x, y) = centre(&r, item_key(0));
         left_click(&mut r, x, y);
         assert_eq!(who(&r), 1);
@@ -1204,7 +1232,7 @@ mod tests {
     fn resume_of_a_saved_conversation_starts_a_session_with_its_id() {
         let mut r = rig("resume");
         open_at(&mut r, session_key(2), 300, 200);
-        assert_eq!(rows(&r), 10);
+        assert_eq!(rows(&r), 11);
         let (x, y) = centre(&r, item_key(0));
         left_click(&mut r, x, y);
         let started = r.started.borrow();
@@ -1493,7 +1521,7 @@ mod tests {
         let (mut r, _) = conversations("off-colour", false, false);
         open_at(&mut r, session_key(2), 300, 200);
         let items = r.ui.menu.as_ref().unwrap().items.clone();
-        let colour = |k: usize| match &item_node(k, &items[k], 300.0).children[0].kind { Kind::Leaf(Leaf::Text(t)) => t.spans[0].color, _ => unreachable!() };
+        let colour = |k: usize| match &item_node(k, &items[k], (300.0, ROW)).children[0].kind { Kind::Leaf(Leaf::Text(t)) => t.spans[0].color, _ => unreachable!() };
         let on = items.iter().position(|i| i.act.is_some()).expect("an item that works");
         let off = items.iter().position(|i| i.act.is_none() && !i.danger).expect("an item that is off");
         assert_eq!(colour(on), super::super::widgets::TEXT);
