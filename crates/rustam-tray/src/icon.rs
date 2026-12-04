@@ -89,6 +89,16 @@ impl Painter {
         Self { side, icon: bytes.and_then(|bytes| scaled_icon(&bytes, side)) }
     }
 
+    /// The side of the pictures this painter makes.
+    pub fn side(&self) -> u32 { self.side }
+
+    /// `png`: the bytes of the icon file, or (`None`) the built-in one. A picture that does not decode is the built-in one
+    /// too: the tray never shows a hole for a file of the owner's.
+    pub fn load_bytes(side: u32, png: Option<&[u8]>) -> Self {
+        let own = png.and_then(|bytes| scaled_icon(bytes, side));
+        Self { side, icon: own.or_else(|| scaled_icon(ICON_PNG, side)) }
+    }
+
     /// The glow with the icon over it. `None` glow: the icon alone. `None`: no icon to draw.
     pub fn render(&self, glow: Option<&Glow>, frame: u32) -> Option<Pixmap> {
         let icon = self.icon.as_ref()?;

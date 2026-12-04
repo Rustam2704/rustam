@@ -207,6 +207,17 @@ impl<'l, D: 'l> Tray<'l, D> {
         show(&self.clock, state);
     }
 
+    /// The icon drawn over the glow is another picture now (`png`: a PNG file's bytes; `None` or bytes that do not decode:
+    /// the built-in one). Only the picture changes: the shown state, its glow and its clock stay, and the picture is sent again.
+    pub fn set_icon(&self, png: Option<&[u8]>) {
+        let mut inner = self.clock.borrow_mut();
+        inner.painter = Painter::load_bytes(inner.painter.side(), png);
+        if let Some(shown) = inner.shown.as_mut() {
+            shown.frame = None;
+        }
+        inner.send_frame();
+    }
+
     /// The window's language changed: the shown state's tooltip is told again, in the new language (`translate`).
     pub fn retranslate(&self) {
         retell(&self.clock);

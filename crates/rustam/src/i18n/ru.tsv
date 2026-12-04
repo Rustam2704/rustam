@@ -125,6 +125,7 @@ Could not save the pasted image	Не удалось сохранить вста�
 Could not save the pin	Не удалось сохранить закрепление
 Could not save the prompts: {0}	Не удалось сохранить запросы: {0}
 Could not save the session counter	Не удалось сохранить счётчик сессий
+Could not save the style: {0}	Не удалось сохранить стиль: {0}
 Could not save the summary	Не удалось сохранить сводку
 Could not save the title	Не удалось сохранить заголовок
 Could not save the {0}	Не удалось сохранить: {0}
@@ -419,6 +420,7 @@ Stop	Остановить
 Stop background job	Остановить фоновую задачу
 Stop the whole session?	Остановить всю сессию?
 Stop unit	Остановить юнит
+Style {0}: {1}	Стиль «{0}»: {1}
 Summary	Сводка
 Summary added above your text	Сводка добавлена над вашим текстом
 Summary generation cancelled	Создание сводок отменено
@@ -498,6 +500,9 @@ You	Вы
 Your answer or comment	Ваш ответ или комментарий
 Your point or question	Ваш пункт или вопрос
 Your points	Ваши пункты
+[{0}] {1}: {2} {3}	[{0}] {1}: {2} {3}
+[{0}] {1}: no such key	[{0}] {1}: нет такого ключа
+[{0}]: no such section	[{0}]: нет такого раздела
 a background job has no reference	у фоновой задачи нет ссылки
 a close of its program is already requested	закрытие её программы уже запрошено
 a dialog with unsent text is open	открыт диалог с неотправленным текстом
@@ -604,6 +609,8 @@ waiting for a prompt	ждёт запроса
 what the commands and tools printed	то, что напечатали команды и инструменты
 worker panicked	рабочий поток аварийно завершился
 your messages	ваши сообщения
+{0}: no such key	{0}: нет такого ключа
+{0}: {1}	{0}: {1}
 {0} Archive ({1})	{0} Архив ({1})
 {0} Delegate runs ({1})	{0} Запуски делегатов ({1})
 {0} From closed tabs ({1})	{0} Из закрытых вкладок ({1})

@@ -48,9 +48,11 @@ pub struct CanvasPainter<'a, 'b> {
     laid: Option<&'a mut LaidTexts>,
     clips: Vec<Rect>,
     scale120: u32,
+    /// The style's `[shape] roundness`, read once for this paint: every corner radius is multiplied by it.
+    roundness: f32,
 }
 impl<'a, 'b> CanvasPainter<'a, 'b> {
-    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, card_screen: None, gallery: None, laid: None, clips: Vec::new(), scale120 } }
+    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, card_screen: None, gallery: None, laid: None, clips: Vec::new(), scale120, roundness: rustam_style::current().roundness() } }
     pub fn with_icons(mut self, icons: &'a mut Icons) -> Self { self.icons = Some(icons); self }
     pub fn with_thumbs(mut self, thumbs: Option<&'a Thumbs>) -> Self { self.thumbs = thumbs; self }
     pub fn with_card_screen(mut self, picture: Option<&'a tiny_skia::Pixmap>) -> Self { self.card_screen = picture; self }
@@ -95,6 +97,8 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
     fn clip(&self) -> Rect { self.clips.last().copied().unwrap_or(Rect::new(0, 0, i32::MAX, i32::MAX)) }
     // Radii and stroke widths in the tree are logical; the canvas works in device pixels.
     fn device(&self, logical: f32) -> u32 { (logical * self.scale120 as f32 / 120.0).ceil().max(0.0) as u32 }
+    /// A corner radius of a fill or a stroke of the tree, in device pixels: the style's roundness is the one factor of all.
+    fn corner(&self, logical: f32) -> u32 { self.device(logical * self.roundness) }
 }
 impl Painter for CanvasPainter<'_, '_> {
     fn push_clip(&mut self, rect: RectPx, _round: Option<f32>) {
@@ -102,7 +106,7 @@ impl Painter for CanvasPainter<'_, '_> {
     }
     fn pop_clip(&mut self) { self.clips.pop(); }
     fn fill(&mut self, rect: RectPx, c: Color, radius: f32, opacity: f32) {
-        let clip = self.clip(); let radius = self.device(radius);
+        let clip = self.clip(); let radius = self.corner(radius);
         self.canvas.with_clip(clip, |canvas| {
             if radius > 0 { canvas.rounded_rect(app_rect(rect), radius, color(c, opacity), color(c, opacity), 0.0); }
             else { canvas.fill_rect(app_rect(rect), color(c, opacity)); }
@@ -111,7 +115,7 @@ impl Painter for CanvasPainter<'_, '_> {
     fn stroke(&mut self, rect: RectPx, stroke: &Stroke, radius: f32, opacity: f32) {
         let clip = self.clip(); let transparent = [0, 0, 0, 0];
         // The line keeps its part of a pixel (the ring's 1.2 px); the canvas covers that part of the edge pixel.
-        let (radius, width) = (self.device(radius), (stroke.width * self.scale120 as f32 / 120.0).max(1.0));
+        let (radius, width) = (self.corner(radius), (stroke.width * self.scale120 as f32 / 120.0).max(1.0));
         self.canvas.with_clip(clip, |canvas| canvas.rounded_rect(app_rect(rect), radius, transparent, color(stroke.color, opacity), width));
     }
     /// The line is as thick as the scale makes its logical width (1 px of the old hub's CSS is 1.5 px at 150 %).

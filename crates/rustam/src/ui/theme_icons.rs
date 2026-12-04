@@ -253,6 +253,19 @@ fn builtin(name: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// The picture of a style that may replace the window's own picture `name`.
+fn style_picture_of(name: &str) -> Option<rustam_style::Picture> {
+    use rustam_style::Picture;
+    match name {
+        FOLDER => Some(Picture::Folder),
+        LINK => Some(Picture::Link),
+        PIN => Some(Picture::Pin),
+        SECTION_OPEN => Some(Picture::SectionOpen),
+        SECTION_CLOSED => Some(Picture::SectionClosed),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Lookup { name: String, size: u32, scale: u32 }
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -264,7 +277,7 @@ pub struct Cache {
     themes: Option<Themes>,
     found: HashMap<Lookup, Option<PathBuf>>,
     files: HashMap<PathBuf, Option<Vec<u8>>>,
-    pictures: HashMap<Made, Option<Pixmap>>,
+    pictures: super::style_owner::Kept<Made, Option<Pixmap>>,
     reads: usize,
 }
 impl Cache {
@@ -275,14 +288,16 @@ impl Cache {
     /// `color`; `None` when no theme has the name or its file draws nothing (the glyph stands in then).
     pub fn picture(&mut self, name: &str, side: u32, scale120: u32, color: [u8; 3]) -> Option<&Pixmap> {
         let made = Made { name: name.to_owned(), side, color };
-        if !self.pictures.contains_key(&made) {
+        if !self.pictures.fresh().contains_key(&made) {
             let picture = self.make(name, side, scale120.max(1), color);
-            self.pictures.insert(made.clone(), picture);
+            self.pictures.fresh().insert(made.clone(), picture);
         }
-        self.pictures[&made].as_ref()
+        self.pictures.fresh()[&made].as_ref()
     }
     fn make(&mut self, name: &str, side: u32, scale120: u32, color: [u8; 3]) -> Option<Pixmap> {
-        if let Some(bytes) = builtin(name) {
+        // The style may replace the window's own pictures: its file when it draws, else the built-in one.
+        let own = style_picture_of(name).and_then(super::style_owner::picture);
+        if let Some(bytes) = own.as_deref().or_else(|| builtin(name)) {
             let mut pixmap = draw(bytes, side.max(1))?;
             if name.ends_with("-symbolic") { recolour(&mut pixmap, color); }
             return Some(pixmap);

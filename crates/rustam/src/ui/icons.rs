@@ -13,11 +13,11 @@
 //!   with the buttons' icons (`theme_icons::Cache`); it is drawn light on clear, at 5/8 of the side as the old hub's
 //!   tile shows it (`project_icon`). A name with no file is the initials, as in the old hub.
 //! - the pictures of the icon chooser's grid are kept here too, under the name `GRID` (drawn the whole side).
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tiny_skia::{IntSize, Pixmap, PixmapPaint, Transform};
 use rustam_tree::ImageSource;
 use super::model::ProjectRow;
+use super::style_owner::Kept;
 #[cfg(test)]
 use super::theme_icons::Themes;
 
@@ -102,6 +102,10 @@ impl Section {
             Self::All => include_bytes!("../../assets/sections/section-all.png"),
         }
     }
+    /// The style's picture that may replace this one.
+    fn picture(self) -> rustam_style::Picture {
+        match self { Self::Pinned => rustam_style::Picture::SectionPinned, Self::Recent => rustam_style::Picture::SectionRecent, Self::All => rustam_style::Picture::SectionAll }
+    }
     /// The image source of the section's picture (the painter asks `Cache::section` for it).
     pub fn source(self) -> ImageSource { ImageSource::Raster(SECTION_ASSET + self as u64) }
     /// The section a source made by `source` names; `None` for any other source.
@@ -170,12 +174,12 @@ const ARROW_ASSET: u64 = 0x4152_524f_0000;
 
 /// The pictures made so far, the files found for the names, and how many files were opened to make them.
 #[derive(Default)]
-pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache, sections: HashMap<(Section, u32), Option<Pixmap>>, chevrons: HashMap<(Chevron, u32, [u8; 3]), Option<Pixmap>>, arrows: HashMap<(Arrow, u32, u32, u32), Option<Pixmap>> }
+pub struct Cache { entries: Kept<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache, sections: Kept<(Section, u32), Option<Pixmap>>, chevrons: Kept<(Chevron, u32, [u8; 3]), Option<Pixmap>>, arrows: Kept<(Arrow, u32, u32, u32), Option<Pixmap>> }
 impl Cache {
     /// A menu's arrow `w` × `h` device pixels at `scale120`, its edge as wide as the menu's 1 logical pixel (the painter
     /// strokes the menu's edge at that width, 1.5 px at 150 %), made once per (arrow, size, scale).
     pub fn arrow(&mut self, arrow: Arrow, w: u32, h: u32, scale120: u32) -> Option<&Pixmap> {
-        self.arrows.entry((arrow, w, h, scale120)).or_insert_with(|| {
+        self.arrows.fresh().entry((arrow, w, h, scale120)).or_insert_with(|| {
             let edge = (scale120 as f32 / 120.0).max(1.0);
             let tree = resvg::usvg::Tree::from_data(arrow.svg(w, h, edge).as_bytes(), &resvg::usvg::Options::default()).ok()?;
             let mut pixmap = Pixmap::new(w.max(1), h.max(1))?;
@@ -185,7 +189,7 @@ impl Cache {
     }
     /// The fold toggle's chevron `side` device pixels square in `colour`, made once per (chevron, side, colour).
     pub fn chevron(&mut self, chevron: Chevron, side: u32, colour: [u8; 3]) -> Option<&Pixmap> {
-        self.chevrons.entry((chevron, side, colour)).or_insert_with(|| {
+        self.chevrons.fresh().entry((chevron, side, colour)).or_insert_with(|| {
             let mut drawn = svg(chevron.svg().as_bytes(), side.max(1), false)?;
             super::theme_icons::recolour(&mut drawn, colour);
             Some(drawn)
@@ -193,7 +197,11 @@ impl Cache {
     }
     /// The picture of `section` scaled to a square of `side` device pixels, made once per (section, side).
     pub fn section(&mut self, section: Section, side: u32) -> Option<&Pixmap> {
-        self.sections.entry((section, side)).or_insert_with(|| scaled_png(section.bytes(), side)).as_ref()
+        self.sections.fresh().entry((section, side)).or_insert_with(|| match super::style_owner::picture(section.picture()) {
+            // the style's own picture (a PNG or an SVG); the built-in one is the old hub's PNG
+            Some(bytes) => super::theme_icons::draw(&bytes, side.max(1)),
+            None => scaled_png(section.bytes(), side),
+        }).as_ref()
     }
     /// The pictures of the theme icons of the buttons (see `theme_icons.rs`), kept with the badges' for the painter.
     pub fn symbols(&mut self) -> &mut super::theme_icons::Cache { &mut self.symbols }
@@ -207,7 +215,7 @@ impl Cache {
     /// stays clear; made once per (name, badge, size, dim) as the plain one.
     pub fn badge(&mut self, name: &str, icon: Option<&str>, size: u32, dim: bool) -> &Picture {
         let key = Key { name: name.to_owned(), icon: icon.map(str::to_owned), size, dim };
-        if !self.entries.contains_key(&key) {
+        if !self.entries.fresh().contains_key(&key) {
             let mut made = self.make(name, icon, size);
             if dim {
                 match &mut made {
@@ -215,14 +223,14 @@ impl Cache {
                     Picture::Plate { color, ink, .. } => { *color = color.map(dimmed); *ink = dimmed(*ink); }
                 }
             }
-            self.entries.insert(key.clone(), made);
+            self.entries.fresh().insert(key.clone(), made);
         }
-        &self.entries[&key]
+        &self.entries.fresh()[&key]
     }
     /// A new model came: only the pictures of (name, badge) pairs the projects no longer have are dropped (the grid's
     /// stay: they belong to no project).
     pub fn retain(&mut self, projects: &[ProjectRow]) {
-        self.entries.retain(|k, _| k.name == GRID || projects.iter().any(|p| p.name == k.name && p.icon == k.icon));
+        self.entries.fresh().retain(|k, _| k.name == GRID || projects.iter().any(|p| p.name == k.name && p.icon == k.icon));
     }
     /// The file of the named badge `name` drawn `side` device pixels wide: the lookup of the buttons' icons, at scale 1
     /// (the side is already in device pixels), done once per (name, side).
@@ -248,7 +256,7 @@ impl Cache {
     #[cfg(test)]
     pub fn reads(&self) -> usize { self.reads }
     #[cfg(test)]
-    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn len(&self) -> usize { self.entries.len_now() }
 }
 
 /// An SVG drawn into a square of `side` pixels: whole and centred (`cover` false), or filling it (`cover` true).

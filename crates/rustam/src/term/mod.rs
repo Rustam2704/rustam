@@ -240,6 +240,8 @@ impl Shelf {
         }
     }
     /// The font, and the picture of `session` (it leaves the shelf: the node now owns it).
+    /// The style changed: the pictures of the sessions were drawn in the old colours and go; the font stays.
+    pub fn style_changed(&mut self) { self.screens.clear(); }
     pub fn take(&mut self, session: &str) -> Leftovers {
         let screen = self.screens.iter().position(|(s, _)| s == session).and_then(|at| self.screens.remove(at)).map(|(_, image)| image);
         Leftovers { font: self.font.take(), screen }
@@ -387,6 +389,8 @@ impl Pane {
         let Ok(core) = loading.core.try_recv() else { return };
         let after = self.loading.take().map(|mut l| std::mem::take(&mut l.after)).unwrap_or_default();
         self.core = core;
+        // the worker made it with the palette of the moment the load began: a style that came since is the one drawn
+        self.core.set_palette(palette::palette());
         if self.core.size() != (self.image.cols, self.image.rows) { self.core.resize(self.image.cols, self.image.rows); }
         self.core.set_caret_drawn(self.image.preedit.is_some());
         self.core.set_focused(self.focused);
@@ -403,6 +407,15 @@ impl Pane {
         let mut image = self.image;
         image.preedit = None;
         Leftovers { font, screen: shows_screen.then_some(image) }
+    }
+
+    /// The style changed: the core draws with the new palette (every row is drawn again), the picture kept from before the
+    /// node is dropped, and the session is told the new colours (`Colors`, as `ViewHello` gave them at the connection).
+    pub fn style_changed(&mut self, cx: &mut Cx) {
+        self.core.set_palette(palette::palette());
+        self.kept_screen = None;
+        if self.sink.connected() { self.send(Message::Colors(rustam_proto::Colors { colors: palette::hello_colors() }), cx); }
+        cx.mark(self.rect);
     }
 
     /// A kept picture drawn for the grid the node has now takes the place of its empty one.

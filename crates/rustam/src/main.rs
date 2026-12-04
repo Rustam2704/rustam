@@ -261,6 +261,10 @@ fn start() -> Result<(), Box<dyn Error>> {
     };
     if is_control_launch(&options) { return serve_control(&options); }
     hold_exit_signals();
+    // The window's thread draws in the built-in look until a style is put in force (`Ui::start_style`), and a colour asked
+    // by a thread that was never given one is a bug of the debug build (`rustam_style::strict`).
+    ui::style_owner::standalone();
+    rustam_style::strict();
     // The folders of the program, built once: the window owns them and hands them to every part that needs them.
     let places = Arc::new(rustam_data::load::Places::from_env());
     let render_stats = Arc::new(RenderStats::default());
@@ -320,6 +324,10 @@ fn start() -> Result<(), Box<dyn Error>> {
             let own = Request { commands: options.commands, activation_token: token };
             before = if options.take_over { queued_instance(options.instance.clone(), own, inbox) } else { single_instance(options.instance.clone(), own, inbox) };
         }
+        // The style `config.toml` names is in force before the first frame; the window's own font is the style's when no
+        // `--ui-font` asks for another (the engine takes its font once, when the window is made).
+        ui.start_style(&mut cx);
+        if options.ui_font == fonts::UiFont::Default && let Some(family) = ui.style_window_font() { options.ui_font = fonts::UiFont::Named(family); }
         ui.initial(&mut cx);
         // The window that came back because the build it was asked for did not come up says so.
         if let Some((id, r)) = received.as_ref().and_then(|r| r.failed.as_deref().map(|id| (id, r))) {

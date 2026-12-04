@@ -546,6 +546,11 @@ impl super::Ui {
         // config.toml turned a Russian window English until the file was fixed).
         if !good { self.settings.memory = before; self.settings.language = language; }
         i18n::set(self.settings.language);
+        // The style is the same: a file that does not parse names none, the style of the last good load stays; the
+        // terminal's look is the file's `font` under the style's own (`apply_look`).
+        self.style_owner.set_config_look(self.settings.look.clone());
+        if good { self.style_named(&config.style); }
+        self.apply_look();
         self.memory_sync();
         if self.budget_inputs.bus_up && good && (first || self.settings.memory != before) { self.apply_budget(false); }
     }

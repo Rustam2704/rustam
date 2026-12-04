@@ -31,6 +31,9 @@ pub struct Config {
     pub open_at_line: String,
     /// The language of the window: `en`, `ru` or `uk` (the window's settings, "Language"). Absent or empty: English.
     pub language: String,
+    /// The style the window is drawn in: the folder `styles/<id>` of the settings folder (the window's settings, "Style").
+    /// Absent, empty or `default`: the built-in look. A name with no folder is the built-in look too, and the file is kept.
+    pub style: String,
     /// Why config.toml was not used (it does not parse or cannot be read): everything above is then the built-in
     /// default, and the window says so once instead of quietly running with other roots.
     #[serde(skip)]
@@ -53,6 +56,7 @@ impl Default for Config {
             sessions_memory_gb: 0.0,
             open_at_line: String::new(),
             language: String::new(),
+            style: String::new(),
             load_error: None,
         }
     }
@@ -97,6 +101,18 @@ pub fn save_language(path: &Path, code: &str) -> Result<(), String> {
     };
     let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{} does not parse: {}", path.display(), e.message()))?;
     doc["language"] = toml_edit::value(code);
+    super::atomic_write(path, doc.to_string().as_bytes()).map_err(|e| format!("{} cannot be written: {e}", path.display()))
+}
+/// The window's style (`default` or the id of a folder under `styles/`) into `config.toml` at `path`: only its key changes,
+/// the rest of the file stays as written. A file that does not parse is not touched.
+pub fn save_style(path: &Path, id: &str) -> Result<(), String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+    };
+    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{} does not parse: {}", path.display(), e.message()))?;
+    doc["style"] = toml_edit::value(id);
     super::atomic_write(path, doc.to_string().as_bytes()).map_err(|e| format!("{} cannot be written: {e}", path.display()))
 }
 pub fn load_config(path: &Path, home: Option<&Path>) -> Config {
@@ -458,6 +474,24 @@ mod tests {
         assert_eq!((config.language.as_str(), config.font.as_str()), ("uk", "Iosevka 12"));
         fs::write(&path, "roots = [").unwrap();
         assert!(save_language(&path, "ru").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "roots = [");
+    }
+    /// The style key: absent it is empty (the built-in look); saving changes only it and keeps the owner's lines.
+    #[test]
+    fn style_key_defaults_to_empty_and_saving_keeps_the_rest_of_the_file() {
+        let dir = crate::test_dir::TestDir::new("projects", "config-style");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let old = "# mine\nfont = \"Iosevka 12\"\n";
+        fs::write(&path, old).unwrap();
+        assert_eq!(load_config(&path, None).style, "");
+        save_style(&path, "rose").unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with(old), "the owner's lines stay first and unchanged: {raw}");
+        let config = load_config(&path, None);
+        assert_eq!((config.style.as_str(), config.font.as_str()), ("rose", "Iosevka 12"));
+        fs::write(&path, "roots = [").unwrap();
+        assert!(save_style(&path, "default").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "roots = [");
     }
     /// The memory keys: absent they are zero (the machine's default); saving changes only them and keeps the owner's

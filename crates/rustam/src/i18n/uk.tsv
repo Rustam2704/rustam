@@ -125,6 +125,7 @@ Could not save the pasted image	Не вдалося зберегти встав�
 Could not save the pin	Не вдалося зберегти закріплення
 Could not save the prompts: {0}	Не вдалося зберегти запити: {0}
 Could not save the session counter	Не вдалося зберегти лічильник сесій
+Could not save the style: {0}	Не вдалося зберегти стиль: {0}
 Could not save the summary	Не вдалося зберегти підсумок
 Could not save the title	Не вдалося зберегти заголовок
 Could not save the {0}	Не вдалося зберегти: {0}
@@ -419,6 +420,7 @@ Stop	Зупинити
 Stop background job	Зупинити фонову задачу
 Stop the whole session?	Зупинити всю сесію?
 Stop unit	Зупинити юніт
+Style {0}: {1}	Стиль «{0}»: {1}
 Summary	Підсумок
 Summary added above your text	Підсумок додано над вашим текстом
 Summary generation cancelled	Створення підсумків скасовано
@@ -498,6 +500,9 @@ You	Ви
 Your answer or comment	Ваша відповідь або коментар
 Your point or question	Ваш пункт або питання
 Your points	Ваші пункти
+[{0}] {1}: {2} {3}	[{0}] {1}: {2} {3}
+[{0}] {1}: no such key	[{0}] {1}: немає такого ключа
+[{0}]: no such section	[{0}]: немає такого розділу
 a background job has no reference	у фонового завдання немає посилання
 a close of its program is already requested	закриття її програми вже запитано
 a dialog with unsent text is open	відкрито діалог із ненадісланим текстом
@@ -604,6 +609,8 @@ waiting for a prompt	чекає на запит
 what the commands and tools printed	те, що надрукували команди та інструменти
 worker panicked	робочий потік аварійно завершився
 your messages	ваші повідомлення
+{0}: no such key	{0}: немає такого ключа
+{0}: {1}	{0}: {1}
 {0} Archive ({1})	{0} Архів ({1})
 {0} Delegate runs ({1})	{0} Запуски делегатів ({1})
 {0} From closed tabs ({1})	{0} Із закритих вкладок ({1})

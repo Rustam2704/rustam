@@ -230,6 +230,11 @@ impl Picture {
         if self.arcs == arcs { return false; }
         self.arcs = arcs; self.pixmap = None; self.generation = self.generation.wrapping_add(1); true
     }
+    /// The style changed: the arcs carry the colours of the old one and the track is in the picture, so both are made
+    /// again, as a new picture (a new `source`).
+    pub fn restyle(&mut self, arcs: Vec<Arc>) {
+        self.arcs = arcs; self.pixmap = None; self.generation = self.generation.wrapping_add(1);
+    }
     /// The image source of the ring's leaf: the ring's asset id with the generation of these arcs.
     pub fn source(&self) -> ImageSource { ImageSource::Raster(RING_ASSET | u64::from(self.generation) << 32) }
     /// The picture at `px` pixels a side, made again only when there is none of that size.
@@ -305,6 +310,9 @@ impl Usage {
         usage.picture.set(arcs_of(&usage.slots[0].pools));
         usage
     }
+    /// A new style: the ring's arcs are worked out again from the pools by the new colours of the levels, and its picture
+    /// is made again.
+    pub fn style_changed(&mut self) { self.picture.restyle(arcs_of(&self.slots[0].pools)); }
     /// The window now reads the real sources: what the sample showed goes away.
     pub fn go_live(&mut self, places: std::sync::Arc<rustam_data::load::Places>) {
         self.places = Some(places);
