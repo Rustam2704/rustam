@@ -43,11 +43,18 @@ fn ctrl_click_ticks_and_unticks_rows_and_the_shown_row_stays() {
     run(&mut r, "ctrl-click-session 3");
     assert_eq!(ticked(&r), vec![5, 7], "the same row again takes it out");
     let node = |id: u64| r.ui.laid.get(session_key(id)).unwrap_or_else(|| panic!("row {id} is not laid out"));
-    assert!(node(5).behave.selected && node(7).behave.selected, "a ticked row is lit as the chosen one");
+    assert!(!node(5).behave.selected && !node(7).behave.selected, "a ticked row does not take the fill of the shown row");
+    assert_eq!(node(5).fill, Some(rustam_style::Role::Hover.color()), "it has its own fill");
     assert!(node(4).behave.selected, "the shown row keeps its fill");
     assert!(r.ui.laid.get(strip_key(5)).is_some() && r.ui.laid.get(strip_key(7)).is_some(), "a ticked row has the strip");
-    assert!(r.ui.laid.get(strip_key(4)).is_none(), "the shown row beside a set has none");
-    assert!(!node(6).behave.selected && r.ui.laid.get(strip_key(6)).is_none(), "an untouched row is plain");
+    assert!(r.ui.laid.get(check_key(5)).is_some() && r.ui.laid.get(check_key(7)).is_some(), "a ticked row has the tick");
+    assert!(r.ui.laid.get(strip_key(4)).is_none() && r.ui.laid.get(check_key(4)).is_none(), "the shown row beside a set has neither");
+    assert!(!node(6).behave.selected && r.ui.laid.get(strip_key(6)).is_none() && r.ui.laid.get(check_key(6)).is_none(), "an untouched row is plain");
+    // a row both shown and ticked: the fill of the shown row, and the strip and the tick
+    run(&mut r, "ctrl-click-session 1");
+    assert_eq!(ticked(&r), vec![4, 5, 7]);
+    assert!(r.ui.laid.get(session_key(4)).unwrap().behave.selected, "shown and ticked: the fill of the shown row");
+    assert!(r.ui.laid.get(strip_key(4)).is_some() && r.ui.laid.get(check_key(4)).is_some(), "and the strip and the tick");
 }
 
 /// Shift+click ticks the rows from the anchor to the clicked one in the order of the column; the anchor is the shown row

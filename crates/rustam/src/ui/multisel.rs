@@ -2,8 +2,8 @@
 //! (`selection.rs` owns the set and its writers), the menu of the set, and its acts.
 //!
 //! Who owns what:
-//! - the set: `ViewState::marks`, one writer (`selection.rs`); a ticked row is drawn from it at every rebuild (`tick`: the
-//!   fill of a chosen row and the accent strip along its left edge), nothing here keeps a second list;
+//! - the set: `ViewState::marks`, one writer (`selection.rs`); a ticked row is drawn from it at every rebuild (`tick`: its
+//!   own fill, the accent strip along its left edge and a "✓" at the right), nothing here keeps a second list;
 //! - the menu of the set: `Target::Marked`; its items are made from the set every time the window is laid out
 //!   (`Ui::marked_items`, `refresh_menu`), so a set that falls under two rows takes its menu with it;
 //! - "Close N sessions": the path of "Close all sessions" over the open tabs among the ticked rows (`close_all.rs`);
@@ -17,7 +17,7 @@ use super::menu::{Act, Item, Menu, NO_DELETE, Target, WIDTH};
 use super::model::SessionRow;
 use super::selection::Pick;
 use super::view::{is_open, session_key};
-use super::widgets::{fill, fixed};
+use super::widgets::{fill, fixed, text};
 use crate::app::Cx;
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::input::{InputEvent, Modifiers};
@@ -27,10 +27,24 @@ const NAMED: usize = 8;
 /// The width of the accent strip of a ticked row, logical.
 const STRIP: f32 = 4.0;
 
-/// The row `row` (`h` high) as a ticked row is drawn: lit as the chosen row is, with the accent strip along its left edge. A
-/// row that is only shown, with a set beside it, has no strip, so the two read apart. The row keeps its key and its place.
-pub(super) fn tick(mut row: Node, h: f32) -> Node {
-    row.behave.selected = true;
+/// The font size of the tick of a ticked row.
+const CHECK: f32 = 15.0;
+
+/// The row `row` (`h` high) as a ticked row is drawn: its own fill (`Role::Hover`, not the fill of the shown row), the accent
+/// strip along its left edge and a "✓" in accent colour by its time at the right edge. A row that is only shown, with a set
+/// beside it, has none of the three and keeps the fill of the shown row, so the two read apart; a row that is shown and
+/// ticked has the fill of the shown row and the strip and the tick. `shown`: this is the shown row. The row keeps its key
+/// and its place.
+pub(super) fn tick(mut row: Node, h: f32, shown: bool) -> Node {
+    if !shown {
+        row.behave.selected = false;
+        if let Some(fills) = &mut row.style.fill { fills.normal = rustam_style::Role::Hover.color(); }
+    }
+    // The tick stands in the row's own line before the time, which is never covered.
+    let check = text(row.key.child_text("check"), "✓", rustam_style::Role::Accent.color(), CHECK, false);
+    let time = row.key.child_text("time");
+    let at = row.children.iter().position(|c| c.key == time).unwrap_or(row.children.len());
+    row.children.insert(at, check);
     let key = row.key.child_text("tick");
     let mut strip = Node::new(key.child_text("strip"), Kind::Col);
     strip.size.w = fixed(STRIP); strip.size.h = fixed(h - 1.0);
@@ -48,6 +62,9 @@ pub(super) fn tick(mut row: Node, h: f32) -> Node {
 /// The strip of the ticked row `id`, for the tests and the stand.
 #[cfg(test)]
 pub(super) fn strip_key(id: u64) -> Key { session_key(id).child_text("tick").child_text("strip") }
+/// The tick of the ticked row `id`, for the tests and the stand.
+#[cfg(test)]
+pub(super) fn check_key(id: u64) -> Key { session_key(id).child_text("check") }
 
 impl Ui {
     /// The ticked rows, in the order of the model.

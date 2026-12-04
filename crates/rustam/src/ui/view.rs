@@ -540,8 +540,8 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         let shaped = (h, super::memory::with_row_mark(shaped, s.terminal.as_deref().and_then(|id| state.memory.row_mark(id))));
         (shaped.0, super::permission::with_row_mark(super::ask::with_row_badge(shaped.1, asks_of(state, s)), super::permission::asks(model, s.terminal.as_deref())))
     };
-    // A row ticked for an act on several (`selection::Marks`) is lit and carries the accent strip (`multisel::tick`).
-    let ticked = |(h, n): (f32, Node), id: u64| (h, if state.marks.contains(id) { super::multisel::tick(n, h) } else { n });
+    // A row ticked for an act on several (`selection::Marks`) has its own fill, the accent strip and a tick (`multisel::tick`).
+    let ticked = |(h, n): (f32, Node), id: u64| (h, if state.marks.contains(id) { super::multisel::tick(n, h, state.selected_session == Some(id)) } else { n });
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
     // band before it looks at the tabs).
     out.push((HEAD_H,open_band()));
