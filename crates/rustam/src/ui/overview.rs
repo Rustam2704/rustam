@@ -237,6 +237,9 @@ fn tint_icon(n: &mut Node, color: Color) {
 /// colours, at 45 % while the project is not pinned; its tooltip says what a click does ("Pin" / "Unpin").
 /// GTK's button around the pin's 31 px image: 5 px above and below (10 px at the sides).
 const PIN_H: f32 = 41.0;
+/// The room at each side of the project's path inside its hover plate. The page's column starts this much to the left of
+/// its text and every other row is inset by the same, so the path's text lines up with the project's badge above it.
+const PATH_PLATE_PAD: f32 = 4.0;
 fn pin_button(pinned: bool, off: Option<&str>) -> Node {
     let mut n = super::theme_icons::with_symbol(button(pin_key(), "⚲", pinned, off), super::theme_icons::PIN);
     n.size.w = fixed(51.0); n.size.h = fixed(PIN_H); n.style.padding.left = 0.0;
@@ -295,7 +298,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     let editing = |field: Field| ov.edit.as_ref().filter(|e| e.field == field && e.project == p.dir);
     let mut col = Node::new(Key::from_text("overview-content"), Kind::Col);
     col.size.w = fill();
-    col.style.padding = Edges { left: 32.0, top: 24.0, right: 24.0, bottom: 20.0 };
+    col.style.padding = Edges { left: 32.0 - PATH_PLATE_PAD, top: 24.0, right: 24.0, bottom: 20.0 };
     col.flex = Flex { gap: 12.0, align: Align::Stretch, ..Flex::default() };
 
     let mut head = row("ov-head", 12.0);
@@ -341,8 +344,19 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
 
     let mut place = row("ov-place", 8.0);
     let mut path = text(path_key(), p.path.as_str(), ACCENT, 13.0, true);
+    // The path takes the click (it copies itself), so under the pointer it gets the faint plate of a flat row; the plate
+    // hugs the text (the room left over is the spacer's) and its padding is the page's `PATH_PLATE_PAD`, which the page's
+    // other rows are inset by, so the text stays where it stood. The cursor is the arrow as on the page's other clickable
+    // texts (the title, the rows).
+    path.size.w = AxisRule::new(SizeRule::Content);
+    path.style.padding = Edges { left: PATH_PLATE_PAD, top: 1.0, right: PATH_PLATE_PAD, bottom: 1.0 };
+    path.style.radius = 4.0;
+    path.style.fill = Some(Fills { normal: super::reader::CLEAR, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
     path.behave.click = true; path.behave.hover = true; path.behave.cursor = rustam_tree::Cursor::Arrow;
     place.children.push(path);
+    let mut spacer = Node::new(Key::from_text("ov-place-spacer"), Kind::Row);
+    spacer.size.w = fill();
+    place.children.push(spacer);
     let no_folder = p.dir.as_os_str().is_empty().then_some(NO_FOLDER);
     // The old hub's "Open folder" is Dolphin's folder icon, 20 px, alone on a flat button (`project_page.rs:416-419`).
     place.children.push(flat_icon(folder_key(), super::theme_icons::FOLDER, "▭", 40.0, 20.0, &tr("Open folder"), no_folder));
@@ -391,6 +405,23 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
         }
         col.children.push(files);
     }
+
+    // The column starts `PATH_PLATE_PAD` short of the page's left edge so the path's plate can reach out of its text; the
+    // rows above and below the path's are put back in by a column each (the same gap), the path's own row is not.
+    let at = col.children.iter().position(|c| c.key == Key::from_text("ov-place")).expect("the page has the path's row");
+    let below = col.children.split_off(at + 1);
+    let place = col.children.pop().expect("the path's row");
+    let above = std::mem::take(&mut col.children);
+    let inset = |name: &str, rows: Vec<Node>| {
+        let mut group = Node::new(Key::from_text(name), Kind::Col);
+        group.size.w = fill();
+        group.style.padding.left = PATH_PLATE_PAD;
+        group.flex = col.flex;
+        group.children = rows;
+        group
+    };
+    let (above, below) = (inset("ov-inset-above", above), inset("ov-inset-below", below));
+    col.children = vec![above, place, below];
 
     let mut scroll = Node::new(scroll_key(),Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fill(); scroll.size.h = fill();
@@ -1034,6 +1065,20 @@ mod tests {
         assert_eq!(started.borrow().len(), 1);
         assert!(running(&r) && r.ui.laid.get(regenerate_key().child_text("spinner")).is_some(), "the spinner turns");
         assert_eq!(rects(&r), idle, "the buttons stand where they stood");
+    }
+
+    #[test]
+    fn the_path_shows_a_plate_under_the_pointer_and_its_text_stays_under_the_badge() {
+        let r = rig(true);
+        fn find(n: &Node, key: Key) -> Option<&Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
+        let p = project(false, "s");
+        let page_node = page(&p, &r.ui.overview, None, None);
+        let path = find(&page_node, path_key()).expect("the path");
+        let fills = path.style.fill.as_ref().expect("the path has fills");
+        assert!(fills.hover.is_some() && fills.pressed.is_some(), "the plate shows under the pointer and when pressed");
+        assert!(path.behave.click && path.behave.hover, "the path takes the pointer");
+        let (path_at, badge_at) = (r.ui.laid.get(path_key()).expect("laid path").rect.x, r.ui.laid.get(Key::from_text("ov-icon")).expect("laid badge").rect.x);
+        assert_eq!(path_at + PATH_PLATE_PAD as i32, badge_at, "the path's text stands where the badge's edge does");
     }
 
     #[test]
