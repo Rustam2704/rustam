@@ -667,3 +667,32 @@ your messages	ваши сообщения
 ▸ Details	▸ Подробности
 ▾ Details	▾ Подробности
 ▾ Show all ({0} more characters)	▾ Показать всё (ещё символов: {0})
+Base colours	Основные цвета
+Could not create the style: {0}	Не удалось создать стиль: {0}
+Could not write the style: {0}	Не удалось записать стиль: {0}
+Default	По умолчанию
+More colours: edit style.toml	Другие цвета: правка style.toml
+New style	Новый стиль
+New style…	Новый стиль…
+Reset	Сбросить
+Style	Стиль
+The accent: the chosen, the suggested, the links	Акцент: выбранное, предлагаемое, ссылки
+The built-in style cannot be changed. Make your own with New style…	Встроенный стиль изменить нельзя. Сделайте свой кнопкой «Новый стиль…»
+The colour under selected text	Цвет под выделенным текстом
+The dimmed text	Приглушённый текст
+The green of a thing done	Зелёный цвет сделанного
+The ground of menus, dialogs and popups	Фон меню, диалогов и всплывающих окон
+The ground of the panels	Фон панелей
+The ground of the terminal	Фон терминала
+The ground of the window and of the session column	Фон окна и колонки сессий
+The orange of a warning	Оранжевый цвет предупреждения
+The other colours, the pictures, the font and the roundness are set in the file.	Остальные цвета, картинки, шрифт и скругления задаются в файле.
+The plain text of the terminal	Обычный текст терминала
+The red of an error and of a dangerous item	Красный цвет ошибки и опасного пункта
+The shade laid over the window under a dialog or a picture	Затемнение окна под диалогом или картинкой
+The strong red of a strip that asks for attention	Насыщенный красный цвет полосы, требующей внимания
+The text	Текст
+The text and the marks over a strong coloured fill	Текст и значки на насыщенной цветной заливке
+The text over an accent fill	Текст на заливке акцентом
+The thin edges of fields, popups and buttons	Тонкие рамки полей, всплывающих окон и кнопок
+The yellow of a thing at work	Жёлтый цвет того, что в работе

@@ -202,12 +202,17 @@ impl Reports {
     fn unfolded(&self, session: &str, id: &str) -> bool { !self.archived(session, id) || self.expanded.contains(&(session.to_owned(), id.to_owned())) }
     fn open_link(&mut self, target: &str) {
         if let Some(opener) = self.opener.as_mut() { opener(target); return; }
-        let target = expand_home(target);
-        match std::process::Command::new("xdg-open").arg(&target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
-            // The child is waited for off the window's loop, so it leaves no zombie and the loop never blocks on it.
-            Ok(mut child) => { let _ = std::thread::Builder::new().name("xdg-open".into()).spawn(move || { let _ = child.wait(); }); }
-            Err(e) => eprintln!("rustam: reports: xdg-open {target}: {e}"),
-        }
+        xdg_open(&expand_home(target));
+    }
+}
+
+/// Opens `target` (an address or a path) with `xdg-open`, as a child the window never waits for on its loop. The panel's links and
+/// the settings page's "Open folder" and "More colours" open it the same way.
+pub(super) fn xdg_open(target: &str) {
+    match std::process::Command::new("xdg-open").arg(target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+        // The child is waited for off the window's loop, so it leaves no zombie and the loop never blocks on it.
+        Ok(mut child) => { let _ = std::thread::Builder::new().name("xdg-open".into()).spawn(move || { let _ = child.wait(); }); }
+        Err(e) => eprintln!("rustam: xdg-open {target}: {e}"),
     }
 }
 

@@ -237,12 +237,15 @@ pub struct Page {
     pub about: About,
     /// The language in force, as the page last drew it (the group "Language" fills its choice).
     pub language: Lang,
+    /// The group "Style": the styles as the last rebuild saw them (`Ui::sync_style_page`), and the open palette of a base colour.
+    pub style: super::settings_style::StyleView,
+    pub palette: Option<super::settings_style::Palette>,
 }
 impl Page {
     pub fn open(trash: &Trash, settings: &Settings, about: About) -> Self {
         let prompts = PromptFields::new(settings);
         let memory_opened = prompts.split().1;
-        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about, language: settings.language }
+        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about, language: settings.language, style: Default::default(), palette: None }
     }
     /// What the memory field says of its text: why it is not a number (and what then stays), or `None`.
     pub fn memory_problem(&self) -> Option<&'static str> {
@@ -268,6 +271,8 @@ impl Page {
         for k in 0..MEMORY_AT { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
         // the choices of the group "Language" come last: the walk of the page above them stays as it was
         order.extend(FOCUS_LANG..FOCUS_LANG + Lang::ALL.len());
+        // then the group "Style": its choices, "New style…", and the editor's places
+        order.extend(self.style.order());
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
     }
@@ -304,6 +309,8 @@ impl Page {
             (false, FOCUS_BACK) => Reaction::Stay(false),
             // A language: the window switches to it at once (`Ui::set_language`); the page stays.
             (false, k) if (FOCUS_LANG..FOCUS_LANG + Lang::ALL.len()).contains(&k) => Reaction::Run(DialogAct::Language(Lang::ALL[k - FOCUS_LANG]), None),
+            // A place of the group "Style": the window acts on it and the page stays (`Ui::style_act`).
+            (false, k) if super::settings_style::is_focus(k) => Reaction::Run(DialogAct::Style(super::settings_style::act_of(k)), None),
             (false, _) => Reaction::Close,
         }
     }
@@ -384,6 +391,7 @@ fn about_content(page: &Page) -> Vec<Node> {
         let line = trf("The previous build ({0}) is older than restart-in-place: rustam-ctl update --back switches to it for the next start.", &[&label]);
         out.push(wrapped(key.child_text("about-back-old"), &line, 12.0));
     }
+    out.extend(super::settings_style::content(page));
     out.extend(language_content(page));
     out
 }

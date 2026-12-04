@@ -86,14 +86,25 @@ pub struct Owner {
     watch: Option<StyleWatch<'static, Win>>,
     /// The terminal's look as `config.toml` gives it (`font`), under the style's `[font] terminal`.
     config_look: Look,
+    /// The paths the settings page asked to open, for the tests.
+    #[cfg(test)]
+    pub opened: Vec<PathBuf>,
 }
-// The settings' section "Style" (the next task) reads these three; until it does only the tests do.
-#[cfg_attr(not(test), allow(dead_code))]
 impl Owner {
     pub fn wanted(&self) -> &str { &self.wanted }
     pub fn problems(&self) -> &[Problem] { &self.problems }
     pub fn listed(&self) -> &[Listed] { &self.listed }
     pub fn set_config_look(&mut self, look: Look) { self.config_look = look; }
+    /// What the watch's inotify holds is taken in now, as the loop does when it wakes (the tests have no loop to run).
+    #[cfg(test)]
+    pub fn pump(&self) { if let Some(watch) = &self.watch { watch.pump(); } }
+    /// "Open folder" and "More colours" of the settings page: the system opens `path` (the tests only note it).
+    pub fn open_path(&mut self, path: &std::path::Path) {
+        #[cfg(test)]
+        self.opened.push(path.to_path_buf());
+        #[cfg(not(test))]
+        super::report::xdg_open(&path.to_string_lossy());
+    }
 }
 
 /// The one call of `rustam_style::set` in the window's code.
@@ -220,7 +231,11 @@ impl Ui {
         let Some(watch) = &self.style_owner.watch else { return };
         let changes = watch.take();
         if changes.is_empty() { return; }
-        if changes.contains(&Change::List) { self.style_listed(); }
+        if changes.contains(&Change::List) {
+            self.style_listed();
+            // an open settings page shows the row of styles: it is drawn again with the new list
+            if matches!(self.dialog, Some(super::dialog::Dialog::Settings(_))) { self.rebuild(cx); }
+        }
         if changes.contains(&Change::Reload) {
             let wanted = self.style_owner.wanted.clone();
             if self.put_style(&wanted, true) { self.apply_look(); self.style_changed(cx); }

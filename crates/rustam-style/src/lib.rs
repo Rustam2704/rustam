@@ -622,9 +622,11 @@ pub fn write_value(file: &Path, section: &str, key: &str, value: Option<&str>) -
     let mut document = text.parse::<toml_edit::DocumentMut>()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if let Some(value) = value {
-        let parsed = value.parse::<toml_edit::Value>().unwrap_or_else(|_| toml_edit::Value::from(value));
+        let mut parsed = value.parse::<toml_edit::Value>().unwrap_or_else(|_| toml_edit::Value::from(value));
         if document.get(section).is_none() { document[section] = toml_edit::Item::Table(toml_edit::Table::new()); }
         let table = document[section].as_table_mut().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "section is not a table"))?;
+        // The line keeps what stood around the old value: the comment at its end says what the colour is for.
+        if let Some(old) = table.get(key).and_then(toml_edit::Item::as_value) { *parsed.decor_mut() = old.decor().clone(); }
         table[key] = toml_edit::Item::Value(parsed);
     } else if document.get(section).and_then(toml_edit::Item::as_table).is_some() {
         let next_section = document.iter().map(|(name, _)| name.to_owned())

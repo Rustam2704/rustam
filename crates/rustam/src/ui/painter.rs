@@ -173,6 +173,13 @@ impl Painter for CanvasPainter<'_, '_> {
             square(self.canvas, clip, (x0, y0), side, pixmap, opacity);
             return;
         }
+        if super::settings_style::is_palette(&spec.source) {
+            // The square or the strip of the palette: worked out from the number in the source, one pixel for one, in the leaf's box.
+            if let Some(pixmap) = super::settings_style::picture(&spec.source, rect.w.max(1) as u32, rect.h.max(1) as u32) {
+                self.canvas.with_clip(clip, |canvas| canvas.blend_picture(app_rect(rect), &pixmap, opacity));
+            }
+            return;
+        }
         if super::card_screen::is_screen(&spec.source) {
             // The last screen of the shown card: its pixels into the node's box (the view sized the box to the picture or
             // to the room, keeping the aspect).

@@ -667,3 +667,32 @@ your messages	ваші повідомлення
 ▸ Details	▸ Подробиці
 ▾ Details	▾ Подробиці
 ▾ Show all ({0} more characters)	▾ Показати все (ще символів: {0})
+Base colours	Основні кольори
+Could not create the style: {0}	Не вдалося створити стиль: {0}
+Could not write the style: {0}	Не вдалося записати стиль: {0}
+Default	Типовий
+More colours: edit style.toml	Інші кольори: правка style.toml
+New style	Новий стиль
+New style…	Новий стиль…
+Reset	Скинути
+Style	Стиль
+The accent: the chosen, the suggested, the links	Акцент: обране, пропоноване, посилання
+The built-in style cannot be changed. Make your own with New style…	Вбудований стиль змінити не можна. Зробіть свій кнопкою «Новий стиль…»
+The colour under selected text	Колір під виділеним текстом
+The dimmed text	Приглушений текст
+The green of a thing done	Зелений колір виконаного
+The ground of menus, dialogs and popups	Тло меню, діалогів і спливних вікон
+The ground of the panels	Тло панелей
+The ground of the terminal	Тло термінала
+The ground of the window and of the session column	Тло вікна і колонки сесій
+The orange of a warning	Помаранчевий колір попередження
+The other colours, the pictures, the font and the roundness are set in the file.	Решта кольорів, картинки, шрифт і заокруглення задаються у файлі.
+The plain text of the terminal	Звичайний текст термінала
+The red of an error and of a dangerous item	Червоний колір помилки і небезпечного пункту
+The shade laid over the window under a dialog or a picture	Затемнення вікна під діалогом або картинкою
+The strong red of a strip that asks for attention	Насичений червоний колір смуги, що потребує уваги
+The text	Текст
+The text and the marks over a strong coloured fill	Текст і значки на насиченій кольоровій заливці
+The text over an accent fill	Текст на заливці акцентом
+The thin edges of fields, popups and buttons	Тонкі рамки полів, спливних вікон і кнопок
+The yellow of a thing at work	Жовтий колір того, що в роботі

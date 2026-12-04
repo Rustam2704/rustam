@@ -60,6 +60,7 @@ mod search;
 mod selection;
 mod settings;
 mod settings_dialog;
+pub mod settings_style;
 pub mod style_owner;
 mod style_watch;
 pub(crate) mod text;
@@ -153,8 +154,9 @@ type ClickOwner = fn(&mut Ui, Key, &mut Cx) -> Option<Clicked>;
 /// window's: the dialog over everything, then the toast's button, the toast and the open menu (their keys are parsed as
 /// in `--attach`, `node_host::Overlays::click`), the popups, the account and usage chrome above the overview, the
 /// search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
-const CLICK_OWNERS: [ClickOwner; 23] = [
+const CLICK_OWNERS: [ClickOwner; 24] = [
     |ui, key, cx| dialog::button_index(key).or_else(|| settings_dialog::question_button(key)).map(|k| Clicked::changed(ui.dialog_button(k, cx))),
+    |ui, key, cx| ui.style_clicked(key, cx).map(Clicked::changed),
     |ui, key, _| dialog::field_index(key).map(|k| Clicked::changed(ui.dialog_field_clicked(k))),
     |ui, key, cx| (key == toast::toast_button_key()).then(|| Clicked::changed(ui.toast_button(cx))),
     |ui, key, cx| ui.overlay_click(key, cx).map(Clicked::changed),
@@ -693,6 +695,8 @@ impl Ui {
         tree.children.extend(self.dialog.as_ref().map(|d| dialog::branch(d, self.state.viewport, self.state.scale120)));
         // "Empty the hub trash?" over the settings page (the old hub's `AlertDialog` over its Settings dialog).
         tree.children.extend(self.dialog.as_ref().and_then(|d| settings_dialog::question_branch(d, self.state.viewport, self.state.scale120)));
+        // The palette of a base colour of the open style over the settings page.
+        tree.children.extend(self.dialog.as_ref().and_then(settings_style::palette_branch));
         tree.children.extend(over);
         // The open menu over every other popup and over a dialog (a field's menu opens on a dialog's field).
         tree.children.extend(self.menu.as_ref().map(|m| menu::over(m, &self.state.tree.scroll, self.state.viewport, self.state.scale120)));
@@ -732,6 +736,8 @@ impl Ui {
         self.refresh_menu();
         // The one path of the checks of the new session's form: the line follows its texts and what the window knows now.
         self.recheck_new_session();
+        // The open settings page shows the styles as the owner has them now.
+        self.sync_style_page();
         let mut laps = crate::timing::Laps::new();
         // The open draft panel's height first: every part below lays out in the height the columns have left (`body_h`).
         self.state.draft_h = self.draft_open_px();
@@ -859,6 +865,7 @@ impl Ui {
                 Action::DismissOverlay(id) if id == quick_ref::popup_key() => changed |= self.quick_close(cx),
                 Action::DismissOverlay(id) if id == gallery::viewer_key() => changed |= self.gallery_dismiss(cx),
                 Action::DismissOverlay(id) if id == usage::popup_key() => changed |= self.usage.close(),
+                Action::DismissOverlay(id) if id == settings_style::palette_key() => changed |= self.palette_close(),
                 Action::DismissOverlay(id) if id == account::menu_key() => changed |= self.account.close(),
                 Action::DismissOverlay(id) if id == bar::more_branch_key() => changed |= std::mem::take(&mut self.state.bar_more),
                 // The first owner in `CLICK_OWNERS` that knows the key takes the click.
@@ -1053,6 +1060,8 @@ impl Ui {
             if gate.changed { self.rebuild(cx); }
             if gate.taken { return; }
         }
+        // The pointer on the square and the strip of an open palette (`settings_style.rs`).
+        if self.palette_pointer(&ev, cx) { return; }
         if self.dialog_event(&ev, cx) { return; }
         // A window combination goes through an open popup (a menu, the account and usage popups, the icon, move and quick
         // reference choosers), as the old hub's application accelerators went through its GTK popovers: they are children

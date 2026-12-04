@@ -190,7 +190,10 @@ fn write_value_preserves_comments_and_order() {
     let text = fs::read_to_string(&file).unwrap();
     assert!(text.starts_with("# heading\nname = \"X\""));
     assert!(text.contains("# hover = \"#000000\""));
-    assert!(text.contains("hover = \"#123456\""));
+    assert!(text.contains("hover = \"#123456\" # existing"), "the comment at the end of the line stays: {text}");
+    // a bare #RRGGBB (as the settings palette gives it) is written as a string, and the comment stays again
+    write_value(&file, "colors", "hover", Some("#654321")).unwrap();
+    assert!(fs::read_to_string(&file).unwrap().contains("hover = \"#654321\" # existing"));
     assert!(text.contains("[font]\nwindow = \"Inter\""));
     write_value(&file, "colors", "hover", None).unwrap();
     let text = fs::read_to_string(&file).unwrap();

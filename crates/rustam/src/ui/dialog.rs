@@ -59,6 +59,10 @@ pub enum DialogAct {
     GoBack,
     /// A choice of the settings page's section "Language": the window switches to it at once (`Ui::set_language`).
     Language(crate::i18n::Lang),
+    /// A button of the settings page's group "Style" (`settings_style.rs`); the page stays.
+    Style(super::settings_style::StyleAct),
+    /// The name asked by "New style…": the style is made and chosen, and the settings page opens again on it.
+    NewStyle,
     /// Make and register the project the form describes (`Ui::submit_new_project`; the dialog stays open on an error).
     NewProject,
     /// "Choose…" of a form's folder: the system's folder chooser (`Ui::dialog_choose`); the dialog stays.
@@ -112,7 +116,7 @@ pub fn field_key() -> Key { Key::from_text("dialog-field") }
 pub fn field_n_key(k: usize) -> Key { if k == 0 { field_key() } else { Key::from_text("dialog-field").child_number(k as u64) } }
 pub fn field_index(key: Key) -> Option<usize> { (0..2).find(|k| field_n_key(*k) == key) }
 pub fn button_key(k: usize) -> Key { Key::from_text("dialog-button").child_number(k as u64) }
-pub fn button_index(key: Key) -> Option<usize> { (0..8).find(|k| button_key(*k) == key) }
+pub fn button_index(key: Key) -> Option<usize> { (0..16).find(|k| button_key(*k) == key) }
 
 fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
 
@@ -237,10 +241,13 @@ impl Dialog {
     pub fn focused_node(&self) -> Option<Key> {
         let Dialog::Settings(page) = self else { return None };
         if page.asking.is_some() || page.listing.is_some() || page.list_busy { return None; }
+        if super::settings_style::is_focus(page.focus) { return Some(super::settings_style::focus_key(page.focus)); }
         Some(page.field_focus().map_or_else(|| button_key(page.focus), field_n_key))
     }
     /// A key press (the dialog takes every key: Esc cancels, Enter presses the focused button, Tab walks the buttons).
     pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, text: Option<&str>, cx: &mut Cx) -> Reaction {
+        // The open palette of the group "Style" takes every key (Esc closes it, a second Esc the page).
+        if let Dialog::Settings(page) = self && page.palette.is_some() { return page.palette_key(keysym, unshifted, mods, text, cx); }
         // A prompt of the settings is a text of lines: Enter, Up and Down are its own; Esc and Tab stay the dialog's.
         if let Dialog::Settings(page) = self && let Some(k) = page.field_focus() && !matches!(keysym, 0xff1b | 0xff09 | 0xfe20) {
             // a number of GB is one line: Enter does nothing there (the value is kept when the page closes)
@@ -305,6 +312,12 @@ impl Dialog {
     }
     /// The answer to `Cx::paste`: only the first line goes into the field.
     pub fn paste(&mut self, content: &str) -> bool {
+        // the palette's field is one line
+        if let Dialog::Settings(page) = self && let Some(palette) = page.palette.as_mut() {
+            let line = first_line(content);
+            palette.hex.insert(line);
+            return !line.is_empty();
+        }
         // a prompt of the settings takes every line
         if let Dialog::Settings(page) = self && let Some(k) = page.field_focus() {
             // a memory field is one line: only the first of the pasted ones
@@ -341,7 +354,7 @@ impl Dialog {
 /// keyboard the caret's line stands at its place and the text scrolls to keep it in view (GTK's entry); without it the text
 /// is shown from its start and shortened with "…". `placeholder`: the grey text shown while the field is empty, focused or
 /// not, with the caret before it while it has the keyboard (as GTK's entry).
-fn field(key: Key, focused: bool, editor: &Editor, placeholder: &str) -> Node {
+pub(super) fn field(key: Key, focused: bool, editor: &Editor, placeholder: &str) -> Node {
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fill(); n.size.h = fixed(FIELD_H);
     n.flex.align = Align::Center;
@@ -407,8 +420,10 @@ pub(super) fn suggested(mut n: Node) -> Node {
     n
 }
 /// One of two buttons of a choice (the program of a new session): the chosen one is filled.
-pub(super) fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node {
-    let mut n = button(k, label, false, focused);
+pub(super) fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node { choice_with(button_key(k), label, chosen, focused) }
+/// A choice under its own `key` (the styles of the settings page).
+pub(super) fn choice_with(key: Key, label: &str, chosen: bool, focused: bool) -> Node {
+    let mut n = button_with(key, label, false, focused);
     if chosen { n.style.fill = Some(Fills { normal: rustam_style::Role::Pressed.color(), hover: Some(rustam_style::Role::ChosenHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None }); }
     n
 }
@@ -623,7 +638,7 @@ impl Ui {
         true
     }
     /// What a key or a click did: the dialog stays, or it closes and its act runs.
-    fn dialog_reacted(&mut self, reaction: Reaction, cx: &mut Cx) {
+    pub(super) fn dialog_reacted(&mut self, reaction: Reaction, cx: &mut Cx) {
         match reaction {
             Reaction::Stay(false) => {}
             // An edit: the rebuild runs the checks of the new session's form (`recheck_new_session`, their one path).
@@ -645,6 +660,8 @@ impl Ui {
             Reaction::Run(DialogAct::EmptyTrash, _) => self.empty_trash_now(cx),
             Reaction::Run(DialogAct::GoBack, _) => self.go_back_now(cx),
             Reaction::Run(DialogAct::Language(lang), _) => self.set_language(lang, cx),
+            // The page stays: the group's buttons act on the styles and the palette (`settings_style.rs`).
+            Reaction::Run(DialogAct::Style(act), _) => { self.style_act(act, cx); }
             Reaction::Run(DialogAct::ListTrash, _) => self.list_trash_now(cx),
             Reaction::Run(DialogAct::RestoreTrash, _) => self.restore_trash_now(cx),
             Reaction::Run(act, answer) => { self.close_dialog(cx); self.run_dialog(act, answer, cx); self.held_due(cx); self.rebuild(cx); }
@@ -652,7 +669,8 @@ impl Ui {
     }
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
         match act {
-            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::Language(_) | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose => {}
+            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::Language(_) | DialogAct::Style(_) | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose => {}
+            DialogAct::NewStyle => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.style_create(name.trim(), cx); },
             DialogAct::UpdateNow => self.update_download_now(cx),
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
