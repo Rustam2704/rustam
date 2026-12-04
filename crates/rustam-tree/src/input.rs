@@ -339,8 +339,10 @@ impl TreeState {
                 let dx = i64::from(point.x) - i64::from(down.x);
                 let dy = i64::from(point.y) - i64::from(down.y);
                 if dx * dx + dy * dy > 16 {
+                    // The move that leaves the threshold is the drag's first move too: a drag of one move changes something.
                     self.capture = Some(key);
                     out.actions.push(Action::DragStart(key, down));
+                    out.actions.push(Action::DragMove(point));
                     return out;
                 }
             }

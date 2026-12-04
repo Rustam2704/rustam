@@ -501,7 +501,7 @@ fn click_release_elsewhere_and_drag_threshold() {
             .pointer_move(&a, Point { x: 6, y: 1 })
             .actions
             .as_slice(),
-        [Action::DragStart(_, _)]
+        [Action::DragStart(_, _), Action::DragMove(Point { x: 6, y: 1 })]
     ));
     assert!(matches!(
         state
@@ -516,6 +516,25 @@ fn click_release_elsewhere_and_drag_threshold() {
             .as_slice(),
         [Action::DragEnd(_)]
     ));
+}
+/// The move that leaves the threshold is the drag's first move too: a drag of one move is not lost.
+#[test]
+fn the_first_move_past_the_threshold_starts_the_drag_and_moves_it() {
+    let mut root = list(1);
+    root.children[0].behave.drag = true;
+    let a = laid(&root);
+    let mut state = TreeState::default();
+    state.button(&a, true, Point { x: 1, y: 1 }, Button::Primary, Duration::ZERO);
+    let far = Point { x: 21, y: 1 };
+    let out = state.pointer_move(&a, far);
+    assert!(
+        matches!(out.actions.as_slice(), [Action::DragStart(_, Point { x: 1, y: 1 }), Action::DragMove(p)] if *p == far),
+        "{:?}",
+        out.actions
+    );
+    // the next move is a move only
+    let next = state.pointer_move(&a, Point { x: 30, y: 1 });
+    assert!(matches!(next.actions.as_slice(), [Action::DragMove(Point { x: 30, y: 1 })]));
 }
 #[test]
 fn wheel_bubbles_and_reconcile_focus() {
