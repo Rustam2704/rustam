@@ -279,6 +279,8 @@ impl Ui {
                 self.close_dialog(cx);
                 let program = match program { Program::Claude => vec![self.settings.claude_bin.clone()], Program::Codex => vec!["codex".to_owned()] };
                 if self.begin_program(program, dir, project_id, launch_name, None, None, cx) && let Some(conversation) = continues { self.continue_at_start(&conversation, cx); }
+                // a window of sessions still running waited for this form (`close_all.rs`)
+                self.held_due(cx);
             }
         }
         self.rebuild(cx);

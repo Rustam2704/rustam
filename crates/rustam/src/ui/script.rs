@@ -524,7 +524,7 @@ impl Ui {
             ScriptAction::SettingsMemory(gb) => { self.script_settings_memory(gb, cx); (0, 0) }
             ScriptAction::RegistryAside => { self.ask_set_aside(cx); (0, 0) }
             // The question's second button: the question closes, the work starts (as `dialog_reacted` does for a click).
-            ScriptAction::RegistryAsideConfirm => { if self.close_dialog(cx) { self.set_aside_now(cx); } self.rebuild(cx) }
+            ScriptAction::RegistryAsideConfirm => { if self.close_dialog(cx) { self.set_aside_now(cx); self.held_due(cx); } self.rebuild(cx) }
             ScriptAction::SettingsRestore => { self.list_trash_now(cx); (0, 0) }
             ScriptAction::SettingsRestorePick(n) => { self.restore_pick(n, cx); (0, 0) }
             ScriptAction::SettingsRestoreConfirm => { self.restore_trash_now(cx); (0, 0) }

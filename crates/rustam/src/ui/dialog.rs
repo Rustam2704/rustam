@@ -629,7 +629,14 @@ impl Ui {
             Reaction::Stay(false) => {}
             // An edit: the rebuild runs the checks of the new session's form (`recheck_new_session`, their one path).
             Reaction::Stay(true) => { self.rebuild(cx); }
-            Reaction::Close => { self.close_dialog(cx); self.held_due(cx); self.rebuild(cx); }
+            // Esc on the window of sessions still running is its "Leave open" (`close_all.rs`): their choices are taken back.
+            Reaction::Close => {
+                let held = self.held_window_open();
+                self.close_dialog(cx);
+                if held { self.held_answered(super::close_all::HeldAct::Leave, cx); }
+                self.held_due(cx);
+                self.rebuild(cx);
+            }
             Reaction::Scroll(to) => { if self.dialog_scroll(to) { self.rebuild(cx); } }
             // The form checks first: on an error it stays open with the message, so it is not closed before.
             Reaction::Run(DialogAct::NewSession, _) => self.submit_new_session(cx),

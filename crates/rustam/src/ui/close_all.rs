@@ -93,7 +93,7 @@ impl Ui {
     /// its closing calls this again). The window on screen is shown again with the new ones added.
     pub(super) fn held_due(&mut self, cx: &mut Cx) {
         if self.state.bars.held().next().is_none() { return; }
-        let ours = matches!(&self.dialog, Some(Dialog::Alert { buttons, .. }) if buttons.iter().any(|b| matches!(b.act, DialogAct::Held(_))));
+        let ours = self.held_window_open();
         if self.dialog.is_some() && !ours { return; }
         // a window that is gone (answered, Esc) names nothing any more
         if !ours { self.close_all.shown.clear(); }
@@ -119,6 +119,10 @@ impl Ui {
         self.close_all.shown = ids;
         self.open_dialog(Dialog::alert(title, body, buttons), cx);
     }
+    /// The dialog on screen is this window.
+    pub(super) fn held_window_open(&self) -> bool {
+        matches!(&self.dialog, Some(Dialog::Alert { buttons, .. }) if buttons.iter().any(|b| matches!(b.act, DialogAct::Held(_))))
+    }
     /// The session still has its choice open on its bar, or its program left processes behind.
     fn still_held(&self, id: &str) -> bool {
         let Some(row) = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)) else { return false };
@@ -127,16 +131,23 @@ impl Ui {
     fn held_name(&self, id: &str) -> String {
         self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).map_or_else(|| id.to_owned(), |s| s.name.clone())
     }
-    /// The owner's choice in the window: each session it named gets the act its own bar has for it now (a session whose
-    /// program already exited has no "Close programs only"; "Leave open" takes back a running one's choice).
+    /// The owner's choice in the window: each session it named gets the act its own bar has for it now. "Leave open"
+    /// takes back a running one's choice. A session whose program already exited has only its processes left: "Close
+    /// programs only" leaves them running, and the toast says which sessions stay open for that.
     pub(super) fn held_answered(&mut self, act: HeldAct, cx: &mut Cx) {
+        let mut stayed: Vec<String> = Vec::new();
         for id in std::mem::take(&mut self.close_all.shown) {
-            let act = match act {
-                HeldAct::KillAll => bar::Act::EndAll,
-                HeldAct::ClosePrograms => bar::Act::CloseProgram,
-                HeldAct::Leave => bar::Act::Cancel,
-            };
-            self.bar_do_on(&id, act, cx);
+            let leftover = self.model.sessions.iter().any(|s| s.terminal.as_deref() == Some(id.as_str()) && left_behind(s));
+            match act {
+                HeldAct::KillAll => { self.bar_do_on(&id, bar::Act::EndAll, cx); }
+                HeldAct::ClosePrograms if leftover => stayed.push(self.held_name(&id)),
+                HeldAct::ClosePrograms => { self.bar_do_on(&id, bar::Act::CloseProgram, cx); }
+                HeldAct::Leave if leftover => {}
+                HeldAct::Leave => { self.bar_do_on(&id, bar::Act::Cancel, cx); }
+            }
+        }
+        if !stayed.is_empty() {
+            self.toast(trf("Left open, their programs had already exited: {0}", &[&stayed.join(", ")]), cx);
         }
         self.rebuild(cx);
     }

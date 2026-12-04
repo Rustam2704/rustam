@@ -189,6 +189,8 @@ impl Ui {
                     let id = self.model.projects.iter().find(|p| p.dir == dir).map_or_else(|| super::data::stable_id(&dir.display().to_string()), |p| p.id);
                     self.begin(dir, id, None, None, None, cx);
                 }
+                // a window of sessions still running waited for this form (`close_all.rs`)
+                self.held_due(cx);
             }
         }
         self.rebuild(cx);

@@ -84,6 +84,14 @@ fn left_behind_processes_are_shown_not_killed_and_a_dismissed_window_stays_gone(
     assert!(sent.borrow().is_empty(), "nothing sent: the owner chooses");
     let (_, body) = dialog_text(&r).expect("the window names it");
     assert!(body.contains("• s4: its program has left processes behind"), "{body}");
+    // "Close programs only" has nothing to close there: s4 stays open and the toast says so
+    r.ui.dialog = None;
+    let shown = r.ui.close_all.shown.clone();
+    r.ui.held_answered(HeldAct::ClosePrograms, &mut r.cx);
+    assert!(sent.borrow().is_empty() && shown == ["s4"]);
+    assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()).as_deref(), Some("Left open, their programs had already exited: s4"));
+    r.ui.run_act(Act::Close, Target::Session(4), &mut r.cx);
+    assert!(dialog_text(&r).is_some(), "asked again, it is named again");
     // Esc: the window goes, and nothing brings s4 back by itself
     r.ui.run_script(ScriptAction::DialogKey(0xff1b), &mut r.cx);
     assert!(r.ui.dialog.is_none());
@@ -137,8 +145,9 @@ fn close_from_the_menu_of_a_tab_not_shown_shows_its_choice_in_a_window() {
     assert_eq!(*sent.borrow(), [("s4".to_owned(), "who".to_owned())]);
     r.ui.session_event(SessionEvent::Alive("s4".into(), alive(vec![process(20, "claude"), process(21, "node")], Agents::default())), &mut r.cx);
     assert!(matches!(&r.ui.dialog, Some(Dialog::Alert { buttons, .. }) if buttons.iter().any(|b| b.act == DialogAct::Held(HeldAct::KillAll))));
-    r.ui.dialog = None;
-    r.ui.held_answered(HeldAct::Leave, &mut r.cx);
+    // Esc is "Leave open"
+    r.ui.run_script(ScriptAction::DialogKey(0xff1b), &mut r.cx);
+    assert!(r.ui.dialog.is_none());
     assert!(r.ui.state.bars.get("s4").is_some_and(|e| !e.choice), "left open: the bar's choice is taken back");
     assert!(sent.borrow().iter().all(|(_, w)| w == "who"), "nothing ended");
 }
