@@ -14,7 +14,6 @@ use rustam_tree::{Align, Color, Edges, Fills, Key, Kind, Leaf, Node, Offset, Spa
 use super::overview::{edit_key, edit_spans_with};
 use super::columns::Column;
 use super::model::{Model, ProjectRow, SessionRow};
-use super::text::rgba;
 use super::view::{SEARCH_SCROLL, plain_row};
 use super::widgets::{fill, fixed, project_row, row_item, text};
 use super::{Holder, Ui};
@@ -179,7 +178,7 @@ pub fn field_node(search: &Search, focused: bool) -> Node {
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 7.0, top: 0.0, right: 7.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: Some(rgba(28, 33, 38)), pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Field.color(), hover: Some(rustam_style::Role::FieldHover.color()), pressed: None, disabled: None, selected: None });
     // With the keyboard, libadwaita's `entry:focus-within` outline (the old hub's style.css has no rule of its own for its
     // GtkSearchEntry): 2 px, the accent at 50 %, inside the edge — the ring of the window's walk (`FOCUS_RING`).
     if focused { n.style.stroke = Some(super::widgets::focus_ring()); }

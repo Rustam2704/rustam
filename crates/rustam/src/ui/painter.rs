@@ -5,7 +5,7 @@ use crate::panel_render::text::TextStyle;
 use rustam_tree::{AnimSpec, Color, ImageSource, ImageSpec, Key, Painter, RectPx, Stroke, TermSpec, TextSpec};
 use super::icons::{Cache as Icons, Picture as IconPicture};
 use super::reader::Thumbs;
-use super::text::{LaidTexts, layout, rgba};
+use super::text::{LaidTexts, layout};
 use super::usage::{Picture, is_ring};
 
 pub fn app_rect(r: RectPx) -> Rect { Rect::new(r.x, r.y, r.right(), r.bottom()) }
@@ -215,7 +215,7 @@ impl Painter for CanvasPainter<'_, '_> {
             self.badge(rect, clip, badge, opacity);
             return;
         }
-        let bg = spec.tint.unwrap_or(rgba(33, 56, 67));
+        let bg = spec.tint.unwrap_or(rustam_style::Role::IconPlate.color());
         let initial = match &spec.source { ImageSource::Theme(s) => s.chars().next().unwrap_or('?').to_uppercase().to_string(), _ => "?".into() };
         let radius = self.device(if spec.round { 7.0 } else { 2.0 });
         // Placeholder plate: raster and SVG icons arrive in a later step.

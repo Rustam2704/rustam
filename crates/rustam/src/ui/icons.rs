@@ -45,14 +45,12 @@ pub fn initials(name: &str) -> String {
     if letters.is_empty() { "?".to_owned() } else { letters }
 }
 
-const PALETTE: [[u8; 3]; 9] = [
-    [94, 129, 172], [129, 161, 115], [190, 125, 90], [150, 110, 160], [86, 148, 148],
-    [176, 98, 108], [160, 140, 78], [108, 120, 170], [120, 130, 120],
-];
+/// How many colours the style gives the plates of names (`Role::plate(0..9)`).
+const PLATE_COLOURS: u64 = 9;
 /// The colour of the plate of a name: the same name, the same colour.
 pub fn plate_color(name: &str) -> [u8; 3] {
     let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
-    PALETTE[(hash % PALETTE.len() as u64) as usize]
+    rustam_style::Role::plate((hash % PLATE_COLOURS) as usize).rgb()
 }
 
 /// The text of a node's image source for the badge of a project.
@@ -288,15 +286,13 @@ fn named(path: &Path, symbolic: bool, glyph: u32, size: u32) -> Option<Pixmap> {
     Some(out)
 }
 
-/// The colour of the plate under a project's emoji or named badge: the old hub's `.project-icon` (`data/style.css:32`,
-/// `background-color: #141414; border-radius: 999px`).
-const PLATE: [u8; 3] = [0x14, 0x14, 0x14];
 /// `picture` over the middle of a round plate `size` pixels wide (the old hub's tile is as wide as the badge).
 fn on_plate(picture: &Pixmap, size: u32) -> Option<Pixmap> {
     let mut out = Pixmap::new(size, size)?;
     let half = size as f32 / 2.0;
     let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(PLATE[0], PLATE[1], PLATE[2], 255);
+    let plate = rustam_style::Role::IconGround.rgb();
+    paint.set_color_rgba8(plate[0], plate[1], plate[2], 255);
     paint.anti_alias = true;
     out.fill_path(&tiny_skia::PathBuilder::from_circle(half, half, half)?, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
     let at = |side: u32| (i64::from(size) - i64::from(side)).div_euclid(2) as i32;

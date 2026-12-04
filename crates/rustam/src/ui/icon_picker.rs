@@ -19,7 +19,6 @@ use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Imag
 use super::Ui;
 use super::icons;
 use super::overview::{edit_key, edit_spans_with};
-use super::text::rgba;
 use super::view::project_key;
 use super::widgets::{fixed, text_button};
 use crate::app::{Cx, Pasted};
@@ -193,7 +192,7 @@ pub(super) fn text_field(key: Key, width: f32, editor: &Editor, focused: bool, p
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 7.0, top: 0.0, right: 7.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: Some(rgba(20, 24, 28)), pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: Some(rustam_style::Role::TileHover.color()), pressed: None, disabled: None, selected: None });
     if focused { n.style.stroke = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 1.0 }); }
     n.behave = Behave { click: true, hover: true, cursor: Cursor::Text, ..Behave::default() };
     // An empty field shows its label, with the caret before it while it has the keyboard (a GTK entry's placeholder).
@@ -235,7 +234,7 @@ fn tab(page: Page, label: &str, shown: Page) -> Node {
     n.size.w = fixed(TAB_W); n.size.h = fixed(LINE);
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     n.style.radius = 5.0;
-    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: Some(rgba(13, 52, 73)) });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: Some(rustam_style::Role::Selected.color()) });
     n.behave = Behave { hover: true, click: true, selected: page == shown, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(super::widgets::text(key.child_text("label"), label, rustam_style::Role::Text.color(), 13.0, false));
     n

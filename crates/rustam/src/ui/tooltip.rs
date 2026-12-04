@@ -18,7 +18,6 @@
 use std::time::{Duration, Instant};
 use rustam_tree::{Anchor, Behave, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
 use crate::wl::input::InputEvent;
-use super::text::rgba;
 use super::widgets::{fixed, text};
 
 fn spec(value: &str) -> TextSpec { TextSpec { spans: vec![Span::plain(value, rustam_style::Role::Text.color(), SIZE)], ..TextSpec::default() } }
@@ -150,7 +149,7 @@ impl Tip {
         let mut n = Node::new(tip_key(), Kind::Row);
         n.style.radius = 6.0;
         n.style.padding = Edges { left: PAD_X, top: PAD_Y, right: PAD_X, bottom: PAD_Y };
-        n.style.fill = Some(Fills { normal: rgba(32, 40, 46), hover: None, pressed: None, disabled: None, selected: None });
+        n.style.fill = Some(Fills { normal: rustam_style::Role::Tip.color(), hover: None, pressed: None, disabled: None, selected: None });
         n.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
         // The plate takes no pointer: a pointer that comes onto it still points at what lies below.
         n.behave = Behave { no_pointer: true, ..Behave::default() };

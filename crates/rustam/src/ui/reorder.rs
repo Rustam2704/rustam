@@ -24,7 +24,6 @@ use super::Ui;
 use super::model::split_sections;
 use super::view::{PROJECT_SCROLL, SESSION_SCROLL, column_groups, project_key, session_key};
 use super::widgets::{fill, fixed, project_row, row_item};
-use super::text::rgba;
 use crate::app::Cx;
 use crate::wl::input::InputEvent;
 
@@ -209,7 +208,7 @@ impl Ui {
         };
         let k = 120.0 / self.state.scale120.max(1) as f32;
         row.size.w = fixed(held.width as f32 * k);
-        row.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: None, pressed: None, disabled: None, selected: None });
+        row.style.fill = Some(Fills { normal: rustam_style::Role::Selected.color(), hover: None, pressed: None, disabled: None, selected: None });
         row.style.radius = 4.0;
         // The old hub's drag icon is a live picture of the row (`WidgetPaintable`), and the row in the hand is drawn at
         // `opacity: 0.4` (`style.css`, `row.drag-source`) for the whole drag: the icon shows it at that opacity too.

@@ -17,7 +17,7 @@
 //!
 //! The notice lane over the window and the draft strip under it cut their words with "…" at any width.
 use crate::i18n::tr;
-use rustam_tree::{Align, Behave, Color, Edges, Fills, Key, Kind, Node};
+use rustam_tree::{Align, Behave, Edges, Fills, Key, Kind, Node};
 use super::columns::{Column, DIVIDER, HANDLE, MIN_WORK};
 use super::view::{Room, ViewState};
 use super::widgets::{TOP_H, fill, fixed, icon_button};
@@ -172,7 +172,7 @@ pub fn with_columns_over(work: Node, side: Vec<Node>) -> Node {
     row.children = side.into_iter().map(|n| if n.behave.drag { still(n) } else { n }).collect();
     let mut scrim = Node::new(scrim_key(), Kind::Col);
     scrim.size.w = fill(); scrim.size.h = fill();
-    scrim.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 120 }, hover: None, pressed: None, disabled: None, selected: None });
+    scrim.style.fill = Some(Fills { normal: rustam_style::Role::Scrim.color(), hover: None, pressed: None, disabled: None, selected: None });
     scrim.behave.click = true;
     scrim.behave.tooltip = Some(tr("Hide projects and sessions").into());
     row.children.push(scrim);

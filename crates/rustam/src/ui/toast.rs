@@ -17,7 +17,6 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use rustam_tree::{Align, Anchor, Behave, Cursor, Edges, Fills, Key, Kind, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
-use super::text::rgba;
 use super::widgets::{fixed, text};
 
 /// How long a plain toast stays: the old hub's inventory gives no number (libadwaita's default), so 3 s.
@@ -202,7 +201,7 @@ impl Toasts {
         let shown = self.shown.as_ref()?;
         // One look for every toast: the old hub's toasts are all a plain `adw::Toast` (no style class of their own, its
         // `style.css` has none for toasts), an error included; an error differs only in how long it stays.
-        let (fill, edge) = (rgba(32, 40, 46), rustam_style::Role::Edge.color());
+        let (fill, edge) = (rustam_style::Role::Tip.color(), rustam_style::Role::Edge.color());
         let mut n = Node::new(toast_key(), Kind::Row);
         n.flex.align = Align::Center;
         n.style.radius = 8.0;

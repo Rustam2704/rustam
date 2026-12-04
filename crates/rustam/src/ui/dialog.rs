@@ -16,7 +16,6 @@ use super::Ui;
 use super::overview::edit_spans_with;
 use super::menu::Target;
 use super::new_session::{Field, Form, Program};
-use super::text::rgba;
 use super::widgets::{fill, fixed, text};
 use crate::app::Cx;
 use crate::wl::input::Modifiers;
@@ -346,7 +345,7 @@ fn field(key: Key, focused: bool, editor: &Editor, placeholder: &str) -> Node {
     n.flex.align = Align::Center;
     n.style.radius = 6.0;
     n.style.padding = Edges { left: FIELD_PAD, top: 0.0, right: FIELD_PAD, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: None, pressed: None, disabled: None, selected: None });
     n.style.stroke = Some(Stroke { color: if focused { rustam_style::Role::Accent.color() } else { rustam_style::Role::Edge.color() }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     // The caret's line is the text's colour (GTK's entry); a clear one (no keyboard) is not drawn and does not scroll.
@@ -368,7 +367,7 @@ pub(super) fn text_box(key: Key, focused: bool, editor: &Editor) -> Node {
     n.size.w = fill();
     n.style.radius = 6.0;
     n.style.padding = Edges { left: FIELD_PAD, top: 6.0, right: FIELD_PAD, bottom: 6.0 };
-    n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: None, pressed: None, disabled: None, selected: None });
     n.style.stroke = Some(Stroke { color: if focused { rustam_style::Role::Accent.color() } else { rustam_style::Role::Edge.color() }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     let (spans, caret) = edit_spans_with(editor, FIELD_TEXT, if focused { rustam_style::Role::Text.color() } else { Color { r: 0, g: 0, b: 0, a: 0 } });
@@ -399,9 +398,9 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
 /// The old hub's `suggested-action` button (Create, Start, the reader's Send; `style.css:10-11`): the accent with black
 /// text, lighter under the pointer.
 pub(super) fn suggested(mut n: Node) -> Node {
-    if let Some(fills) = &mut n.style.fill { fills.normal = rustam_style::Role::Accent.color(); fills.hover = Some(rgba(0x52, 0xbf, 0xf1)); fills.disabled = Some(rgba(18, 70, 96)); }
+    if let Some(fills) = &mut n.style.fill { fills.normal = rustam_style::Role::Accent.color(); fills.hover = Some(rustam_style::Role::AccentHover.color()); fills.disabled = Some(rustam_style::Role::AccentDisabled.color()); }
     for child in &mut n.children {
-        if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for s in &mut spec.spans { s.color = rgba(0, 0, 0); } }
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for s in &mut spec.spans { s.color = rustam_style::Role::TextOnAccent.color(); } }
     }
     n
 }
@@ -434,8 +433,8 @@ fn check(k: usize, label: &str, on: bool, focused: bool) -> Node {
     let mut mark = Node::new(key.child_text("box"), Kind::Stack);
     mark.size.w = fixed(16.0); mark.size.h = fixed(16.0);
     mark.style.radius = 3.0;
-    mark.style.fill = Some(Fills { normal: if on { rustam_style::Role::Accent.color() } else { rgba(14, 17, 20) }, hover: None, pressed: None, disabled: None, selected: None });
-    mark.style.stroke = Some(Stroke { color: if on { rustam_style::Role::Accent.color() } else { rgba(90, 100, 108) }, width: 1.0 });
+    mark.style.fill = Some(Fills { normal: if on { rustam_style::Role::Accent.color() } else { rustam_style::Role::Panel.color() }, hover: None, pressed: None, disabled: None, selected: None });
+    mark.style.stroke = Some(Stroke { color: if on { rustam_style::Role::Accent.color() } else { rustam_style::Role::CheckEdge.color() }, width: 1.0 });
     n.children.push(mark);
     n.children.push(text(key.child_text("label"), label, rustam_style::Role::Text.color(), 13.0, false));
     n
@@ -530,7 +529,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { rustam_style::Role::Danger.color() } else { rustam_style::Role::Text.color() }));
             }
             if let Some(why) = &form.denied {
-                col.children.push(wrapped(dialog_key().child_text("denied"), &tr_known(why), rgba(240, 138, 60)));
+                col.children.push(wrapped(dialog_key().child_text("denied"), &tr_known(why), rustam_style::Role::Warn.color()));
             }
             buttons.push(button(0, &tr("Cancel"), false, form.focus == 3));
             let create = suggested(button(1, &tr(form.create_label()), false, form.focus == 4));
@@ -728,6 +727,7 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::text::rgba;
     use std::sync::Arc;
     use crate::app::{Board, Content, Cx, Pasted, Rect, Size};
     use crate::ui::model::{Model, OwnState, ProjectRow, SessionRow, Status};

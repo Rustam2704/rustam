@@ -476,14 +476,9 @@ fn click_row(key: Key) -> Node {
 /// The width of the panel's text buttons (Send, Dismiss): 110 where the panel has room, less in a panel narrower than its
 /// least (over the work area of a narrow window, `fold.rs`), so no button goes past its edge.
 fn button_w() -> rustam_tree::AxisRule { rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(110.0) } }
-/// The ground of a question's «Send».
-const SEND_BG: rustam_tree::Color = rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 };
-/// The ground of the set's «Send all», brighter than a question's «Send», and under the pointer.
-const SEND_ALL_BG: rustam_tree::Color = rustam_tree::Color { r: 0x12, g: 0x6e, b: 0xa0, a: 255 };
-const SEND_ALL_HOVER: rustam_tree::Color = rustam_tree::Color { r: 0x19, g: 0x84, b: 0xbd, a: 255 };
 /// The ground of the set's «Dismiss all» and «Cancel», brighter than a question's «Dismiss».
 fn plain_fill() -> Fills {
-    Fills { normal: rustam_tree::Color { r: 0x3a, g: 0x47, b: 0x52, a: 255 }, hover: Some(rustam_tree::Color { r: 0x48, g: 0x57, b: 0x64, a: 255 }), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None }
+    Fills { normal: rustam_style::Role::AskDismissAll.color(), hover: Some(rustam_style::Role::AskDismissAllHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None }
 }
 /// A button of the set's foot: a step taller and wider than a question's, its label a step bigger and bold.
 fn big_button(key: Key, label: &str, fills: Fills) -> Node {
@@ -491,7 +486,7 @@ fn big_button(key: Key, label: &str, fills: Fills) -> Node {
     n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(140.0) };
     n.size.h = fixed(38.0);
     n.style.fill = Some(fills);
-    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size = 14.0; s.weight = 600; s.color = rustam_tree::Color { r: 255, g: 255, b: 255, a: 255 }; } }
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size = 14.0; s.weight = 600; s.color = rustam_style::Role::TextOnStrong.color(); } }
     n
 }
 pub fn button(count: usize, open: bool) -> Node {
@@ -515,7 +510,7 @@ pub fn row_badge(key: Key, count: usize) -> Node {
     n.style.padding = Edges { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 };
     n.style.radius = 9.0;
     n.style.fill = Some(Fills { normal: rustam_style::Role::Accent.color(), hover: None, pressed: None, disabled: None, selected: None });
-    n.children.push(text(key.child_text("ask-count"), format!("?{count}"), rustam_tree::Color { r: 0, g: 0, b: 0, a: 255 }, 11.0, false));
+    n.children.push(text(key.child_text("ask-count"), format!("?{count}"), rustam_style::Role::TextOnAccent.color(), 11.0, false));
     n
 }
 /// The row with the badge put before its right column (the dot or the time), or at its end in the rail.
@@ -588,7 +583,7 @@ impl Questions {
                     let mut send = text_button(send_one_key(id, q), &if sending { tr("Sending…") } else { tr("Send") });
                     send.size.w = button_w(); send.size.h = fixed(32.0);
                     send.behave.tooltip = Some(tr("Send the answer to this question only").into_owned());
-                    send.style.fill = Some(Fills { normal: SEND_BG, hover: Some(rustam_style::Role::ChosenHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+                    send.style.fill = Some(Fills { normal: rustam_style::Role::AskSend.color(), hover: Some(rustam_style::Role::ChosenHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
                     ring(&mut send, focus == Some(Spot::SendOne(k, q)));
                     let mut dismiss = text_button(dismiss_one_key(id, q), &tr("Dismiss"));
                     dismiss.size.w = button_w(); dismiss.size.h = fixed(32.0);
@@ -649,7 +644,7 @@ impl Questions {
         let all = left > 1;
         let sending = shown.sending.map(|(_, part)| part) == Some(Part::All);
         let label = match (sending, all) { (true, _) => tr("Sending…"), (false, true) => tr("Send all"), (false, false) => tr("Send") };
-        let mut send = big_button(send_key(id), &label, Fills { normal: SEND_ALL_BG, hover: Some(SEND_ALL_HOVER), pressed: Some(SEND_BG), disabled: None, selected: None });
+        let mut send = big_button(send_key(id), &label, Fills { normal: rustam_style::Role::AskSendAll.color(), hover: Some(rustam_style::Role::AskSendAllHover.color()), pressed: Some(rustam_style::Role::AskSend.color()), disabled: None, selected: None });
         send.behave.tooltip = Some(if all { trf("Send the answers to all {0} questions of this set (Ctrl+Enter)", &[&left]) } else { tr("Send the answer to the session (Ctrl+Enter)").into_owned() });
         ring(&mut send, focus == Some(Spot::Send(k)));
         let mut dismiss = big_button(dismiss_key(id), &if all { tr("Dismiss all") } else { tr("Dismiss") }, plain_fill());
@@ -704,7 +699,7 @@ impl Questions {
             let mut send = text_button(own_send_key(), &if sending { tr("Sending…") } else { tr("Send") });
             send.size.w = button_w(); send.size.h = fixed(32.0);
             send.behave.tooltip = Some(tr("Send your cards to the session as one message (Ctrl+Enter)").into_owned());
-            send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(rustam_style::Role::ChosenHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+            send.style.fill = Some(Fills { normal: rustam_style::Role::AskSend.color(), hover: Some(rustam_style::Role::ChosenHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             ring(&mut send, focus == Some(Spot::OwnSend));
             buttons.children.push(if sending { super::view::dimmed(send) } else { send });
         }

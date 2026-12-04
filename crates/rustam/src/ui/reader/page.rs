@@ -49,8 +49,6 @@ pub(super) fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (T
     (TextSpec { spans, wrap: true, ellipsis: false, selectable: false, caret: None }, body_at)
 }
 
-/// The colour under the selected text.
-const CHOSEN: Color = Color { r: 38, g: 79, b: 120, a: 255 };
 
 /// A paragraph of this many bytes of text or more is laid out on the reader's worker the first time it is measured: its first
 /// layout on the loop cost about 1.3 µs a byte of prose (26 ms for 18 KB, a stall as it came into the view, 26.11), and 2 to 9
@@ -455,7 +453,7 @@ impl Host {
         clipped.size.w = fill(); clipped.size.h = fixed(BAR);
         clipped.children.push(bar(&controls));
         work.children.push(clipped);
-        work.style.fill.as_mut()?.normal = rgba(9, 13, 17);
+        work.style.fill.as_mut()?.normal = rustam_style::Role::WorkGround.color();
         if let Some(note) = note {
             let mut line = text_node(Key::from_text("reader-note"), note, rustam_style::Role::TextMuted.color(), 11.0, true);
             line.size.h = fixed(NOTE); line.style.padding = Edges { left: PAD, top: 4.0, right: PAD, bottom: 0.0 };
@@ -584,7 +582,7 @@ fn bar(c: &Controls) -> Node {
     field.style.radius = 5.0; field.style.padding.left = FIND_PAD;
     // The room on the right as on the left (a GTK entry's): the caret at the end of a text scrolled to it stands inside the frame.
     field.style.padding.right = FIND_PAD;
-    field.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: None, pressed: None, disabled: None, selected: None });
+    field.style.fill = Some(Fills { normal: rustam_style::Role::Field.color(), hover: None, pressed: None, disabled: None, selected: None });
     if searching { field.style.stroke = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 2.0 }); }
     // The old hub's field is a GTK search entry: the theme's magnifier before the text (`transcript_page.rs:40`).
     field.flex.gap = 6.0;
@@ -661,7 +659,7 @@ fn paragraph(para: &Para, gap: i32, scale: u32) -> Node {
             place.style.padding = Edges { left: logical(x, scale), top: logical(y, scale), right: 0.0, bottom: 0.0 };
             let mut mark = Node::new(key.child_text("chosen-box").child_number(i as u64), Kind::Col);
             mark.size.w = fixed(logical(w, scale)); mark.size.h = fixed(logical(h, scale));
-            mark.style.fill = Some(Fills { normal: CHOSEN, hover: None, pressed: None, disabled: None, selected: None });
+            mark.style.fill = Some(Fills { normal: rustam_style::Role::ReaderSelection.color(), hover: None, pressed: None, disabled: None, selected: None });
             place.children.push(mark);
             layer.children.push(place);
         }
@@ -676,7 +674,7 @@ fn paragraph(para: &Para, gap: i32, scale: u32) -> Node {
         let mut mark = Node::new(key.child_text("mark").child_number(i as u64), Kind::Col);
         mark.size.w = fixed(logical(w, scale)); mark.size.h = fixed(logical(h, scale));
         mark.style.radius = 2.0;
-        mark.style.fill = Some(Fills { normal: if current { rgba(190, 140, 30) } else { rgba(107, 84, 32) }, hover: None, pressed: None, disabled: None, selected: None });
+        mark.style.fill = Some(Fills { normal: if current { rustam_style::Role::FindCurrent.color() } else { rustam_style::Role::FindOther.color() }, hover: None, pressed: None, disabled: None, selected: None });
         layer.children.push(mark);
         n.children.push(layer);
     }

@@ -34,7 +34,7 @@ use super::{Holder, Ui};
 use super::markdown::{self, Doc};
 use super::read_select::{CopyOf, Join, ReadSelect};
 use super::report::Right;
-use super::text::{MeasureCache, TextMeasure, rgba};
+use super::text::{MeasureCache, TextMeasure};
 use super::widgets::{fill, fixed, icon_button, panel, text};
 use crate::app::Cx;
 use crate::i18n::{tr, tr_key, trf};
@@ -281,11 +281,11 @@ fn chip_spec(sort: Sort, on: bool, count: usize) -> TextSpec {
 }
 /// The words of the note line (why a click found no place), wrapped whole.
 fn note_spec(note: &str) -> TextSpec {
-    TextSpec { spans: vec![Span { text: note.to_owned(), color: rgba(230, 170, 90), size: 12.0, weight: 400, italic: false, image: None, family: None }], wrap: true, ellipsis: false, selectable: false, caret: None }
+    TextSpec { spans: vec![Span { text: note.to_owned(), color: rustam_style::Role::ChatNote.color(), size: 12.0, weight: 400, italic: false, image: None, family: None }], wrap: true, ellipsis: false, selectable: false, caret: None }
 }
 /// The plate under a message: the owner's turns stand out from the rest.
 fn plate_of(sort: Sort) -> rustam_tree::Color {
-    match sort { Sort::You => rgba(16, 42, 58), Sort::Claude => rgba(24, 29, 34), _ => rgba(18, 21, 24) }
+    match sort { Sort::You => rustam_style::Role::ChatPlateYou.color(), Sort::Claude => rustam_style::Role::ChatPlateClaude.color(), _ => rustam_style::Role::ChatPlateOther.color() }
 }
 
 impl Chat {
@@ -577,7 +577,7 @@ impl Chat {
         button.flex.align = Align::Center;
         button.style.radius = 12.0;
         button.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 };
-        button.style.fill = Some(Fills { normal: rgba(32, 74, 110), hover: Some(rgba(42, 92, 136)), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+        button.style.fill = Some(Fills { normal: rustam_style::Role::ChatButton.color(), hover: Some(rustam_style::Role::ChatButtonHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(tr("Go to the newest message").into_owned()), ..Behave::default() };
         button.children.push(text(newer_key().child_text("label"), words, rustam_style::Role::Text.color(), 12.0, false));
         line.children.push(button);
@@ -639,7 +639,7 @@ impl Chat {
                     let mut plate = Node::new(key.child_text("plate-box").child_number(i as u64), Kind::Col);
                     plate.size.w = fixed(logical(p.w, scale)); plate.size.h = fixed(logical(p.h, scale));
                     plate.style.radius = if p.block { 4.0 } else { 3.0 };
-                    plate.style.fill = Some(Fills { normal: if p.block { rgba(13, 16, 19) } else { rgba(40, 46, 52) }, hover: None, pressed: None, disabled: None, selected: None });
+                    plate.style.fill = Some(Fills { normal: if p.block { rustam_style::Role::CodeBlock.color() } else { rustam_style::Role::CodeInline.color() }, hover: None, pressed: None, disabled: None, selected: None });
                     layer.children.push(plate);
                     stack.children.push(layer);
                 }
