@@ -11,6 +11,7 @@
 1 older report ↓	1 старіший звіт ↓
 1 question from {0}	1 питання від {0}
 1 running session was started by an older rustam and will not be shown by {0} until it is ended and resumed. It keeps running.	1 працююча сесія запущена старішим rustam і не буде показана в {0}, доки її не завершать і не відновлять. Вона продовжує працювати.
+1 session runs in it. Its program stops; the conversation stays and can be resumed.	У ньому працює 1 сесія. Її програма зупиниться; розмова залишиться, її можна продовжити.
 5h	5 год
 A developer build installed by xtask ({0}).	Збірка для розробника, встановлена через xtask ({0}).
 A project is working	Проєкт працює
@@ -61,6 +62,9 @@ Claude+GPT Week	Claude+GPT, тиждень
 Clear	Очистити
 Click: show in the terminal. Shift+drag: select the text	Клік: показати в терміналі. Shift+перетягування: позначити текст
 Close	Закрити
+Close all	Закрити всі
+Close all sessions	Закрити всі сесії
+Close all sessions of {0}?	Закрити всі сесії проєкту {0}?
 Close its sessions first	Спершу закрийте його сесії
 Close program	Закрити програму
 Close the session first	Спершу закрийте сесію
@@ -381,6 +385,7 @@ Session exited with code {0}	Сесія завершилася з кодом {0}
 Session killed by signal {0}	Сесію вбито сигналом {0}
 Sessions	Сесії
 Sessions open, work finished	Сесії відкриті, роботу завершено
+Sessions that cannot be closed now: {0} ({1})	Сесій, які зараз не можна закрити: {0} ({1})
 Set aside and start empty	Відкласти й почати з порожнього
 Set the project registry aside?	Відкласти реєстр проєктів?
 Settings	Налаштування
@@ -608,6 +613,7 @@ your messages	ваші повідомлення
 {0} running sessions were started by an older rustam and will not be shown by {1} until they are ended and resumed. They keep running.	Працюючих сесій, запущених старішим rustam: {0}. {1} не покаже їх, доки їх не завершать і не відновлять. Вони продовжують працювати.
 {0} runs on to the fence ({1} GB): there the kernel stops it	{0} працює до межі ({1} ГБ): там ядро його зупинить
 {0} runs on to the fence: there the kernel stops it	{0} працює до межі: там ядро його зупинить
+{0} sessions run in it. Their programs stop; the conversations stay and can be resumed.	У ньому працює сесій: {0}. Їхні програми зупиняться; розмови залишаться, їх можна продовжити.
 {0} unreadable copies	нечитабельних копій: {0}
 {0} {1}% of its limit ({2}% of the week)	{0} {1}% свого ліміту ({2}% тижня)
 {0}% remaining	залишилось {0}%

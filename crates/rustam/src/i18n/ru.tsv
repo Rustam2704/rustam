@@ -11,6 +11,7 @@
 1 older report ↓	1 старый отчёт ↓
 1 question from {0}	1 вопрос от {0}
 1 running session was started by an older rustam and will not be shown by {0} until it is ended and resumed. It keeps running.	1 работающая сессия запущена более старым rustam и не будет показана в {0}, пока её не завершат и не возобновят. Она продолжает работать.
+1 session runs in it. Its program stops; the conversation stays and can be resumed.	В нём работает 1 сессия. Её программа остановится; разговор останется, его можно продолжить.
 5h	5 ч
 A developer build installed by xtask ({0}).	Сборка для разработчика, установленная через xtask ({0}).
 A project is working	Проект работает
@@ -61,6 +62,9 @@ Claude+GPT Week	Claude+GPT, неделя
 Clear	Очистить
 Click: show in the terminal. Shift+drag: select the text	Щелчок: показать в терминале. Shift+перетаскивание: выделить текст
 Close	Закрыть
+Close all	Закрыть все
+Close all sessions	Закрыть все сессии
+Close all sessions of {0}?	Закрыть все сессии проекта {0}?
 Close its sessions first	Сначала закройте его сессии
 Close program	Закрыть программу
 Close the session first	Сначала закройте сессию
@@ -381,6 +385,7 @@ Session exited with code {0}	Сессия завершилась с кодом {
 Session killed by signal {0}	Сессия убита сигналом {0}
 Sessions	Сессии
 Sessions open, work finished	Сессии открыты, работа закончена
+Sessions that cannot be closed now: {0} ({1})	Сессий, которые сейчас нельзя закрыть: {0} ({1})
 Set aside and start empty	Отложить и начать с пустого
 Set the project registry aside?	Отложить реестр проектов?
 Settings	Настройки
@@ -608,6 +613,7 @@ your messages	ваши сообщения
 {0} running sessions were started by an older rustam and will not be shown by {1} until they are ended and resumed. They keep running.	Работающих сессий, запущенных более старым rustam: {0}. {1} не покажет их, пока их не завершат и не возобновят. Они продолжают работать.
 {0} runs on to the fence ({1} GB): there the kernel stops it	{0} работает до предела ({1} ГБ): там ядро его остановит
 {0} runs on to the fence: there the kernel stops it	{0} работает до предела: там ядро его остановит
+{0} sessions run in it. Their programs stop; the conversations stay and can be resumed.	В нём работает сессий: {0}. Их программы остановятся; разговоры останутся, их можно продолжить.
 {0} unreadable copies	нечитаемых копий: {0}
 {0} {1}% of its limit ({2}% of the week)	{0} {1}% своего лимита ({2}% недели)
 {0}% remaining	осталось {0}%

@@ -199,10 +199,8 @@ impl Ui {
 
     // ---- a project ----
 
-    /// The tabs of this window in the project: running and ended sessions, cards of dead tabs, readers.
-    fn project_has_tabs(&self, id: u64) -> bool {
-        self.model.sessions.iter().any(|s| s.project_id == id && (s.terminal.is_some() || s.card.is_some() || self.model.readers.contains(&s.id)))
-    }
+    /// The project has tabs in this window (`Model::project_tabs`).
+    fn project_has_tabs(&self, id: u64) -> bool { self.model.project_tabs(id).next().is_some() }
     /// "Delete…" of a project (its menu, the page's button): without the right, why; with open tabs, "Close its sessions
     /// first"; a project the store will not delete, its reason (no question, as the original); otherwise the question.
     /// `look`: the script opens the question to be seen, without the checks (the answer checks everything again).

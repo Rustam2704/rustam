@@ -36,6 +36,8 @@ pub enum Act {
     Close, ContinueNew, Rename, MoveTo,
     Resume, Read, Fork, SendReference, ShowLocation,
     Attach, StopJob, Delete,
+    /// "Close all sessions" of a project: every tab of the project in this window closes as its own Close does.
+    CloseAll,
     /// One live session of the page's "Send to session" list (its row): the reference of the menu's project goes there.
     SendTo(u64),
     /// The items of the menu of the window's header (`header_menu.rs`).
@@ -172,7 +174,8 @@ fn move_to(s: &SessionRow, rights: Rights) -> Item {
 /// the conversation of a saved row is known; a background job has its id.
 /// `unreadable`: the registry file cannot be read (`Model::registry_unreadable`): the writers of the registry are dimmed
 /// and say why (`registry::UNREADABLE_OFF`).
-fn project_items(p: &ProjectRow, rights: Rights, unreadable: bool) -> Vec<Item> {
+/// `tabs`: the project has tabs in this window (`Model::project_tabs`), which "Close all sessions" closes.
+fn project_items(p: &ProjectRow, rights: Rights, unreadable: bool, tabs: bool) -> Vec<Item> {
     let (known, writable) = (!p.dir.as_os_str().is_empty(), rights.write);
     let writer = |label, act, works| registry_item(label, act, works, writable, unreadable);
     vec![
@@ -183,6 +186,7 @@ fn project_items(p: &ProjectRow, rights: Rights, unreadable: bool) -> Vec<Item> 
         item(tr_key("Copy path"), Act::CopyPath, known),
         item(tr_key("Copy reference"), Act::CopyReference, known),
         writer(tr_key("Icon…"), Act::Icon, writable && known),
+        item(tr_key("Close all sessions"), Act::CloseAll, tabs),
         delete_item(known, rights),
     ]
 }
@@ -231,7 +235,7 @@ fn background_items(b: &BgRow) -> Vec<Item> {
 /// The items of the row `target` stands for in `model`; `None` when the row is not there (or has no menu).
 pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Item>> {
     match target {
-        Target::Project(id) => model.projects.iter().find(|p| p.id == id).map(|p| project_items(p, rights, model.registry_unreadable.is_some())),
+        Target::Project(id) => model.projects.iter().find(|p| p.id == id).map(|p| project_items(p, rights, model.registry_unreadable.is_some(), model.project_tabs(id).next().is_some())),
         Target::Session(id) => model.sessions.iter().find(|s| s.id == id).and_then(|s| session_items(s, model.readers.contains(&s.id), rights, model.registry_unreadable.is_some())),
         Target::Background(id) => model.background.iter().find(|b| b.id == id).map(background_items),
         // Made by its owner from the window's state (`header_items`), not from the model.
@@ -594,6 +598,7 @@ impl Ui {
             (Act::ShowLocation, Target::Session(id)) => self.show_location(id, cx),
             (Act::Delete, Target::Session(_)) => self.ask_delete(target, cx),
             (Act::Delete, Target::Project(id)) => { self.ask_delete_project(id, false, cx); }
+            (Act::CloseAll, Target::Project(id)) => self.ask_close_project(id, cx),
             (Act::StopJob, Target::Background(id)) => self.stop_background(id, cx),
             (Act::Rename, Target::Session(id)) => {
                 let Some(name) = self.model.sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()) else { return };
@@ -854,15 +859,15 @@ mod tests {
         let mut r = rig("eight");
         let (x, y) = centre(&r, project_key(0));
         right_click(&mut r, x, y);
-        assert!(r.ui.menu.is_some() && rows(&r) == 8);
+        assert!(r.ui.menu.is_some() && rows(&r) == 9);
         assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))));
         let menu = r.ui.laid.get(menu_key()).unwrap();
         assert!(menu.overlay.is_some_and(|o| o.modal), "a branch of the tree over the root, not a window of its own");
         assert!(r.ui.laid.get(item_key(2)).is_some_and(|i| !i.behave.disabled), "Open folder works");
         assert!(r.ui.laid.get(item_key(0)).is_some_and(|i| i.behave.disabled), "Pin waits for the registry");
         let labels: Vec<_> = r.ui.menu.as_ref().unwrap().items.iter().map(|i| i.label).collect();
-        assert_eq!(labels, ["Pin", "Archive", "Open folder", "New project here…", "Copy path", "Copy reference", "Icon…", "Delete…"]);
-        assert!(r.ui.menu.as_ref().unwrap().items[7].danger);
+        assert_eq!(labels, ["Pin", "Archive", "Open folder", "New project here…", "Copy path", "Copy reference", "Icon…", "Close all sessions", "Delete…"]);
+        assert!(r.ui.menu.as_ref().unwrap().items[8].danger);
     }
     #[test]
     fn the_menu_has_the_size_the_item_rows_give_it() {
@@ -1085,7 +1090,7 @@ mod tests {
         assert_eq!(rows(&r), 10, "only the second menu is in the tree");
         let (x, y) = centre(&r, project_key(0));
         right_click(&mut r, x, y);
-        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 8);
+        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 9);
     }
     #[test]
     fn the_menu_goes_with_its_row() {
@@ -1188,7 +1193,7 @@ mod tests {
         assert!(parse_script("menu table 1").is_err() && parse_script("menu-item x").is_err());
         let mut r = rig("script");
         r.ui.run_script(ScriptAction::Menu(RowKind::Project, 0), &mut r.cx);
-        assert!(r.ui.menu.is_some() && rows(&r) == 8);
+        assert!(r.ui.menu.is_some() && rows(&r) == 9);
         r.ui.run_script(ScriptAction::MenuItem(4), &mut r.cx);
         assert!(r.ui.menu.is_none());
         assert_eq!(r.cx.take_copies().len(), 1);
@@ -1430,13 +1435,13 @@ mod tests {
     fn the_other_deletes_work_with_the_right_and_say_why_without_it() {
         let (mut r, calls) = conversations("delete-others", true, true);
         open_at(&mut r, project_key(0), 100, 100);
-        assert_eq!(r.ui.menu.as_ref().unwrap().items[7].act, Some(Act::Delete), "a project");
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[8].act, Some(Act::Delete), "a project");
         open_at(&mut r, session_key(1), 300, 200);
         assert_eq!(r.ui.menu.as_ref().unwrap().items[5].act, Some(Act::Delete), "an open session");
         r.ui.run_script(ScriptAction::MenuItem(5), &mut r.cx);
         assert!(r.ui.dialog.is_some() && calls.borrow().is_empty(), "the question first");
         let (mut r, _) = conversations("delete-others-off", true, false);
-        for (row, k) in [(project_key(0), 7), (session_key(1), 5)] {
+        for (row, k) in [(project_key(0), 8), (session_key(1), 5)] {
             open_at(&mut r, row, 100, 100);
             let item = r.ui.menu.as_ref().unwrap().items[k].clone();
             assert!(item.act.is_none() && item.why == Some(NO_DELETE));

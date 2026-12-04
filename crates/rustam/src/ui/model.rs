@@ -155,6 +155,10 @@ pub fn split_sections(projects: &[ProjectRow]) -> [Vec<usize>; 4] {
 }
 
 impl Model {
+    /// The tabs of this window in the project `id`: running and ended sessions, cards of dead tabs, readers.
+    pub fn project_tabs(&self, id: u64) -> impl Iterator<Item = &SessionRow> {
+        self.sessions.iter().filter(move |s| s.project_id == id && (s.terminal.is_some() || s.card.is_some() || self.readers.contains(&s.id)))
+    }
     pub fn loading() -> Self { Self { loading: true, ..Self::default() } }
     pub fn sample() -> Self {
         let projects: Vec<ProjectRow> = (0..40).map(|i| ProjectRow {
