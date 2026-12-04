@@ -597,7 +597,7 @@ the project is not in the list	проєкту немає в списку
 the question who is alive is already on its way	перевірка, які сесії живі, вже триває
 the session ended	сесія завершилася
 the session is gone	сесії більше немає
-the session has no conversation yetу сесії ще немає розмови
+the session has no conversation yet	у сесії ще немає розмови
 the session is closing	сесія закривається
 the session was not started	сесію не запущено
 the state of its program is not known yet	стан її програми ще невідомий
@@ -623,7 +623,7 @@ your messages	ваші повідомлення
 {0} not deleted: {1}	Не видалено ({0}): {1}
 {0} of them run. Their programs stop; the conversations stay and can be resumed.	З них працюють: {0}. Їхні програми зупиняться; розмови залишаться, їх можна продовжити.
 {0} will be deleted once closed.	Буде видалено після закриття: {0}.
-{0} commands heldУтримується команд: {0}
+{0} commands held	Утримується команд: {0}
 {0} copies ({1}) are removed for good.	Копій: {0} ({1}) буде видалено назавжди.
 {0} copies · {1} · {2}	копій: {0} · {1} · {2}
 {0} messages	Повідомлень: {0}

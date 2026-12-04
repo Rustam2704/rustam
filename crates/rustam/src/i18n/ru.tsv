@@ -597,7 +597,7 @@ the project is not in the list	проекта нет в списке
 the question who is alive is already on its way	проверка, какие сессии живы, уже идёт
 the session ended	сессия завершилась
 the session is gone	сессии больше нет
-the session has no conversation yetу сессии ещё нет разговора
+the session has no conversation yet	у сессии ещё нет разговора
 the session is closing	сессия закрывается
 the session was not started	сессия не запущена
 the state of its program is not known yet	состояние её программы пока неизвестно
@@ -623,7 +623,7 @@ your messages	ваши сообщения
 {0} not deleted: {1}	Не удалено ({0}): {1}
 {0} of them run. Their programs stop; the conversations stay and can be resumed.	Из них работают: {0}. Их программы остановятся; разговоры останутся, их можно продолжить.
 {0} will be deleted once closed.	Будет удалено после закрытия: {0}.
-{0} commands heldУдерживается команд: {0}
+{0} commands held	Удерживается команд: {0}
 {0} copies ({1}) are removed for good.	Копий: {0} ({1}) будут удалены навсегда.
 {0} copies · {1} · {2}	копий: {0} · {1} · {2}
 {0} messages	Сообщений: {0}
