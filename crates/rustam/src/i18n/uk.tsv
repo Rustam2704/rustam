@@ -160,6 +160,9 @@ Each is moved to {0} and disappears from /resume. A running session is closed fi
 Deleting is off: this window may not change the project list	Видалення вимкнено: це вікно не може змінювати список проєктів
 Details	Подробиці
 Discard	Відкинути
+Discard dictation	Відкинути диктування
+Dictate (or hold Space)	Диктувати (або утримувати пробіл)
+Stop and insert	Зупинити і вставити
 Disconnected: the window could not keep up with the output. Press Enter to reconnect	З’єднання розірвано: вікно не встигало за виводом. Натисніть Enter, щоб під’єднатися знову
 Disconnected: {0}. Press Enter to reconnect	З’єднання розірвано: {0}. Натисніть Enter, щоб під’єднатися знову
 Dismiss	Відхилити

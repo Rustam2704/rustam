@@ -205,6 +205,8 @@ impl Questions {
     pub(super) fn pretend_dictating(&mut self) { self.voice.pretend_running(); }
     /// A field that takes dictation as drawn: with the level line while Space is held in it (`Voice::with_meter`).
     pub(super) fn voice_meter(&self, session: &str, target: &VoiceTarget, field: Node) -> Node { self.voice.with_meter(session, target, field) }
+    /// The dictation button of a field, and «×» while a hold speaks into it (`Voice::buttons`).
+    pub(super) fn voice_buttons(&self, session: &str, target: &VoiceTarget) -> Vec<Node> { self.voice.buttons(session, target) }
     pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
     /// The session whose terminal the work area showed at the last layout: the one the right panel is for.
     pub(super) fn shown_session(&self) -> Option<&str> { self.shown.as_deref() }
@@ -581,7 +583,9 @@ impl Questions {
                     node.children.push(row);
                 }
                 let field = card.field.node(field_key(id, q), focus == Some(Spot::Field(k, q)), &tr(HINT), SIZE);
-                node.children.push(self.voice.with_meter(session, &voice::Target::Answer { set: id.clone(), question: q }, field));
+                let target = voice::Target::Answer { set: id.clone(), question: q };
+                node.children.push(self.voice.with_meter(session, &target, field));
+                node.children.push(self.voice.button_row(session, &target));
                 // The question's own pair, while it is not the set's last one: the pair under the set is then its only one.
                 if several {
                     let sending = shown.sending.map(|(_, part)| part) == Some(Part::One(q));
@@ -688,6 +692,7 @@ impl Questions {
             node.children.push(top);
             let field = card.field.node(own_field_key(n), focus == Some(Spot::Own(n)), &tr(OWN_HINT), SIZE);
             node.children.push(self.voice.with_meter(session, &voice::Target::Own(n), field));
+            node.children.push(self.voice.button_row(session, &voice::Target::Own(n)));
             section.children.push(node);
         }
         let mut buttons = Node::new(own_key().child_text("buttons"), Kind::Row);
@@ -749,6 +754,14 @@ pub enum Step {
     VoiceHold(usize),
     /// `ask-voice-heard LEVEL [TEXT]`: the running hold hears sound of LEVEL (0..1) and, with TEXT, has recognised it.
     VoiceHeard(f32, Option<String>),
+    /// `ask-voice-inert`: the holds that follow open no microphone and no connection (what they hear comes from `ask-voice-heard`).
+    VoiceInert,
+    /// `ask-mic S Q`, `ask-own-mic N`: a press on the dictation button of question Q of set S, or of the owner's card N.
+    Mic(usize, usize),
+    OwnMic(usize),
+    /// `ask-mic-discard S Q`, `ask-own-mic-discard N`: a press on the «×» beside it.
+    MicDiscard(usize, usize),
+    OwnMicDiscard(usize),
     /// `ask-show PATH`: the set of the JSON file comes for the shown session, as `rustam-ctl ask` gives it.
     Show(PathBuf),
 }
@@ -777,6 +790,11 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "ask-show" => Err("ask-show: PATH expected".into()),
         "ask-image" => numbers(3).map(|n| Step::Image(n[0], n[1], n[2])),
         "ask-voice-hold" => numbers(1).map(|n| Step::VoiceHold(n[0])),
+        "ask-voice-inert" => Ok(Step::VoiceInert),
+        "ask-mic" => numbers(2).map(|n| Step::Mic(n[0], n[1])),
+        "ask-own-mic" => numbers(1).map(|n| Step::OwnMic(n[0])),
+        "ask-mic-discard" => numbers(2).map(|n| Step::MicDiscard(n[0], n[1])),
+        "ask-own-mic-discard" => numbers(1).map(|n| Step::OwnMicDiscard(n[0])),
         "ask-voice-heard" => {
             let (level, text) = rest.split_once(' ').map_or((rest, None), |(l, t)| (l, Some(t.to_owned())));
             level.parse::<f32>().map(|l| Step::VoiceHeard(l, text)).map_err(|_| "ask-voice-heard: LEVEL [TEXT] expected".to_owned())
@@ -1199,6 +1217,7 @@ impl Ui {
         if let Some(done) = self.chat_click(key, cx) { return Some(done); }
         if key == button_key() || key == close_key() { return Some(self.ask_toggle(cx)); }
         let session = self.questions.shown.clone()?;
+        if let Some(done) = self.mic_click(&session, key, cx) { return Some(done); }
         if let Some((paths, at)) = self.questions.image_at(&session, key) { self.gallery_open(paths, at, cx); return Some(true); }
         let spot = self.questions.spot_of(&session, key)?;
         Some(self.ask_activate(spot, cx))
@@ -1366,6 +1385,11 @@ impl Ui {
                 self.voice_hold_inert(&session, voice::Target::Own(n), cx);
                 true
             }
+            Step::VoiceInert => { self.questions.voice.inert(); true }
+            Step::Mic(k, q) => self.script_mic(self.questions.target_of_answer(k, q), false, cx),
+            Step::MicDiscard(k, q) => self.script_mic(self.questions.target_of_answer(k, q), true, cx),
+            Step::OwnMic(i) => self.script_mic(self.own_number(i).map(voice::Target::Own), false, cx),
+            Step::OwnMicDiscard(i) => self.script_mic(self.own_number(i).map(voice::Target::Own), true, cx),
             Step::VoiceHeard(level, text) => {
                 self.questions.voice.heard(rustam_voice::Event::Level(level));
                 if let Some(text) = text { self.questions.voice.heard(rustam_voice::Event::Interim(text)); }
@@ -2461,6 +2485,95 @@ mod tests {
         space(&mut r, true, true);
         r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
         assert_eq!(log.borrow().last().map(String::as_str), Some("release"));
+    }
+
+    fn lit(r: &Rig, target: &voice::Target) -> bool {
+        r.ui.questions.voice.buttons("s1", target).first().and_then(|b| b.style.fill.as_ref().map(|f| f.normal == ACCENT)).unwrap_or(false)
+    }
+    fn tip(r: &Rig, target: &voice::Target) -> Option<String> { r.ui.questions.voice.buttons("s1", target).first().and_then(|b| b.behave.tooltip.clone()) }
+
+    #[test]
+    fn the_button_under_a_field_starts_a_hold_and_its_second_press_inserts_the_words() {
+        let (mut r, root, _) = window("ask-mic-button");
+        let id = ask(&mut r, &root, "s1", &input());
+        let log = r.ui.questions.voice.fake();
+        let target = voice::Target::Answer { set: id.clone(), question: 2 };
+        assert!(!r.ui.ask_keys(), "the keyboard is not in the panel");
+        assert_eq!((lit(&r, &target), tip(&r, &target).as_deref()), (false, Some("Dictate (or hold Space)")));
+        assert!(r.ui.laid.get(target.mic_key()).is_some() && r.ui.laid.get(target.discard_key()).is_none(), "the button is there at rest, its cross is not");
+        click(&mut r, target.mic_key());
+        assert_eq!(log.borrow().len(), 1, "a press starts the hold: {:?}", log.borrow());
+        assert!(log.borrow()[0].starts_with("start"));
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Field(0, 2)), "the keyboard is in the button's field");
+        assert_eq!(field(&r).editor.preedit().map(|(t, _)| t), Some("…"), "the field is listening");
+        assert_eq!((lit(&r, &target), tip(&r, &target).as_deref()), (true, Some("Stop and insert")), "the button is lit and says what the next press does");
+        assert!(r.ui.laid.get(target.discard_key()).is_some(), "the cross is drawn while it listens");
+        said(&mut r, rustam_voice::Event::Interim("привет".into()));
+        assert_eq!(field(&r).editor.preedit().map(|(t, _)| t), Some("привет"));
+        click(&mut r, target.mic_key());
+        assert_eq!(log.borrow().last().map(String::as_str), Some("release"), "the second press releases it");
+        click(&mut r, target.mic_key());
+        assert_eq!(log.borrow().iter().filter(|l| l.starts_with("start")).count(), 1, "a press while the last words are awaited starts nothing");
+        assert_eq!(field(&r).text(), "", "and nothing is inserted before the service says its last words");
+        said(&mut r, rustam_voice::Event::Done(Some("привет мир".into())));
+        assert_eq!(field(&r).text(), "привет мир");
+        assert_eq!(field(&r).editor.preedit(), None);
+        assert!(r.ui.questions.list("s1")[0].dirty, "the draft has changed");
+        assert_eq!((lit(&r, &target), r.ui.laid.get(target.discard_key()).is_some()), (false, false), "the button is at rest again");
+        assert!(r.ui.ask_keys(), "the field keeps the keyboard");
+    }
+
+    #[test]
+    fn the_cross_beside_the_button_discards_the_hold_and_the_button_does_not_take_the_keyboard_from_a_field() {
+        let (mut r, root, _) = window("ask-mic-discard");
+        let id = ask(&mut r, &root, "s1", &input());
+        let log = r.ui.questions.voice.fake();
+        let (first, last) = (voice::Target::Answer { set: id.clone(), question: 0 }, voice::Target::Answer { set: id.clone(), question: 2 });
+        click(&mut r, field_key(&id, 2));
+        click(&mut r, last.mic_key());
+        said(&mut r, rustam_voice::Event::Interim("heard".into()));
+        click(&mut r, last.discard_key());
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"), "the cross discards it");
+        assert_eq!((field(&r).text(), field(&r).editor.preedit()), (String::new(), None), "nothing is inserted and the preview is gone");
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Field(0, 2)), "the keyboard stayed in the field");
+        said(&mut r, rustam_voice::Event::Done(Some("late".into())));
+        assert_eq!(field(&r).text(), "", "a discarded hold's late text is not inserted");
+        assert!(r.ui.laid.get(last.discard_key()).is_none());
+        // The keyboard is in another field: the button of this one brings it here and the words go here.
+        click(&mut r, field_key(&id, 0));
+        click(&mut r, last.mic_key());
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Field(0, 2)), "the dictation goes into the button's own field");
+        // A button of another field while one listens: the first hold ends, the second begins.
+        click(&mut r, first.mic_key());
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Field(0, 0)));
+        assert_eq!(field(&r).editor.preedit(), None, "the field that listened before no longer does");
+        assert_eq!((lit(&r, &last), lit(&r, &first)), (false, true), "only the second button is lit");
+        // Esc discards a hold the button started, as it does a held key's.
+        key(&mut r, 0xff1b, None, Modifiers::default());
+        assert!(!lit(&r, &first), "Esc ended the hold");
+    }
+
+    #[test]
+    fn the_buttons_of_the_owners_own_cards_and_the_script_steps_press_the_same_buttons() {
+        let (mut r, _root, _) = window("ask-mic-own");
+        let log = r.ui.questions.voice.fake();
+        click(&mut r, button_key());
+        own_type(&mut r, 0, "note");
+        let n = r.ui.questions.own_cards("s1")[0].n;
+        let target = voice::Target::Own(n);
+        click(&mut r, target.mic_key());
+        assert!(log.borrow()[0].starts_with("start") && lit(&r, &target));
+        said(&mut r, rustam_voice::Event::Done(None));
+        assert!(!lit(&r, &target), "a hold that heard nothing ends");
+        for (text, step) in [("ask-mic 0 1", Step::Mic(0, 1)), ("ask-own-mic 0", Step::OwnMic(0)), ("ask-mic-discard 0 1", Step::MicDiscard(0, 1)), ("ask-own-mic-discard 0", Step::OwnMicDiscard(0)), ("ask-voice-inert", Step::VoiceInert)] {
+            assert_eq!(parse_step(text), Some(Ok(step)));
+        }
+        let before = log.borrow().len();
+        r.ui.script_ask(Step::OwnMic(0), &mut r.cx);
+        assert_eq!(log.borrow().len(), before + 1, "the script step is a press of the button");
+        r.ui.script_ask(Step::OwnMicDiscard(0), &mut r.cx);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"), "and its cross");
+        assert_eq!(r.ui.script_ask(Step::OwnMic(7), &mut r.cx), (0, 0), "a card that is not there has no button");
     }
 
     #[test]

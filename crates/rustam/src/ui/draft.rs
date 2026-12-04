@@ -308,6 +308,8 @@ impl Ui {
             Some(t) if self.draft_box_has_text(t) => (trf("«{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)", &[&t.name]), true),
             Some(t) => (trf("Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide", &[&t.name]), true),
         };
+        // The dictation button first, so it keeps its place whatever the status line says; «×» while a hold runs.
+        if let Some(t) = &target { foot.children.extend(self.questions.voice_buttons(&t.session, &VoiceTarget::Draft)); }
         let mut line = text(panel_key().child_text("status"), status, MUTED, 12.0, true);
         line.size.w = fill();
         foot.children.push(line);
@@ -349,6 +351,14 @@ impl Ui {
         if key == strip_key() || key == head_key() { return Some(self.draft_toggle()); }
         if key == send_key() { return Some(self.draft_send(true, cx)); }
         if key == insert_key() { return Some(self.draft_send(false, cx)); }
+        let discard = key == VoiceTarget::Draft.discard_key();
+        if discard || key == VoiceTarget::Draft.mic_key() {
+            let session = self.draft_target()?.session;
+            // The hold speaks into the editor, which has the keyboard from now on.
+            if !discard { self.give_keys(Holder::Draft); }
+            self.voice_press(&session, VoiceTarget::Draft, discard, cx);
+            return Some(true);
+        }
         None
     }
     /// The pointer on the panel (its edge, its editor), the keys, the paste and the input method while the editor has the
@@ -532,6 +542,11 @@ impl Ui {
                 self.voice_hold_inert(&target.session, VoiceTarget::Draft, cx);
                 true
             }
+            // The click on the editor's dictation button (or its «×»), by the key the real click has.
+            Step::Mic | Step::MicDiscard => {
+                let key = if step == Step::Mic { VoiceTarget::Draft.mic_key() } else { VoiceTarget::Draft.discard_key() };
+                self.laid.get(key).is_some() && self.draft_click(key, cx).is_some()
+            }
         };
         if changed { self.rebuild(cx) } else { (0, 0) }
     }
@@ -540,14 +555,17 @@ impl Ui {
 /// The steps of `--script`: `draft-toggle` (the strip's click), `draft TEXT` (the panel opens, the editor takes the keyboard
 /// and the text is put at the caret, `\n` a new line), `draft-lines N` (N long lines pasted), `draft-send`, `draft-insert`,
 /// `draft-height H` (logical points), `draft-voice-hold` (Space held in the editor with no microphone and no connection: what
-/// it hears comes from `ask-voice-heard`).
+/// it hears comes from `ask-voice-heard`), `draft-mic` and `draft-mic-discard` (a press on the editor's dictation button and
+/// on the «×» beside it; `ask-voice-inert` first opens no microphone).
 #[derive(Clone, Debug, PartialEq)]
-pub enum Step { Toggle, Type(String), Paste(String), Lines(usize), Send, Insert, Height(f32), VoiceHold }
+pub enum Step { Toggle, Type(String), Paste(String), Lines(usize), Send, Insert, Height(f32), VoiceHold, Mic, MicDiscard }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
     match part {
         "draft-toggle" => return Some(Ok(Step::Toggle)),
         "draft-voice-hold" => return Some(Ok(Step::VoiceHold)),
+        "draft-mic" => return Some(Ok(Step::Mic)),
+        "draft-mic-discard" => return Some(Ok(Step::MicDiscard)),
         "draft-send" => return Some(Ok(Step::Send)),
         "draft-insert" => return Some(Ok(Step::Insert)),
         _ => {}
@@ -835,5 +853,44 @@ mod tests {
         r.ui.voice_mut().push(rustam_voice::Event::Done(Some("lost".into())), false);
         r.ui.take_voice(&mut r.cx);
         assert_eq!(saved(&r, "s1").as_deref(), Some("hello big world"), "its late words go nowhere");
+    }
+
+    /// The button in the panel's foot dictates without a key held: a press starts, the next inserts, the cross discards.
+    #[test]
+    fn the_button_in_the_drafts_foot_starts_a_hold_the_second_press_inserts_and_the_cross_discards() {
+        let (mut r, _) = window("draft-mic");
+        let log = r.ui.voice_mut().fake();
+        click(&mut r, strip_key());
+        type_in(&mut r, "hello");
+        let preview = |r: &Rig| r.ui.drafts.fields.get("s1").and_then(|f| f.editor.preedit().map(|(p, _)| p.to_owned()));
+        let (mic, cross) = (VoiceTarget::Draft.mic_key(), VoiceTarget::Draft.discard_key());
+        assert!(r.ui.laid.get(mic).is_some() && r.ui.laid.get(cross).is_none(), "the button is in the foot, its cross is not");
+        // The keyboard is somewhere else: the press puts it in the editor.
+        r.ui.give_keys(Holder::Window);
+        assert!(!r.ui.draft_keys());
+        click(&mut r, mic);
+        assert!(r.ui.draft_keys(), "the editor has the keyboard");
+        assert!(log.borrow().first().is_some_and(|l| l.starts_with("start")), "{:?}", log.borrow());
+        assert_eq!(preview(&r).as_deref(), Some("…"), "listening");
+        assert!(r.ui.laid.get(cross).is_some(), "the cross is drawn while it listens");
+        click(&mut r, mic);
+        assert!(log.borrow().contains(&"release".to_string()), "the second press releases it");
+        r.ui.voice_mut().push(rustam_voice::Event::Done(Some("big world".into())), false);
+        r.ui.take_voice(&mut r.cx);
+        assert_eq!((saved(&r, "s1").as_deref(), preview(&r)), (Some("hello big world"), None), "the words at the caret, kept");
+        assert!(r.ui.laid.get(cross).is_none());
+        click(&mut r, mic);
+        r.ui.voice_mut().push(rustam_voice::Event::Interim("gone".into()), false);
+        r.ui.take_voice(&mut r.cx);
+        click(&mut r, cross);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"), "the cross discards the hold");
+        assert_eq!((saved(&r, "s1").as_deref(), preview(&r)), (Some("hello big world"), None), "nothing is inserted");
+        assert!(r.ui.draft_keys(), "the editor keeps the keyboard");
+        for (text, step) in [("draft-mic", Step::Mic), ("draft-mic-discard", Step::MicDiscard)] { assert_eq!(parse_step(text), Some(Ok(step))); }
+        let before = log.borrow().len();
+        r.ui.run_script(ScriptAction::Draft(Step::Mic), &mut r.cx);
+        assert_eq!(log.borrow().len(), before + 1, "the script step is a press of the button");
+        r.ui.run_script(ScriptAction::Draft(Step::MicDiscard), &mut r.cx);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"));
     }
 }

@@ -160,6 +160,9 @@ Each is moved to {0} and disappears from /resume. A running session is closed fi
 Deleting is off: this window may not change the project list	Удаление отключено: это окно не может менять список проектов
 Details	Подробности
 Discard	Отбросить
+Discard dictation	Отбросить диктовку
+Dictate (or hold Space)	Диктовать (или удерживать пробел)
+Stop and insert	Остановить и вставить
 Disconnected: the window could not keep up with the output. Press Enter to reconnect	Соединение разорвано: окно не успевало за выводом. Нажмите Enter, чтобы подключиться снова
 Disconnected: {0}. Press Enter to reconnect	Соединение разорвано: {0}. Нажмите Enter, чтобы подключиться снова
 Dismiss	Отклонить
