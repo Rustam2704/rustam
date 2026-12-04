@@ -43,11 +43,18 @@ fn ctrl_click_ticks_and_unticks_rows_and_the_shown_row_stays() {
     run(&mut r, "ctrl-click-session 3");
     assert_eq!(ticked(&r), vec![5, 7], "the same row again takes it out");
     let node = |id: u64| r.ui.laid.get(session_key(id)).unwrap_or_else(|| panic!("row {id} is not laid out"));
-    assert!(node(5).behave.selected && node(7).behave.selected, "a ticked row is lit as the chosen one");
+    assert!(!node(5).behave.selected && !node(7).behave.selected, "a ticked row does not take the fill of the shown row");
+    assert_eq!(node(5).fill, Some(rustam_style::Role::Hover.color()), "it has its own fill");
     assert!(node(4).behave.selected, "the shown row keeps its fill");
     assert!(r.ui.laid.get(strip_key(5)).is_some() && r.ui.laid.get(strip_key(7)).is_some(), "a ticked row has the strip");
-    assert!(r.ui.laid.get(strip_key(4)).is_none(), "the shown row beside a set has none");
-    assert!(!node(6).behave.selected && r.ui.laid.get(strip_key(6)).is_none(), "an untouched row is plain");
+    assert!(r.ui.laid.get(check_key(5)).is_some() && r.ui.laid.get(check_key(7)).is_some(), "a ticked row has the tick");
+    assert!(r.ui.laid.get(strip_key(4)).is_none() && r.ui.laid.get(check_key(4)).is_none(), "the shown row beside a set has neither");
+    assert!(!node(6).behave.selected && r.ui.laid.get(strip_key(6)).is_none() && r.ui.laid.get(check_key(6)).is_none(), "an untouched row is plain");
+    // a row both shown and ticked: the fill of the shown row, and the strip and the tick
+    run(&mut r, "ctrl-click-session 1");
+    assert_eq!(ticked(&r), vec![4, 5, 7]);
+    assert!(r.ui.laid.get(session_key(4)).unwrap().behave.selected, "shown and ticked: the fill of the shown row");
+    assert!(r.ui.laid.get(strip_key(4)).is_some() && r.ui.laid.get(check_key(4)).is_some(), "and the strip and the tick");
 }
 
 /// Shift+click ticks the rows from the anchor to the clicked one in the order of the column; the anchor is the shown row
@@ -129,6 +136,25 @@ fn a_row_that_left_the_list_leaves_the_set_with_the_new_model() {
     assert_eq!(ticked(&r), vec![4, 6]);
 }
 
+/// A section folded away takes its ticked rows out of the set, at the fold itself; a row scrolled out of view stays in it.
+#[test]
+fn folding_a_section_takes_its_rows_out_of_the_set() {
+    let mut r = window("ms-fold");
+    run(&mut r, "ctrl-click-session 1;ctrl-click-session 2;ctrl-click-session 4;ctrl-click-session 5");
+    assert_eq!(ticked(&r), vec![4, 5, 7, 8]);
+    run(&mut r, "sessions-toggle");
+    assert_eq!(ticked(&r), vec![4, 5],"the saved rows went with their fold");
+    run(&mut r, "open-toggle");
+    assert!(ticked(&r).is_empty(), "the open rows went with theirs");
+    run(&mut r, "open-toggle;sessions-toggle");
+    assert!(ticked(&r).is_empty(), "unfolding does not bring them back");
+    // by the click on the header, as the owner folds
+    run(&mut r, "ctrl-click-session 1;ctrl-click-session 4");
+    assert_eq!(ticked(&r), vec![4, 7]);
+    assert_eq!(r.ui.click_toggle(super::super::view::sessions_header_key()), Some(true));
+    assert_eq!(ticked(&r), vec![4]);
+}
+
 /// The right button on a ticked row of a set of two or more opens the menu of the set: "Close N sessions" with N the open tabs
 /// among them (no item without one), and the red "Delete N…". A row outside the set lets it go and opens its own menu; a set
 /// of one row keeps its row's own menu.
@@ -176,7 +202,7 @@ fn close_n_reaches_every_ticked_open_tab_and_no_other() {
     run(&mut r, "menu-item 0");
     let (title, body) = alert(&r);
     assert_eq!(title, "Close 2 sessions?");
-    assert!(body.starts_with("2 of them run."), "{body}");
+    assert_eq!(body, "• s4\n• s5\n\n2 of them run. Their programs stop; the conversations stay and can be resumed.");
     assert!(sent.borrow().is_empty() && ticked(&r) == vec![4, 5, 7], "nothing before the answer; Cancel would keep the set");
     assert!(r.ui.dialog_button(1, &mut r.cx));
     let mut asked: Vec<String> = sent.borrow().iter().map(|(id, w)| format!("{id} {w}")).collect();
@@ -189,6 +215,38 @@ fn close_n_reaches_every_ticked_open_tab_and_no_other() {
     r.ui.dialog_button(0, &mut r.cx);
     assert_eq!(ticked(&r), vec![1, 6]);
     assert_eq!(sent.borrow().len(), 2);
+}
+
+/// "Close N sessions" asks and names the rows also when none of them runs (their programs have ended), and closes only after
+/// the answer; with more than eight it counts the rest.
+#[test]
+fn close_n_asks_and_names_the_rows_when_none_runs() {
+    let mut r = window("ms-close-ended");
+    let mut model = r.ui.model.clone();
+    for s in &mut model.sessions { if let Some(own) = &mut s.own { own.state = Some(rustam_proto::ProgramState::Exited { code: Some(0), signal: None }); } }
+    r.ui.apply_model(model, &mut r.cx);
+    let sent: Rc<RefCell<Vec<String>>> = Rc::default();
+    let log = sent.clone();
+    r.ui.link.hooks.send = Some(Box::new(move |id, _| { log.borrow_mut().push(id.to_owned()); Ok(()) }));
+    run(&mut r, "ctrl-click-session 1;ctrl-click-session 2");
+    run(&mut r, "menu session 1;menu-item 0");
+    let (title, body) = alert(&r);
+    assert_eq!(title, "Close 2 sessions?");
+    assert_eq!(body, "• s4\n• s5", "the rows are named; nothing runs, so no word about running");
+    assert_eq!(ticked(&r), vec![4, 5], "nothing closed before the answer");
+    r.ui.dialog_button(0, &mut r.cx);
+    assert_eq!(ticked(&r), vec![4, 5], "Cancel keeps the set");
+    // more than eight rows: the rest are counted
+    let mut model = r.ui.model.clone();
+    let template = model.sessions[1].clone();
+    model.sessions.extend((20..30).map(|id| SessionRow { id, name: format!("s{id}"), terminal: Some(format!("s{id}")), claude: Some(format!("c{id}")), ..template.clone() }));
+    r.ui.apply_model(model, &mut r.cx);
+    for id in 20..30 { r.ui.marks_pick(id, Pick::Toggle); }
+    r.ui.ask_close_marked(&mut r.cx);
+    let (title, body) = alert(&r);
+    assert_eq!(title, "Close 12 sessions?");
+    assert_eq!(body.lines().filter(|l| l.starts_with("• ")).count(), 8);
+    assert!(body.ends_with("\nand 4 more"), "{body}");
 }
 
 /// "Delete N…" asks once and names the ticked rows (up to eight, then "and M more").

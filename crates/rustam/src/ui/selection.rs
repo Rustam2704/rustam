@@ -5,8 +5,8 @@
 //!
 //! Beside the chosen row stands the set of rows ticked for an act on all of them (Ctrl+click, Shift+click; the acts are
 //! `multisel.rs`): `ViewState::marks`, written only by the `marks_*` functions below. It lives within the shown project: another
-//! project empties it (`reselect`), and a model that has no more of a ticked row drops it from the set as the model is shown
-//! (`apply_model` → `marks_follow_model`), not by a later look.
+//! project empties it (`reselect`), and a model that has no more of a ticked row, or a fold that hides it, drops it from the
+//! set as the model is shown or the section folds (`apply_model`, `click_toggle` → `marks_follow_model`), not by a later look.
 use std::collections::BTreeSet;
 use super::Ui;
 use super::keyboard::Holder;
@@ -96,10 +96,13 @@ impl Ui {
     }
     /// Let the set go. True when there was one.
     pub(super) fn marks_clear(&mut self) -> bool { !std::mem::take(&mut self.state.marks).is_empty() }
-    /// A new model is shown: a row of the set that is not a row of the shown project in it any more leaves the set.
+    /// The set is checked against what the column lists, where the model or a fold of the column changes it (`apply_model`,
+    /// the folds of `click_toggle`): a row that is not a listed row of the shown project any more — gone from the model, or
+    /// under a section folded since — leaves the set. A row scrolled out of the view is still listed, so it stays.
     pub(super) fn marks_follow_model(&mut self) {
         let mut marks = std::mem::take(&mut self.state.marks);
-        let here = |id: u64| self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project);
+        let ring = session_ring(&self.model, &self.state);
+        let here = |id: u64| ring.contains(&id);
         marks.rows.retain(|id| here(*id));
         marks.anchor = marks.anchor.filter(|id| !marks.rows.is_empty() && here(*id));
         self.state.marks = marks;

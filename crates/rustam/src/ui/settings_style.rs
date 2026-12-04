@@ -478,7 +478,8 @@ impl Ui {
         self.set_style(&id, cx);
     }
     /// "New style…": the name is asked as "Rename…" asks one. The page closes (it keeps what its fields say) and comes back
-    /// with the new style chosen and its editor open (`style_create`).
+    /// after the question, whatever the answer: with the new style chosen and its editor open (`style_create`), or as it was
+    /// (Cancel, Esc, an empty name: `dialog_reacted`).
     fn style_ask_name(&mut self, cx: &mut Cx) {
         self.close_dialog(cx);
         self.open_dialog(Dialog::prompt(tr("New style"), tr("Name"), "", tr("Create"), DialogAct::NewStyle), cx);
@@ -699,6 +700,23 @@ mod tests {
         assert!(page(&ui).style.editable(), "the page is open again on the new style");
         assert!(ui.laid.get(swatch_key(0)).is_some(), "the editor is on the page");
         assert_eq!(page(&ui).style.list, [("my-style".to_owned(), "My Style".to_owned())]);
+    }
+
+    /// Cancel, Esc and an empty name leave the settings page open again, as the answer does, and make no style.
+    #[test]
+    fn new_style_cancelled_leaves_the_settings_page_open() {
+        let (mut ui, mut cx, _dir) = page_rig("new-cancel", &[]);
+        for how in 0..3 {
+            assert_eq!(ui.style_clicked(new_key(), &mut cx), Some(true));
+            assert!(matches!(&ui.dialog, Some(Dialog::Prompt { .. })), "the question stands in the page's place");
+            match how {
+                0 => { ui.dialog_button(0, &mut cx); }
+                1 => key_event(&mut ui, &mut cx, 0xff1b),
+                _ => ui.dialog_reacted(Reaction::Run(DialogAct::NewStyle, Some("  ".into())), &mut cx),
+            }
+            assert!(matches!(ui.dialog, Some(Dialog::Settings(_))), "way {how}: the page is open again");
+        }
+        assert!(!ui.places.paths.config.join("styles").exists() || std::fs::read_dir(ui.places.paths.config.join("styles")).unwrap().next().is_none(), "no style was made");
     }
 
     #[test]

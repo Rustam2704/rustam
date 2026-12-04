@@ -237,6 +237,8 @@ const PIN_H: f32 = 41.0;
 /// The room at each side of the project's path inside its hover plate. The page's column starts this much to the left of
 /// its text and every other row is inset by the same, so the path's text lines up with the project's badge above it.
 const PATH_PLATE_PAD: f32 = 4.0;
+/// The space between the path, the room left over and "Open folder" in the path's row.
+const PATH_ROW_GAP: f32 = 8.0;
 fn pin_button(pinned: bool, off: Option<&str>) -> Node {
     let mut n = super::theme_icons::with_symbol(button(pin_key(), "⚲", pinned, off), super::theme_icons::PIN);
     n.size.w = fixed(51.0); n.size.h = fixed(PIN_H); n.style.padding.left = 0.0;
@@ -339,7 +341,10 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     col.children.push(head);
     if let Some(phrase) = off { col.children.push(wrapped(off_key(), tr_known(phrase), rustam_style::Role::Warn.color(), 12.0)); }
 
-    let mut place = row("ov-place", 8.0);
+    // The row's gaps are nodes of their own (`room`): the plate's padding at the path's right is part of the 8 px between the
+    // path and what follows, so the text is cut where it was cut before the plate and not `PATH_PLATE_PAD` earlier.
+    let room = |name: &str, w: f32| { let mut n = Node::new(Key::from_text(name), Kind::Row); n.size.w = fixed(w); n };
+    let mut place = row("ov-place", 0.0);
     let mut path = text(path_key(), p.path.as_str(), rustam_style::Role::Accent.color(), 13.0, true);
     // The path takes the click (it copies itself), so under the pointer it gets the faint plate of a flat row; the plate
     // hugs the text (the room left over is the spacer's) and its padding is the page's `PATH_PLATE_PAD`, which the page's
@@ -351,9 +356,11 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     path.style.fill = Some(Fills { normal: super::reader::CLEAR, hover: Some(rustam_style::Role::RowHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: None });
     path.behave.click = true; path.behave.hover = true; path.behave.cursor = rustam_tree::Cursor::Arrow;
     place.children.push(path);
+    place.children.push(room("ov-place-room-path", PATH_ROW_GAP - PATH_PLATE_PAD));
     let mut spacer = Node::new(Key::from_text("ov-place-spacer"), Kind::Row);
     spacer.size.w = fill();
     place.children.push(spacer);
+    place.children.push(room("ov-place-room-folder", PATH_ROW_GAP));
     let no_folder = p.dir.as_os_str().is_empty().then_some(NO_FOLDER);
     // The old hub's "Open folder" is Dolphin's folder icon, 20 px, alone on a flat button (`project_page.rs:416-419`).
     place.children.push(flat_icon(folder_key(), super::theme_icons::FOLDER, "▭", 40.0, 20.0, &tr("Open folder"), no_folder));
@@ -1076,6 +1083,26 @@ mod tests {
         assert!(path.behave.click && path.behave.hover, "the path takes the pointer");
         let (path_at, badge_at) = (r.ui.laid.get(path_key()).expect("laid path").rect.x, r.ui.laid.get(Key::from_text("ov-icon")).expect("laid badge").rect.x);
         assert_eq!(path_at + PATH_PLATE_PAD as i32, badge_at, "the path's text stands where the badge's edge does");
+    }
+
+    /// A path too long for a narrow window is cut where it was cut before the plate under it: the text ends the width of the
+    /// gap (a row's 8) short of "Open folder", the plate's room is not taken from the text.
+    #[test]
+    fn a_long_path_in_a_narrow_window_keeps_all_the_room_it_had_without_the_plate() {
+        // Text is measured only with the font engine (`Cx::new` measures every text as empty).
+        if !std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        for width in [640, 900] {
+            let mut r = rig(true);
+            r.cx = crate::app::Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+            r.ui.model.projects[0].path = "/home/someone/projects/a/very/long/path/to/some/project/folder/that/is/much/too/long/for/a/narrow/window/at/all".into();
+            r.ui.resize(Size { w: width, h: 942 }, 120, &mut r.cx);
+            r.ui.rebuild(&mut r.cx);
+            let path = r.ui.laid.get(path_key()).expect("laid path");
+            let folder = r.ui.laid.get(folder_key()).expect("laid folder button");
+            let gap = rustam_tree::logical_px(8.0, 120);
+            // the text's right edge: the box's less the plate's padding, which the box's own room covers
+            let text_right = path.inner.x + path.inner.w;            assert_eq!(text_right, folder.rect.x - 2 * gap, "at {width}: the text ends where the path's box ended before the plate (both gaps of the row)");
+        }
     }
 
     #[test]
