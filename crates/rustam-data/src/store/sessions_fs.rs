@@ -283,7 +283,9 @@ fn trash_copy(session: &SessionMeta, source: &Path, sibling: &Path, base: &Path,
         let manifest = TrashManifest {
             id: session.id.clone(),
             cwd: session.cwd.clone(),
-            path: session.path.clone(),
+            // where the transcript really was (`validate` resolved a linked folder), not the name the scan happened to
+            // list it under: a restore refuses a path through a link, and one file can be listed through either
+            path: source.to_path_buf(),
             moved_to: moved_to.map(Path::to_path_buf),
             time: chrono::Utc::now(),
         };
@@ -359,6 +361,9 @@ fn move_validated(session: &SessionMeta, target: &Path, checked: &Validated,
     let _change = Change;
     let named = projects_root.join(encode(target));
     let dir = if fs::symlink_metadata(&named).is_ok() { real_transcript_dir(&named)? } else { named };
+    if source.parent().and_then(|p| fs::canonicalize(p).ok()).is_some_and(|from| fs::canonicalize(&dir).is_ok_and(|to| to == from)) {
+        return Err(io::Error::other(format!("Both projects keep their conversations in one folder ({}); there is nothing to move", dir.display())));
+    }
     let dest = dir.join(format!("{}.jsonl", session.id));
     let dest_sibling = dir.join(&session.id);
     if dest.exists() || dest_sibling.exists() { return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Session already exists in target")); }
@@ -874,6 +879,17 @@ mod tests {
         assert!(trashed.join("linked-id.jsonl").exists() && trashed.join("linked-id/tool.txt").exists());
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays");
         assert!(real.join("other-id.jsonl").exists(), "the other project's session stays");
+        // the trash keeps where the file really was, so the hub's restore (which refuses a path through a link) brings it back
+        let manifest: TrashManifest = serde_json::from_slice(&fs::read(trashed.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest.path, fs::canonicalize(&real).unwrap().join("linked-id.jsonl"));
+        let entry = crate::restore::list_in(&trash_root(&places)).entries.into_iter().next().unwrap();
+        crate::restore::restore_in(&entry, &projects).unwrap();
+        assert!(transcript.exists() && real.join("linked-id/tool.txt").exists(), "restored where it was");
+        // two projects that keep their conversations in one folder: nothing to move, said as such
+        let restored = super::super::index::parse_session(&transcript).unwrap();
+        set_old_mtime(&transcript);
+        let err = move_validated(&restored, &other, &checked(&transcript, &real.join("linked-id")), &projects, &trash_root(&places)).unwrap_err();
+        assert!(err.to_string().contains("in one folder"), "{err}");
         // a move into the linked project lands in the real folder, through the link
         let third = root.join("third"); fs::create_dir_all(&third).unwrap();
         fs::create_dir_all(projects.join(encode(&third))).unwrap();
