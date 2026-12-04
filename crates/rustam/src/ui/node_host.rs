@@ -400,6 +400,26 @@ mod tests {
     }
     fn button(x: f64, pressed: bool) -> InputEvent { InputEvent::PointerButton { x, y: 1.0, button: LEFT, pressed } }
     fn moved(x: f64) -> InputEvent { InputEvent::PointerMove { x, y: 1.0 } }
+    /// Decision for the session divider's terminal side (the window's side keeps its 12 pt reach, `touch.rs`,
+    /// `a_finger_near_a_divider_takes_it_sideways_scrolls_up_and_down_and_taps_the_row`): a finger that comes down inside the
+    /// terminal's rectangle, even 6 pt from the divider, is the terminal's from its Down until it lifts, wherever it moves, so
+    /// the divider is not taken from that side (the reach there is 0). A finger that came down outside is never the node's.
+    #[test]
+    fn a_finger_down_inside_the_terminal_next_to_the_divider_stays_the_terminals_when_it_goes_sideways() {
+        let touch = |id: i32, phase: TouchPhase, x: f64| InputEvent::Touch { id, phase, x, y: 400.0, time_ms: 0 };
+        let mut r = PointerRoute::default();
+        // the divider is at x = 0; the terminal lies right of it, so the Down 6 pt inside is the terminal's
+        assert!(r.route(&touch(0, TouchPhase::Down, 6.0), true, false).unwrap().node);
+        assert_eq!(r.touch_term, [0]);
+        // moved 40 pt sideways, across the divider's place: still the node's, the tree gets nothing
+        assert!(r.route(&touch(0, TouchPhase::Move, -34.0), false, false).unwrap().node);
+        assert!(r.route(&touch(0, TouchPhase::Up, -34.0), false, false).unwrap().node);
+        assert!(r.touch_term.is_empty(), "the lift lets it go");
+        // a finger that came down on the window's side (within its reach of the divider) is the window's all the way
+        assert!(!r.route(&touch(1, TouchPhase::Down, -6.0), false, false).unwrap().node);
+        assert!(r.touch_term.is_empty());
+        assert!(!r.route(&touch(1, TouchPhase::Move, 34.0), true, false).unwrap().node, "it does not become the node's on crossing");
+    }
     /// The one set of rules both windows route the pointer by: a held button keeps its side, an open menu takes the
     /// pointer, the node is told when the pointer leaves it for the tree, a finger is the node's from where it went down.
     #[test]
