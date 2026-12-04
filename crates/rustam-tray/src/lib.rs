@@ -137,6 +137,17 @@ fn retell<'l, D: 'l>(clock: &Rc<RefCell<Clock<'l, D>>>) {
     inner.send_frame();
 }
 
+/// The icon over the glow is made of `png` (`None`: the built-in one) from now on; the shown picture is sent again, the
+/// state, the glow and the clock stay as they are.
+fn redraw_icon<'l, D: 'l>(clock: &Rc<RefCell<Clock<'l, D>>>, png: Option<&[u8]>) {
+    let mut inner = clock.borrow_mut();
+    inner.painter = Painter::load_bytes(inner.painter.side(), png);
+    if let Some(shown) = inner.shown.as_mut() {
+        shown.frame = None;
+    }
+    inner.send_frame();
+}
+
 /// The deadline of a moving glow: it ends with the state (taken off the loop when the next state comes).
 fn arm<'l, D: 'l>(inner: &mut Clock<'l, D>, clock: &Rc<RefCell<Clock<'l, D>>>) {
     let Some(wait) = inner.wait() else { return };
@@ -210,12 +221,7 @@ impl<'l, D: 'l> Tray<'l, D> {
     /// The icon drawn over the glow is another picture now (`png`: a PNG file's bytes; `None` or bytes that do not decode:
     /// the built-in one). Only the picture changes: the shown state, its glow and its clock stay, and the picture is sent again.
     pub fn set_icon(&self, png: Option<&[u8]>) {
-        let mut inner = self.clock.borrow_mut();
-        inner.painter = Painter::load_bytes(inner.painter.side(), png);
-        if let Some(shown) = inner.shown.as_mut() {
-            shown.frame = None;
-        }
-        inner.send_frame();
+        redraw_icon(&self.clock, png);
     }
 
     /// The window's language changed: the shown state's tooltip is told again, in the new language (`translate`).
@@ -262,6 +268,24 @@ mod tests {
     }
 
     thread_local! { static SHOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+    #[test]
+    fn another_icon_is_sent_at_once_over_the_same_state_and_a_broken_one_is_the_built_in_one() {
+        let event_loop = EventLoop::<()>::try_new().unwrap();
+        let (clock, sent) = clock(&event_loop);
+        show(&clock, AppState::Done);
+        let built_in = sent.borrow().last().unwrap().0.clone();
+        let mut own = tiny_skia::Pixmap::new(96, 96).unwrap();
+        own.fill(tiny_skia::Color::from_rgba8(200, 30, 90, 255));
+        redraw_icon(&clock, Some(&own.encode_png().unwrap()));
+        assert_eq!(sent.borrow().len(), 2, "the picture goes again with the state unchanged");
+        assert_ne!(sent.borrow()[1].0, built_in, "it is the owner's icon");
+        assert_eq!(sent.borrow()[1].1, sent.borrow()[0].1, "the tooltip is the same");
+        redraw_icon(&clock, Some(b"not a png"));
+        assert_eq!(sent.borrow()[2].0, built_in, "a file that does not decode is the built-in icon, not a hole");
+        redraw_icon(&clock, None);
+        assert_eq!(sent.borrow()[3].0, built_in);
+    }
 
     #[test]
     fn a_new_language_tells_the_tooltip_again() {

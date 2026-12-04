@@ -464,6 +464,22 @@ mod tests {
         assert_eq!(initials("мой проект.v2 три"), "МП");
         assert_eq!(initials("--"), "?");
     }
+    /// What the cache made with the colours of a style (a letter plate's colour, a menu arrow's fill) is made again once
+    /// the style's generation is another: no entry of the old generation is shown.
+    #[test]
+    fn what_the_cache_made_of_colours_is_made_again_for_another_style() {
+        let mut cache = Cache::default();
+        let plate = |cache: &mut Cache| match cache.picture("dr-manhattan", None, 32) { Picture::Plate { color, .. } => *color, Picture::Pixels(_) => panic!("a plate") };
+        let before = plate(&mut cache);
+        let arrow = cache.arrow(Arrow::Up, 20, 10, 120).unwrap().data().to_vec();
+        let mut text = String::from("[base]\nraised = \"#FF0000\"\n[colors]\n");
+        for i in 1..=9 { text.push_str(&format!("plate_{i} = \"#010203\"\n")); }
+        rustam_style::set(rustam_style::Style::from_text("t", &text).0);
+        assert_ne!(before, [1, 2, 3]);
+        assert_eq!(plate(&mut cache), [1, 2, 3]);
+        assert_ne!(cache.arrow(Arrow::Up, 20, 10, 120).unwrap().data(), &arrow[..], "the arrow is in the new popup colour");
+        assert_eq!(cache.len(), 1, "only the new generation's picture is kept");
+    }
     #[test]
     fn the_colour_of_a_plate_is_stable_and_differs_between_names() {
         assert_eq!(plate_color("dr-manhattan"), plate_color("dr-manhattan"));

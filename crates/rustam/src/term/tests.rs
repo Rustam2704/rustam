@@ -21,6 +21,25 @@ fn sent(p: &mut Pane) -> &mut Vec<Message> {
     }
 }
 
+/// A new style: the node's core draws every row again with the palette of the moment, the picture kept from before is
+/// dropped, and the connected session is told the colours (`Colors`, as the hello gave them).
+#[test]
+fn a_new_style_redraws_the_core_and_tells_the_session_the_colours() {
+    let (mut p, mut cx) = pane();
+    p.core.take_frame();
+    assert!(!p.core.take_frame().full);
+    rustam_style::set(rustam_style::Style::from_text("t", "[terminal]\nbackground = \"#FFF5F8\"\n").0);
+    p.style_changed(&mut cx);
+    assert!(p.core.take_frame().full, "every row is drawn again");
+    let told: Vec<_> = sent(&mut p).iter().filter_map(|m| match m { Message::Colors(c) => Some(c.colors.clone()), _ => None }).collect();
+    assert_eq!(told, vec![palette::hello_colors()], "one Colors message with the colours of now");
+    // a node that is not connected keeps its words to itself: nothing is queued for a session that is not there
+    let (mut off, mut cx) = pane();
+    off.sink = Sink::Off;
+    off.style_changed(&mut cx);
+    assert!(off.core.take_frame().full);
+}
+
 fn push(p: &Pane, m: Message) {
     p.inbox.borrow_mut().push_back((p.generation, ConnEvent::Message(m)));
 }

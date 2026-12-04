@@ -258,6 +258,30 @@ mod tests {
         let fonts = Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap()));
         Cx::with_text(fonts, scale120, std::time::Instant::now()).measure_text(text, style)
     }
+    /// The style's `[shape] roundness` is the one factor of the corner radii of fills and strokes: 0 is square, 1 is as the
+    /// tree asks, 3 rounds three times as much (the painter reads it once when it is made, for the paint).
+    #[test]
+    fn the_styles_roundness_multiplies_the_corner_radius_of_a_fill_and_a_stroke() {
+        let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        // the alpha at the corner pixel (0, 0) and at (2, 2): a radius of 8 leaves (0, 0) clear and reaches (2, 2); a radius
+        // of 24 (three times 8) clears both; no radius covers the corner
+        let mut painted = |roundness: &str, stroke: bool| -> (u8, u8) {
+            rustam_style::set(rustam_style::Style::from_text("t", &format!("[shape]\nroundness = {roundness}\n")).0);
+            let mut data = vec![0u8; 40 * 40 * 4];
+            let mut canvas = Canvas::new(crate::app::Target { data: &mut data, w: 40, h: 40 }, &mut fonts, 120);
+            let mut players = Players::new(std::time::Instant::now(), std::sync::Arc::default());
+            let mut painter = CanvasPainter::new(&mut canvas, &mut players, None, None);
+            let rect = RectPx { x: 0, y: 0, w: 40, h: 40 };
+            let white = Color { r: 255, g: 255, b: 255, a: 255 };
+            if stroke { painter.stroke(rect, &Stroke { color: white, width: 2.0 }, 8.0, 1.0); } else { painter.fill(rect, white, 8.0, 1.0); }
+            drop(painter);
+            (data[3], data[(2 * 40 + 2) * 4 + 3])
+        };
+        let (square, as_asked, round) = (painted("0", false), painted("1", false), painted("3", false));
+        assert_eq!((square.0 > 0, as_asked.0, as_asked.1 > 0, round), (true, 0, true, (0, 0)), "fill: {square:?} {as_asked:?} {round:?}");
+        let (square, as_asked, round) = (painted("0", true), painted("1", true), painted("3", true));
+        assert_eq!((square.0 > 0, as_asked.0, as_asked.1 > 0, round), (true, 0, true, (0, 0)), "stroke: {square:?} {as_asked:?} {round:?}");
+    }
     /// At 1.4 the plate's initials and the stand-in glyph grow 1.4 times with the plate, not 1.4² (the engine applies the
     /// scale; the size handed to it is logical).
     #[test]

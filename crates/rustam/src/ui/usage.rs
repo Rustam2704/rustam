@@ -657,6 +657,20 @@ mod tests {
         usage.slots[Source::Codex.index()].reading = true;
         assert_eq!(usage.footer_text(), "Refreshing…");
     }
+    /// A new style: the ring's arcs and track are in the new colours, and the leaf's image source changed so the diff marks it.
+    #[test]
+    fn the_ring_is_made_again_in_the_colours_of_a_new_style() {
+        let mut usage = Usage::sample();
+        let (source, before) = (usage.picture.source(), usage.picture.pixmap(44).unwrap().data().to_vec());
+        let (style, _) = rustam_style::Style::from_text("t", "[colors]\nusage_track = \"#FF00FF\"\nusage_low = \"#00FFFF\"\nusage_mid = \"#00FFFF\"\nusage_high = \"#00FFFF\"\nusage_full = \"#00FFFF\"\n");
+        rustam_style::set(style);
+        usage.style_changed();
+        assert_ne!(usage.picture.source(), source);
+        assert_ne!(usage.picture.pixmap(44).unwrap().data(), &before[..]);
+        let renders = usage.picture.renders;
+        usage.picture.pixmap(44);
+        assert_eq!(usage.picture.renders, renders, "made once for the new style");
+    }
     /// The ring is a still picture whatever its reading does: a reading that goes, fails or brings the same week keeps
     /// the leaf's image source (no change for the diff, no frame), and only a new week makes a new picture. The rig's
     /// frames every 16 ms (2755 px) were the project column's bar fading out, not the ring.

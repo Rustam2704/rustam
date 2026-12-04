@@ -539,6 +539,27 @@ mod tests {
         assert!(ticks[..10].windows(2).all(|w| w[0] >= w[1]) && ticks[9..].windows(2).all(|w| w[0] <= w[1]));
     }
     #[test]
+    fn an_animation_of_a_style_replaces_the_built_in_one_and_a_broken_one_does_not() {
+        let dir = rustam_testdir::TestDir::new("anim-style", "swap");
+        let style = dir.path().join("s");
+        std::fs::create_dir_all(style.join("pictures")).unwrap();
+        std::fs::write(style.join("style.toml"), "").unwrap();
+        let (_, working) = EMBEDDED.iter().find(|(name, _)| *name == STATUS_WORKING.0).unwrap();
+        let mut assets = Assets::new(Arc::default());
+        let built_in = assets.frame(SPINNER, 16, 16, 4, 15.0).to_vec();
+        // the style gives the spinner another film: the renderers and the frames made of the built-in one go
+        std::fs::write(style.join("pictures/spinner.tgs"), working).unwrap();
+        rustam_style::set(rustam_style::Style::load(&style).0);
+        assets.follow_style();
+        assert_ne!(assets.frame(SPINNER, 16, 16, 4, 15.0), &built_in[..], "the style's film is drawn");
+        // a file that is not an animation: the built-in one is back, no hole and no panic
+        std::fs::write(style.join("pictures/spinner.tgs"), "junk").unwrap();
+        rustam_style::set(rustam_style::Style::load(&style).0);
+        assets.follow_style();
+        assert_eq!(assets.frame(SPINNER, 16, 16, 4, 15.0), &built_in[..]);
+        assert!(usable(working).is_ok() && usable(b"junk").is_err());
+    }
+    #[test]
     fn the_spinner_is_a_numbered_asset_that_turns_once_a_second() {
         let (_, bytes) = EMBEDDED.iter().find(|(name, _)| *name == SPINNER.0).expect("spinner.tgs is embedded");
         validate::check_tgs(bytes).expect("spinner passes the asset check");
