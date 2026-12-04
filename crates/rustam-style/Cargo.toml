@@ -1,0 +1,11 @@
+[package]
+name = "rustam-style"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+toml.workspace = true
+toml_edit.workspace = true
+
+[lints]
+workspace = true
