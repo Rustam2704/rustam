@@ -397,6 +397,17 @@ mod tests {
         assert_eq!(menu.target, crate::ui::menu::Target::Reader);
         assert!(menu.finger && menu.items[0].act.is_some(), "made for a finger, Copy works");
         assert!(menu.around.is_some_and(|(key, over)| key == crate::ui::menu::selection_key() && over.h > 0), "it stands over the selection: {:?}", menu.around);
+        // The composer, a field of lines with no menu of its own for the pointer: the hold takes a word, the lift opens
+        // the fields' menu for a finger.
+        ui.run_script(ScriptAction::MenuClose, &mut cx);
+        ui.run_script(ScriptAction::Compose("hello world again".into()), &mut cx);
+        let field = centre(&ui, compose_text_key());
+        finger(&mut ui, &mut cx, TouchPhase::Down, field, 2000);
+        ui.timer(t0 + Interval::from_millis(2000) + LONG_PRESS, &mut cx);
+        finger(&mut ui, &mut cx, TouchPhase::Up, field, 2700);
+        assert!(ui.reader.open.as_ref().and_then(|r| r.compose.editor.selected_text()).is_some_and(|t| !t.is_empty() && !t.contains(' ')), "a word of the composer");
+        let menu = ui.menu.clone().expect("the fields' menu");
+        assert!(menu.target == crate::ui::menu::Target::Field && menu.finger, "{menu:?}");
     }
     /// The pointer held still above the reader: at every moment of the drag (the loop's shared slot) the reader scrolls one
     /// step more and the selection grows; the button up takes the moment away.
