@@ -224,6 +224,7 @@ role_table! {
     PermitBadge, "colors", "permit_badge", opaque(0xEB3434), Relation::Mix(Base::Alert, Base::Danger), "The count of sessions that ask";
     IconPlate, "colors", "icon_plate", opaque(0x213843), Relation::Mix(Base::Raised, Base::Accent), "The plate under a letter icon without a colour of its own";
     IconGround, "colors", "icon_ground", opaque(0x141414), Relation::Mix(Base::Background, Base::Text), "The round plate under a project's emoji";
+    IconLetter, "colors", "icon_letter", opaque(0xE3EFF5), Relation::Is(Base::OnStrong), "The letter of a letter icon without a colour of its own";
     ScrollSlider, "colors", "scroll_slider", opaque(0xFFFFFF), Relation::Is(Base::Text), "The slider of a list's scroll bar";
     ScrollOutline, "colors", "scroll_outline", opaque(0x00000C), Relation::Is(Base::Background), "The outline of a list's scroll slider";
     Plate1, "colors", "plate_1", opaque(0x5E81AC), Relation::Fixed, "A project's letter icon, colour 1 of 9";

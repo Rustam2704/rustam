@@ -15,7 +15,7 @@ fn color(c: Color, opacity: f32) -> [u8; 4] { [c.r, c.g, c.b, (f32::from(c.a) * 
 /// multiplies it by the scale (`Canvas::draw_text` sets `dpr`) — so the device side is brought back to logical here.
 fn plate_style(side: i32, scale120: u32, opacity: f32) -> TextStyle {
     let logical_side = side as f32 * 120.0 / scale120.max(1) as f32;
-    TextStyle { family: crate::fonts::UI.into(), size_px: logical_side * 0.4, colour: [255, 255, 255, 255], tabular_figures: false, bold: true, italic: false, dpr: 1.0, opacity: f64::from(opacity) }
+    TextStyle { family: crate::fonts::UI.into(), size_px: logical_side * 0.4, colour: rustam_style::Role::TextOnStrong.rgba(), tabular_figures: false, bold: true, italic: false, dpr: 1.0, opacity: f64::from(opacity) }
 }
 /// The stand-in glyph of a theme icon no theme has: `GLYPH_SIZE` logical pixels (the text engine applies the scale).
 fn glyph_style(tint: Color, opacity: f32) -> TextStyle {
@@ -221,7 +221,7 @@ impl Painter for CanvasPainter<'_, '_> {
         // Placeholder plate: raster and SVG icons arrive in a later step.
         self.canvas.with_clip(clip, |canvas| {
             canvas.rounded_rect(app_rect(rect), radius, color(bg, opacity), color(bg, opacity), 0.0);
-            let st = TextStyle { family: crate::fonts::UI.into(), size_px: 13.0, colour: [227, 239, 245, 255], tabular_figures: false, bold: true, italic: false, dpr: 1.0, opacity: opacity as f64 };
+            let st = TextStyle { family: crate::fonts::UI.into(), size_px: 13.0, colour: rustam_style::Role::IconLetter.rgba(), tabular_figures: false, bold: true, italic: false, dpr: 1.0, opacity: opacity as f64 };
             let glyph = canvas.measure_text(&initial, &st);
             canvas.draw_text(rect.x + (rect.w - glyph.w as i32) / 2, rect.y + (rect.h - glyph.h as i32) / 2, &initial, &st);
         });
@@ -238,7 +238,7 @@ impl Painter for CanvasPainter<'_, '_> {
                 let part = clip.intersect(app_rect(damage));
                 if !part.empty() { self.canvas.with_clip(clip, |canvas| pane.draw(canvas, &[part])); }
             }
-            _ => self.canvas.with_clip(clip, |canvas| canvas.fill_rect(app_rect(rect), [0, 0, 0, 255])),
+            _ => self.canvas.with_clip(clip, |canvas| canvas.fill_rect(app_rect(rect), rustam_style::Role::Ground.rgba())),
         }
     }
 }
