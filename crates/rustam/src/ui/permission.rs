@@ -22,7 +22,6 @@ use std::collections::BTreeMap;
 use rustam_tree::{Align, AxisRule, Color, Edges, Fills, Flex, Justify, Key, Kind, Node, SizeRule};
 use super::Ui;
 use super::model::{Model, PermissionAsk};
-use super::text::rgba;
 use super::widgets::{fill, fixed, text};
 use crate::app::Cx;
 use crate::i18n::{tr, trf, tr_key};
@@ -33,16 +32,8 @@ use crate::i18n::{tr, trf, tr_key};
 pub const STRIP_H: f32 = 28.0;
 /// How many lines the list of the lane shows at a time; the rest scrolls (owner 28.11).
 pub const LIST_ROWS: usize = 5;
-/// The ground of the lane while it tells nothing.
-const LANE: Color = Color { r: 12, g: 15, b: 18, a: 255 };
-const RED: Color = Color { r: 196, g: 30, b: 36, a: 255 };
-const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
-/// The strip under the pointer while it opens the list, and its count while the list is open: a darker red.
-const STRIP_HOVER: Color = Color { r: 140, g: 18, b: 24, a: 255 };
 /// What a click on the strip does while more than one ask waits.
 const LIST_TIP: &str = tr_key("Show all that wait");
-/// The ground of a row whose session asks: red, darker than the strip, so its name stays readable.
-const ROW_GROUND: Color = Color { r: 92, g: 16, b: 20, a: 255 };
 
 pub fn strip_key() -> Key { Key::from_text("permission-strip") }
 pub fn show_key() -> Key { strip_key().child_text("show") }
@@ -74,11 +65,10 @@ pub fn words(model: &Model, extra: usize) -> Option<(String, Option<String>)> {
 pub struct LaneLook { pub ground: Color, pub hover: Color, pub show: Fills, pub show_text: Color }
 impl LaneLook {
     pub fn red() -> Self {
-        Self { ground: RED, hover: STRIP_HOVER, show: Fills { normal: WHITE, hover: Some(rgba(255, 225, 225)), pressed: Some(rgba(240, 200, 200)), disabled: None, selected: None }, show_text: RED }
+        Self { ground: rustam_style::Role::PermitStrip.color(), hover: rustam_style::Role::PermitStripHover.color(), show: Fills { normal: rustam_style::Role::StripButton.color(), hover: Some(rustam_style::Role::PermitButtonHover.color()), pressed: Some(rustam_style::Role::PermitButtonPressed.color()), disabled: None, selected: None }, show_text: rustam_style::Role::PermitStrip.color() }
     }
     pub fn grey() -> Self {
-        use super::notices::{GREY, GREY_HOVER};
-        Self { ground: GREY, hover: GREY_HOVER, show: Fills { normal: WHITE, hover: Some(rgba(226, 230, 234)), pressed: Some(rgba(204, 209, 214)), disabled: None, selected: None }, show_text: GREY }
+        Self { ground: rustam_style::Role::NoticeStrip.color(), hover: rustam_style::Role::NoticeStripHover.color(), show: Fills { normal: rustam_style::Role::StripButton.color(), hover: Some(rustam_style::Role::NoticeButtonHover.color()), pressed: Some(rustam_style::Role::NoticeButtonPressed.color()), disabled: None, selected: None }, show_text: rustam_style::Role::NoticeStrip.color() }
     }
 }
 
@@ -96,7 +86,7 @@ pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Opt
     n.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: look.ground, hover: None, pressed: None, disabled: None, selected: None });
-    let mut mark = text(key.child_text("sign"), sign, WHITE, 15.0, false);
+    let mut mark = text(key.child_text("sign"), sign, rustam_style::Role::TextOnStrong.color(), 15.0, false);
     mark.size.w = AxisRule::new(SizeRule::Content);
     n.children.push(mark);
     // One line: a narrow window cuts the command with "…"; the whole of it is the tooltip.
@@ -107,14 +97,14 @@ pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Opt
         n.behave = rustam_tree::Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Hand, tooltip: Some(tr(LIST_TIP).into_owned()), ..rustam_tree::Behave::default() };
         if let Some(fills) = &mut n.style.fill { fills.hover = Some(look.hover); }
     }
-    let mut said = text(key.child_text("words"), &line, WHITE, 13.0, true);
+    let mut said = text(key.child_text("words"), &line, rustam_style::Role::TextOnStrong.color(), 13.0, true);
     if let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut said.kind { for s in &mut spec.spans { s.weight = 700; } }
     // over the words, which fill most of the strip, the tooltip says what the click does too
     said.behave.tooltip = Some(if more.is_some() { format!("{line}\n{}", tr(LIST_TIP)) } else { line });
     n.children.push(said);
     if let Some(more) = more {
         // "▾": the count opens a list (the strip is its button).
-        let mut count = text(key.child_text("more"), format!("{more} ▾"), WHITE, 12.0, false);
+        let mut count = text(key.child_text("more"), format!("{more} ▾"), rustam_style::Role::TextOnStrong.color(), 12.0, false);
         count.size.w = AxisRule::new(SizeRule::Content);
         // While the list is open under it the count is lit (`menu::light` takes the hover fill): the strip's darker
         // shade, not the window's hover colour.
@@ -141,7 +131,7 @@ pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Opt
         x.flex.justify = Justify::Center;
         x.style.radius = 4.0;
         x.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(look.hover), pressed: Some(look.hover), disabled: None, selected: None });
-        if let Some(label) = x.children.first_mut() && let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = WHITE; } }
+        if let Some(label) = x.children.first_mut() && let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = rustam_style::Role::TextOnStrong.color(); } }
         x.behave.tooltip = Some(tr("Dismiss").into_owned());
         n.children.push(x);
     }
@@ -152,7 +142,7 @@ pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Opt
 pub fn under_lane(view: Node, strip: Option<Node>) -> Node {
     let mut lane = Node::new(lane_key(), Kind::Row);
     lane.size.w = fill(); lane.size.h = fixed(STRIP_H);
-    lane.style.fill = Some(Fills { normal: LANE, hover: None, pressed: None, disabled: None, selected: None });
+    lane.style.fill = Some(Fills { normal: rustam_style::Role::Lane.color(), hover: None, pressed: None, disabled: None, selected: None });
     lane.children.extend(strip);
     let mut col = Node::new(Key::from_text("under-lane"), Kind::Col);
     col.size.w = fill(); col.size.h = fill();
@@ -170,13 +160,13 @@ pub fn items(model: &Model) -> Vec<super::menu::Item> {
 /// The row of a session that asks: a red ground and a red "!" before its right column (the list), at its end (the rail).
 pub fn with_row_mark(mut row: Node, asks: bool) -> Node {
     if !asks { return row; }
-    if let Some(fills) = &mut row.style.fill { fills.normal = ROW_GROUND; }
+    if let Some(fills) = &mut row.style.fill { fills.normal = rustam_style::Role::PermitRow.color(); }
     let mut badge = Node::new(row.key.child_text("permission"), Kind::Row);
     badge.size.w = fixed(18.0); badge.size.h = fixed(18.0);
     badge.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     badge.style.radius = 9.0;
-    badge.style.fill = Some(Fills { normal: rgba(235, 52, 52), hover: None, pressed: None, disabled: None, selected: None });
-    let mut mark = text(row.key.child_text("permission-mark"), "!", WHITE, 12.0, false);
+    badge.style.fill = Some(Fills { normal: rustam_style::Role::PermitBadge.color(), hover: None, pressed: None, disabled: None, selected: None });
+    let mut mark = text(row.key.child_text("permission-mark"), "!", rustam_style::Role::TextOnStrong.color(), 12.0, false);
     if let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut mark.kind { for s in &mut spec.spans { s.weight = 800; } }
     badge.children.push(mark);
     let at = row.children.iter().position(|c| c.key == row.key.child_text("right")).unwrap_or(row.children.len());
@@ -538,7 +528,7 @@ mod tests {
         step(&mut r, "perm-ask s1 approve Bash: b");
         let (two, hover) = behave(&r, strip_key()).unwrap();
         assert_eq!((two.click, two.cursor, two.tooltip.as_deref()), (true, rustam_tree::Cursor::Hand, Some(LIST_TIP)));
-        assert_eq!(hover, Some(STRIP_HOVER), "it darkens under the pointer");
+        assert_eq!(hover, Some(rustam_style::Role::PermitStripHover.color()), "it darkens under the pointer");
         assert_eq!(behave(&r, strip_key().child_text("more")).unwrap().0.tooltip.as_deref(), Some(LIST_TIP));
         assert!(behave(&r, strip_key().child_text("words")).unwrap().0.tooltip.is_some_and(|t| t.ends_with(LIST_TIP)));
         // the window gives the pointer the hand over the strip

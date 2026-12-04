@@ -320,7 +320,7 @@ pub(super) mod tests {
         // inside its edge (p-crit4 C1); the next row's is the accent's, inside its edge.
         while r.ui.state.tree.focus != Some(project_key(0)) { plain(&mut r, 0xff09); }
         let on_accent = r.ui.laid.get(project_key(0)).and_then(|i| i.ring).expect("the chosen row's ring");
-        assert_eq!((on_accent.stroke, on_accent.outset), (crate::ui::widgets::FOCUS_RING_ON_ACCENT, 0), "light, inside the accent");
+        assert_eq!((on_accent.stroke, on_accent.outset), (crate::ui::widgets::focus_ring_on_accent(), 0), "light, inside the accent");
         plain(&mut r, 0xff09);
         assert_eq!(r.ui.state.tree.focus, Some(project_key(1)));
         assert_eq!(r.ui.laid.get(project_key(1)).and_then(|i| i.ring).map(|ring| ring.outset), Some(0), "inside a plain row");
@@ -372,7 +372,7 @@ pub(super) mod tests {
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search), "Shift+Tab from the rows reaches the field");
         assert_eq!(r.ui.state.tree.focus, Some(field));
         assert!(ringed(&r.ui).is_empty(), "the field has the keyboard: its own frame, no ring");
-        assert_eq!(crate::ui::search::field_node(&r.ui.search, r.ui.keys == Holder::Search).style.stroke, Some(crate::ui::widgets::FOCUS_RING), "libadwaita's entry:focus-within outline");
+        assert_eq!(crate::ui::search::field_node(&r.ui.search, r.ui.keys == Holder::Search).style.stroke, Some(crate::ui::widgets::focus_ring()), "libadwaita's entry:focus-within outline");
         plain(&mut r, 0x61);
         assert_eq!(r.ui.search.query(), "a", "typing goes into it");
         plain(&mut r, 0xff08);

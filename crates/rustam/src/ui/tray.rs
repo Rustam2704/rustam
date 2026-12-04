@@ -54,6 +54,14 @@ impl Sink {
             Self::Record(log) => log.borrow_mut().push(state),
         }
     }
+    /// The style's tray picture (`None`: the built-in one) is drawn over the glow from now on.
+    fn set_icon(&self, png: Option<&[u8]>) {
+        match self {
+            Self::Item(tray) => tray.set_icon(png),
+            #[cfg(test)]
+            Self::Record(_) => {}
+        }
+    }
     /// The window's language changed: the item's tooltip is made again.
     fn retranslate(&self) {
         match self {
@@ -80,13 +88,19 @@ impl Ui {
         let Some(config) = self.tray_wanted.take() else { return };
         let Some(inbox) = self.inbox.clone() else { return };
         match Tray::new(handle, config, move |token| click(&inbox, token)) {
-            Ok(tray) => { self.tray = Some(Link { sink: Sink::Item(tray) }); self.sync_tray(); }
+            Ok(tray) => { self.tray = Some(Link { sink: Sink::Item(tray) }); self.restyle_tray(); self.sync_tray(); }
             Err(error) => eprintln!("rustam: tray: {error}"),
         }
     }
     /// The model changed: the tray gets the summary; it changes the icon only when the summary is another one.
     pub(super) fn sync_tray(&mut self) {
         if let Some(link) = &self.tray { link.sink.set(summary(&self.model)); }
+    }
+    /// The style changed (`style_changed`): the tray's icon is the style's `tray.png` when it has a usable one, else the
+    /// built-in one. Nothing else of the item changes: not its glow, not its state.
+    pub(super) fn restyle_tray(&mut self) {
+        let png = super::style_owner::picture(rustam_style::Picture::Tray);
+        if let Some(link) = &self.tray { link.sink.set_icon(png.as_deref()); }
     }
     /// The language changed (`set_language`): the tray tells its tooltip again, translated now.
     pub(super) fn retranslate_tray(&mut self) {

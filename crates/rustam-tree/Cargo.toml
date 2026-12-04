@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 unicode-segmentation = { workspace = true }
+rustam-style = { path = "../rustam-style" }
 
 [lints]
 workspace = true

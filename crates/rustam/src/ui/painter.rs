@@ -5,7 +5,7 @@ use crate::panel_render::text::TextStyle;
 use rustam_tree::{AnimSpec, Color, ImageSource, ImageSpec, Key, Painter, RectPx, Stroke, TermSpec, TextSpec};
 use super::icons::{Cache as Icons, Picture as IconPicture};
 use super::reader::Thumbs;
-use super::text::{LaidTexts, layout, rgba};
+use super::text::{LaidTexts, layout};
 use super::usage::{Picture, is_ring};
 
 pub fn app_rect(r: RectPx) -> Rect { Rect::new(r.x, r.y, r.right(), r.bottom()) }
@@ -15,7 +15,7 @@ fn color(c: Color, opacity: f32) -> [u8; 4] { [c.r, c.g, c.b, (f32::from(c.a) * 
 /// multiplies it by the scale (`Canvas::draw_text` sets `dpr`) — so the device side is brought back to logical here.
 fn plate_style(side: i32, scale120: u32, opacity: f32) -> TextStyle {
     let logical_side = side as f32 * 120.0 / scale120.max(1) as f32;
-    TextStyle { family: crate::fonts::UI.into(), size_px: logical_side * 0.4, colour: [255, 255, 255, 255], tabular_figures: false, bold: true, italic: false, dpr: 1.0, opacity: f64::from(opacity) }
+    TextStyle { family: crate::fonts::UI.into(), size_px: logical_side * 0.4, colour: rustam_style::Role::TextOnStrong.rgba(), tabular_figures: false, bold: true, italic: false, dpr: 1.0, opacity: f64::from(opacity) }
 }
 /// The stand-in glyph of a theme icon no theme has: `GLYPH_SIZE` logical pixels (the text engine applies the scale).
 fn glyph_style(tint: Color, opacity: f32) -> TextStyle {
@@ -48,9 +48,11 @@ pub struct CanvasPainter<'a, 'b> {
     laid: Option<&'a mut LaidTexts>,
     clips: Vec<Rect>,
     scale120: u32,
+    /// The style's `[shape] roundness`, read once for this paint: every corner radius is multiplied by it.
+    roundness: f32,
 }
 impl<'a, 'b> CanvasPainter<'a, 'b> {
-    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, card_screen: None, gallery: None, laid: None, clips: Vec::new(), scale120 } }
+    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, card_screen: None, gallery: None, laid: None, clips: Vec::new(), scale120, roundness: rustam_style::current().roundness() } }
     pub fn with_icons(mut self, icons: &'a mut Icons) -> Self { self.icons = Some(icons); self }
     pub fn with_thumbs(mut self, thumbs: Option<&'a Thumbs>) -> Self { self.thumbs = thumbs; self }
     pub fn with_card_screen(mut self, picture: Option<&'a tiny_skia::Pixmap>) -> Self { self.card_screen = picture; self }
@@ -95,6 +97,8 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
     fn clip(&self) -> Rect { self.clips.last().copied().unwrap_or(Rect::new(0, 0, i32::MAX, i32::MAX)) }
     // Radii and stroke widths in the tree are logical; the canvas works in device pixels.
     fn device(&self, logical: f32) -> u32 { (logical * self.scale120 as f32 / 120.0).ceil().max(0.0) as u32 }
+    /// A corner radius of a fill or a stroke of the tree, in device pixels: the style's roundness is the one factor of all.
+    fn corner(&self, logical: f32) -> u32 { self.device(logical * self.roundness) }
 }
 impl Painter for CanvasPainter<'_, '_> {
     fn push_clip(&mut self, rect: RectPx, _round: Option<f32>) {
@@ -102,7 +106,7 @@ impl Painter for CanvasPainter<'_, '_> {
     }
     fn pop_clip(&mut self) { self.clips.pop(); }
     fn fill(&mut self, rect: RectPx, c: Color, radius: f32, opacity: f32) {
-        let clip = self.clip(); let radius = self.device(radius);
+        let clip = self.clip(); let radius = self.corner(radius);
         self.canvas.with_clip(clip, |canvas| {
             if radius > 0 { canvas.rounded_rect(app_rect(rect), radius, color(c, opacity), color(c, opacity), 0.0); }
             else { canvas.fill_rect(app_rect(rect), color(c, opacity)); }
@@ -111,7 +115,7 @@ impl Painter for CanvasPainter<'_, '_> {
     fn stroke(&mut self, rect: RectPx, stroke: &Stroke, radius: f32, opacity: f32) {
         let clip = self.clip(); let transparent = [0, 0, 0, 0];
         // The line keeps its part of a pixel (the ring's 1.2 px); the canvas covers that part of the edge pixel.
-        let (radius, width) = (self.device(radius), (stroke.width * self.scale120 as f32 / 120.0).max(1.0));
+        let (radius, width) = (self.corner(radius), (stroke.width * self.scale120 as f32 / 120.0).max(1.0));
         self.canvas.with_clip(clip, |canvas| canvas.rounded_rect(app_rect(rect), radius, transparent, color(stroke.color, opacity), width));
     }
     /// The line is as thick as the scale makes its logical width (1 px of the old hub's CSS is 1.5 px at 150 %).
@@ -169,6 +173,13 @@ impl Painter for CanvasPainter<'_, '_> {
             square(self.canvas, clip, (x0, y0), side, pixmap, opacity);
             return;
         }
+        if super::settings_style::is_palette(&spec.source) {
+            // The square or the strip of the palette: worked out from the number in the source, one pixel for one, in the leaf's box.
+            if let Some(pixmap) = super::settings_style::picture(&spec.source, rect.w.max(1) as u32, rect.h.max(1) as u32) {
+                self.canvas.with_clip(clip, |canvas| canvas.blend_picture(app_rect(rect), &pixmap, opacity));
+            }
+            return;
+        }
         if super::card_screen::is_screen(&spec.source) {
             // The last screen of the shown card: its pixels into the node's box (the view sized the box to the picture or
             // to the room, keeping the aspect).
@@ -195,7 +206,7 @@ impl Painter for CanvasPainter<'_, '_> {
             // A column's fold toggle: the old hub's drawn chevron at the leaf's side, centred, in the tint.
             let side = rect.w.min(rect.h).max(1);
             let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
-            let tint = spec.tint.unwrap_or(super::widgets::TEXT);
+            let tint = spec.tint.unwrap_or(rustam_style::Role::Text.color());
             let Some(pixmap) = self.icons.as_deref_mut().and_then(|icons| icons.chevron(chevron, side as u32, [tint.r, tint.g, tint.b])) else { return };
             square(self.canvas, clip, (x0, y0), side, pixmap, opacity * f32::from(tint.a) / 255.0);
             return;
@@ -208,20 +219,20 @@ impl Painter for CanvasPainter<'_, '_> {
             return;
         }
         if let ImageSource::Theme(text) = &spec.source && let Some((name, glyph)) = super::theme_icons::decode(text) {
-            self.symbol(rect, clip, name, glyph, spec.tint.unwrap_or(super::widgets::TEXT), opacity);
+            self.symbol(rect, clip, name, glyph, spec.tint.unwrap_or(rustam_style::Role::Text.color()), opacity);
             return;
         }
         if let ImageSource::Theme(text) = &spec.source && let Some(badge) = super::icons::decode_badge(text) {
             self.badge(rect, clip, badge, opacity);
             return;
         }
-        let bg = spec.tint.unwrap_or(rgba(33, 56, 67));
+        let bg = spec.tint.unwrap_or(rustam_style::Role::IconPlate.color());
         let initial = match &spec.source { ImageSource::Theme(s) => s.chars().next().unwrap_or('?').to_uppercase().to_string(), _ => "?".into() };
         let radius = self.device(if spec.round { 7.0 } else { 2.0 });
         // Placeholder plate: raster and SVG icons arrive in a later step.
         self.canvas.with_clip(clip, |canvas| {
             canvas.rounded_rect(app_rect(rect), radius, color(bg, opacity), color(bg, opacity), 0.0);
-            let st = TextStyle { family: crate::fonts::UI.into(), size_px: 13.0, colour: [227, 239, 245, 255], tabular_figures: false, bold: true, italic: false, dpr: 1.0, opacity: opacity as f64 };
+            let st = TextStyle { family: crate::fonts::UI.into(), size_px: 13.0, colour: rustam_style::Role::IconLetter.rgba(), tabular_figures: false, bold: true, italic: false, dpr: 1.0, opacity: opacity as f64 };
             let glyph = canvas.measure_text(&initial, &st);
             canvas.draw_text(rect.x + (rect.w - glyph.w as i32) / 2, rect.y + (rect.h - glyph.h as i32) / 2, &initial, &st);
         });
@@ -238,7 +249,7 @@ impl Painter for CanvasPainter<'_, '_> {
                 let part = clip.intersect(app_rect(damage));
                 if !part.empty() { self.canvas.with_clip(clip, |canvas| pane.draw(canvas, &[part])); }
             }
-            _ => self.canvas.with_clip(clip, |canvas| canvas.fill_rect(app_rect(rect), [0, 0, 0, 255])),
+            _ => self.canvas.with_clip(clip, |canvas| canvas.fill_rect(app_rect(rect), rustam_style::Role::Ground.rgba())),
         }
     }
 }
@@ -254,6 +265,30 @@ mod tests {
         let fonts = Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap()));
         Cx::with_text(fonts, scale120, std::time::Instant::now()).measure_text(text, style)
     }
+    /// The style's `[shape] roundness` is the one factor of the corner radii of fills and strokes: 0 is square, 1 is as the
+    /// tree asks, 3 rounds three times as much (the painter reads it once when it is made, for the paint).
+    #[test]
+    fn the_styles_roundness_multiplies_the_corner_radius_of_a_fill_and_a_stroke() {
+        let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        // the alpha at the corner pixel (0, 0) and at (2, 2): a radius of 8 leaves (0, 0) clear and reaches (2, 2); a radius
+        // of 24 (three times 8) clears both; no radius covers the corner
+        let mut painted = |roundness: &str, stroke: bool| -> (u8, u8) {
+            rustam_style::set(rustam_style::Style::from_text("t", &format!("[shape]\nroundness = {roundness}\n")).0);
+            let mut data = vec![0u8; 40 * 40 * 4];
+            let mut canvas = Canvas::new(crate::app::Target { data: &mut data, w: 40, h: 40 }, &mut fonts, 120);
+            let mut players = Players::new(std::time::Instant::now(), std::sync::Arc::default());
+            let mut painter = CanvasPainter::new(&mut canvas, &mut players, None, None);
+            let rect = RectPx { x: 0, y: 0, w: 40, h: 40 };
+            let white = Color { r: 255, g: 255, b: 255, a: 255 };
+            if stroke { painter.stroke(rect, &Stroke { color: white, width: 2.0 }, 8.0, 1.0); } else { painter.fill(rect, white, 8.0, 1.0); }
+            drop(painter);
+            (data[3], data[(2 * 40 + 2) * 4 + 3])
+        };
+        let (square, as_asked, round) = (painted("0", false), painted("1", false), painted("3", false));
+        assert_eq!((square.0 > 0, as_asked.0, as_asked.1 > 0, round), (true, 0, true, (0, 0)), "fill: {square:?} {as_asked:?} {round:?}");
+        let (square, as_asked, round) = (painted("0", true), painted("1", true), painted("3", true));
+        assert_eq!((square.0 > 0, as_asked.0, as_asked.1 > 0, round), (true, 0, true, (0, 0)), "stroke: {square:?} {as_asked:?} {round:?}");
+    }
     /// At 1.4 the plate's initials and the stand-in glyph grow 1.4 times with the plate, not 1.4² (the engine applies the
     /// scale; the size handed to it is logical).
     #[test]
@@ -264,7 +299,7 @@ mod tests {
         let (plate, plate14) = (measured("AB", &plate_style(40, 120, 1.0), 120), measured("AB", &plate_style(56, 168, 1.0), 168));
         near(plate14.h, plate.h as f32 * 1.4, "initials' height");
         near(plate14.w, plate.w as f32 * 1.4, "initials' width");
-        let (glyph, glyph14) = (measured("?", &glyph_style(super::super::widgets::TEXT, 1.0), 120), measured("?", &glyph_style(super::super::widgets::TEXT, 1.0), 168));
+        let (glyph, glyph14) = (measured("?", &glyph_style(rustam_style::Role::Text.color(), 1.0), 120), measured("?", &glyph_style(rustam_style::Role::Text.color(), 1.0), 168));
         near(glyph14.h, glyph.h as f32 * 1.4, "stand-in glyph's height");
     }
 }

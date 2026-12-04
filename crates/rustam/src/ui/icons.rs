@@ -13,11 +13,11 @@
 //!   with the buttons' icons (`theme_icons::Cache`); it is drawn light on clear, at 5/8 of the side as the old hub's
 //!   tile shows it (`project_icon`). A name with no file is the initials, as in the old hub.
 //! - the pictures of the icon chooser's grid are kept here too, under the name `GRID` (drawn the whole side).
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tiny_skia::{IntSize, Pixmap, PixmapPaint, Transform};
 use rustam_tree::ImageSource;
 use super::model::ProjectRow;
+use super::style_owner::Kept;
 #[cfg(test)]
 use super::theme_icons::Themes;
 
@@ -45,14 +45,12 @@ pub fn initials(name: &str) -> String {
     if letters.is_empty() { "?".to_owned() } else { letters }
 }
 
-const PALETTE: [[u8; 3]; 9] = [
-    [94, 129, 172], [129, 161, 115], [190, 125, 90], [150, 110, 160], [86, 148, 148],
-    [176, 98, 108], [160, 140, 78], [108, 120, 170], [120, 130, 120],
-];
+/// How many colours the style gives the plates of names (`Role::plate(0..9)`).
+const PLATE_COLOURS: u64 = 9;
 /// The colour of the plate of a name: the same name, the same colour.
 pub fn plate_color(name: &str) -> [u8; 3] {
     let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
-    PALETTE[(hash % PALETTE.len() as u64) as usize]
+    rustam_style::Role::plate((hash % PLATE_COLOURS) as usize).rgb()
 }
 
 /// The text of a node's image source for the badge of a project.
@@ -91,9 +89,6 @@ pub const GRID: &str = "\u{2}grid";
 /// The image source of one choice of the chooser's grid (`icon:<name>` or `emoji:<value>`).
 pub fn grid_source(icon: &str) -> ImageSource { source(GRID, Some(icon)) }
 
-/// The colour a symbolic badge is drawn in (the text of the menus).
-const SYMBOLIC: [u8; 3] = [super::widgets::TEXT.r, super::widgets::TEXT.g, super::widgets::TEXT.b];
-
 /// The pictures of the project sections' bands: the old hub's PNGs (`data/icons/section-*.png`, 62 px drawn at 44
 /// logical px, `sidebar.rs:159-180`), built into the binary as the old hub built them in.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -106,6 +101,10 @@ impl Section {
             Self::Recent => include_bytes!("../../assets/sections/section-recent.png"),
             Self::All => include_bytes!("../../assets/sections/section-all.png"),
         }
+    }
+    /// The style's picture that may replace this one.
+    fn picture(self) -> rustam_style::Picture {
+        match self { Self::Pinned => rustam_style::Picture::SectionPinned, Self::Recent => rustam_style::Picture::SectionRecent, Self::All => rustam_style::Picture::SectionAll }
     }
     /// The image source of the section's picture (the painter asks `Cache::section` for it).
     pub fn source(self) -> ImageSource { ImageSource::Raster(SECTION_ASSET + self as u64) }
@@ -160,8 +159,8 @@ impl Arrow {
         let half = edge / 2.0;
         let (base, tip, side_end) = (h, half, h - edge + half);
         let y = |v: f32| match self { Self::Up => v, Self::Down => h - v };
-        let bg = super::widgets::POPUP_BG;
-        let line = super::widgets::EDGE;
+        let bg = rustam_style::Role::Popup.color();
+        let line = rustam_style::Role::Edge.color();
         format!(concat!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"##,
             r##"<path d="M0 {b}L{m} {t}L{w} {b}Z" fill="rgb({br},{bg},{bb})"/>"##,
@@ -175,12 +174,12 @@ const ARROW_ASSET: u64 = 0x4152_524f_0000;
 
 /// The pictures made so far, the files found for the names, and how many files were opened to make them.
 #[derive(Default)]
-pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache, sections: HashMap<(Section, u32), Option<Pixmap>>, chevrons: HashMap<(Chevron, u32, [u8; 3]), Option<Pixmap>>, arrows: HashMap<(Arrow, u32, u32, u32), Option<Pixmap>> }
+pub struct Cache { entries: Kept<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache, sections: Kept<(Section, u32), Option<Pixmap>>, chevrons: Kept<(Chevron, u32, [u8; 3]), Option<Pixmap>>, arrows: Kept<(Arrow, u32, u32, u32), Option<Pixmap>> }
 impl Cache {
     /// A menu's arrow `w` × `h` device pixels at `scale120`, its edge as wide as the menu's 1 logical pixel (the painter
     /// strokes the menu's edge at that width, 1.5 px at 150 %), made once per (arrow, size, scale).
     pub fn arrow(&mut self, arrow: Arrow, w: u32, h: u32, scale120: u32) -> Option<&Pixmap> {
-        self.arrows.entry((arrow, w, h, scale120)).or_insert_with(|| {
+        self.arrows.fresh().entry((arrow, w, h, scale120)).or_insert_with(|| {
             let edge = (scale120 as f32 / 120.0).max(1.0);
             let tree = resvg::usvg::Tree::from_data(arrow.svg(w, h, edge).as_bytes(), &resvg::usvg::Options::default()).ok()?;
             let mut pixmap = Pixmap::new(w.max(1), h.max(1))?;
@@ -190,7 +189,7 @@ impl Cache {
     }
     /// The fold toggle's chevron `side` device pixels square in `colour`, made once per (chevron, side, colour).
     pub fn chevron(&mut self, chevron: Chevron, side: u32, colour: [u8; 3]) -> Option<&Pixmap> {
-        self.chevrons.entry((chevron, side, colour)).or_insert_with(|| {
+        self.chevrons.fresh().entry((chevron, side, colour)).or_insert_with(|| {
             let mut drawn = svg(chevron.svg().as_bytes(), side.max(1), false)?;
             super::theme_icons::recolour(&mut drawn, colour);
             Some(drawn)
@@ -198,7 +197,11 @@ impl Cache {
     }
     /// The picture of `section` scaled to a square of `side` device pixels, made once per (section, side).
     pub fn section(&mut self, section: Section, side: u32) -> Option<&Pixmap> {
-        self.sections.entry((section, side)).or_insert_with(|| scaled_png(section.bytes(), side)).as_ref()
+        self.sections.fresh().entry((section, side)).or_insert_with(|| match super::style_owner::picture(section.picture()) {
+            // the style's own picture (a PNG or an SVG); the built-in one is the old hub's PNG
+            Some(bytes) => super::theme_icons::draw(&bytes, side.max(1)),
+            None => scaled_png(section.bytes(), side),
+        }).as_ref()
     }
     /// The pictures of the theme icons of the buttons (see `theme_icons.rs`), kept with the badges' for the painter.
     pub fn symbols(&mut self) -> &mut super::theme_icons::Cache { &mut self.symbols }
@@ -212,7 +215,7 @@ impl Cache {
     /// stays clear; made once per (name, badge, size, dim) as the plain one.
     pub fn badge(&mut self, name: &str, icon: Option<&str>, size: u32, dim: bool) -> &Picture {
         let key = Key { name: name.to_owned(), icon: icon.map(str::to_owned), size, dim };
-        if !self.entries.contains_key(&key) {
+        if !self.entries.fresh().contains_key(&key) {
             let mut made = self.make(name, icon, size);
             if dim {
                 match &mut made {
@@ -220,14 +223,14 @@ impl Cache {
                     Picture::Plate { color, ink, .. } => { *color = color.map(dimmed); *ink = dimmed(*ink); }
                 }
             }
-            self.entries.insert(key.clone(), made);
+            self.entries.fresh().insert(key.clone(), made);
         }
-        &self.entries[&key]
+        &self.entries.fresh()[&key]
     }
     /// A new model came: only the pictures of (name, badge) pairs the projects no longer have are dropped (the grid's
     /// stay: they belong to no project).
     pub fn retain(&mut self, projects: &[ProjectRow]) {
-        self.entries.retain(|k, _| k.name == GRID || projects.iter().any(|p| p.name == k.name && p.icon == k.icon));
+        self.entries.fresh().retain(|k, _| k.name == GRID || projects.iter().any(|p| p.name == k.name && p.icon == k.icon));
     }
     /// The file of the named badge `name` drawn `side` device pixels wide: the lookup of the buttons' icons, at scale 1
     /// (the side is already in device pixels), done once per (name, side).
@@ -253,7 +256,7 @@ impl Cache {
     #[cfg(test)]
     pub fn reads(&self) -> usize { self.reads }
     #[cfg(test)]
-    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn len(&self) -> usize { self.entries.len_now() }
 }
 
 /// An SVG drawn into a square of `side` pixels: whole and centred (`cover` false), or filling it (`cover` true).
@@ -283,7 +286,7 @@ fn scaled_png(bytes: &[u8], side: u32) -> Option<Pixmap> {
 /// `None` when nothing was drawn.
 fn named(path: &Path, symbolic: bool, glyph: u32, size: u32) -> Option<Pixmap> {
     let mut drawn = super::theme_icons::draw(&std::fs::read(path).ok()?, glyph.min(size).max(1))?;
-    if symbolic { super::theme_icons::recolour(&mut drawn, SYMBOLIC); }
+    if symbolic { super::theme_icons::recolour(&mut drawn, rustam_style::Role::Text.rgb()); }
     if drawn.pixels().iter().all(|p| p.alpha() == 0) { return None; }
     let mut out = Pixmap::new(size, size)?;
     let at = ((size - drawn.width()) / 2) as i32;
@@ -291,15 +294,13 @@ fn named(path: &Path, symbolic: bool, glyph: u32, size: u32) -> Option<Pixmap> {
     Some(out)
 }
 
-/// The colour of the plate under a project's emoji or named badge: the old hub's `.project-icon` (`data/style.css:32`,
-/// `background-color: #141414; border-radius: 999px`).
-const PLATE: [u8; 3] = [0x14, 0x14, 0x14];
 /// `picture` over the middle of a round plate `size` pixels wide (the old hub's tile is as wide as the badge).
 fn on_plate(picture: &Pixmap, size: u32) -> Option<Pixmap> {
     let mut out = Pixmap::new(size, size)?;
     let half = size as f32 / 2.0;
     let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(PLATE[0], PLATE[1], PLATE[2], 255);
+    let plate = rustam_style::Role::IconGround.rgb();
+    paint.set_color_rgba8(plate[0], plate[1], plate[2], 255);
     paint.anti_alias = true;
     out.fill_path(&tiny_skia::PathBuilder::from_circle(half, half, half)?, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
     let at = |side: u32| (i64::from(size) - i64::from(side)).div_euclid(2) as i32;
@@ -462,6 +463,22 @@ mod tests {
         assert_eq!(initials("x"), "X");
         assert_eq!(initials("мой проект.v2 три"), "МП");
         assert_eq!(initials("--"), "?");
+    }
+    /// What the cache made with the colours of a style (a letter plate's colour, a menu arrow's fill) is made again once
+    /// the style's generation is another: no entry of the old generation is shown.
+    #[test]
+    fn what_the_cache_made_of_colours_is_made_again_for_another_style() {
+        let mut cache = Cache::default();
+        let plate = |cache: &mut Cache| match cache.picture("dr-manhattan", None, 32) { Picture::Plate { color, .. } => *color, Picture::Pixels(_) => panic!("a plate") };
+        let before = plate(&mut cache);
+        let arrow = cache.arrow(Arrow::Up, 20, 10, 120).unwrap().data().to_vec();
+        let mut text = String::from("[base]\nraised = \"#FF0000\"\n[colors]\n");
+        for i in 1..=9 { text.push_str(&format!("plate_{i} = \"#010203\"\n")); }
+        rustam_style::set(rustam_style::Style::from_text("t", &text).0);
+        assert_ne!(before, [1, 2, 3]);
+        assert_eq!(plate(&mut cache), [1, 2, 3]);
+        assert_ne!(cache.arrow(Arrow::Up, 20, 10, 120).unwrap().data(), &arrow[..], "the arrow is in the new popup colour");
+        assert_eq!(cache.len(), 1, "only the new generation's picture is kept");
     }
     #[test]
     fn the_colour_of_a_plate_is_stable_and_differs_between_names() {

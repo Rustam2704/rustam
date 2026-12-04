@@ -70,9 +70,9 @@ use crate::wl::Win;
 use super::Ui;
 use super::menu::{Act, Target};
 use super::overview::{edit_spans_with, offset as text_offset};
-use super::text::{self, MeasureCache, TextMeasure, rgba};
+use super::text::{self, MeasureCache, TextMeasure};
 use super::view::{READER_SCROLL, ViewState, dimmed};
-use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, panel, text as text_node, text_button};
+use super::widgets::{fill, fixed, panel, text as text_node, text_button};
 use crate::wl::input::{InputEvent, Modifiers};
 // The window's modules the reader's own name by `super::` (`caret::ime_area`, `icons::decode_picture`, …).
 use super::{PointerStep, caret, icons, theme_icons};

@@ -131,6 +131,7 @@ Could not save the pasted image	Не вдалося зберегти встав�
 Could not save the pin	Не вдалося зберегти закріплення
 Could not save the prompts: {0}	Не вдалося зберегти запити: {0}
 Could not save the session counter	Не вдалося зберегти лічильник сесій
+Could not save the style: {0}	Не вдалося зберегти стиль: {0}
 Could not save the summary	Не вдалося зберегти підсумок
 Could not save the title	Не вдалося зберегти заголовок
 Could not save the {0}	Не вдалося зберегти: {0}
@@ -433,6 +434,7 @@ Stop	Зупинити
 Stop background job	Зупинити фонову задачу
 Stop the whole session?	Зупинити всю сесію?
 Stop unit	Зупинити юніт
+Style {0}: {1}	Стиль «{0}»: {1}
 Summary	Підсумок
 Summary added above your text	Підсумок додано над вашим текстом
 Summary generation cancelled	Створення підсумків скасовано
@@ -512,6 +514,9 @@ You	Ви
 Your answer or comment	Ваша відповідь або коментар
 Your point or question	Ваш пункт або питання
 Your points	Ваші пункти
+[{0}] {1}: {2} {3}	[{0}] {1}: {2} {3}
+[{0}] {1}: no such key	[{0}] {1}: немає такого ключа
+[{0}]: no such section	[{0}]: немає такого розділу
 a background job has no reference	у фонового завдання немає посилання
 a close of its program is already requested	закриття її програми вже запитано
 a dialog with unsent text is open	відкрито діалог із ненадісланим текстом
@@ -620,6 +625,8 @@ waiting for a prompt	чекає на запит
 what the commands and tools printed	те, що надрукували команди та інструменти
 worker panicked	робочий потік аварійно завершився
 your messages	ваші повідомлення
+{0}: no such key	{0}: немає такого ключа
+{0}: {1}	{0}: {1}
 {0} Archive ({1})	{0} Архів ({1})
 {0} Delegate runs ({1})	{0} Запуски делегатів ({1})
 {0} From closed tabs ({1})	{0} Із закритих вкладок ({1})
@@ -665,3 +672,33 @@ your messages	ваші повідомлення
 ▸ Details	▸ Подробиці
 ▾ Details	▾ Подробиці
 ▾ Show all ({0} more characters)	▾ Показати все (ще символів: {0})
+Base colours	Основні кольори
+Could not create the style: {0}	Не вдалося створити стиль: {0}
+Could not write the style: {0}	Не вдалося записати стиль: {0}
+Default	Типовий
+More colours: edit style.toml	Інші кольори: правка style.toml
+New style	Новий стиль
+New style…	Новий стиль…
+Reset	Скинути
+auto	авто
+Style	Стиль
+The accent: the chosen, the suggested, the links	Акцент: обране, пропоноване, посилання
+The built-in style cannot be changed. Make your own with New style…	Вбудований стиль змінити не можна. Зробіть свій кнопкою «Новий стиль…»
+The colour under selected text	Колір під виділеним текстом
+The dimmed text	Приглушений текст
+The green of a thing done	Зелений колір виконаного
+The ground of menus, dialogs and popups	Тло меню, діалогів і спливних вікон
+The ground of the panels	Тло панелей
+The ground of the terminal	Тло термінала
+The ground of the window and of the session column	Тло вікна і колонки сесій
+The orange of a warning	Помаранчевий колір попередження
+The other colours, the pictures, the font and the roundness are set in the file.	Решта кольорів, картинки, шрифт і заокруглення задаються у файлі.
+The plain text of the terminal	Звичайний текст термінала
+The red of an error and of a dangerous item	Червоний колір помилки і небезпечного пункту
+The shade laid over the window under a dialog or a picture	Затемнення вікна під діалогом або картинкою
+The strong red of a strip that asks for attention	Насичений червоний колір смуги, що потребує уваги
+The text	Текст
+The text and the marks over a strong coloured fill	Текст і значки на насиченій кольоровій заливці
+The text over an accent fill	Текст на заливці акцентом
+The thin edges of fields, popups and buttons	Тонкі рамки полів, спливних вікон і кнопок
+The yellow of a thing at work	Жовтий колір того, що в роботі

@@ -25,12 +25,12 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use calloop::{LoopHandle, channel};
-use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Point, RectPx, Side, Wrap, logical_px};
+use rustam_tree::{Align, Anchor, Behave, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Point, RectPx, Side, Wrap, logical_px};
 use tiny_skia::Pixmap;
 use super::Ui;
 use super::menu::{Act, Menu, Target, WIDTH, item};
 use super::reader::{fit_in, is_image_file, shrink, thumbable};
-use super::widgets::{HOVER, MUTED, PRESSED, fill, fixed, text};
+use super::widgets::{fill, fixed, text};
 use crate::app::{Board, Cx, ImageCopy};
 use crate::wl::input::InputEvent;
 
@@ -42,9 +42,6 @@ const GAP: f32 = 6.0;
 const CAPTION: f32 = 32.0;
 /// The room between the window's edge and the viewer's picture (and its line), logical points.
 const MARGIN: f32 = 24.0;
-const PLATE: Color = Color { r: 0x1c, g: 0x22, b: 0x27, a: 255 };
-const BACKDROP: Color = Color { r: 0x08, g: 0x0a, b: 0x0c, a: 235 };
-const LIGHT: Color = Color { r: 0xe8, g: 0xec, b: 0xef, a: 255 };
 /// The ids of the gallery's pictures in `ImageSource::Raster` ("GALL" in the high half; the card screen's is far away).
 const IDS: u64 = 0x4741_4c4c_0000_0000;
 const IDS_MASK: u64 = 0xffff_ffff_0000_0000;
@@ -87,7 +84,7 @@ fn thumb(key: Key, path: &Path, gallery: &Gallery) -> Node {
     n.flex.align = Align::Center; n.flex.justify = Justify::Center;
     n.style.radius = 4.0;
     n.style.padding = Edges { left: 2.0, top: 2.0, right: 2.0, bottom: 2.0 };
-    n.style.fill = Some(Fills { normal: PLATE, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::GalleryPlate.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.behave.tooltip = Some(name_of(path));
     if shows(path) {
@@ -95,7 +92,7 @@ fn thumb(key: Key, path: &Path, gallery: &Gallery) -> Node {
         picture.size.w = fill(); picture.size.h = fill();
         n.children.push(picture);
     } else {
-        let mut plate = text(key.child_text("plate"), name_of(path), MUTED, 12.0, true);
+        let mut plate = text(key.child_text("plate"), name_of(path), rustam_style::Role::TextMuted.color(), 12.0, true);
         plate.size.w = fixed(THUMB_W - 12.0);
         n.children.push(plate);
     }
@@ -289,7 +286,7 @@ impl Gallery {
         n.size.w = fixed(pt(work.w)); n.size.h = fixed(pt(work.h));
         n.flex.align = Align::Center;
         n.style.padding = Edges { left: MARGIN, top: MARGIN, right: MARGIN, bottom: MARGIN };
-        n.style.fill = Some(Fills { normal: BACKDROP, hover: None, pressed: None, disabled: None, selected: None });
+        n.style.fill = Some(Fills { normal: rustam_style::Role::GalleryBackdrop.color(), hover: None, pressed: None, disabled: None, selected: None });
         n.behave = Behave { click: true, cursor: Cursor::Arrow, ..Behave::default() };
         n.overlay = Some(Overlay { anchor: Anchor::Point(Point { x: work.x, y: work.y }), min_width_of_anchor: false, prefer: Side::Below, modal: true });
         let mut picture = Node::new(viewer_key().child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(self.shown_id(viewer_id(v.at))), tint: None, round: false })));
@@ -302,7 +299,7 @@ impl Gallery {
         let mut line = Node::new(viewer_key().child_text("line"), Kind::Row);
         line.size.w = fill(); line.size.h = fixed(CAPTION);
         line.flex.align = Align::Center; line.flex.justify = Justify::Center;
-        line.children.push(text(viewer_key().child_text("line").child_text("text"), format!("{} / {}  {}{unread}", v.at + 1, v.paths.len(), name_of(path)), LIGHT, 13.0, false));
+        line.children.push(text(viewer_key().child_text("line").child_text("text"), format!("{} / {}  {}{unread}", v.at + 1, v.paths.len(), name_of(path)), rustam_style::Role::GalleryLight.color(), 13.0, false));
         n.children.push(line);
         Some(n)
     }

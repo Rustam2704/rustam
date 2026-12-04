@@ -33,7 +33,7 @@ use rustam_tree::{Align, AxisRule, Edges, Fills, Flex, Justify, Key, Kind, Leaf,
 use rustam_voice::{Breaker, Env, Event, Hold, Mic};
 use super::Spot;
 use crate::ui::lines::{LinesField, PAD_X};
-use crate::ui::widgets::{ACCENT, BUTTON_BG, EDGE, HOVER, PANEL_BG, PRESSED, fill, fixed, icon_button};
+use crate::ui::widgets::{fill, fixed, icon_button};
 use crate::app::Cx;
 use crate::i18n::tr;
 use crate::ui::Ui;
@@ -170,12 +170,12 @@ impl Voice {
         mic.size.w = fixed(36.0); mic.size.h = fixed(28.0);
         mic.behave.tooltip = Some(if on { tr("Stop and insert") } else { tr("Dictate (or hold Space)") }.into_owned());
         mic.style.fill = Some(if on {
-            Fills { normal: ACCENT, hover: Some(ACCENT), pressed: Some(ACCENT), disabled: None, selected: None }
+            Fills { normal: rustam_style::Role::Accent.color(), hover: Some(rustam_style::Role::Accent.color()), pressed: Some(rustam_style::Role::Accent.color()), disabled: None, selected: None }
         } else {
-            Fills { normal: BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None }
+            Fills { normal: rustam_style::Role::Button.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None }
         });
         // The lit button is the accent's: its icon is dark on it, as it is light on the dark one.
-        if on && let Some(Kind::Leaf(Leaf::Image(icon))) = mic.children.first_mut().map(|c| &mut c.kind) { icon.tint = Some(PANEL_BG); }
+        if on && let Some(Kind::Leaf(Leaf::Image(icon))) = mic.children.first_mut().map(|c| &mut c.kind) { icon.tint = Some(rustam_style::Role::Panel.color()); }
         let mut out = vec![mic];
         if on {
             let mut discard = icon_button(target.discard_key(), "×");
@@ -200,14 +200,14 @@ impl Voice {
         let mut track = Node::new(key.child_text("track"), Kind::Row);
         track.size.w = fill(); track.size.h = fixed(2.0);
         track.style.radius = 1.0;
-        track.style.fill = Some(Fills { normal: EDGE, hover: None, pressed: None, disabled: None, selected: None });
+        track.style.fill = Some(Fills { normal: rustam_style::Role::Edge.color(), hover: None, pressed: None, disabled: None, selected: None });
         // The level and the rest of the line are always there (a side of no width at silence and at full), so that a new level
         // moves the edge between them in the laid tree without a new layout (`Ui::level_moved`).
         let part = |steps: u8| AxisRule::new(if steps == 0 { SizeRule::Fixed(0.0) } else { SizeRule::Fill(u16::from(steps)) });
         let mut bar = Node::new(key.child_text("level"), Kind::Row);
         bar.size.w = part(run.level); bar.size.h = fill();
         bar.style.radius = 1.0;
-        bar.style.fill = Some(Fills { normal: ACCENT, hover: None, pressed: None, disabled: None, selected: None });
+        bar.style.fill = Some(Fills { normal: rustam_style::Role::Accent.color(), hover: None, pressed: None, disabled: None, selected: None });
         track.children.push(bar);
         let mut rest = Node::new(key.child_text("rest"), Kind::Row);
         rest.size.w = part(STEPS - run.level); rest.size.h = fill();

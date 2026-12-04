@@ -1875,6 +1875,7 @@ dependencies = [
  "rustam-panel",
  "rustam-proto",
  "rustam-state",
+ "rustam-style",
  "rustam-term",
  "rustam-testdir",
  "rustam-tray",
@@ -2048,6 +2049,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustam-style"
+version = "0.3.1"
+dependencies = [
+ "toml",
+ "toml_edit 0.22.27",
+]
+
+[[package]]
 name = "rustam-term"
 version = "0.1.0"
 dependencies = [
@@ -2074,6 +2083,7 @@ dependencies = [
 name = "rustam-tree"
 version = "0.1.0"
 dependencies = [
+ "rustam-style",
  "unicode-segmentation",
 ]
 

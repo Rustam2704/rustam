@@ -60,6 +60,9 @@ mod search;
 mod selection;
 mod settings;
 mod settings_dialog;
+pub mod settings_style;
+pub mod style_owner;
+mod style_watch;
 pub(crate) mod text;
 mod toast;
 pub mod update;
@@ -152,8 +155,9 @@ type ClickOwner = fn(&mut Ui, Key, &mut Cx) -> Option<Clicked>;
 /// window's: the dialog over everything, then the toast's button, the toast and the open menu (their keys are parsed as
 /// in `--attach`, `node_host::Overlays::click`), the popups, the account and usage chrome above the overview, the
 /// search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
-const CLICK_OWNERS: [ClickOwner; 23] = [
+const CLICK_OWNERS: [ClickOwner; 24] = [
     |ui, key, cx| dialog::button_index(key).or_else(|| settings_dialog::question_button(key)).map(|k| Clicked::changed(ui.dialog_button(k, cx))),
+    |ui, key, cx| ui.style_clicked(key, cx).map(Clicked::changed),
     |ui, key, _| dialog::field_index(key).map(|k| Clicked::changed(ui.dialog_field_clicked(k))),
     |ui, key, cx| (key == toast::toast_button_key()).then(|| Clicked::changed(ui.toast_button(cx))),
     |ui, key, cx| ui.overlay_click(key, cx).map(Clicked::changed),
@@ -259,6 +263,8 @@ impl Ui {
         else if key == view::sessions_header_key() { self.state.sessions_open = !self.state.sessions_open; }
         else if key == view::open_header_key() { self.state.open_folded = !self.state.open_folded; }
         else { return None; }
+        // A row under a section folded now is not listed any more: it leaves the set of ticked rows.
+        self.marks_follow_model();
         Some(true)
     }
 }
@@ -418,6 +424,8 @@ pub struct Ui {
     tip: tooltip::Tip,
     /// The folders of the program: built once in `main`, handed from here to every part that reads or writes them.
     places: Arc<rustam_data::load::Places>,
+    /// Which style the window is drawn in, the problems of its last load and the list of styles (see `style_owner.rs`).
+    style_owner: style_owner::Owner,
 }
 impl Ui {
     /// A window that has the folders of the program in `places` (built once, in `main`): the one value every part of the
@@ -454,13 +462,13 @@ impl Ui {
     }
     fn with_places_at(places: Arc<rustam_data::load::Places>, model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>, now: Instant) -> Self {
         let mut state = ViewState::default();
-        state.tree.focus_ring = Some(widgets::FOCUS_RING);
-        state.tree.focus_ring_on_accent = Some(widgets::FOCUS_RING_ON_ACCENT);
+        state.tree.focus_ring = Some(widgets::focus_ring());
+        state.tree.focus_ring_on_accent = Some(widgets::focus_ring_on_accent());
         let mut link = launch::Link::default();
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), notices: notices::Notices::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, budget_inputs: Default::default(), #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), close_all: close_all::CloseAll::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), notices: notices::Notices::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, budget_inputs: Default::default(), #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), close_all: close_all::CloseAll::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default(), style_owner: style_owner::Owner::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -690,6 +698,8 @@ impl Ui {
         tree.children.extend(self.dialog.as_ref().map(|d| dialog::branch(d, self.state.viewport, self.state.scale120)));
         // "Empty the hub trash?" over the settings page (the old hub's `AlertDialog` over its Settings dialog).
         tree.children.extend(self.dialog.as_ref().and_then(|d| settings_dialog::question_branch(d, self.state.viewport, self.state.scale120)));
+        // The palette of a base colour of the open style over the settings page.
+        tree.children.extend(self.dialog.as_ref().and_then(settings_style::palette_branch));
         tree.children.extend(over);
         // The open menu over every other popup and over a dialog (a field's menu opens on a dialog's field).
         tree.children.extend(self.menu.as_ref().map(|m| menu::over(m, &self.state.tree.scroll, self.state.viewport, self.state.scale120)));
@@ -729,6 +739,8 @@ impl Ui {
         self.refresh_menu();
         // The one path of the checks of the new session's form: the line follows its texts and what the window knows now.
         self.recheck_new_session();
+        // The open settings page shows the styles as the owner has them now.
+        self.sync_style_page();
         let mut laps = crate::timing::Laps::new();
         // The open draft panel's height first: every part below lays out in the height the columns have left (`body_h`).
         self.state.draft_h = self.draft_open_px();
@@ -856,6 +868,7 @@ impl Ui {
                 Action::DismissOverlay(id) if id == quick_ref::popup_key() => changed |= self.quick_close(cx),
                 Action::DismissOverlay(id) if id == gallery::viewer_key() => changed |= self.gallery_dismiss(cx),
                 Action::DismissOverlay(id) if id == usage::popup_key() => changed |= self.usage.close(),
+                Action::DismissOverlay(id) if id == settings_style::palette_key() => changed |= self.palette_close(),
                 Action::DismissOverlay(id) if id == account::menu_key() => changed |= self.account.close(),
                 Action::DismissOverlay(id) if id == bar::more_branch_key() => changed |= std::mem::take(&mut self.state.bar_more),
                 // The first owner in `CLICK_OWNERS` that knows the key takes the click.
@@ -1056,6 +1069,8 @@ impl Ui {
             if gate.changed { self.rebuild(cx); }
             if gate.taken { return; }
         }
+        // The pointer on the square and the strip of an open palette (`settings_style.rs`).
+        if self.palette_pointer(&ev, cx) { return; }
         if self.dialog_event(&ev, cx) { return; }
         // A window combination goes through an open popup (a menu, the account and usage popups, the icon, move and quick
         // reference choosers), as the old hub's application accelerators went through its GTK popovers: they are children
@@ -1270,6 +1285,7 @@ impl Content for Ui {
         }
         if let Some(data) = &mut self.data { data.attach(handle); }
         self.start_tray(handle);
+        self.style_attach(handle);
         self.link.trusts.attach(handle);
         // The sessions' bus opens off the loop: what the window is attached to comes as `SessionEvent::UnitsReady`
         // (`launch.rs`). Without them (the sample, a channel that could not join the loop) nothing is judged dead.
@@ -1283,11 +1299,14 @@ impl Content for Ui {
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) {
-            let language = self.settings.language;
+            let (language, style) = (self.settings.language, rustam_style::generation());
             self.config_taken(&config);
             self.said_failed(cx);
             // the language of the file is not the one the window drew in: everything is drawn again
             if self.settings.language != language { self.language_changed(cx); }
+            // so is the style: the file names another one than the one in force
+            if rustam_style::generation() != style { self.style_changed(cx); }
+            self.style_say(cx);
             // the open terminal looks in the roots of the settings it was made with no more
             if let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) {
                 let roots = self.search_roots(&session);
@@ -1295,6 +1314,7 @@ impl Content for Ui {
             }
         }
         if let Some(problem) = self.data.as_mut().and_then(Data::take_config_problem) { self.config_problem(problem, cx); }
+        self.style_heard(cx);
         self.take_inbox();
         self.take_alert_shows(cx);
         self.reader_wake(cx);
@@ -1774,7 +1794,7 @@ mod tests {
         assert_eq!(ui.state.tree.hover, None);
         toast_with_button(&mut ui, &mut cx);
         assert_eq!(ui.state.tree.hover, Some(toast::toast_button_key()), "lit without a move");
-        assert_eq!(ui.laid.get(toast::toast_button_key()).and_then(|i| i.fill), Some(widgets::HOVER));
+        assert_eq!(ui.laid.get(toast::toast_button_key()).and_then(|i| i.fill), Some(rustam_style::Role::Hover.color()));
         // The pointer leaves the window: the next layout lights nothing.
         crate::app::Content::event(&mut ui, InputEvent::PointerLeave, &mut cx);
         ui.rebuild(&mut cx);

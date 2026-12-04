@@ -111,7 +111,26 @@ fn lightness(picture: &[u8]) -> u64 {
     picture.as_chunks::<4>().0.iter().map(|p| 2126 * u64::from(p[0]) + 7152 * u64::from(p[1]) + 722 * u64::from(p[2])).sum()
 }
 
+/// Whether `bytes` are an animation the window can play: it passes the check the build gives its own files (`validate`)
+/// and the player parses it. The file of a style is used only when it is.
+pub fn usable(bytes: &[u8]) -> Result<(), String> {
+    validate::check_tgs(bytes)?;
+    parse(bytes).map(|_| ())
+}
+fn parse(bytes: &[u8]) -> Result<Composition, String> {
+    let mut json = Vec::new();
+    GzDecoder::new(bytes).read_to_end(&mut json).map_err(|e| format!("invalid gzip: {e}"))?;
+    let options = ParseOptions { channel_order: ChannelOrder::Rgba, ..ParseOptions::default() };
+    Composition::parse_with_options(&json, &Limits::default(), &options).map_err(|e| format!("not an animation tlottie can play: {e:?}"))
+}
+/// The picture of a style that may replace the animation `id`.
+fn style_picture_of(id: AssetId) -> Option<rustam_style::Picture> {
+    match id.0 { "spinner" => Some(rustam_style::Picture::Spinner), "status-working" => Some(rustam_style::Picture::StatusWorking), _ => None }
+}
+
 pub struct Assets {
+    /// The generation of the style the renderers, keys and frames below were made in.
+    generation: u64,
     renderers: HashMap<AssetId, RenderAsset>,
     keys: HashMap<(AssetId, u64), Keys>,
     frames: HashMap<CacheKey, Vec<u8>>,
@@ -127,7 +146,15 @@ struct RenderAsset {
 }
 impl Assets {
     pub fn new(stats: Arc<RenderStats>) -> Self {
-        Self { renderers: HashMap::new(), keys: HashMap::new(), frames: HashMap::new(), cache_bytes: HashMap::new(), stats, scratch: Vec::new() }
+        Self { generation: rustam_style::generation(), renderers: HashMap::new(), keys: HashMap::new(), frames: HashMap::new(), cache_bytes: HashMap::new(), stats, scratch: Vec::new() }
+    }
+    /// A new style: what was made of the old files (the renderers, the key ticks, the frames) goes, and the next ask makes
+    /// it from the files of the style in force. Asked first by the two entries that play (`Players::tick`, `Players::draw`).
+    fn follow_style(&mut self) {
+        let now = rustam_style::generation();
+        if self.generation == now { return; }
+        self.generation = now;
+        self.renderers.clear(); self.keys.clear(); self.frames.clear(); self.cache_bytes.clear();
     }
     /// The key ticks of `id` played at `fps`: found once, from the file's frames drawn at those ticks.
     fn keys(&mut self, id: AssetId, fps: f64) -> &Keys {
@@ -161,11 +188,9 @@ impl Assets {
         self.renderers.entry(id).or_insert_with(|| {
             let bytes = EMBEDDED.iter().find(|(name, _)| *name == id.0)
                 .unwrap_or_else(|| panic!("unknown animation asset: {}", id.0)).1;
-            let mut json = Vec::new();
-            GzDecoder::new(bytes).read_to_end(&mut json).expect("embedded animation gzip");
-            let options = ParseOptions { channel_order: ChannelOrder::Rgba, ..ParseOptions::default() };
-            let comp = Composition::parse_with_options(&json, &Limits::default(), &options)
-                .expect("validated embedded animation must parse in tlottie");
+            // The style's file when it plays, else the built-in one (a hole is never drawn).
+            let own = style_picture_of(id).and_then(crate::ui::style_owner::picture).and_then(|own| parse(&own).ok());
+            let comp = own.unwrap_or_else(|| parse(bytes).expect("validated embedded animation must parse in tlottie"));
             let frame_count = comp.frame_count();
             let rate = f64::from(comp.frame_rate);
             RenderAsset { renderer: CPURenderer::new(comp), frame_count, rate }
@@ -244,6 +269,7 @@ impl Players {
         self.tick(now, cx);
     }
     pub fn tick(&mut self, now: Instant, cx: &mut Cx) {
+        self.assets.follow_style();
         let elapsed = now.saturating_duration_since(self.origin);
         let mut next = None;
         let assets = &mut self.assets;
@@ -267,6 +293,7 @@ impl Players {
     /// The film of `key` at `opacity` (its node's and its ancestors', `rustam_tree::paint`): a dimmed button dims its
     /// spinner as GTK dims an insensitive spinner.
     pub fn draw(&mut self, key: Key, canvas: &mut Canvas<'_>, damage: &[Rect], opacity: f32) {
+        self.assets.follow_style();
         let Some(node) = self.nodes.get(&key) else { return; };
         if node.rect.empty() || !damage.iter().any(|d| !d.intersect(node.rect).empty()) { return; }
         let Some(tick) = node.last_tick else { return; };
@@ -313,8 +340,7 @@ fn tick_time(tick: u64, elapsed: Duration, fps: f64) -> Duration {
     due
 }
 
-#[cfg(test)]
-#[path = "validate.rs"]
+// The check the build gives its own files (`build.rs` includes this file too); the files of a style take it at their load.
 mod validate;
 
 #[cfg(test)]
@@ -511,6 +537,27 @@ mod tests {
         assert_eq!(ticks[18], ticks[0], "the cycle closes without a jump");
         assert_eq!(ticks[1], ticks[17]);
         assert!(ticks[..10].windows(2).all(|w| w[0] >= w[1]) && ticks[9..].windows(2).all(|w| w[0] <= w[1]));
+    }
+    #[test]
+    fn an_animation_of_a_style_replaces_the_built_in_one_and_a_broken_one_does_not() {
+        let dir = rustam_testdir::TestDir::new("anim-style", "swap");
+        let style = dir.path().join("s");
+        std::fs::create_dir_all(style.join("pictures")).unwrap();
+        std::fs::write(style.join("style.toml"), "").unwrap();
+        let (_, working) = EMBEDDED.iter().find(|(name, _)| *name == STATUS_WORKING.0).unwrap();
+        let mut assets = Assets::new(Arc::default());
+        let built_in = assets.frame(SPINNER, 16, 16, 4, 15.0).to_vec();
+        // the style gives the spinner another film: the renderers and the frames made of the built-in one go
+        std::fs::write(style.join("pictures/spinner.tgs"), working).unwrap();
+        rustam_style::set(rustam_style::Style::load(&style).0);
+        assets.follow_style();
+        assert_ne!(assets.frame(SPINNER, 16, 16, 4, 15.0), &built_in[..], "the style's film is drawn");
+        // a file that is not an animation: the built-in one is back, no hole and no panic
+        std::fs::write(style.join("pictures/spinner.tgs"), "junk").unwrap();
+        rustam_style::set(rustam_style::Style::load(&style).0);
+        assets.follow_style();
+        assert_eq!(assets.frame(SPINNER, 16, 16, 4, 15.0), &built_in[..]);
+        assert!(usable(working).is_ok() && usable(b"junk").is_err());
     }
     #[test]
     fn the_spinner_is_a_numbered_asset_that_turns_once_a_second() {

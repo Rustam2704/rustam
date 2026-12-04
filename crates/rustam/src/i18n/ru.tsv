@@ -131,6 +131,7 @@ Could not save the pasted image	Не удалось сохранить вста�
 Could not save the pin	Не удалось сохранить закрепление
 Could not save the prompts: {0}	Не удалось сохранить запросы: {0}
 Could not save the session counter	Не удалось сохранить счётчик сессий
+Could not save the style: {0}	Не удалось сохранить стиль: {0}
 Could not save the summary	Не удалось сохранить сводку
 Could not save the title	Не удалось сохранить заголовок
 Could not save the {0}	Не удалось сохранить: {0}
@@ -433,6 +434,7 @@ Stop	Остановить
 Stop background job	Остановить фоновую задачу
 Stop the whole session?	Остановить всю сессию?
 Stop unit	Остановить юнит
+Style {0}: {1}	Стиль «{0}»: {1}
 Summary	Сводка
 Summary added above your text	Сводка добавлена над вашим текстом
 Summary generation cancelled	Создание сводок отменено
@@ -512,6 +514,9 @@ You	Вы
 Your answer or comment	Ваш ответ или комментарий
 Your point or question	Ваш пункт или вопрос
 Your points	Ваши пункты
+[{0}] {1}: {2} {3}	[{0}] {1}: {2} {3}
+[{0}] {1}: no such key	[{0}] {1}: нет такого ключа
+[{0}]: no such section	[{0}]: нет такого раздела
 a background job has no reference	у фоновой задачи нет ссылки
 a close of its program is already requested	закрытие её программы уже запрошено
 a dialog with unsent text is open	открыт диалог с неотправленным текстом
@@ -620,6 +625,8 @@ waiting for a prompt	ждёт запроса
 what the commands and tools printed	то, что напечатали команды и инструменты
 worker panicked	рабочий поток аварийно завершился
 your messages	ваши сообщения
+{0}: no such key	{0}: нет такого ключа
+{0}: {1}	{0}: {1}
 {0} Archive ({1})	{0} Архив ({1})
 {0} Delegate runs ({1})	{0} Запуски делегатов ({1})
 {0} From closed tabs ({1})	{0} Из закрытых вкладок ({1})
@@ -665,3 +672,33 @@ your messages	ваши сообщения
 ▸ Details	▸ Подробности
 ▾ Details	▾ Подробности
 ▾ Show all ({0} more characters)	▾ Показать всё (ещё символов: {0})
+Base colours	Основные цвета
+Could not create the style: {0}	Не удалось создать стиль: {0}
+Could not write the style: {0}	Не удалось записать стиль: {0}
+Default	По умолчанию
+More colours: edit style.toml	Другие цвета: правка style.toml
+New style	Новый стиль
+New style…	Новый стиль…
+Reset	Сбросить
+auto	авто
+Style	Стиль
+The accent: the chosen, the suggested, the links	Акцент: выбранное, предлагаемое, ссылки
+The built-in style cannot be changed. Make your own with New style…	Встроенный стиль изменить нельзя. Сделайте свой кнопкой «Новый стиль…»
+The colour under selected text	Цвет под выделенным текстом
+The dimmed text	Приглушённый текст
+The green of a thing done	Зелёный цвет сделанного
+The ground of menus, dialogs and popups	Фон меню, диалогов и всплывающих окон
+The ground of the panels	Фон панелей
+The ground of the terminal	Фон терминала
+The ground of the window and of the session column	Фон окна и колонки сессий
+The orange of a warning	Оранжевый цвет предупреждения
+The other colours, the pictures, the font and the roundness are set in the file.	Остальные цвета, картинки, шрифт и скругления задаются в файле.
+The plain text of the terminal	Обычный текст терминала
+The red of an error and of a dangerous item	Красный цвет ошибки и опасного пункта
+The shade laid over the window under a dialog or a picture	Затемнение окна под диалогом или картинкой
+The strong red of a strip that asks for attention	Насыщенный красный цвет полосы, требующей внимания
+The text	Текст
+The text and the marks over a strong coloured fill	Текст и значки на насыщенной цветной заливке
+The text over an accent fill	Текст на заливке акцентом
+The thin edges of fields, popups and buttons	Тонкие рамки полей, всплывающих окон и кнопок
+The yellow of a thing at work	Жёлтый цвет того, что в работе

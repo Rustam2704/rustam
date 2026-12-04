@@ -11,7 +11,7 @@ use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderFindClear, ReaderScroll(i32), ReaderWheel(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, UsageReading(u8), AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle, OpenToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), Ask(ask::Step), Report(report::Step), Chat(super::chat::Step), Memory(super::memory::Step), SettingsMemory(String), Language(String), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), /** The right button on the search field (`None`) or a dialog's field `k`. */ FieldMenu(Option<usize>), Leave, Key(KeyStep), Mods(Modifiers), TermPicture(std::path::PathBuf), Gallery(super::gallery::Step), Permission(super::permission::Step), Draft(super::draft::Step), /** A click on the row N of the session column with the modifier of the pick held (`multisel.rs`). */ ClickSession(usize, super::selection::Pick),
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderFindClear, ReaderScroll(i32), ReaderWheel(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, UsageReading(u8), AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle, OpenToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), Ask(ask::Step), Report(report::Step), Chat(super::chat::Step), Memory(super::memory::Step), SettingsMemory(String), Language(String), Style(String), StyleNew(String), StylePalette(String), StyleColor(String, String), StyleReset(String), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), /** The right button on the search field (`None`) or a dialog's field `k`. */ FieldMenu(Option<usize>), Leave, Key(KeyStep), Mods(Modifiers), TermPicture(std::path::PathBuf), Gallery(super::gallery::Step), Permission(super::permission::Step), Draft(super::draft::Step), /** A click on the row N of the session column with the modifier of the pick held (`multisel.rs`). */ ClickSession(usize, super::selection::Pick),
     /** `resize W H`: the window sizes itself, as a drag of its edge (logical points). */ Resize(u32, u32),
     /** `columns-handle`: the handle of the hidden columns (`fold.rs`); `bar-more`: «⋯» of the narrowest bar. */ FoldClick(Key) }
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
@@ -92,8 +92,15 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
         // `overview-title TEXT` / `overview-summary TEXT`: the rest of the part is the text.
         if let Some(text) = part.trim().strip_prefix("overview-title ") { return Ok(ScriptAction::OverviewTitle(text.to_string())); }
         if let Some(text) = part.trim().strip_prefix("overview-summary ") { return Ok(ScriptAction::OverviewSummary(text.replace("\\n", "\n"))); }
+        // `style-new NAME`: "New style…" answered with NAME (the rest of the part).
+        if let Some(name) = part.trim().strip_prefix("style-new ") { return Ok(ScriptAction::StyleNew(name.trim().to_string())); }
         let words: Vec<_> = part.split_whitespace().collect();
         match words.as_slice() {
+            // `style-palette KEY` opens the palette of a base colour of the style in force (`accent`, `terminal.background`),
+            // `style-color KEY #RRGGBB` sets it by the path the palette's pointer takes, `style-reset KEY` is its "Reset".
+            ["style-palette", key] => Ok(ScriptAction::StylePalette((*key).to_owned())),
+            ["style-color", key, value] => Ok(ScriptAction::StyleColor((*key).to_owned(), (*value).to_owned())),
+            ["style-reset", key] => Ok(ScriptAction::StyleReset((*key).to_owned())),
             ["compose-send"] => Ok(ScriptAction::ComposeSend),
             ["overview-pin"] => Ok(ScriptAction::OverviewPin),
             ["overview-archive"] => Ok(ScriptAction::OverviewArchive),
@@ -110,6 +117,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["settings-prompt", n] => n.parse().map(ScriptAction::SettingsPrompt).map_err(|_| format!("invalid prompt number: {n}")),
             // `language en|ru|uk`: the window switches to that language as if its choice on the settings page was clicked.
             ["language", code] => Ok(ScriptAction::Language((*code).to_owned())),
+            // `style ID|default`: the window takes that style as if it was chosen in the settings.
+            ["style", id] => Ok(ScriptAction::Style((*id).to_owned())),
             ["settings-memory", gb] => Ok(ScriptAction::SettingsMemory((*gb).to_owned())),
             ["registry-aside"] => Ok(ScriptAction::RegistryAside),
             ["registry-aside-confirm"] => Ok(ScriptAction::RegistryAsideConfirm),
@@ -527,6 +536,11 @@ impl Ui {
             ScriptAction::SettingsOpen => { self.open_settings(cx); (0, 0) }
             ScriptAction::SettingsEmpty => { self.empty_trash_now(cx); (0, 0) }
             ScriptAction::SettingsPrompt(k) => { self.script_settings_prompt(k, cx); (0, 0) }
+            ScriptAction::Style(id) => { let before = cx.marked(); self.set_style(&id, cx); let after = cx.marked(); (usize::try_from(after.0 - before.0).unwrap_or(usize::MAX), after.1 - before.1) }
+            ScriptAction::StyleNew(name) => { self.script_style_new(&name, cx); (0, 0) }
+            ScriptAction::StylePalette(key) => { self.script_style_palette(&key, cx); (0, 0) }
+            ScriptAction::StyleColor(key, value) => { self.script_style_color(&key, &value, cx); (0, 0) }
+            ScriptAction::StyleReset(key) => { self.script_style_reset(&key, cx); (0, 0) }
             ScriptAction::Language(code) => { match crate::i18n::Lang::from_code(&code) { Some(lang) => self.set_language(lang, cx), None => eprintln!("script: no such language: {code}") } (0, 0) }
             ScriptAction::SettingsMemory(gb) => { self.script_settings_memory(gb, cx); (0, 0) }
             ScriptAction::RegistryAside => { self.ask_set_aside(cx); (0, 0) }
@@ -539,12 +553,12 @@ impl Ui {
             ScriptAction::AccountMenu => if self.open_account_menu(cx.now()) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Search(text) => self.script_search(&text, cx),
             ScriptAction::SearchPick(n) => self.script_search_pick(n, cx),
-            ScriptAction::DelegatesToggle => { self.state.delegates_open = !self.state.delegates_open; self.rebuild(cx) }
+            ScriptAction::DelegatesToggle => { self.state.delegates_open = !self.state.delegates_open; self.marks_follow_model(); self.rebuild(cx) }
             ScriptAction::SearchDelegates => self.script_search_delegates(cx),
             ScriptAction::DragPinned(from, to) => self.script_drag(reorder::List::Pinned, from, to, cx),
             ScriptAction::DragOpen(from, to) => self.script_drag(reorder::List::Open, from, to, cx),
-            ScriptAction::SessionsToggle => { self.state.sessions_open = !self.state.sessions_open; self.rebuild(cx) }
-            ScriptAction::OpenToggle => { self.state.open_folded = !self.state.open_folded; self.rebuild(cx) }
+            ScriptAction::SessionsToggle => { self.state.sessions_open = !self.state.sessions_open; self.marks_follow_model(); self.rebuild(cx) }
+            ScriptAction::OpenToggle => { self.state.open_folded = !self.state.open_folded; self.marks_follow_model(); self.rebuild(cx) }
             ScriptAction::Wait(_) => (0, 0),
             ScriptAction::Touch(phase, at) => { self.script_touch(phase, at, cx); (0, 0) }
             ScriptAction::Pointer(step, x, y) => {

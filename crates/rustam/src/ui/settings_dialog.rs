@@ -32,7 +32,7 @@ use rustam_proto::unit::MemoryLimits;
 use crate::i18n::{self, Lang, tr, tr_key, trf};
 use super::update::About;
 use super::settings::{MEMORY_TITLE, MIN_GB, Prompt, Prompts, Settings, limits_over, memory_note, memory_shown, parse_gb};
-use super::widgets::{MUTED, TEXT, fill, text};
+use super::widgets::{fill, text};
 
 const COUNT_FAILED: &str = tr_key("Could not count the trash");
 const WORKER_STOPPED: &str = tr_key("the worker stopped");
@@ -237,12 +237,15 @@ pub struct Page {
     pub about: About,
     /// The language in force, as the page last drew it (the group "Language" fills its choice).
     pub language: Lang,
+    /// The group "Style": the styles as the last rebuild saw them (`Ui::sync_style_page`), and the open palette of a base colour.
+    pub style: super::settings_style::StyleView,
+    pub palette: Option<super::settings_style::Palette>,
 }
 impl Page {
     pub fn open(trash: &Trash, settings: &Settings, about: About) -> Self {
         let prompts = PromptFields::new(settings);
         let memory_opened = prompts.split().1;
-        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about, language: settings.language }
+        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about, language: settings.language, style: Default::default(), palette: None }
     }
     /// What the memory field says of its text: why it is not a number (and what then stays), or `None`.
     pub fn memory_problem(&self) -> Option<&'static str> {
@@ -268,6 +271,8 @@ impl Page {
         for k in 0..MEMORY_AT { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
         // the choices of the group "Language" come last: the walk of the page above them stays as it was
         order.extend(FOCUS_LANG..FOCUS_LANG + Lang::ALL.len());
+        // then the group "Style": its choices, "New style…", and the editor's places
+        order.extend(self.style.order());
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
     }
@@ -304,6 +309,8 @@ impl Page {
             (false, FOCUS_BACK) => Reaction::Stay(false),
             // A language: the window switches to it at once (`Ui::set_language`); the page stays.
             (false, k) if (FOCUS_LANG..FOCUS_LANG + Lang::ALL.len()).contains(&k) => Reaction::Run(DialogAct::Language(Lang::ALL[k - FOCUS_LANG]), None),
+            // A place of the group "Style": the window acts on it and the page stays (`Ui::style_act`).
+            (false, k) if super::settings_style::is_focus(k) => Reaction::Run(DialogAct::Style(super::settings_style::act_of(k)), None),
             (false, _) => Reaction::Close,
         }
     }
@@ -326,7 +333,7 @@ impl Page {
 }
 
 fn wrapped(key: Key, value: &str, size: f32) -> Node {
-    let mut n = text(key, value, MUTED, size, false);
+    let mut n = text(key, value, rustam_style::Role::TextMuted.color(), size, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut n.kind { spec.wrap = true; }
     n.size.w = fill();
     n
@@ -334,28 +341,28 @@ fn wrapped(key: Key, value: &str, size: f32) -> Node {
 /// The lines above the buttons: the title, the group, the row and what is under it.
 pub fn content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
-    let mut out = vec![text(key.child_text("title"), tr("Settings"), TEXT, 16.0, false)];
+    let mut out = vec![text(key.child_text("title"), tr("Settings"), rustam_style::Role::Text.color(), 16.0, false)];
     // The group "About" comes first: which build runs and the way back are read without scrolling past the prompts.
     out.extend(about_content(page));
     out.extend([
-        text(key.child_text("group"), tr("Trash"), MUTED, 12.0, false),
-        super::dialog::wrapped_sized(key.child_text("row"), &tr("Deleted and moved sessions"), TEXT, 13.0),
+        text(key.child_text("group"), tr("Trash"), rustam_style::Role::TextMuted.color(), 12.0, false),
+        super::dialog::wrapped_sized(key.child_text("row"), &tr("Deleted and moved sessions"), rustam_style::Role::Text.color(), 13.0),
         wrapped(key.child_text("caption"), &page.caption(), 12.0),
     ]);
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
     // The section "Memory": a one-line field of GB for the heavy work of all sessions, what it means under it (and why a
     // text is not taken, when it is not).
-    out.push(text(key.child_text("group-memory"), tr("Memory"), MUTED, 12.0, false));
+    out.push(text(key.child_text("group-memory"), tr("Memory"), rustam_style::Role::TextMuted.color(), 12.0, false));
     let k = MEMORY_AT;
-    out.push(super::dialog::wrapped_sized(key.child_text("memory-title").child_number(0), &tr(MEMORY_TITLE), TEXT, 13.0));
+    out.push(super::dialog::wrapped_sized(key.child_text("memory-title").child_number(0), &tr(MEMORY_TITLE), rustam_style::Role::Text.color(), 13.0));
     out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
     out.push(wrapped(key.child_text("memory-note").child_number(0), &memory_note(&page.machine), 12.0));
     if let Some(problem) = page.memory_problem() { out.push(wrapped(key.child_text("memory-problem").child_number(0), &tr(problem), 12.0)); }
     if let Some(over) = page.memory_over_fence() { out.push(wrapped(key.child_text("memory-fence").child_number(0), &over, 12.0)); }
     // The section "Prompts": each prompt's title, its field of lines, what its labels stand for, "Reset to default".
-    out.push(text(key.child_text("group-prompts"), tr("Prompts"), MUTED, 12.0, false));
+    out.push(text(key.child_text("group-prompts"), tr("Prompts"), rustam_style::Role::TextMuted.color(), 12.0, false));
     for (k, prompt) in Prompt::ALL.iter().enumerate() {
-        out.push(super::dialog::wrapped_sized(key.child_text("prompt-title").child_number(k as u64), &tr(prompt.title()), TEXT, 13.0));
+        out.push(super::dialog::wrapped_sized(key.child_text("prompt-title").child_number(k as u64), &tr(prompt.title()), rustam_style::Role::Text.color(), 13.0));
         out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
         out.push(wrapped(key.child_text("prompt-note").child_number(k as u64), &tr(prompt.note()), 12.0));
         let reset = super::dialog::button_with(super::dialog::button_key(FOCUS_RESET + k), &tr("Reset to default"), false, page.asking.is_none() && page.focus == FOCUS_RESET + k);
@@ -371,8 +378,8 @@ pub fn content(page: &Page) -> Vec<Node> {
 /// The group "About": which build runs, how it came here and, when the install keeps one, the way back to the previous.
 fn about_content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
-    let mut out = vec![text(key.child_text("group-about"), tr("About"), MUTED, 12.0, false)];
-    out.push(super::dialog::wrapped_sized(key.child_text("about-own"), page.about.own.as_str(), TEXT, 13.0));
+    let mut out = vec![text(key.child_text("group-about"), tr("About"), rustam_style::Role::TextMuted.color(), 12.0, false)];
+    out.push(super::dialog::wrapped_sized(key.child_text("about-own"), page.about.own.as_str(), rustam_style::Role::Text.color(), 13.0));
     out.push(wrapped(key.child_text("about-line"), &page.about.line, 12.0));
     if let Some((_, label)) = &page.about.back {
         let back = super::dialog::button_with(super::dialog::button_key(FOCUS_BACK), &trf("Go back to rustam {0}", &[&label]), false, page.asking.is_none() && page.focus == FOCUS_BACK);
@@ -384,6 +391,7 @@ fn about_content(page: &Page) -> Vec<Node> {
         let line = trf("The previous build ({0}) is older than restart-in-place: rustam-ctl update --back switches to it for the next start.", &[&label]);
         out.push(wrapped(key.child_text("about-back-old"), &line, 12.0));
     }
+    out.extend(super::settings_style::content(page));
     out.extend(language_content(page));
     out
 }
@@ -396,15 +404,15 @@ fn language_content(page: &Page) -> Vec<Node> {
     for (k, lang) in Lang::ALL.into_iter().enumerate() {
         row.children.push(super::dialog::choice(FOCUS_LANG + k, lang.native_name(), lang == page.language, page.asking.is_none() && page.focus == FOCUS_LANG + k));
     }
-    vec![text(key.child_text("group-language"), tr("Language"), MUTED, 12.0, false), row]
+    vec![text(key.child_text("group-language"), tr("Language"), rustam_style::Role::TextMuted.color(), 12.0, false), row]
 }
 /// The existing dialog's button rows form the restore chooser, four copies at a time.
 pub fn restore_content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
-    let mut out = vec![super::dialog::wrapped_sized(key.child_text("restore-title"), &tr("Restore a conversation"), TEXT, 16.0)];
-    if page.list_busy { out.push(text(key.child_text("restore-wait"), tr("Reading the trash…"), MUTED, 12.0, false)); return out; }
+    let mut out = vec![super::dialog::wrapped_sized(key.child_text("restore-title"), &tr("Restore a conversation"), rustam_style::Role::Text.color(), 16.0)];
+    if page.list_busy { out.push(text(key.child_text("restore-wait"), tr("Reading the trash…"), rustam_style::Role::TextMuted.color(), 12.0, false)); return out; }
     let Some(list) = &page.listing else { return out };
-    if list.entries.is_empty() { out.push(text(key.child_text("restore-empty"), tr("No readable copies"), MUTED, 12.0, false)); }
+    if list.entries.is_empty() { out.push(text(key.child_text("restore-empty"), tr("No readable copies"), rustam_style::Role::TextMuted.color(), 12.0, false)); }
     for (index, entry) in list.entries.iter().enumerate().skip(page.offset).take(4) {
         let project = entry.project.file_name().unwrap_or_default().to_string_lossy();
         let when = super::data::ago(chrono::Utc::now(), entry.time);
@@ -412,7 +420,7 @@ pub fn restore_content(page: &Page) -> Vec<Node> {
         let label = format!("{} · {} · {}{}", entry.name, project, when, moved);
         out.push(super::dialog::button_with(super::dialog::button_key(index - page.offset + 2), &label, false, page.selected == Some(index)));
     }
-    if list.unreadable > 0 { out.push(text(key.child_text("unreadable"), trf("{0} unreadable copies", &[&list.unreadable]), MUTED, 12.0, false)); }
+    if list.unreadable > 0 { out.push(text(key.child_text("unreadable"), trf("{0} unreadable copies", &[&list.unreadable]), rustam_style::Role::TextMuted.color(), 12.0, false)); }
     if list.entries.len() > 4 {
         out.push(super::dialog::button_with(super::dialog::button_key(6), &tr("Previous"), false, page.focus == 6));
         out.push(super::dialog::button_with(super::dialog::button_key(7), &tr("Next"), false, page.focus == 7));
@@ -438,10 +446,10 @@ pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120:
     };
     let key = question_key();
     let mut col = super::dialog::card(key, super::dialog::WIDTH);
-    let mut body = text(key.child_text("body"), body, TEXT, 13.0, false);
+    let mut body = text(key.child_text("body"), body, rustam_style::Role::Text.color(), 13.0, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut body.kind { spec.wrap = true; }
     body.size.w = fill();
-    col.children.push(text(key.child_text("title"), title, TEXT, 16.0, false));
+    col.children.push(text(key.child_text("title"), title, rustam_style::Role::Text.color(), 16.0, false));
     col.children.push(body);
     let buttons = vec![
         super::dialog::button_with(question_button_key(0), &tr("Cancel"), false, page.focus == 0),
@@ -546,6 +554,11 @@ impl super::Ui {
         // config.toml turned a Russian window English until the file was fixed).
         if !good { self.settings.memory = before; self.settings.language = language; }
         i18n::set(self.settings.language);
+        // The style is the same: a file that does not parse names none, the style of the last good load stays; the
+        // terminal's look is the file's `font` under the style's own (`apply_look`).
+        self.style_owner.set_config_look(self.settings.look.clone());
+        if good { self.style_named(&config.style); }
+        self.apply_look();
         self.memory_sync();
         if self.budget_inputs.bus_up && good && (first || self.settings.memory != before) { self.apply_budget(false); }
     }

@@ -77,6 +77,9 @@ pub struct Painter {
     side: u32,
     /// `None`: the icon could not be loaded, so no picture can be drawn and the plain icon is named instead.
     icon: Option<Pixmap>,
+    /// The icon is a picture given as bytes that decoded (`load_bytes`: the picture of the window's style), not the
+    /// built-in one: the quiet state shows it too, where the built-in look names the plain theme icon.
+    own: bool,
 }
 
 impl Painter {
@@ -86,7 +89,17 @@ impl Painter {
             Some(path) => std::fs::read(path).ok(),
             None => Some(ICON_PNG.to_vec()),
         };
-        Self { side, icon: bytes.and_then(|bytes| scaled_icon(&bytes, side)) }
+        Self { side, icon: bytes.and_then(|bytes| scaled_icon(&bytes, side)), own: false }
+    }
+
+    /// The side of the pictures this painter makes.
+    pub fn side(&self) -> u32 { self.side }
+
+    /// `png`: the bytes of the icon file, or (`None`) the built-in one. A picture that does not decode is the built-in one
+    /// too: the tray never shows a hole for a file of the owner's.
+    pub fn load_bytes(side: u32, png: Option<&[u8]>) -> Self {
+        let own = png.and_then(|bytes| scaled_icon(bytes, side));
+        Self { side, own: own.is_some(), icon: own.or_else(|| scaled_icon(ICON_PNG, side)) }
     }
 
     /// The glow with the icon over it. `None` glow: the icon alone. `None`: no icon to draw.
@@ -106,13 +119,16 @@ impl Painter {
         Some(Picture::Pixels { side: self.side as i32, argb: tray_pixels(&pixmap) })
     }
 
-    /// What the tray shows for `state` at `frame`. Without a glow, or if the picture cannot be drawn, the panel shows
-    /// the plain theme icon by its name.
+    /// What the tray shows for `state` at `frame`. Without a glow the panel shows the plain theme icon by its name — or,
+    /// when the icon is a picture of the window's style (`own`), that picture alone, so the style's icon is seen in the
+    /// quiet state as well. If the picture cannot be drawn, the plain theme icon is named.
     pub fn picture(&self, state: AppState, frame: u32, plain: &str) -> Picture {
-        state
-            .glow()
-            .and_then(|glow| self.draw(Some(&glow), frame))
-            .unwrap_or_else(|| Picture::Name(plain.to_owned()))
+        let drawn = match state.glow() {
+            Some(glow) => self.draw(Some(&glow), frame),
+            None if self.own => self.draw(None, frame),
+            None => None,
+        };
+        drawn.unwrap_or_else(|| Picture::Name(plain.to_owned()))
     }
 }
 
@@ -199,6 +215,16 @@ mod tests {
             alpha_sum(Some(&glow), dim) > plain && alpha_sum(Some(&glow), bright) > alpha_sum(Some(&glow), dim),
             "the glow adds light around the icon, more when brighter"
         );
+    }
+
+    /// A picture of the window's style is the tray's icon in the quiet state too; the built-in look and a picture that
+    /// does not decode keep naming the plain theme icon there.
+    #[test]
+    fn a_style_picture_is_shown_in_the_quiet_state_and_the_built_in_one_is_named() {
+        let own = Painter::load_bytes(SIDE, Some(ICON_PNG));
+        assert!(matches!(own.picture(AppState::Quiet, 0, "plain"), Picture::Pixels { side, .. } if side == SIDE as i32));
+        assert_eq!(Painter::load_bytes(SIDE, None).picture(AppState::Quiet, 0, "plain"), Picture::Name("plain".into()));
+        assert_eq!(Painter::load_bytes(SIDE, Some(b"not a png")).picture(AppState::Quiet, 0, "plain"), Picture::Name("plain".into()));
     }
 
     #[test]

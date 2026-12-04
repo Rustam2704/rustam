@@ -8,7 +8,7 @@ fn name_of(role: Role) -> Option<&'static str> {
     match role { Role::User => Some(tr_key("You")), Role::Assistant => Some("Claude"), Role::ToolResult => Some(tr_key("Tool output")), Role::System => Some(tr_key("System")), Role::Summary => Some(tr_key("Summary")), Role::Output => Some(tr_key("Output")), Role::Thinking => Some(tr_key("Thinking")), Role::Tool => None }
 }
 fn label_color(role: Role) -> Color {
-    match role { Role::User => ACCENT, Role::Assistant => TEXT, _ => MUTED }
+    match role { Role::User => rustam_style::Role::Accent.color(), Role::Assistant => rustam_style::Role::Text.color(), _ => rustam_style::Role::TextMuted.color() }
 }
 /// The label line of a paragraph as the old hub's text has it: the role and the local time, then a new line; none for a tool call.
 fn label_of(block: &Block) -> Option<String> {
@@ -43,15 +43,13 @@ pub(super) fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (T
         body_at = line.len();
         spans.push(Span { text: line, color: label_color(block.role), size, weight: 700, italic: false, image: None, family: family.cloned() });
     }
-    let color = match block.role { Role::User | Role::Assistant => TEXT, _ => MUTED };
+    let color = match block.role { Role::User | Role::Assistant => rustam_style::Role::Text.color(), _ => rustam_style::Role::TextMuted.color() };
     let base = markdown::Base { size, color, family: family.cloned(), italic: matches!(block.role, Role::System | Role::Summary) };
     spans.extend(markdown::spans(&markdown::parse(&block.text), &base));
     // The conversation's text may be selected (a finger held on it takes a word, `touch_text.rs`).
     (TextSpec { spans, wrap: true, ellipsis: false, selectable: true, caret: None }, body_at)
 }
 
-/// The colour under the selected text.
-const CHOSEN: Color = Color { r: 38, g: 79, b: 120, a: 255 };
 
 /// A paragraph of this many bytes of text or more is laid out on the reader's worker the first time it is measured: its first
 /// layout on the loop cost about 1.3 µs a byte of prose (26 ms for 18 KB, a stall as it came into the view, 26.11), and 2 to 9
@@ -456,9 +454,9 @@ impl Host {
         clipped.size.w = fill(); clipped.size.h = fixed(BAR);
         clipped.children.push(bar(&controls));
         work.children.push(clipped);
-        work.style.fill.as_mut()?.normal = rgba(9, 13, 17);
+        work.style.fill.as_mut()?.normal = rustam_style::Role::WorkGround.color();
         if let Some(note) = note {
-            let mut line = text_node(Key::from_text("reader-note"), note, MUTED, 11.0, true);
+            let mut line = text_node(Key::from_text("reader-note"), note, rustam_style::Role::TextMuted.color(), 11.0, true);
             line.size.h = fixed(NOTE); line.style.padding = Edges { left: PAD, top: 4.0, right: PAD, bottom: 0.0 };
             work.children.push(line);
         }
@@ -487,7 +485,7 @@ fn spaced(n: usize) -> String {
     out
 }
 fn message(line: &str) -> Node {
-    let mut n = text_node(Key::from_text("reader-message"), line, MUTED, 13.0, true);
+    let mut n = text_node(Key::from_text("reader-message"), line, rustam_style::Role::TextMuted.color(), 13.0, true);
     n.style.padding = Edges { left: PAD, top: 16.0, right: PAD, bottom: 0.0 };
     n
 }
@@ -506,8 +504,8 @@ fn header(head: &Head, ready: Option<&Ready>) -> Node {
         if let Some(time) = r.blocks.iter().rev().find_map(|b| b.time) { parts.push(time.with_timezone(&Local).format("%Y-%m-%d").to_string()); }
         parts.push(trf("{0} messages", &[&r.blocks.iter().filter(|b| matches!(b.role, Role::User | Role::Assistant)).count()]));
     }
-    n.children.push(text_node(Key::from_text("reader-title"), head.title.clone(), TEXT, 15.0, true));
-    n.children.push(text_node(Key::from_text("reader-subtitle"), subtitle(&parts), MUTED, 11.0, true));
+    n.children.push(text_node(Key::from_text("reader-title"), head.title.clone(), rustam_style::Role::Text.color(), 15.0, true));
+    n.children.push(text_node(Key::from_text("reader-subtitle"), subtitle(&parts), rustam_style::Role::TextMuted.color(), 11.0, true));
     n
 }
 /// The line under the title: the parts that have something in them, joined; a part without text (a project without a folder) leaves no stray separator.
@@ -519,10 +517,9 @@ fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool
     let mut button = super::super::widgets::fit_label(button, width); button.size.h = fixed(32.0);
     button.flex.align = Align::Center;
     button.style.radius = 6.0;
-    use super::super::widgets::{CHOICE_BG, HOVER, PRESSED, SELECTED};
-    button.style.fill = Some(Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: Some(SELECTED) });
+    button.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: Some(rustam_style::Role::Selected.color()) });
     button.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, ..Behave::default() };
-    button.children.push(text_node(key.child_text("label"), tr(label), TEXT, 12.0, false));
+    button.children.push(text_node(key.child_text("label"), tr(label), rustam_style::Role::Text.color(), 12.0, false));
     if works { button } else { dimmed(button) }
 }
 /// The width of the search's counter ("1082 of 1090" at 12 px, and its room while there is no query).
@@ -586,15 +583,15 @@ fn bar(c: &Controls) -> Node {
     field.style.radius = 5.0; field.style.padding.left = FIND_PAD;
     // The room on the right as on the left (a GTK entry's): the caret at the end of a text scrolled to it stands inside the frame.
     field.style.padding.right = FIND_PAD;
-    field.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: None, pressed: None, disabled: None, selected: None });
-    if searching { field.style.stroke = Some(Stroke { color: ACCENT, width: 2.0 }); }
+    field.style.fill = Some(Fills { normal: rustam_style::Role::Field.color(), hover: None, pressed: None, disabled: None, selected: None });
+    if searching { field.style.stroke = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 2.0 }); }
     // The old hub's field is a GTK search entry: the theme's magnifier before the text (`transcript_page.rs:40`).
     field.flex.gap = 6.0;
-    field.children.push(super::super::theme_icons::symbol(find_key().child_text("icon"), "system-search-symbolic", "⌕", MUTED));
+    field.children.push(super::super::theme_icons::symbol(find_key().child_text("icon"), "system-search-symbolic", "⌕", rustam_style::Role::TextMuted.color()));
     // The field's text with its caret (drawn while it has the keyboard) and its selection, as the composer's; the hint while it is empty.
     match c.find.filter(|e| searching || !e.is_empty() || e.preedit().is_some()) {
         Some(editor) => {
-            let (spans, caret) = edit_spans_with(editor, FIND_SIZE, if searching { ACCENT } else { CLEAR });
+            let (spans, caret) = edit_spans_with(editor, FIND_SIZE, if searching { rustam_style::Role::Accent.color() } else { CLEAR });
             // Shortened with "…" without the keyboard, scrolled to the caret with it (`Caret::scroll`), as the window's other
             // fields: a long text never makes the field (and the page with it) wider than the room it has.
             let mut line = Node::new(find_text_key(), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, selectable: false, caret: Some(caret) })));
@@ -602,12 +599,12 @@ fn bar(c: &Controls) -> Node {
             field.children.push(line);
         }
         // The old hub's hint (`transcript_page.rs`: `set_placeholder_text(Some("Find"))`).
-        None => field.children.push(text_node(find_text_key(), tr("Find"), MUTED, FIND_SIZE, true)),
+        None => field.children.push(text_node(find_text_key(), tr("Find"), rustam_style::Role::TextMuted.color(), FIND_SIZE, true)),
     }
     // A GTK search entry's clear icon (`edit-clear-symbolic`) at its right end while it holds text; a click empties it.
     // It sits inside the field, whose width does not change: only the text's room narrows, as in the entry.
     if c.find.is_some_and(|e| !e.is_empty()) {
-        let mut clear = super::super::theme_icons::symbol(find_clear_key(), "edit-clear-symbolic", "✕", MUTED);
+        let mut clear = super::super::theme_icons::symbol(find_clear_key(), "edit-clear-symbolic", "✕", rustam_style::Role::TextMuted.color());
         clear.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tr("Clear").into_owned()), ..Behave::default() };
         field.children.push(clear);
     }
@@ -616,7 +613,7 @@ fn bar(c: &Controls) -> Node {
     // The counter's room is kept while there is no query: the first typed letter does not narrow the field under the
     // caret. Wide enough for "1082 of 1090" (a long conversation's counts).
     let mut count = match counter {
-        Some(counter) => text_node(Key::from_text("reader-count"), counter, MUTED, 12.0, false),
+        Some(counter) => text_node(Key::from_text("reader-count"), counter, rustam_style::Role::TextMuted.color(), 12.0, false),
         None => Node::new(Key::from_text("reader-count-room"), Kind::Row),
     };
     count.size.w = fixed(COUNT_W);
@@ -663,7 +660,7 @@ fn paragraph(para: &Para, gap: i32, scale: u32) -> Node {
             place.style.padding = Edges { left: logical(x, scale), top: logical(y, scale), right: 0.0, bottom: 0.0 };
             let mut mark = Node::new(key.child_text("chosen-box").child_number(i as u64), Kind::Col);
             mark.size.w = fixed(logical(w, scale)); mark.size.h = fixed(logical(h, scale));
-            mark.style.fill = Some(Fills { normal: CHOSEN, hover: None, pressed: None, disabled: None, selected: None });
+            mark.style.fill = Some(Fills { normal: rustam_style::Role::ReaderSelection.color(), hover: None, pressed: None, disabled: None, selected: None });
             place.children.push(mark);
             layer.children.push(place);
         }
@@ -678,7 +675,7 @@ fn paragraph(para: &Para, gap: i32, scale: u32) -> Node {
         let mut mark = Node::new(key.child_text("mark").child_number(i as u64), Kind::Col);
         mark.size.w = fixed(logical(w, scale)); mark.size.h = fixed(logical(h, scale));
         mark.style.radius = 2.0;
-        mark.style.fill = Some(Fills { normal: if current { rgba(190, 140, 30) } else { rgba(107, 84, 32) }, hover: None, pressed: None, disabled: None, selected: None });
+        mark.style.fill = Some(Fills { normal: if current { rustam_style::Role::FindCurrent.color() } else { rustam_style::Role::FindOther.color() }, hover: None, pressed: None, disabled: None, selected: None });
         layer.children.push(mark);
         n.children.push(layer);
     }
@@ -1052,7 +1049,7 @@ mod tests {
         let caret = |ui: &Ui| ready_of(ui).find.caret();
         press(&mut ui, &mut cx, 0xff50, false);
         assert_eq!(caret(&ui), rustam_edit::Pos::START, "Home");
-        assert!(find(&ui.root, find_text_key()).is_some_and(|n| matches!(&n.kind, Kind::Leaf(Leaf::Text(s)) if s.caret.is_some_and(|c| c.span == 0 && c.at == 0 && c.color == ACCENT))), "the caret is drawn in the field, at its start");
+        assert!(find(&ui.root, find_text_key()).is_some_and(|n| matches!(&n.kind, Kind::Leaf(Leaf::Text(s)) if s.caret.is_some_and(|c| c.span == 0 && c.at == 0 && c.color == rustam_style::Role::Accent.color()))), "the caret is drawn in the field, at its start");
         // Copy, cut, paste.
         chord(&mut ui, &mut cx, 'a', false);
         chord(&mut ui, &mut cx, 'c', false);

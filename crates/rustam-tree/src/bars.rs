@@ -139,7 +139,7 @@ pub struct Bars {
 }
 
 fn white(alpha: f32) -> Color {
-    Color { r: 255, g: 255, b: 255, a: (alpha * 255.0).round().clamp(0.0, 255.0) as u8 }
+    rustam_style::Role::ScrollSlider.color().with_alpha((alpha * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -289,7 +289,7 @@ fn paint_of(laid: &Laid, key: Key, bar: &Bar, s: f32, now: Instant, hot: bool, h
         trough_color: white(0.10 * e),
         slider,
         slider_color: white(slider_alpha),
-        outline: Color { r: 0, g: 0, b: 12, a: (0.95 * lerp(0.35, 0.60, e) * 255.0).round() as u8 },
+        outline: rustam_style::Role::ScrollOutline.color().with_alpha((0.95 * lerp(0.35, 0.60, e) * 255.0).round() as u8),
         radius: width as f32 / s / 2.0,
         opacity,
     })

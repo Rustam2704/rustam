@@ -36,6 +36,8 @@ pub struct Palette {
     /// Text and background of selected cells (VTE's highlight colors).
     pub selection_fg: [u8; 3],
     pub selection_bg: [u8; 3],
+    /// The tint of marked lines (`Screen::show_lines`).
+    pub mark: [u8; 3],
     pub ansi: [[u8; 3]; 16],
 }
 
@@ -476,7 +478,7 @@ impl Screen {
             fg = self.palette.selection_fg;
             bg = self.palette.selection_bg;
         } else if marked {
-            bg = mark_tint(bg);
+            bg = mark_tint(bg, self.palette.mark);
         }
         let underline = if flags.contains(Flags::DOUBLE_UNDERLINE) {
             Underline::Double
@@ -1318,9 +1320,8 @@ fn color_bits(color: Color) -> u64 {
 
 /// The background of a marked cell (`Screen::show_lines`): its own background turned towards a steel blue, so the
 /// marked lines stand out in any theme while their text keeps the program's colours (a selection repaints both).
-fn mark_tint(bg: [u8; 3]) -> [u8; 3] {
-    const TINT: [u8; 3] = [64, 112, 168];
-    [0, 1, 2].map(|i| ((u16::from(bg[i]) * 9 + u16::from(TINT[i]) * 7) / 16) as u8)
+fn mark_tint(bg: [u8; 3], mark: [u8; 3]) -> [u8; 3] {
+    [0, 1, 2].map(|i| ((u16::from(bg[i]) * 9 + u16::from(mark[i]) * 7) / 16) as u8)
 }
 
 fn in_selection(range: Option<&SelectionRange>, line: Line, col: u16, source: &TermCell) -> bool {
@@ -1419,6 +1420,7 @@ mod tests {
             cursor: [255; 3],
             selection_fg: [0x0C; 3],
             selection_bg: [0xF3; 3],
+            mark: [64, 112, 168],
             ansi,
         }
     }
@@ -1471,13 +1473,13 @@ mod tests {
         assert!(!term.has_selection(), "the mark is no selection: Ctrl+C has nothing to copy");
         assert!(term.has_mark());
         let tinted = |term: &TermCore, row: u16| term.row(row).first().map(|c| c.bg);
-        assert_eq!(tinted(&term, 2), Some(mark_tint(palette().bg)), "the marked line's background is tinted");
-        assert_ne!(Some(mark_tint(palette().bg)), Some(palette().selection_bg));
-        assert_ne!(tinted(&term, 1), Some(mark_tint(palette().bg)), "the line above is not marked");
+        assert_eq!(tinted(&term, 2), Some(mark_tint(palette().bg, palette().mark)), "the marked line's background is tinted");
+        assert_ne!(Some(mark_tint(palette().bg, palette().mark)), Some(palette().selection_bg));
+        assert_ne!(tinted(&term, 1), Some(mark_tint(palette().bg, palette().mark)), "the line above is not marked");
         // Output scrolls the history under a view held up: the view and the mark stay on «line 10».
         term.feed(b"more\r\nand more\r\n");
         let row = (0..8).find(|&r| term.row_text(r) == "line 10").expect("line 10 still in the view");
-        assert_eq!(tinted(&term, row), Some(mark_tint(palette().bg)), "the mark moved with its line");
+        assert_eq!(tinted(&term, row), Some(mark_tint(palette().bg, palette().mark)), "the mark moved with its line");
         assert!(term.clear_mark());
         assert!(!term.has_mark() && !term.clear_mark());
         // Marked lines that leave the history take the mark with them.

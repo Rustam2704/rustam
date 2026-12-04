@@ -77,9 +77,9 @@ fn row(k: usize, hit: &Hit, chosen: bool) -> Node {
     n.flex.align = rustam_tree::Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: Some(super::widgets::SELECTED) });
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: Some(rustam_style::Role::Selected.color()) });
     n.behave = Behave { hover: true, click: true, selected: chosen, cursor: Cursor::Arrow, tooltip: Some(hit.label.clone()), ..Behave::default() };
-    let spans = vec![Span { text: hit.label.clone(), color: super::widgets::TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }];
+    let spans = vec![Span { text: hit.label.clone(), color: rustam_style::Role::Text.color(), size: 13.0, weight: 400, italic: false, image: None, family: None }];
     let mut text = Node::new(key.child_text("label"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, ..TextSpec::default() })));
     text.size.w = fill();
     n.children.push(text);

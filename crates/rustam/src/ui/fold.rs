@@ -17,10 +17,10 @@
 //!
 //! The notice lane over the window and the draft strip under it cut their words with "…" at any width.
 use crate::i18n::tr;
-use rustam_tree::{Align, Behave, Color, Edges, Fills, Key, Kind, Node};
+use rustam_tree::{Align, Behave, Edges, Fills, Key, Kind, Node};
 use super::columns::{Column, DIVIDER, HANDLE, MIN_WORK};
 use super::view::{Room, ViewState};
-use super::widgets::{BG, TOP_H, fill, fixed, icon_button};
+use super::widgets::{TOP_H, fill, fixed, icon_button};
 
 /// How much of its buttons the bar over the work area shows whole (`Room::bar`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,7 +133,7 @@ pub fn handle(open: bool) -> Node {
     strip.size.w = fixed(HANDLE); strip.size.h = fill();
     strip.flex.align = Align::Center;
     strip.style.padding = Edges { left: 0.0, top: (TOP_H - 26.0) / 2.0, right: 0.0, bottom: 0.0 };
-    strip.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });
+    strip.style.fill = Some(Fills { normal: rustam_style::Role::Ground.color(), hover: None, pressed: None, disabled: None, selected: None });
     strip.children.push(button);
     strip
 }
@@ -172,7 +172,7 @@ pub fn with_columns_over(work: Node, side: Vec<Node>) -> Node {
     row.children = side.into_iter().map(|n| if n.behave.drag { still(n) } else { n }).collect();
     let mut scrim = Node::new(scrim_key(), Kind::Col);
     scrim.size.w = fill(); scrim.size.h = fill();
-    scrim.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 120 }, hover: None, pressed: None, disabled: None, selected: None });
+    scrim.style.fill = Some(Fills { normal: rustam_style::Role::Scrim.color(), hover: None, pressed: None, disabled: None, selected: None });
     scrim.behave.click = true;
     scrim.behave.tooltip = Some(tr("Hide projects and sessions").into());
     row.children.push(scrim);

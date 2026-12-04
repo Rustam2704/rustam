@@ -14,7 +14,7 @@
 //! - on screen: the lane (`permission.rs`) shows the red strip while any session asks for permission, else the newest
 //!   notice here, grey; either strip counts the rest ("+N more waiting") and a click on it opens the list of all of them
 //!   (`Target::Notices`: the asks first, then the notices, newest first).
-use rustam_tree::{Color, Key};
+use rustam_tree::Key;
 use super::Ui;
 use super::menu::{Act, Item};
 use crate::app::Cx;
@@ -53,10 +53,6 @@ pub fn strip_key() -> Key { Key::from_text("notice-strip") }
 /// came acts on the one the owner saw (that one, gone meanwhile, takes no click).
 pub fn show_key(order: u64) -> Key { strip_key().child_text("show").child_number(order) }
 pub fn close_key(order: u64) -> Key { strip_key().child_text("close").child_number(order) }
-
-/// The grey of the strip and its darker shade under the pointer: the red strip's look in grey.
-pub const GREY: Color = Color { r: 84, g: 90, b: 98, a: 255 };
-pub const GREY_HOVER: Color = Color { r: 66, g: 71, b: 78, a: 255 };
 
 impl Ui {
     /// News of `session` the owner may not have seen: the newest notice of the lane.

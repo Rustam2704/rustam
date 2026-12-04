@@ -19,9 +19,8 @@ use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Imag
 use super::Ui;
 use super::icons;
 use super::overview::{edit_key, edit_spans_with};
-use super::text::rgba;
 use super::view::project_key;
-use super::widgets::{ACCENT, MUTED, fixed, text_button};
+use super::widgets::{fixed, text_button};
 use crate::app::{Cx, Pasted};
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::input::InputEvent;
@@ -193,16 +192,16 @@ pub(super) fn text_field(key: Key, width: f32, editor: &Editor, focused: bool, p
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 7.0, top: 0.0, right: 7.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: Some(rgba(20, 24, 28)), pressed: None, disabled: None, selected: None });
-    if focused { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.0 }); }
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: Some(rustam_style::Role::TileHover.color()), pressed: None, disabled: None, selected: None });
+    if focused { n.style.stroke = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 1.0 }); }
     n.behave = Behave { click: true, hover: true, cursor: Cursor::Text, ..Behave::default() };
     // An empty field shows its label, with the caret before it while it has the keyboard (a GTK entry's placeholder).
     let (mut spans, caret) = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
-        let (spans, caret) = edit_spans_with(editor, 11.0, if focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
+        let (spans, caret) = edit_spans_with(editor, 11.0, if focused { rustam_style::Role::Accent.color() } else { Color { r: 0, g: 0, b: 0, a: 0 } });
         (spans, Some(caret))
     } else { (Vec::new(), None) };
     if editor.text().is_empty() && editor.preedit().is_none() {
-        spans.push(Span { text: placeholder.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None });
+        spans.push(Span { text: placeholder.into(), color: rustam_style::Role::TextMuted.color(), size: 11.0, weight: 400, italic: false, image: None, family: None });
     }
     let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
     body.size.w = super::widgets::fill();
@@ -220,9 +219,9 @@ pub(super) fn search_field(key: Key, width: f32, editor: &Editor, focused: bool,
 /// The search entry's icons put into the field `n` (keyed `key`): the magnifier first, the clear icon last when `filled`.
 pub(super) fn search_icons(n: &mut Node, key: Key, filled: bool) {
     n.flex.gap = 6.0;
-    n.children.insert(0, super::theme_icons::symbol(key.child_text("icon"), "system-search-symbolic", "⌕", MUTED));
+    n.children.insert(0, super::theme_icons::symbol(key.child_text("icon"), "system-search-symbolic", "⌕", rustam_style::Role::TextMuted.color()));
     if filled {
-        let mut clear = super::theme_icons::symbol(clear_key(key), "edit-clear-symbolic", "✕", MUTED);
+        let mut clear = super::theme_icons::symbol(clear_key(key), "edit-clear-symbolic", "✕", rustam_style::Role::TextMuted.color());
         clear.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tr("Clear").into_owned()), ..Behave::default() };
         n.children.push(clear);
     }
@@ -235,9 +234,9 @@ fn tab(page: Page, label: &str, shown: Page) -> Node {
     n.size.w = fixed(TAB_W); n.size.h = fixed(LINE);
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     n.style.radius = 5.0;
-    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: Some(rgba(13, 52, 73)) });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: Some(rustam_style::Role::Selected.color()) });
     n.behave = Behave { hover: true, click: true, selected: page == shown, cursor: Cursor::Arrow, ..Behave::default() };
-    n.children.push(super::widgets::text(key.child_text("label"), label, super::widgets::TEXT, 13.0, false));
+    n.children.push(super::widgets::text(key.child_text("label"), label, rustam_style::Role::Text.color(), 13.0, false));
     n
 }
 fn cell(page: Page, choice: &Choice, cell: f32) -> Node {
@@ -246,7 +245,7 @@ fn cell(page: Page, choice: &Choice, cell: f32) -> Node {
     n.size.w = fixed(cell); n.size.h = fixed(cell);
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     n.style.radius = 5.0;
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     let side = if page == Page::Icons { ICON_PX } else { EMOJI_PX };
     let mut image = Node::new(key.child_text("image"), Kind::Leaf(Leaf::Image(ImageSpec { source: icons::grid_source(&choice.value), tint: None, round: false })));
@@ -279,8 +278,8 @@ fn branch(p: &Popup, window: f32) -> Node {
     col.flex.gap = GAP;
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
-    col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
-    col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
+    col.style.fill = Some(Fills { normal: rustam_style::Role::Popup.color(), hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(p.at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
     col.children.push(search_field(search_key(), m.grid, &p.search, p.field == Field::Search, &tr(SEARCH_PLACEHOLDER)));
     let mut tabs = Node::new(Key::from_text("icon-tabs"), Kind::Row);

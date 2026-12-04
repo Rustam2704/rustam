@@ -388,7 +388,7 @@ pub fn body_key() -> Key { menu_key().child_text("body") }
 fn light(node: &mut Node, owner: Key) -> bool {
     if node.key == owner {
         let fills = node.style.fill.get_or_insert(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: None, pressed: None, disabled: None, selected: None });
-        fills.normal = fills.hover.unwrap_or(super::widgets::HOVER);
+        fills.normal = fills.hover.unwrap_or(rustam_style::Role::Hover.color());
         return true;
     }
     node.children.iter_mut().any(|c| light(c, owner))
@@ -402,9 +402,9 @@ fn item_node(k: usize, it: &Item, (width, row): (f32, f32)) -> Node {
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-    let color = if it.danger { super::widgets::DANGER } else { super::widgets::TEXT };
+    let color = if it.danger { rustam_style::Role::Danger.color() } else { rustam_style::Role::Text.color() };
     // Ends in "…" only when the window is narrower than the menu's own width.
     let shown = match it.shown.as_deref() { Some(name) => std::borrow::Cow::Borrowed(name), None => tr(it.label) };
     n.children.push(text(key.child_text("label"), shown, color, 13.0, true));
@@ -414,18 +414,11 @@ fn item_node(k: usize, it: &Item, (width, row): (f32, f32)) -> Node {
     // to say so (`choose_item`); the menu stays open, as the popover did.
     let mut n = dimmed(n);
     for child in &mut n.children {
-        if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for span in &mut spec.spans { span.color = DISABLED; } }
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for span in &mut spec.spans { span.color = rustam_style::Role::TextDisabled.color(); } }
     }
     if it.why.is_some() { n.behave.disabled = false; n.behave.click = true; }
     n
 }
-/// The label of an item that is off: the text colour at half opacity over the menu's background.
-const DISABLED: Color = Color {
-    r: ((super::widgets::TEXT.r as u16 + super::widgets::POPUP_BG.r as u16) / 2) as u8,
-    g: ((super::widgets::TEXT.g as u16 + super::widgets::POPUP_BG.g as u16) / 2) as u8,
-    b: ((super::widgets::TEXT.b as u16 + super::widgets::POPUP_BG.b as u16) / 2) as u8,
-    a: 255,
-};
 /// `offset_px`: how far the items are scrolled (the tree's own offset of `scroll_key`).
 fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node {
     let (w, h) = (width(menu, viewport, scale120), height(menu, viewport, scale120));
@@ -433,8 +426,8 @@ fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node 
     col.size.w = fixed(w); col.size.h = fixed(h);
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
-    col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
-    col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
+    col.style.fill = Some(Fills { normal: rustam_style::Role::Popup.color(), hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
     let row = menu.row();
     let entries = menu.items.iter().enumerate().map(|(k, it)| (row, item_node(k, it, (w, row)))).collect();
     col.children.push(vscroll(scroll_key(), entries, offset_px, px(h - 2.0 * PAD, scale120), scale120));
@@ -1187,7 +1180,7 @@ mod tests {
     fn fill_of(r: &Rig, key: Key) -> bool {
         fn find(n: &Node, key: Key) -> Option<&Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
         let root = r.ui.compose(rustam_tree::RectPx { x: 0, y: 0, w: 100, h: 100 });
-        find(&root, key).and_then(|n| n.style.fill.as_ref()).is_some_and(|f| Some(f.normal) == f.hover || f.normal == super::super::widgets::HOVER)
+        find(&root, key).and_then(|n| n.style.fill.as_ref()).is_some_and(|f| Some(f.normal) == f.hover || f.normal == rustam_style::Role::Hover.color())
     }
     /// The terminal's menu stands centred under the click point (the old hub's popover, `terminal.rs:453-454`); the
     /// reader's text menu starts at it (GTK's text view aligns its menu to the start) and turns left at the right edge.
@@ -1567,7 +1560,7 @@ mod tests {
         let colour = |k: usize| match &item_node(k, &items[k], (300.0, ROW)).children[0].kind { Kind::Leaf(Leaf::Text(t)) => t.spans[0].color, _ => unreachable!() };
         let on = items.iter().position(|i| i.act.is_some()).expect("an item that works");
         let off = items.iter().position(|i| i.act.is_none() && !i.danger).expect("an item that is off");
-        assert_eq!(colour(on), super::super::widgets::TEXT);
+        assert_eq!(colour(on), rustam_style::Role::Text.color());
         assert_eq!(colour(off), Color { r: 120, g: 122, b: 124, a: 255 });
         assert!(items[9].danger && items[9].act.is_none());
         assert_eq!(colour(9), colour(off), "a Delete that is off is not red");

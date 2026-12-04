@@ -240,6 +240,8 @@ impl Shelf {
         }
     }
     /// The font, and the picture of `session` (it leaves the shelf: the node now owns it).
+    /// The style changed: the pictures of the sessions were drawn in the old colours and go; the font stays.
+    pub fn style_changed(&mut self) { self.screens.clear(); }
     pub fn take(&mut self, session: &str) -> Leftovers {
         let screen = self.screens.iter().position(|(s, _)| s == session).and_then(|at| self.screens.remove(at)).map(|(_, image)| image);
         Leftovers { font: self.font.take(), screen }
@@ -387,6 +389,8 @@ impl Pane {
         let Ok(core) = loading.core.try_recv() else { return };
         let after = self.loading.take().map(|mut l| std::mem::take(&mut l.after)).unwrap_or_default();
         self.core = core;
+        // the worker made it with the palette of the moment the load began: a style that came since is the one drawn
+        self.core.set_palette(palette::palette());
         if self.core.size() != (self.image.cols, self.image.rows) { self.core.resize(self.image.cols, self.image.rows); }
         self.core.set_caret_drawn(self.image.preedit.is_some());
         self.core.set_focused(self.focused);
@@ -403,6 +407,15 @@ impl Pane {
         let mut image = self.image;
         image.preedit = None;
         Leftovers { font, screen: shows_screen.then_some(image) }
+    }
+
+    /// The style changed: the core draws with the new palette (every row is drawn again), the picture kept from before the
+    /// node is dropped, and the session is told the new colours (`Colors`, as `ViewHello` gave them at the connection).
+    pub fn style_changed(&mut self, cx: &mut Cx) {
+        self.core.set_palette(palette::palette());
+        self.kept_screen = None;
+        if self.sink.connected() { self.send(Message::Colors(rustam_proto::Colors { colors: palette::hello_colors() }), cx); }
+        cx.mark(self.rect);
     }
 
     /// A kept picture drawn for the grid the node has now takes the place of its empty one.
@@ -1066,7 +1079,8 @@ impl Pane {
     }
 
     fn paint(&self, canvas: &mut Canvas<'_>, status: Option<&str>) {
-        let bg = [palette::BG[0], palette::BG[1], palette::BG[2], 255];
+        let [r, g, b] = rustam_style::Role::TermBackground.rgb();
+        let bg = [r, g, b, 255];
         let scale = self.scale120;
         let rect = self.rect;
         let strip = scrollbar::strip(rect, scale);
@@ -1096,7 +1110,7 @@ impl Pane {
         self.stats.bump(&self.stats.0.copied, copied as u64);
         // the input box highlighted by Ctrl+Shift+A: a translucent layer over its rows, as the old hub draws it
         if let Some(sel) = self.local.box_sel.as_ref() {
-            canvas.fill_rect(self.box_rect(sel.first, sel.last).intersect(image), palette::BOX_HIGHLIGHT);
+            canvas.fill_rect(self.box_rect(sel.first, sel.last).intersect(image), rustam_style::Role::TermHighlight.rgba());
         }
         // Ctrl over what a click opens: a line under its cells in each cell's text colour, as VTE underlines a match
         if let Some(hover) = self.local.hover.as_ref().filter(|h| h.found) {
@@ -1113,7 +1127,7 @@ impl Pane {
         scrollbar::paint(canvas, strip, self.bar, scale);
         if let Some(text) = status {
             let bar = Rect::new(rect.x0, (rect.y1 - edge_px(24, scale) as i32).max(rect.y0), rect.x1, rect.y1);
-            canvas.fill_rect(bar, [28, 36, 48, 255]);
+            canvas.fill_rect(bar, rustam_style::Role::TermStatus.rgba());
             // A strip narrower than its line (the pane beside a right panel) ends it in "…", not mid-word at its edge.
             let (style, pad) = (label_style(14.0), edge_px(10, scale) as i32);
             let text = crate::ui::text::shorten(text, strip.x0 - bar.x0 - 2 * pad, |s| canvas.measure_text(s, &style).w as i32);
@@ -1126,7 +1140,7 @@ fn label_style(size_px: f32) -> TextStyle {
     TextStyle {
         family: "DejaVu Sans".into(),
         size_px,
-        colour: [230, 239, 245, 255],
+        colour: rustam_style::Role::TermStatusText.rgba(),
         tabular_figures: false,
         bold: false,
         italic: false,

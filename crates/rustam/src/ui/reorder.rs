@@ -23,8 +23,7 @@ use rustam_tree::{Anchor, Fills, Justify, Key, Kind, Node, Overlay, Point, RectP
 use super::Ui;
 use super::model::split_sections;
 use super::view::{PROJECT_SCROLL, SESSION_SCROLL, column_groups, project_key, session_key};
-use super::widgets::{ACCENT, fill, fixed, project_row, row_item};
-use super::text::rgba;
+use super::widgets::{fill, fixed, project_row, row_item};
 use crate::app::Cx;
 use crate::wl::input::InputEvent;
 
@@ -105,7 +104,7 @@ pub fn mark(row: Node, after: bool) -> Node {
     let key = row.key.child_text("drop");
     let mut line = Node::new(key.child_text("line"), Kind::Row);
     line.size.w = fill(); line.size.h = fixed(2.0);
-    line.style.fill = Some(Fills { normal: ACCENT, hover: None, pressed: None, disabled: None, selected: None });
+    line.style.fill = Some(Fills { normal: rustam_style::Role::Accent.color(), hover: None, pressed: None, disabled: None, selected: None });
     let mut lane = Node::new(key.child_text("lane"), Kind::Col);
     lane.size.w = fill(); lane.size.h = fill();
     lane.flex.justify = if after { Justify::End } else { Justify::Start };
@@ -209,7 +208,7 @@ impl Ui {
         };
         let k = 120.0 / self.state.scale120.max(1) as f32;
         row.size.w = fixed(held.width as f32 * k);
-        row.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: None, pressed: None, disabled: None, selected: None });
+        row.style.fill = Some(Fills { normal: rustam_style::Role::Selected.color(), hover: None, pressed: None, disabled: None, selected: None });
         row.style.radius = 4.0;
         // The old hub's drag icon is a live picture of the row (`WidgetPaintable`), and the row in the hand is drawn at
         // `opacity: 0.4` (`style.css`, `row.drag-source`) for the whole drag: the icon shows it at that opacity too.

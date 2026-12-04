@@ -27,7 +27,7 @@ use super::gallery::Gallery;
 use super::read_select::{Join, ReadSelect};
 use crate::app::Board;
 use crate::wl::input::InputEvent;
-use super::widgets::{ACCENT, CHOICE_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, SELECTED, TEXT, fill, fixed, icon_button, panel, text};
+use super::widgets::{fill, fixed, icon_button, panel, text};
 use crate::app::Cx;
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
@@ -202,12 +202,17 @@ impl Reports {
     fn unfolded(&self, session: &str, id: &str) -> bool { !self.archived(session, id) || self.expanded.contains(&(session.to_owned(), id.to_owned())) }
     fn open_link(&mut self, target: &str) {
         if let Some(opener) = self.opener.as_mut() { opener(target); return; }
-        let target = expand_home(target);
-        match std::process::Command::new("xdg-open").arg(&target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
-            // The child is waited for off the window's loop, so it leaves no zombie and the loop never blocks on it.
-            Ok(mut child) => { let _ = std::thread::Builder::new().name("xdg-open".into()).spawn(move || { let _ = child.wait(); }); }
-            Err(e) => eprintln!("rustam: reports: xdg-open {target}: {e}"),
-        }
+        xdg_open(&expand_home(target));
+    }
+}
+
+/// Opens `target` (an address or a path) with `xdg-open`, as a child the window never waits for on its loop. The panel's links and
+/// the settings page's "Open folder" and "More colours" open it the same way.
+pub(super) fn xdg_open(target: &str) {
+    match std::process::Command::new("xdg-open").arg(target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+        // The child is waited for off the window's loop, so it leaves no zombie and the loop never blocks on it.
+        Ok(mut child) => { let _ = std::thread::Builder::new().name("xdg-open".into()).spawn(move || { let _ = child.wait(); }); }
+        Err(e) => eprintln!("rustam: xdg-open {target}: {e}"),
     }
 }
 
@@ -316,10 +321,10 @@ impl Reports {
                             let part_key = link_key.child_number(c as u64);
                             let mut node = Node::new(part_key, Kind::Row);
                             node.size.w = content_w();
-                            node.style.underline = Some(Stroke { color: ACCENT, width: 1.0 });
+                            node.style.underline = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 1.0 });
                             node.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(trf("Open {0}", &[&target])), ..Behave::default() };
-                            node.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-                            node.children.push(self.select.text(breaking(text(part_key.child_text("text"), part, ACCENT, size, false)), Join::Nothing));
+                            node.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+                            node.children.push(self.select.text(breaking(text(part_key.child_text("text"), part, rustam_style::Role::Accent.color(), size, false)), Join::Nothing));
                             self.links.borrow_mut().insert(part_key, target.clone());
                             flow.children.push(node);
                         }
@@ -338,7 +343,7 @@ impl Reports {
         grid.size.w = fill(); grid.flex.gap = 1.0;
         grid.style.padding = Edges { left: 1.0, top: 1.0, right: 1.0, bottom: 1.0 };
         grid.style.radius = 4.0;
-        grid.style.fill = plate(EDGE);
+        grid.style.fill = plate(rustam_style::Role::Edge.color());
         let columns = table.rows.iter().map(Vec::len).chain([table.head.len()]).max().unwrap_or(0);
         let head = (!table.head.is_empty()).then_some(&table.head);
         for (r, cells) in head.into_iter().chain(table.rows.iter()).enumerate() {
@@ -350,12 +355,12 @@ impl Reports {
                 // The cell is its text itself (a wrapping text inside a column of its own did not give the row its height).
                 let value = cells.get(c).map_or("", String::as_str);
                 let cell_key = row_key.child_number(c as u64);
-                let mut cell = if is_head { self.select.text(wrapped(cell_key, value, TEXT, 12.0, true), Join::Line) } else { self.rich(cell_key, value, TEXT, 12.0) };
+                let mut cell = if is_head { self.select.text(wrapped(cell_key, value, rustam_style::Role::Text.color(), 12.0, true), Join::Line) } else { self.rich(cell_key, value, rustam_style::Role::Text.color(), 12.0) };
                 // The cells of a row are copied apart by tabs, the rows by lines.
                 self.select.join_last(if c + 1 < columns { Join::Tab } else { Join::Line });
                 cell.size.w = fill();
                 cell.style.padding = Edges { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 };
-                cell.style.fill = plate(if is_head { SELECTED } else if r % 2 == 0 { CHOICE_BG } else { PANEL_BG });
+                cell.style.fill = plate(if is_head { rustam_style::Role::Selected.color() } else if r % 2 == 0 { rustam_style::Role::Choice.color() } else { rustam_style::Role::Panel.color() });
                 row.children.push(cell);
             }
             grid.children.push(row);
@@ -372,25 +377,25 @@ impl Reports {
         head.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
         head.style.padding = Edges { left: 4.0, top: 3.0, right: 4.0, bottom: 3.0 };
         head.style.radius = 4.0;
-        head.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+        head.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold") } else { tr("Unfold") }.into_owned()), ..Behave::default() };
-        let mut mark = text(heading_key(key_session, id, s).child_text("mark"), if open { "▾" } else { "▸" }, ACCENT, 13.0, false);
+        let mut mark = text(heading_key(key_session, id, s).child_text("mark"), if open { "▾" } else { "▸" }, rustam_style::Role::Accent.color(), 13.0, false);
         mark.size.w = fixed(12.0);
         head.children.push(mark);
-        head.children.push(self.select.text(wrapped(heading_key(key_session, id, s).child_text("text"), section.heading.as_str(), TEXT, SIZE, true), Join::Line));
+        head.children.push(self.select.text(wrapped(heading_key(key_session, id, s).child_text("text"), section.heading.as_str(), rustam_style::Role::Text.color(), SIZE, true), Join::Line));
         node.children.push(head);
         if !open { return node; }
         let mut body = Node::new(section_key(key_session, id, s).child_text("body"), Kind::Col);
         body.size.w = fill(); body.flex.gap = 6.0;
         body.style.padding = Edges { left: 18.0, top: 0.0, right: 0.0, bottom: 2.0 };
-        if let Some(t) = section.text.as_deref().filter(|t| !t.trim().is_empty()) { body.children.push(self.rich(section_key(key_session, id, s).child_text("text"), t, TEXT, SIZE)); }
+        if let Some(t) = section.text.as_deref().filter(|t| !t.trim().is_empty()) { body.children.push(self.rich(section_key(key_session, id, s).child_text("text"), t, rustam_style::Role::Text.color(), SIZE)); }
         if !section.list.is_empty() {
             let mut list = Node::new(section_key(key_session, id, s).child_text("list"), Kind::Col);
             list.size.w = fill(); list.flex.gap = 3.0;
             for (i, item) in section.list.iter().enumerate() {
                 // The bullet leads the item's text (a row of a bullet and a wrapping text did not grow with its lines).
                 let item_key = section_key(key_session, id, s).child_text("list").child_number(i as u64);
-                list.children.push(self.rich(item_key, &format!("• {item}"), TEXT, SIZE));
+                list.children.push(self.rich(item_key, &format!("• {item}"), rustam_style::Role::Text.color(), SIZE));
             }
             body.children.push(list);
         }
@@ -411,7 +416,7 @@ impl Reports {
         node.size.w = fill(); node.flex.gap = 6.0;
         node.style.padding = Edges { left: CARD_PAD, top: CARD_PAD, right: CARD_PAD, bottom: CARD_PAD };
         node.style.radius = 6.0;
-        node.style.fill = plate(CHOICE_BG);
+        node.style.fill = plate(rustam_style::Role::Choice.color());
         // The title's row holds its wrapping text and «×» directly: a row measures the height of a wrapping text that is
         // its own child at its width, so a title of several lines in a narrow panel pushes the time down (as a row inside
         // a row it was one line high and the time stood over its second line).
@@ -420,20 +425,20 @@ impl Reports {
         if archived {
             title.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if unfolded { tr("Fold") } else { tr("Unfold") }.into_owned()), ..Behave::default() };
             title.style.radius = 4.0;
-            title.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-            let mut mark = text(title_key(key_session, id).child_text("mark"), if unfolded { "▾" } else { "▸" }, ACCENT, 14.0, false);
+            title.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+            let mut mark = text(title_key(key_session, id).child_text("mark"), if unfolded { "▾" } else { "▸" }, rustam_style::Role::Accent.color(), 14.0, false);
             mark.size.w = fixed(12.0);
             title.children.push(mark);
         }
-        title.children.push(self.select.text(wrapped(title_key(key_session, id).child_text("text"), report.input.title.as_str(), ACCENT, 14.0, true), Join::Line));
+        title.children.push(self.select.text(wrapped(title_key(key_session, id).child_text("text"), report.input.title.as_str(), rustam_style::Role::Accent.color(), 14.0, true), Join::Line));
         let mut remove = icon_button(remove_key(key_session, id), "×");
         remove.size.w = fixed(28.0); remove.size.h = fixed(28.0); remove.flex.justify = Justify::Center;
         remove.behave.tooltip = Some(tr("Remove this report").into_owned());
         title.children.push(remove);
         node.children.push(title);
-        node.children.push(self.select.text(text(report_key(key_session, id).child_text("time"), when(id), MUTED, 11.0, false), Join::Line));
+        node.children.push(self.select.text(text(report_key(key_session, id).child_text("time"), when(id), rustam_style::Role::TextMuted.color(), 11.0, false), Join::Line));
         if !unfolded { return node; }
-        if let Some(summary) = report.input.summary.as_deref().filter(|s| !s.trim().is_empty()) { node.children.push(self.rich(report_key(key_session, id).child_text("summary"), summary, TEXT, SIZE)); }
+        if let Some(summary) = report.input.summary.as_deref().filter(|s| !s.trim().is_empty()) { node.children.push(self.rich(report_key(key_session, id).child_text("summary"), summary, rustam_style::Role::Text.color(), SIZE)); }
         for (s, section) in report.input.sections.iter().enumerate() { node.children.push(self.section(report, s, section, gallery)); }
         node
     }
@@ -444,7 +449,7 @@ impl Reports {
         head.size.w = fill(); head.size.h = fixed(40.0);
         head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
         head.style.padding = Edges { left: PAD + 2.0, top: 0.0, right: PAD + CARD_PAD, bottom: 0.0 };
-        let mut title = text(Key::from_text("report-title"), tr("Reports"), TEXT, 14.0, true);
+        let mut title = text(Key::from_text("report-title"), tr("Reports"), rustam_style::Role::Text.color(), 14.0, true);
         title.size.w = fill();
         head.children.push(title);
         let mut close = icon_button(close_key(), "×");
@@ -456,7 +461,7 @@ impl Reports {
         content.style.padding = Edges { left: PAD, top: 0.0, right: PAD, bottom: PAD };
         let list = self.list(session);
         match list.split_last() {
-            None => content.children.push(wrapped(Key::from_text("report-none"), tr("No reports from this session yet."), MUTED, 12.0, false)),
+            None => content.children.push(wrapped(Key::from_text("report-none"), tr("No reports from this session yet."), rustam_style::Role::TextMuted.color(), 12.0, false)),
             Some((newest, older)) => {
                 content.children.push(self.card(session, newest, gallery));
                 if !older.is_empty() {
@@ -466,9 +471,9 @@ impl Reports {
                     band.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
                     band.style.padding = Edges { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 };
                     band.style.radius = 4.0;
-                    band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+                    band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
                     band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold the older reports") } else { tr("Show the older reports") }.into_owned()), ..Behave::default() };
-                    band.children.push(text(archive_key().child_text("label"), trf("{0} Archive ({1})", &[&if open { "▾" } else { "▸" }, &older.len()]), MUTED, 12.0, true));
+                    band.children.push(text(archive_key().child_text("label"), trf("{0} Archive ({1})", &[&if open { "▾" } else { "▸" }, &older.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
                     content.children.push(band);
                     if open { for report in older.iter().rev() { content.children.push(self.card(session, report, gallery)); } }
                 }
@@ -483,9 +488,9 @@ impl Reports {
             band.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
             band.style.padding = Edges { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 };
             band.style.radius = 4.0;
-            band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+            band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold the reports of closed tabs") } else { tr("Show the reports of this project's closed tabs") }.into_owned()), ..Behave::default() };
-            band.children.push(text(closed_key().child_text("label"), trf("{0} From closed tabs ({1})", &[&if open { "▾" } else { "▸" }, &closed.len()]), MUTED, 12.0, true));
+            band.children.push(text(closed_key().child_text("label"), trf("{0} From closed tabs ({1})", &[&if open { "▾" } else { "▸" }, &closed.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
             content.children.push(band);
             if open { for report in closed { content.children.push(self.card(&report.session, report, gallery)); } }
         }
@@ -501,10 +506,10 @@ impl Reports {
             line.size.w = fill();
             line.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
             line.style.padding = Edges { left: PAD + 4.0, top: 0.0, right: PAD, bottom: 6.0 };
-            line.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+            line.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             line.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(tr("Go to the Archive").into_owned()), ..Behave::default() };
             let what = if older == 1 { tr("1 older report ↓").into_owned() } else { trf("{0} older reports ↓", &[&older]) };
-            line.children.push(text(older_key().child_text("text"), what, ACCENT, 12.0, false));
+            line.children.push(text(older_key().child_text("text"), what, rustam_style::Role::Accent.color(), 12.0, false));
             parts.push(line);
         }
         parts.push(scroll);
@@ -530,12 +535,12 @@ pub fn button(unread: bool, open: bool) -> Node {
     // On exactly while the panel shows the reports; the dot of a new one is apart from it.
     n.style.fill = Some(super::widgets::toggle_fill(open));
     n.behave.tooltip = Some(if open { tr("Hide the reports") } else if unread { tr("Show the reports: a new one came") } else { tr("Show the reports") }.into_owned());
-    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = rustam_style::Role::Text.color(); s.size = 12.0; } }
     if unread {
         let mut dot = Node::new(dot_key(), Kind::Row);
         dot.size.w = fixed(8.0); dot.size.h = fixed(8.0);
         dot.style.radius = 4.0;
-        dot.style.fill = plate(ACCENT);
+        dot.style.fill = plate(rustam_style::Role::Accent.color());
         n.children.push(dot);
     }
     n

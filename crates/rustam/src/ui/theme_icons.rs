@@ -44,7 +44,7 @@ pub fn with_symbol(mut button: Node, name: &str) -> Node {
     for child in &mut button.children {
         let Kind::Leaf(Leaf::Text(spec)) = &child.kind else { continue };
         let glyph: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
-        let color = spec.spans.first().map_or(super::widgets::TEXT, |s| s.color);
+        let color = spec.spans.first().map_or(rustam_style::Role::Text.color(), |s| s.color);
         *child = symbol(child.key, name, &glyph, color);
         // The icon is in the middle of its button, as GTK's image in an icon button.
         button.flex.align = Align::Center; button.flex.justify = Justify::Center;
@@ -256,6 +256,19 @@ fn builtin(name: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// The picture of a style that may replace the window's own picture `name`.
+fn style_picture_of(name: &str) -> Option<rustam_style::Picture> {
+    use rustam_style::Picture;
+    match name {
+        FOLDER => Some(Picture::Folder),
+        LINK => Some(Picture::Link),
+        PIN => Some(Picture::Pin),
+        SECTION_OPEN => Some(Picture::SectionOpen),
+        SECTION_CLOSED => Some(Picture::SectionClosed),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Lookup { name: String, size: u32, scale: u32 }
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -267,7 +280,7 @@ pub struct Cache {
     themes: Option<Themes>,
     found: HashMap<Lookup, Option<PathBuf>>,
     files: HashMap<PathBuf, Option<Vec<u8>>>,
-    pictures: HashMap<Made, Option<Pixmap>>,
+    pictures: super::style_owner::Kept<Made, Option<Pixmap>>,
     reads: usize,
 }
 impl Cache {
@@ -278,14 +291,16 @@ impl Cache {
     /// `color`; `None` when no theme has the name or its file draws nothing (the glyph stands in then).
     pub fn picture(&mut self, name: &str, side: u32, scale120: u32, color: [u8; 3]) -> Option<&Pixmap> {
         let made = Made { name: name.to_owned(), side, color };
-        if !self.pictures.contains_key(&made) {
+        if !self.pictures.fresh().contains_key(&made) {
             let picture = self.make(name, side, scale120.max(1), color);
-            self.pictures.insert(made.clone(), picture);
+            self.pictures.fresh().insert(made.clone(), picture);
         }
-        self.pictures[&made].as_ref()
+        self.pictures.fresh()[&made].as_ref()
     }
     fn make(&mut self, name: &str, side: u32, scale120: u32, color: [u8; 3]) -> Option<Pixmap> {
-        if let Some(bytes) = builtin(name) {
+        // The style may replace the window's own pictures: its file when it draws, else the built-in one.
+        let own = style_picture_of(name).and_then(super::style_owner::picture);
+        if let Some(bytes) = own.as_deref().or_else(|| builtin(name)) {
             let mut pixmap = draw(bytes, side.max(1))?;
             if name.ends_with("-symbolic") { recolour(&mut pixmap, color); }
             return Some(pixmap);
@@ -415,7 +430,7 @@ mod tests {
         let Some(Kind::Leaf(Leaf::Image(spec))) = button.children.first().map(|c| &c.kind) else { panic!("an image node") };
         let ImageSource::Theme(text) = &spec.source else { panic!("a theme source") };
         assert_eq!(decode(text), Some(("no-such-name-symbolic", "+")), "the glyph goes with the name");
-        assert_eq!(spec.tint, Some(super::super::widgets::TEXT));
+        assert_eq!(spec.tint, Some(rustam_style::Role::Text.color()));
         assert_eq!(button.children[0].key, Key::from_text("b").child_text("label"));
         assert_eq!(super::super::icons::decode(text), None, "not taken for a project's badge");
     }

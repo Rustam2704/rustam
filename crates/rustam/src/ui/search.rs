@@ -14,9 +14,8 @@ use rustam_tree::{Align, Color, Edges, Fills, Key, Kind, Leaf, Node, Offset, Spa
 use super::overview::{edit_key, edit_spans_with};
 use super::columns::Column;
 use super::model::{Model, ProjectRow, SessionRow};
-use super::text::rgba;
 use super::view::{SEARCH_SCROLL, plain_row};
-use super::widgets::{ACCENT, MUTED, fill, fixed, project_row, row_item, text};
+use super::widgets::{fill, fixed, project_row, row_item, text};
 use super::{Holder, Ui};
 use crate::app::{Cx, Pasted};
 use crate::i18n::{tr, trf, tr_key};
@@ -93,7 +92,7 @@ pub fn found(model: &Model, query: &str) -> (Vec<Pick>, Vec<(u64, u64)>) {
 pub fn picks(model: &Model, query: &str) -> Vec<Pick> { found(model, query).0 }
 
 fn header(key: &str, label: &str) -> (f32, Node) {
-    let mut n = text(Key::from_text(key), label, MUTED, 11.0, true);
+    let mut n = text(Key::from_text(key), label, rustam_style::Role::TextMuted.color(), 11.0, true);
     n.size.h = fixed(HEADER); n.style.padding = Edges { left: 12.0, top: 8.0, right: 8.0, bottom: 0.0 };
     (HEADER, n)
 }
@@ -104,7 +103,7 @@ pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(
     if picks.is_empty() && delegates.is_empty() {
         // The data is still coming: nothing is known to be missing yet. The model arriving rebuilds these rows from the query held.
         let (key, label) = if model.loading { ("search-loading", tr("Loading…")) } else { ("search-none", tr("Nothing found")) };
-        let mut n = text(Key::from_text(key), label, MUTED, 11.0, true);
+        let mut n = text(Key::from_text(key), label, rustam_style::Role::TextMuted.color(), 11.0, true);
         n.size.h = fixed(ROW); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
         return vec![(ROW, n)];
     }
@@ -136,7 +135,7 @@ pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(
     // `pan-down-symbolic` before the words; the glyph stands in where no theme has it.
     let mut fold = plain_row(delegates_group_key(), &trf("Delegate runs ({0})", &[&delegates.len()]), None);
     let (arrow, glyph) = if open { ("pan-down-symbolic", "▾") } else { ("pan-end-symbolic", "▸") };
-    fold.children.insert(0, super::theme_icons::symbol(delegates_group_key().child_text("arrow"), arrow, glyph, super::widgets::TEXT));
+    fold.children.insert(0, super::theme_icons::symbol(delegates_group_key().child_text("arrow"), arrow, glyph, rustam_style::Role::Text.color()));
     fold.flex.gap = 6.0;
     out.push((ROW, fold));
     if open {
@@ -179,20 +178,20 @@ pub fn field_node(search: &Search, focused: bool) -> Node {
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 7.0, top: 0.0, right: 7.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: Some(rgba(28, 33, 38)), pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Field.color(), hover: Some(rustam_style::Role::FieldHover.color()), pressed: None, disabled: None, selected: None });
     // With the keyboard, libadwaita's `entry:focus-within` outline (the old hub's style.css has no rule of its own for its
     // GtkSearchEntry): 2 px, the accent at 50 %, inside the edge — the ring of the window's walk (`FOCUS_RING`).
-    if focused { n.style.stroke = Some(super::widgets::FOCUS_RING); }
+    if focused { n.style.stroke = Some(super::widgets::focus_ring()); }
     n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Text;
     // A stop of the window's Tab walk that takes the keyboard when the walk reaches it, as GTK's focus goes into an entry.
     n.behave.tab_stop = true; n.behave.takes_keys = true;
     // The hint stays while the field is empty, with the keyboard or without it (GTK 4's entry hides it only for text or
     // an input method's preview); with the keyboard the caret stands before it.
     let (spans, caret) = if search.editor.text().is_empty() && search.editor.preedit().is_none() {
-        let caret = focused.then_some(rustam_tree::Caret { span: 0, at: 0, color: ACCENT, size: 11.0, scroll: None, selection: None });
-        (vec![Span { text: tr(PLACEHOLDER).into_owned(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }], caret)
+        let caret = focused.then_some(rustam_tree::Caret { span: 0, at: 0, color: rustam_style::Role::Accent.color(), size: 11.0, scroll: None, selection: None });
+        (vec![Span { text: tr(PLACEHOLDER).into_owned(), color: rustam_style::Role::TextMuted.color(), size: 11.0, weight: 400, italic: false, image: None, family: None }], caret)
     } else {
-        let (spans, caret) = edit_spans_with(&search.editor, 11.0, if focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
+        let (spans, caret) = edit_spans_with(&search.editor, 11.0, if focused { rustam_style::Role::Accent.color() } else { Color { r: 0, g: 0, b: 0, a: 0 } });
         (spans, Some(caret))
     };
     let mut body = Node::new(field_key().child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
@@ -480,14 +479,14 @@ mod tests {
         let keys = |s: &Search| field_node(s, false).children.iter().map(|c| c.key).collect::<Vec<_>>();
         let (icon, text, clear) = (field_key().child_text("icon"), field_key().child_text("text"), super::super::icon_picker::clear_key(field_key()));
         let mut s = Search::default();
-        assert_eq!(colours(&s, false), [MUTED], "the hint");
+        assert_eq!(colours(&s, false), [rustam_style::Role::TextMuted.color()], "the hint");
         assert_eq!(keys(&s), [icon, text], "a search entry's magnifier before the text, no clear icon while empty");
-        assert_eq!(colours(&s, true), [MUTED], "the hint stays under the caret of the empty field with the keyboard");
+        assert_eq!(colours(&s, true), [rustam_style::Role::TextMuted.color()], "the hint stays under the caret of the empty field with the keyboard");
         assert!(matches!(&leaf(&s, true).kind, Kind::Leaf(Leaf::Text(t)) if t.caret.is_some()), "and the caret is drawn");
         s.editor.set_text("sample words");
-        assert_eq!(colours(&s, false), [super::super::widgets::TEXT], "the text without the keyboard");
+        assert_eq!(colours(&s, false), [rustam_style::Role::Text.color()], "the text without the keyboard");
         assert_eq!(keys(&s), [icon, text, clear], "the clear icon at the right end while the field holds text");
-        assert_eq!(colours(&s, true), [super::super::widgets::TEXT], "the text with the keyboard");
+        assert_eq!(colours(&s, true), [rustam_style::Role::Text.color()], "the text with the keyboard");
     }
     use crate::wl::input::Modifiers;
 

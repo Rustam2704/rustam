@@ -23,7 +23,7 @@ use super::caret;
 use super::overview::{edit_key, edit_spans_in, offset as text_offset};
 use super::reader::{CLEAR, ViewPointer, display_rows, spot_in};
 use super::text::{self, Lines};
-use super::widgets::{ACCENT, EDGE, MUTED, PANEL_BG, TEXT, fill, fixed, text as text_node};
+use super::widgets::{fill, fixed, text as text_node};
 
 /// The fewest lines the box is high, empty or not.
 #[allow(dead_code)] // used by the ask panel
@@ -172,7 +172,7 @@ impl LinesField {
             words.borrow_mut().insert(s.to_owned(), size);
             size
         };
-        text::layout(&wrapped((vec![Span::plain(line, TEXT, size)], caret)), Some(width), scale, measured)
+        text::layout(&wrapped((vec![Span::plain(line, rustam_style::Role::Text.color(), size)], caret)), Some(width), scale, measured)
     }
     /// The caret's line as drawn (the input method's preview in it), laid out: its height and the caret's place on it.
     fn lay_caret(&self, measure: impl Fn(&str, &TextStyle) -> Size + Copy) -> (i32, (i32, i32, i32)) {
@@ -282,16 +282,16 @@ impl LinesField {
         field.size.w = fill(); field.size.h = fixed(self.box_h);
         field.style.radius = 6.0;
         field.style.padding = Edges { left: PAD_X, top: PAD_Y, right: PAD_X, bottom: PAD_Y };
-        field.style.fill = Some(Fills { normal: PANEL_BG, hover: None, pressed: None, disabled: None, selected: None });
-        field.style.stroke = Some(Stroke { color: if focused { ACCENT } else { EDGE }, width: if focused { 2.0 } else { 1.0 } });
+        field.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: None, pressed: None, disabled: None, selected: None });
+        field.style.stroke = Some(Stroke { color: if focused { rustam_style::Role::Accent.color() } else { rustam_style::Role::Edge.color() }, width: if focused { 2.0 } else { 1.0 } });
         field.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
         if self.editor.is_empty() && self.editor.preedit().is_none() {
-            let mut shown = text_node(key.child_text("hint"), hint, MUTED, size, false);
+            let mut shown = text_node(key.child_text("hint"), hint, rustam_style::Role::TextMuted.color(), size, false);
             if let Kind::Leaf(Leaf::Text(spec)) = &mut shown.kind { spec.wrap = true; }
             shown.size.w = fill();
             field.children.push(shown);
         }
-        let (spans, caret) = edit_spans_in(&self.editor, self.shown.first..=self.shown.last, size, if focused { ACCENT } else { CLEAR });
+        let (spans, caret) = edit_spans_in(&self.editor, self.shown.first..=self.shown.last, size, if focused { rustam_style::Role::Accent.color() } else { CLEAR });
         let mut body = Node::new(text_key(key), Kind::Leaf(Leaf::Text(wrapped((spans, Some(caret))))));
         body.size.w = fill();
         let scale = self.wrap.at.1.max(1);
@@ -499,7 +499,7 @@ mod tests {
         let text = (0..3000).map(|i| format!("line {i} of a long text that wraps in a narrow box")).collect::<Vec<_>>().join("\n");
         let mut f = LinesField::new(&text);
         f.fit_in(key(), 200, 300.0, 120, SIZE, &mut scroll, m);
-        let whole = Stub.text(&wrapped((vec![Span::plain(text.as_str(), TEXT, SIZE)], None)), Some(200), 120).h;
+        let whole = Stub.text(&wrapped((vec![Span::plain(text.as_str(), rustam_style::Role::Text.color(), SIZE)], None)), Some(200), 120).h;
         let visible = px(300.0, 120) - px(2.0 * PAD_Y, 120);
         f.editor.move_caret(Move::TextEnd, false);
         f.fit_in(key(), 200, 300.0, 120, SIZE, &mut scroll, m);
@@ -512,8 +512,8 @@ mod tests {
         assert!(shown.starts_with("line 29") && shown.ends_with("narrow boxx") && shown.lines().count() < 20, "the lines in view: {shown:?}");
         let node = f.node(key(), true, "Answer", SIZE);
         let room = |name: &str| match find(&node, key().child_text(name)).map(|n| n.size.h.rule) { Some(SizeRule::Fixed(h)) => h as i32, other => panic!("{other:?}") };
-        let body = Stub.text(&wrapped((vec![Span::plain(shown.as_str(), TEXT, SIZE)], None)), Some(200), 120).h;
-        let grown = Stub.text(&wrapped((vec![Span::plain(f.text().as_str(), TEXT, SIZE)], None)), Some(200), 120).h;
+        let body = Stub.text(&wrapped((vec![Span::plain(shown.as_str(), rustam_style::Role::Text.color(), SIZE)], None)), Some(200), 120).h;
+        let grown = Stub.text(&wrapped((vec![Span::plain(f.text().as_str(), rustam_style::Role::Text.color(), SIZE)], None)), Some(200), 120).h;
         assert_eq!(room("before") + body + room("after"), grown, "the room above and below and the lines drawn: the whole text's height");
     }
     /// Up and Down go by the lines on screen of a wrapped line, keeping the caret's place along them (wide characters and an
@@ -574,7 +574,7 @@ mod tests {
         let mut f = LinesField::new("hello world again");
         f.fit(key(), 96, 120, SIZE, &mut scroll, stub);
         f.editor.set_caret(Pos { line: 0, col: 12 }, false);
-        let (spans, caret) = edit_spans_in(&f.editor, 0..=0, SIZE, ACCENT);
+        let (spans, caret) = edit_spans_in(&f.editor, 0..=0, SIZE, rustam_style::Role::Accent.color());
         let laid = text::layout(&wrapped((spans, Some(caret))), Some(96), 120, stub);
         assert_eq!(laid.caret.map(|c| (c.0, c.1)), Some((0, 16)), "at \"|again\"");
     }

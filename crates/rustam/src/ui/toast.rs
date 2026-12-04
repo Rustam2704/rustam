@@ -17,8 +17,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use rustam_tree::{Align, Anchor, Behave, Cursor, Edges, Fills, Key, Kind, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
-use super::text::rgba;
-use super::widgets::{TEXT, fixed, text};
+use super::widgets::{fixed, text};
 
 /// How long a plain toast stays: the old hub's inventory gives no number (libadwaita's default), so 3 s.
 pub const PLAIN: Duration = Duration::from_secs(3);
@@ -202,7 +201,7 @@ impl Toasts {
         let shown = self.shown.as_ref()?;
         // One look for every toast: the old hub's toasts are all a plain `adw::Toast` (no style class of their own, its
         // `style.css` has none for toasts), an error included; an error differs only in how long it stays.
-        let (fill, edge) = (rgba(32, 40, 46), super::widgets::EDGE);
+        let (fill, edge) = (rustam_style::Role::Tip.color(), rustam_style::Role::Edge.color());
         let mut n = Node::new(toast_key(), Kind::Row);
         n.flex.align = Align::Center;
         n.style.radius = 8.0;
@@ -210,7 +209,7 @@ impl Toasts {
         n.style.fill = Some(Fills { normal: fill, hover: None, pressed: None, disabled: None, selected: None });
         n.style.stroke = Some(Stroke { color: edge, width: 1.0 });
         n.behave = Behave { click: true, cursor: Cursor::Arrow, ..Behave::default() };
-        let mut label = text(toast_key().child_text("label"), shown.text(), TEXT, 13.0, false);
+        let mut label = text(toast_key().child_text("label"), shown.text(), rustam_style::Role::Text.color(), 13.0, false);
         if let Some(px) = shown.wrap_px {
             label.kind = Kind::Leaf(Leaf::Text(wrapped_spec(shown.text())));
             label.size.w = fixed(px as f32 * 120.0 / scale120.max(1) as f32);
@@ -224,11 +223,10 @@ impl Toasts {
             b.style.padding = Edges { left: BUTTON_PAD, top: 4.0, right: BUTTON_PAD, bottom: 4.0 };
             // The look of the window's other buttons (a dialog's plain button): its ground, its edge and the same fill
             // under the pointer and pressed, so the button lights up as they do.
-            use super::widgets::{BUTTON_BG, EDGE, HOVER, PRESSED};
-            b.style.fill = Some(Fills { normal: BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-            b.style.stroke = Some(Stroke { color: EDGE, width: 1.0 });
+            b.style.fill = Some(Fills { normal: rustam_style::Role::Button.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+            b.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
             b.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-            b.children.push(text(toast_button_key().child_text("label"), button.label.as_str(), TEXT, 13.0, false));
+            b.children.push(text(toast_button_key().child_text("label"), button.label.as_str(), rustam_style::Role::Text.color(), 13.0, false));
             n.children.push(b);
         }
         let anchor = Point { x: work.x + (work.w - shown.width_px) / 2, y: work.bottom() - logical_px(MARGIN, scale120) };
@@ -237,12 +235,12 @@ impl Toasts {
     }
 }
 fn spec(value: &str) -> TextSpec {
-    TextSpec { spans: vec![Span { text: value.to_string(), color: TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
+    TextSpec { spans: vec![Span { text: value.to_string(), color: rustam_style::Role::Text.color(), size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
 }
 /// The wrapped look of a long text: the same spans, one after each "/", so that a path breaks there (the layout breaks
 /// at spaces and, in a word wider than the line, between letters).
 fn wrapped_spec(value: &str) -> TextSpec {
-    TextSpec { spans: value.split_inclusive('/').map(|part| Span { text: part.to_string(), color: TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }).collect(), wrap: true, ..TextSpec::default() }
+    TextSpec { spans: value.split_inclusive('/').map(|part| Span { text: part.to_string(), color: rustam_style::Role::Text.color(), size: 13.0, weight: 400, italic: false, image: None, family: None }).collect(), wrap: true, ..TextSpec::default() }
 }
 
 impl super::Ui {
@@ -490,7 +488,7 @@ mod tests {
         let fill = |n: &Node| n.style.fill.as_ref().map(|f| (f.normal, f.hover, f.pressed));
         let ours = ui.toasts.branch(RectPx { x: 0, y: 0, w: 800, h: 600 }, 120).unwrap().children.into_iter().find(|n| n.key == toast_button_key()).unwrap();
         assert_eq!(fill(&ours), fill(&dialog), "the window's button look");
-        assert_eq!(ours.style.fill.as_ref().and_then(|f| f.hover), Some(crate::ui::widgets::HOVER));
+        assert_eq!(ours.style.fill.as_ref().and_then(|f| f.hover), Some(rustam_style::Role::Hover.color()));
     }
     #[test]
     fn a_config_problem_is_a_toast_with_ok_for_eight_seconds() {

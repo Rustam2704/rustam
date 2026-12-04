@@ -18,7 +18,6 @@ use crate::app::Cx;
 use crate::panel_render::text::TextStyle;
 use super::reader::{CLICK_SLOP, MULTI_CLICK, Press, spot_in, word_at};
 use super::text;
-use super::widgets::SELECTION_BG;
 
 /// What a copy puts after a text when the selection runs on past it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,7 +264,7 @@ fn cut(spec: &mut TextSpec, from: usize, to: usize) {
     let size = spans.first().map_or(13.0, |s| s.size);
     spec.spans = spans;
     if let Some(first) = first {
-        spec.caret = Some(Caret { span: 0, at: 0, color: Color { r: 0, g: 0, b: 0, a: 0 }, size, scroll: None, selection: Some((first, last, SELECTION_BG)) });
+        spec.caret = Some(Caret { span: 0, at: 0, color: Color { r: 0, g: 0, b: 0, a: 0 }, size, scroll: None, selection: Some((first, last, rustam_style::Role::TextSelection.color())) });
     }
 }
 

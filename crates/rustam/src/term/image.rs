@@ -9,7 +9,7 @@ use std::time::Instant;
 use rustam_glyphs::{Cell as GCell, CursorPaint, CursorShape as GShape, Glyphs, Metrics, Underline as GUnderline};
 use rustam_term::{Cell, Cursor, CursorShape, Frame, TermCore, Underline};
 
-use super::{Stats, palette};
+use super::Stats;
 
 /// The text an input method is composing: drawn over the cursor row from the cursor cell, never written to the core.
 /// `cursor` is the input method's marked range in bytes of `text`; a non-empty range is drawn reversed.
@@ -97,7 +97,7 @@ fn glyph_cell(c: &Cell) -> GCell<'_> {
 }
 
 /// An unfocused window shows the block cursor hollow. `color` is the core's (the program's OSC 12, or the table's);
-/// the letter under a block cursor is the table's `CURSOR_FG`.
+/// the letter under a block cursor is the role `TermCursorText`.
 fn cursor_paint(c: Cursor, focused: bool, color: [u8; 3]) -> Option<CursorPaint> {
     let shape = match c.shape {
         CursorShape::Block if focused => GShape::Block,
@@ -106,7 +106,7 @@ fn cursor_paint(c: Cursor, focused: bool, color: [u8; 3]) -> Option<CursorPaint>
         CursorShape::Beam => GShape::Beam,
         CursorShape::Hidden => return None,
     };
-    Some(CursorPaint { col: c.col, shape, color, text: palette::CURSOR_FG, wide: c.wide })
+    Some(CursorPaint { col: c.col, shape, color, text: rustam_style::Role::TermCursorText.rgb(), wide: c.wide })
 }
 
 impl Image {
@@ -120,7 +120,8 @@ impl Image {
             data: Vec::new(),
             first: 0,
         };
-        let bg = [palette::BG[0], palette::BG[1], palette::BG[2], 255];
+        let [r, g, b] = rustam_style::Role::TermBackground.rgb();
+        let bg = [r, g, b, 255];
         image.data = bg.repeat(image.width() as usize * image.height() as usize);
         image
     }
@@ -216,8 +217,8 @@ impl Image {
                 col: o.col,
                 c: o.c,
                 extra: &o.extra,
-                fg: if o.marked { palette::BG } else { palette::FG },
-                bg: if o.marked { palette::FG } else { palette::BG },
+                fg: if o.marked { rustam_style::Role::TermBackground.rgb() } else { rustam_style::Role::TermText.rgb() },
+                bg: if o.marked { rustam_style::Role::TermText.rgb() } else { rustam_style::Role::TermBackground.rgb() },
                 bold: false,
                 italic: false,
                 underline: GUnderline::Single,
@@ -227,7 +228,7 @@ impl Image {
         }
         let rb = self.row_bytes();
         let at = self.at(row);
-        glyphs.paint_row(&mut self.data[at..at + rb], self.cols, palette::BG, &converted, cursor);
+        glyphs.paint_row(&mut self.data[at..at + rb], self.cols, rustam_style::Role::TermBackground.rgb(), &converted, cursor);
         stats.bump(&stats.0.rows, 1);
         stats.bump(&stats.0.paint_us, started.elapsed().as_micros() as u64);
     }
@@ -265,6 +266,7 @@ impl Image {
 
 #[cfg(test)]
 mod tests {
+    use super::super::palette;
     use super::*;
 
     fn p(text: &str, cursor: Option<(usize, usize)>) -> Preedit {
@@ -623,23 +625,23 @@ mod tests {
     }
 
     /// The block cursor takes the program's colour (OSC 12) and the table's again after OSC 112; the letter under it
-    /// is the table's `CURSOR_FG` on any background, not the cell's background (as the old hub's VTE draws it).
+    /// is the role `TermCursorText` on any background, not the cell's background (as the old hub's VTE draws it).
     #[test]
     fn the_cursor_is_the_programs_color_and_its_letter_the_tables() {
         let mut g = glyphs();
         // a letter on blue, the cursor brought back onto it
         let (mut core, mut image) = screen(&mut g, b"\x1b[44mW\x1b[m\x1b[D");
         let seen = cell_colors(&image, 0, 0);
-        assert!(seen.contains(&palette::CURSOR) && seen.contains(&palette::CURSOR_FG), "{seen:?}");
-        assert!(!seen.contains(&palette::ANSI[4]), "not the cell's background: {seen:?}");
+        assert!(seen.contains(&rustam_style::Role::TermCursor.rgb()) && seen.contains(&rustam_style::Role::TermCursorText.rgb()), "{seen:?}");
+        assert!(!seen.contains(&rustam_style::Role::ansi(4).rgb()), "not the cell's background: {seen:?}");
         core.feed(b"\x1b]12;#ff0000\x07");
         let frame = core.take_frame();
         image.apply(&core, &frame, &mut g, true, &Stats::default());
         let seen = cell_colors(&image, 0, 0);
-        assert!(seen.contains(&[0xff, 0, 0]) && !seen.contains(&palette::CURSOR), "OSC 12: {seen:?}");
+        assert!(seen.contains(&[0xff, 0, 0]) && !seen.contains(&rustam_style::Role::TermCursor.rgb()), "OSC 12: {seen:?}");
         core.feed(b"\x1b]112\x07");
         let frame = core.take_frame();
         image.apply(&core, &frame, &mut g, true, &Stats::default());
-        assert!(cell_colors(&image, 0, 0).contains(&palette::CURSOR), "OSC 112 gives the table's colour back");
+        assert!(cell_colors(&image, 0, 0).contains(&rustam_style::Role::TermCursor.rgb()), "OSC 112 gives the table's colour back");
     }
 }

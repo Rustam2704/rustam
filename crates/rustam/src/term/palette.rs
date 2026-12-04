@@ -58,42 +58,19 @@ fn style_word(word: &str) -> Option<&'static str> {
     })
 }
 
-const fn rgb(v: u32) -> [u8; 3] {
-    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
-}
-
-pub const FG: [u8; 3] = rgb(0x348CD2);
-pub const BG: [u8; 3] = rgb(0x000000);
-pub const CURSOR: [u8; 3] = rgb(0xF3F3F3);
-/// The letter under the block cursor: the old hub's `set_color_cursor_foreground`.
-pub const CURSOR_FG: [u8; 3] = rgb(0x0C0C0C);
-/// Selected text: the old hub's `set_color_highlight_foreground` / `set_color_highlight`.
-pub const SELECTION_FG: [u8; 3] = rgb(0x0C0C0C);
-pub const SELECTION_BG: [u8; 3] = rgb(0xF3F3F3);
-/// The input box highlighted by Ctrl+Shift+A: #F3F3F3 at 28 % laid over the box's rows, the text under it keeping its
-/// colours (old hub `terminal.rs:154`, `cr.set_source_rgba(0.953, 0.953, 0.953, 0.28)`; 0.28 × 255 = 71).
-pub const BOX_HIGHLIGHT: [u8; 4] = [0xF3, 0xF3, 0xF3, 71];
-pub const ANSI: [[u8; 3]; 16] = [
-    rgb(0x000000),
-    rgb(0xB21227),
-    rgb(0x119618),
-    rgb(0xAE910B),
-    rgb(0x0036CF),
-    rgb(0x7B1994),
-    rgb(0x348CD2),
-    rgb(0xB8BCC3),
-    rgb(0x6A6F75),
-    rgb(0xD04558),
-    rgb(0x14B716),
-    rgb(0xE0DEA0),
-    rgb(0x3571F1),
-    rgb(0xA20599),
-    rgb(0x58C5CC),
-    rgb(0xDADEE5),
-];
-
+/// The table the core draws its cells with, from the roles of the style in force. The letter under the block cursor
+/// is `Role::TermCursorText`, the input box highlighted by Ctrl+Shift+A is `Role::TermHighlight` (laid over the box's
+/// rows, the text under it keeping its colours).
 pub fn palette() -> Palette {
-    Palette { fg: FG, bg: BG, cursor: CURSOR, selection_fg: SELECTION_FG, selection_bg: SELECTION_BG, ansi: ANSI }
+    Palette {
+        fg: rustam_style::Role::TermText.rgb(),
+        bg: rustam_style::Role::TermBackground.rgb(),
+        cursor: rustam_style::Role::TermCursor.rgb(),
+        selection_fg: rustam_style::Role::TermSelectionText.rgb(),
+        selection_bg: rustam_style::Role::TermSelection.rgb(),
+        mark: rustam_style::Role::TermMark.rgb(),
+        ansi: std::array::from_fn(|i| rustam_style::Role::ansi(i).rgb()),
+    }
 }
 
 /// Device pixels of the font of `pt` points at 96 dpi, times the window scale.
@@ -108,11 +85,11 @@ fn hex(c: [u8; 3]) -> String {
 /// The colours as the session wants them in `Hello.colors` and `Colors`.
 pub fn hello_colors() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    map.insert("foreground".to_string(), hex(FG));
-    map.insert("background".to_string(), hex(BG));
-    map.insert("cursor".to_string(), hex(CURSOR));
-    for (i, c) in ANSI.iter().enumerate() {
-        map.insert(format!("color{i}"), hex(*c));
+    map.insert("foreground".to_string(), hex(rustam_style::Role::TermText.rgb()));
+    map.insert("background".to_string(), hex(rustam_style::Role::TermBackground.rgb()));
+    map.insert("cursor".to_string(), hex(rustam_style::Role::TermCursor.rgb()));
+    for i in 0..16 {
+        map.insert(format!("color{i}"), hex(rustam_style::Role::ansi(i).rgb()));
     }
     map
 }
@@ -150,7 +127,7 @@ mod tests {
         assert_eq!(p.fg, old("#348CD2"));
         assert_eq!(p.bg, old("#000000"));
         assert_eq!(p.cursor, old("#F3F3F3"));
-        assert_eq!(CURSOR_FG, old("#0C0C0C"), "set_color_cursor_foreground");
+        assert_eq!(rustam_style::Role::TermCursorText.rgb(), old("#0C0C0C"), "set_color_cursor_foreground");
         assert_eq!((p.selection_fg, p.selection_bg), (old("#0C0C0C"), old("#F3F3F3")));
         assert_eq!(p.ansi, ansi);
         assert_eq!(p.fg, p.ansi[6], "the old hub's own choice: default text is color 6");
@@ -164,7 +141,7 @@ mod tests {
         core.select_start(0, 0, false, rustam_term::SelectKind::Cell);
         core.select_update(0, 1, true);
         let cell = &core.row(0)[0];
-        assert_eq!((cell.fg, cell.bg), (SELECTION_FG, SELECTION_BG));
+        assert_eq!((cell.fg, cell.bg), (rustam_style::Role::TermSelectionText.rgb(), rustam_style::Role::TermSelection.rgb()));
         core.set_palette(Palette { selection_fg: [1; 3], selection_bg: [2; 3], ..palette() });
         let cell = &core.row(0)[0];
         assert_eq!((cell.fg, cell.bg), ([1; 3], [2; 3]));
