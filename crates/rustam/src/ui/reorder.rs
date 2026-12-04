@@ -290,11 +290,12 @@ mod tests {
         let ev = match step { Move => InputEvent::PointerMove { x, y }, Press => InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, Release => InputEvent::PointerButton { x, y, button: 0x110, pressed: false } };
         r.ui.event(ev, &mut r.cx);
     }
-    /// Press on the row `from` and move to `to` (two moves: the first starts the drag).
+    /// Press on the row `from` and move to `to`: one move, which starts the drag and is its first move (a second move at
+    /// the same point would be laid out under the line the first one made, and may name the next row).
     fn hold(r: &mut Rig, from: Key, to: (f64, f64)) {
         use crate::ui::PointerStep::*;
         let start = on(r, from, 0.5);
-        at(r, Move, start); at(r, Press, start); at(r, Move, to); at(r, Move, to);
+        at(r, Move, start); at(r, Press, start); at(r, Move, to);
     }
     fn release(r: &mut Rig, p: (f64, f64)) { at(r, crate::ui::PointerStep::Release, p); }
     fn moves(r: &Rig) -> Vec<String> { r.calls.borrow().clone() }

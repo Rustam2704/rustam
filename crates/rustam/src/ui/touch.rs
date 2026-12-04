@@ -961,8 +961,8 @@ mod tests {
         let d = ui.laid.get(key).unwrap().rect;
         let near = (f64::from(d.x) - 10.0, 400.0);
         let t0 = Instant::now();
-        // a tap 10 points right of it is a click of the session row there (left of it lies the project list's scroll bar,
-        // which takes a press as the pointer's does)
+        // a tap 10 points right of it is a click of the session row there (left of it lies the project list's scroll bar:
+        // its tap is `a_fingers_tap_at_the_right_edge_of_a_list...`)
         let right = (f64::from(d.right()) + 10.0, 400.0);
         let session = ui.model.sessions.iter().map(|s| s.id).find(|&id| ui.laid.get(crate::ui::view::session_key(id)).is_some_and(|i| { let p = ui.point(right.0, right.1); p.y >= i.rect.y && p.y < i.rect.bottom() && p.x >= i.rect.x }));
         let session = session.expect("a session row right of the divider");
@@ -989,6 +989,22 @@ mod tests {
         assert_eq!(ui.laid.get(key).unwrap().rect.x, d.x);
         finger(&mut ui, &mut cx, TouchPhase::Up, (near.0 + 3.0, near.1 - 40.0), 2000, t0);
         assert!(ui.drag.is_none() && ui.state.tree.capture.is_none());
+    }
+    /// A finger's tap at the right edge of the project list, in the track of its scroll bar (10 points left of the divider),
+    /// clicks the row under it: the bar is the pointer's, a finger neither swells it nor scrolls a page by it.
+    #[test]
+    fn a_fingers_tap_at_the_right_edge_of_a_list_clicks_the_row_and_does_not_scroll_a_page() {
+        let (mut ui, mut cx) = fresh();
+        let d = ui.laid.get(rustam_tree::Key::from_text("project-divider")).unwrap().rect;
+        let (_, y) = row_centre(&ui, 2);
+        let at = (f64::from(d.x) - 10.0, y);
+        assert_ne!(ui.state.selected_project, 2);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, at, 50, t0);
+        assert_eq!(ui.touch.clicks, [true], "a click");
+        assert_eq!(ui.state.selected_project, 2, "the row under the finger");
+        assert_eq!(offset(&ui), 0, "no page of scroll");
     }
     /// F3, F4: the draft's edge is a node only for dragging: a finger 8 points above it takes it at once and the panel
     /// grows with it; a tap 8 points below it is the head's (it hides the panel).

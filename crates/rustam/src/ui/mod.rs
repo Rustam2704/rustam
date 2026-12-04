@@ -1143,8 +1143,9 @@ impl Ui {
         if routed.is_some_and(|r| r.left) { self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx)); }
         // The events whose outcome the tree computes at the pointer's place, and so names its shape (the leave: the
         // gestures held were let go in `event`, the tree forgets its hover and capture).
+        let finger = self.by_finger();
         let (wheel_step, look, pane) = (&mut self.wheel_step, &self.settings.look, self.pane.as_ref().map(|open| &open.pane));
-        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
+        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), finger, |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);
@@ -1180,7 +1181,10 @@ impl Ui {
     /// The pointer's part for the scroll bars: a move over a list shows its bar, near its edge swells it (a new width of
     /// what takes the pointer: the tree is laid out again); what changed of the bars is marked.
     fn bars_pointer(&mut self, ev: &InputEvent, cx: &mut Cx) {
-        if node_host::bars_pointer(&mut self.state.tree, &self.laid, ev, self.state.scale120, cx.now()) {
+        // The bars are a pointer's thing: a finger's move or press neither shows a bar nor swells it (its leave still lets
+        // a swollen one go).
+        let by_finger = self.by_finger() &&!matches!(ev, InputEvent::PointerLeave);
+        if !by_finger && node_host::bars_pointer(&mut self.state.tree, &self.laid, ev, self.state.scale120, cx.now()) {
             self.rebuild(cx);
         } else {
             node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
@@ -1816,15 +1820,16 @@ mod tests {
         let r = ui.laid.get(Key::from_text("project-divider")).unwrap().rect;
         let (x, y) = (f64::from(r.x + 2), 400.0);
         ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut cx);
-        // The first move starts the drag (the tree's capture).
+        // The first move starts the drag (the tree's capture) and is its first move: its width is asked for at once.
         ui.event(InputEvent::PointerMove { x: x + 10.0, y }, &mut cx);
+        assert!(ui.drag_due().is_some(), "the move that started the drag is a move of it");
         crate::app::Content::tick(&mut ui, cx.now(), &mut cx);
         let before = ui.stats.counts().0;
         for step in 11..=40 { ui.event(InputEvent::PointerMove { x: x + f64::from(step), y }, &mut cx); }
         assert_eq!(ui.stats.counts().0, before, "no layout per report of the pointer");
-        assert_eq!(ui.state.project_width, 234.0, "the width waits for the frame (the drag began at the first move)");
+        assert_eq!(ui.state.project_width, 244.0, "the first move's width is applied; the later ones wait for the frame");
         let due = ui.drag_due().expect("the held divider asks for the frame's tick");
-        assert!(due <= cx.now(), "asked at the first move: no frame waits, the tick comes at once");
+        assert!(due <= cx.now(), "no frame waits: the tick comes at once");
         assert!(matches!(crate::app::Content::ticks(&ui), crate::app::Dues::Full(Some(at)) if at <= due), "the window's frame ticks hold it");
         crate::app::Content::tick(&mut ui, cx.now(), &mut cx);
         assert_eq!(ui.stats.counts().0, before + 1, "one layout for the thirty moves");

@@ -1312,7 +1312,7 @@ mod tests {
             let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
             let ev = InputEvent::Wheel { x: f64::from(scroll.x + 60), y: f64::from(scroll.y + 60), horizontal_steps: 0.0, vertical_steps: -1.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 };
             let (wheel_step, look) = (&mut ui.wheel_step, &ui.settings.look);
-            let out = crate::ui::node_host::tree_pointer(&mut ui.state.tree, &ui.laid, &ev, 120, std::time::Duration::ZERO, |scroll, steps, pixels| wheel_step.delta(scroll, look, 120, None, steps, pixels)).unwrap();
+            let out = crate::ui::node_host::tree_pointer(&mut ui.state.tree, &ui.laid, &ev, 120, std::time::Duration::ZERO, false, |scroll, steps, pixels| wheel_step.delta(scroll, look, 120, None, steps, pixels)).unwrap();
             let moved = out.actions.iter().find_map(|a| match a { rustam_tree::Action::Scrolled(key, d) if *key == READER_SCROLL => Some(i64::from(d.y)), _ => None });
             assert_eq!(moved, Some(-terminal), "{h}: the terminal's step is {terminal}");
         }

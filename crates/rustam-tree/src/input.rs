@@ -134,6 +134,11 @@ fn top_modal(laid: &Laid) -> Option<usize> {
     laid.modal_top
 }
 pub fn hit(laid: &Laid, point: Point) -> Vec<Key> {
+    hit_with(laid, point, false)
+}
+/// `hit`; `through_bars` — the scroll bar's thumb is not hit either (as its track never is): the node under it is. A
+/// finger's tap goes so (`TreeState::button_by`).
+fn hit_with(laid: &Laid, point: Point, through_bars: bool) -> Vec<Key> {
     let modal = top_modal(laid);
     let bin = laid.hit_bins.get(&point.y.div_euclid(32));
     let local = bin.map_or(&[][..], Vec::as_slice);
@@ -152,6 +157,7 @@ pub fn hit(laid: &Laid, point: Point) -> Vec<Key> {
         let item = &laid.items[index];
         if item.culled
             || item.kind_tag == KindTag::ScrollTrack
+            || (through_bars && item.kind_tag == KindTag::ScrollThumb)
             || !contains(item.rect.intersect(item.clip), point)
         {
             continue;
@@ -333,8 +339,10 @@ impl TreeState {
                 let dx = i64::from(point.x) - i64::from(down.x);
                 let dy = i64::from(point.y) - i64::from(down.y);
                 if dx * dx + dy * dy > 16 {
+                    // The move that leaves the threshold is the drag's first move too: a drag of one move changes something.
                     self.capture = Some(key);
                     out.actions.push(Action::DragStart(key, down));
+                    out.actions.push(Action::DragMove(point));
                     return out;
                 }
             }
@@ -417,8 +425,22 @@ impl TreeState {
         which: Button,
         now: Duration,
     ) -> Outcome {
+        self.button_by(laid, pressed, point, which, now, false)
+    }
+    /// `button`, told whose press it is: `finger` — a finger's tap (the window's synthetic press). The scroll bar is a
+    /// pointer's thing: a finger's press neither takes its thumb nor scrolls a page on its track, it is a press on what
+    /// lies under it (a finger scrolls by moving, not by the bar).
+    pub fn button_by(
+        &mut self,
+        laid: &Laid,
+        pressed: bool,
+        point: Point,
+        which: Button,
+        now: Duration,
+        finger: bool,
+    ) -> Outcome {
         self.pointer = Some(point);
-        let chain = hit(laid, point);
+        let chain = hit_with(laid, point, finger);
         let mut out = self.outcome_at(laid, &chain);
         if pressed {
             // A press of the pointer hides the focus the keyboard walk showed (GTK's `:focus-visible` goes on a click).
@@ -442,7 +464,7 @@ impl TreeState {
                 }
                 return out;
             }
-            if self.bar_press(laid, &chain, point, &mut out) {
+            if !finger && self.bar_press(laid, &chain, point, &mut out) {
                 return out;
             }
             if let Some(item) = active(laid, &chain, |i| i.behave.click || i.behave.drag) {
