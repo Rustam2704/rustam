@@ -1,7 +1,6 @@
 use rustam_tree::{Align, Behave, Edges, Fills, Flex, ImageSpec, Justify, Key, Kind, Leaf, Node, Offset, ScrollAxis, ScrollSpec, SizePx, TermSpec, TreeState};
 use super::bar::{self, Bars};
 use super::model::{Card, Model, SessionRow, Status, split_sections};
-use super::text::rgba;
 use super::data::stable_id;
 use crate::i18n::{tr, trf};
 use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
@@ -304,17 +303,13 @@ pub(super) fn dimmed(mut button: Node) -> Node {
 
 pub(super) fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     if model.loading { return vec![(ROW_H, note_row(Key::from_text("loading"), &tr("Loading…")))]; }
-    lined(project_entries(model, state, lane, false), PROJECT_LINE)
+    lined(project_entries(model, state, lane, false), rustam_style::Role::ProjectLine.color())
 }
 /// The rail of the project list: the same rows in the same order and height, as badges (the section bands keep their place).
 pub(super) fn project_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     if model.loading { return Vec::new(); }
-    lined(project_entries(model, state, &super::reorder::Lane::default(), true), RAIL_LINE)
+    lined(project_entries(model, state, &super::reorder::Lane::default(), true), rustam_style::Role::RailLine.color())
 }
-/// The old hub's line under every row of the project list (`.sidebar row`, `style.css:12`) and of the session column
-/// (`.workspace-list row`, `:36`) and of a rail (`.rail-row`, `:54`): its bands and headers are rows too.
-const PROJECT_LINE: rustam_tree::Color = rustam_tree::Color { r: 31, g: 31, b: 31, a: 255 };
-const RAIL_LINE: rustam_tree::Color = rustam_tree::Color { r: 28, g: 28, b: 28, a: 255 };
 /// Each entry of a column with the old hub's 1 px line along its bottom (`Style::underline`, inside the row's height:
 /// nothing moves).
 fn lined(mut entries: Vec<(f32, Node)>, color: rustam_tree::Color) -> Vec<(f32, Node)> {
@@ -379,7 +374,7 @@ fn archived_header(key: Key, count: usize, open: bool) -> Node {
     n.size.w = fill(); n.size.h = fixed(ARCHIVED_H);
     n.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     n.style.padding.left = 12.0;
-    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::ProjectHover.color()), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::ProjectHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, tooltip: Some(tr("Archived").into_owned()), ..Behave::default() };
     n.children.push(super::theme_icons::symbol(key.child_text("icon"), "package-x-generic-symbolic", "", rustam_style::Role::TextMuted.color()));
     let mut label = text(key.child_text("label"), format!("{count} {}", if open { "▾" } else { "▸" }), rustam_style::Role::TextMuted.color(), 13.0, false);
@@ -410,8 +405,8 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
         if state.delegates_open { out.extend(delegates.into_iter().map(letters)); }
     }
     // The rail row chosen is `#14384a` (`.rail-row.rail-selected`, `style.css:89`), as the list's.
-    for (_, n) in &mut out { if let Some(fills) = &mut n.style.fill { fills.selected = Some(SESSION_SELECTED); } }
-    let mut out = lined(out, RAIL_LINE);
+    for (_, n) in &mut out { if let Some(fills) = &mut n.style.fill { fills.selected = Some(rustam_style::Role::SessionSelected.color()); } }
+    let mut out = lined(out, rustam_style::Role::RailLine.color());
     // The words "No sessions" of the list keep their place empty in the rail (no line under either).
     if no_sessions(model, state) { out.push(place(no_sessions_key(), ROW_H)); }
     out
@@ -425,7 +420,7 @@ fn session_band(key: Key, picture: &str, tip: &str, folds: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fill(); n.size.h = fixed(HEAD_H);
     n.flex.align = Align::Center; n.flex.justify = Justify::Center;
-    n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: folds.then(|| rgba(36, 36, 36)), pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::SectionHeader.color(), hover: folds.then(|| rustam_style::Role::SectionHeaderHover.color()), pressed: None, disabled: None, selected: None });
     if folds { n.behave = rustam_tree::Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, ..rustam_tree::Behave::default() }; }
     n.behave.tooltip = Some(tip.into());
     let mut icon = super::theme_icons::symbol(key.child_text("picture"), picture, "", rustam_style::Role::Text.color());
@@ -477,7 +472,7 @@ pub(super) fn plain_row(key: Key, label: &str, tooltip: Option<String>) -> Node 
     n.size.w = fill(); n.size.h = fixed(ROW_H);
     n.flex.align = Align::Center;
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::RowHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: None });
     n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Arrow; n.behave.tooltip = tooltip;
     n.children.push(text(key.child_text("label"), label, rustam_style::Role::Text.color(), 13.0, true));
     n
@@ -501,7 +496,7 @@ pub(super) fn session_shape(mut n: Node, h: f32) -> (f32, Node) {
     n.size.h = fixed(h);
     n.style.padding.left = 10.0;
     // The old hub's session row on the black column: `#242424` under the pointer, `#14384a` chosen (`style.css:37-38`).
-    if let Some(fills) = &mut n.style.fill { fills.hover = Some(rgba(36, 36, 36)); fills.selected = Some(SESSION_SELECTED); }
+    if let Some(fills) = &mut n.style.fill { fills.hover = Some(rustam_style::Role::SessionHover.color()); fills.selected = Some(rustam_style::Role::SessionSelected.color()); }
     n.children.retain(|c| c.key != key.child_text("icon"));
     let overview = key == Key::from_text("overview");
     if let Some(title) = n.children.iter_mut().find(|c| c.key == key.child_text("labels")).and_then(|l| l.children.iter_mut().find(|c| c.key == key.child_text("title")))
@@ -526,10 +521,6 @@ fn with_time((h, mut n): (f32, Node), time: &str) -> (f32, Node) {
     if !time.is_empty() && !has(&n, key) { n.children.push(text(key, time, rustam_style::Role::TextMuted.color(), 11.0, false)); }
     (h, n)
 }
-/// The chosen row of the session column (`.workspace-list row:selected`).
-const SESSION_SELECTED: rustam_tree::Color = rustam_tree::Color { r: 20, g: 56, b: 74, a: 255 };
-/// The ground of the session column (`.session-column, .workspace-list`, `style.css:34`).
-const SESSION_GROUND: rustam_tree::Color = rustam_tree::Color { r: 0, g: 0, b: 0, a: 255 };
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
     out.push(session_shape(row_item(Key::from_text("overview"), &tr("Overview"), "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H));
@@ -578,7 +569,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         out.push((SESSION_ROW_H, fold));
         if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
     }
-    let mut out = lined(out, RAIL_LINE);
+    let mut out = lined(out, rustam_style::Role::RailLine.color());
     // A project with no session of any kind says so under the bands (no line under the words: they are no row).
     if no_sessions(model, state) { out.push((ROW_H, note_row(no_sessions_key(), &tr("No sessions")))); }
     out
@@ -670,7 +661,7 @@ pub const REGISTRY_ASIDE: &str = "registry-aside";
 pub const FOREIGN_READ: &str = "foreign-read";
 fn foreign_card(row: &SessionRow, pid: u32) -> Node {
     let mut work = panel(Key::from_text("foreign-card"), None, Vec::new());
-    work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
+    work.style.fill.as_mut().unwrap().normal = rustam_style::Role::WorkGround.color();
     work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
     work.children.push(text(Key::from_text("foreign-title"), row.name.as_str(), rustam_style::Role::Text.color(), 20.0, true));
     work.children.push(text(Key::from_text("foreign-line"), trf("Running in another terminal · pid {0}", &[&pid]), rustam_style::Role::TextMuted.color(), 13.0, true));
@@ -699,7 +690,7 @@ pub const DROP_TAB: &str = "drop-tab";
 /// it was made): its caption and the picture at its size, scaled down to the card's width when wider; the card then scrolls.
 pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<&super::card_screen::Shown>, state: &ViewState) -> Node {
     let mut work_panel = panel(Key::from_text("dead-card"), None, Vec::new());
-    work_panel.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
+    work_panel.style.fill.as_mut().unwrap().normal = rustam_style::Role::WorkGround.color();
     work_panel.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
     // The buttons keep their width (the column would stretch them across the work area).
     work_panel.flex.gap = 6.0; work_panel.flex.align = Align::Start;
@@ -730,7 +721,7 @@ pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<&super::ca
     // The terminal's own ground, a 1 px border and 8 px of padding.
     let mut frame = Node::new(Key::from_text("dead-screen-frame"), Kind::Col);
     frame.style.fill = Some(Fills { normal: rustam_style::Role::Ground.color(), hover: None, pressed: None, disabled: None, selected: None });
-    frame.style.stroke = Some(rustam_tree::Stroke { color: rgba(40, 46, 52), width: 1.0 });
+    frame.style.stroke = Some(rustam_tree::Stroke { color: rustam_style::Role::Frame.color(), width: 1.0 });
     frame.style.padding = Edges { left: 9.0, top: 9.0, right: 9.0, bottom: 9.0 };
     frame.children.push(picture);
     body.children.push(frame);
@@ -847,7 +838,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
         // The field is made by its owner (`search.rs`); the label alone stands in where there is none.
         project_top.children.push(chrome.search_field.take().unwrap_or_else(|| {
             let mut search = text(Key::from_text("search-projects"), "Search projects and sessions", rustam_style::Role::TextMuted.color(), 11.0, true);
-            search.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: None, pressed: None, disabled: None, selected: None });
+            search.style.fill = Some(Fills { normal: rustam_style::Role::Field.color(), hover: None, pressed: None, disabled: None, selected: None });
             search.style.radius = 5.0; search.style.padding.left = 5.0;
             search
         }));
@@ -867,7 +858,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     if !note.is_empty() && !projects_folded {
         // Wrapped to the panel's width and as high as its lines: the layout measures the text in the width of the column
         // (a wrapped text of a column is as high as its content). The whole text is the tooltip too.
-        let mut line = text(Key::from_text("registry-note"), note.clone(), rgba(240, 138, 60), 11.0, false);
+        let mut line = text(Key::from_text("registry-note"), note.clone(), rustam_style::Role::Warn.color(), 11.0, false);
         if let Kind::Leaf(Leaf::Text(spec)) = &mut line.kind { spec.wrap = true; }
         line.size.w = fill(); line.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 2.0 }; line.behave.tooltip = Some(note);
         line.style.padding.top = 4.0;
@@ -924,7 +915,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     // over its section pictures and its status dots.
     if sessions_folded && let Kind::Scroll(spec) = &mut session_list.kind { spec.bar = false; }
     let mut sessions_panel = panel(Key::from_text("sessions-panel"), Some(shown_sessions.shown()), vec![session_head, session_list]);
-    if let Some(fills) = &mut sessions_panel.style.fill { fills.normal = SESSION_GROUND; }
+    if let Some(fills) = &mut sessions_panel.style.fill { fills.normal = rustam_style::Role::SessionGround.color(); }
     side.push(sessions_panel);
     side.push(divider(Key::from_text("session-divider")));
     if room.hidden {
@@ -975,7 +966,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     if let Some((row, pid)) = selected_foreign(model, state).and_then(|row| row.foreign_pid.map(|pid| (row, pid))) { root.children.push(columns_over(foreign_card(row, pid))); return root; }
     let selected = model.projects.iter().find(|p| p.id == state.selected_project);
     let mut work = panel(Key::from_text("work-panel"), None, Vec::new());
-    work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
+    work.style.fill.as_mut().unwrap().normal = rustam_style::Role::WorkGround.color();
     work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
     // No project selected (the data is still loading, or there are none): the work area is the bare background, as the old
     // hub's was (it had no empty-state text).
@@ -993,6 +984,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
 #[cfg(test)]
 pub(super) mod delegate_tests {
     use super::*;
+    use crate::ui::text::rgba;
     use rustam_tree::ImageSource;
     use std::sync::Arc;
     use crate::app::{Content, Cx, Rect, Size};

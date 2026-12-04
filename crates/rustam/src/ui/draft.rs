@@ -27,7 +27,7 @@
 //!   pressed when the session says it went in (`draft_pasted`); any other program gets it as the shown terminal's own paste.
 //!   One message at a time (`Drafts::sending`); a refusal keeps the draft and the toast says why.
 use std::collections::HashMap;
-use rustam_tree::{Align, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Node, SizeRule, Stroke, logical_px};
+use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Node, SizeRule, Stroke, logical_px};
 use super::Ui;
 use super::ask::VoiceTarget;
 use super::keyboard::Holder;
@@ -53,7 +53,6 @@ const PAD: f32 = 12.0;
 const BUTTON_W: f32 = 76.0;
 const TEXT_SIZE: f32 = 13.0;
 /// The strip's ground: the notice lane's, so the window has the same band at its top and its bottom.
-const LANE: Color = Color { r: 12, g: 15, b: 18, a: 255 };
 const KEY_HINT: &str = "Ctrl+Shift+D";
 
 pub fn strip_key() -> Key { Key::from_text("draft-strip") }
@@ -109,7 +108,7 @@ pub fn strip(look: &StripLook) -> Node {
     n.size.w = fill(); n.size.h = fixed(STRIP_H);
     n.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: LANE, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Lane.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if look.open { tr("Hide the draft editor (Ctrl+Shift+D)") } else { tr("Open the draft editor (Ctrl+Shift+D)") }.into_owned()), ..Behave::default() };
     let content = |mut node: Node| { node.size.w = AxisRule::new(SizeRule::Content); node };
     n.children.push(content(text(strip_key().child_text("sign"), "✎", rustam_style::Role::Accent.color(), 14.0, false)));
