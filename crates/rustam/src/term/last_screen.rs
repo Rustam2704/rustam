@@ -55,7 +55,7 @@ mod tests {
                 let px = &p.rgba[at..at + 4];
                 assert_eq!(px[3], 255, "opaque");
                 found |= px[..3] == color;
-                other += usize::from(px[..3] != palette::BG);
+                other += usize::from(px[..3] != rustam_style::Role::TermBackground.rgb());
             }
         }
         (found, other)
@@ -68,7 +68,7 @@ mod tests {
         let p = render(&screen, &mut g);
         assert_eq!((p.width, p.height), (10 * g.metrics().cell_w, 3 * g.metrics().cell_h));
         assert_eq!(p.rgba.len(), (p.width * p.height * 4) as usize);
-        let red = palette::ANSI[1];
+        let red = rustam_style::Role::ansi(1).rgb();
         for col in 0..3 {
             let (found, other) = cell_pixels(&p, 0, col, red);
             assert!(found, "no text-coloured pixel in cell {col} of the line");

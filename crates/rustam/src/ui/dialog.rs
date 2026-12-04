@@ -43,6 +43,8 @@ pub enum DialogAct {
     DeleteProject(u64),
     /// Close the tabs of the project of this id that the question was asked about (`close_all.rs`).
     CloseProject(u64),
+    /// Close the open tabs among the ticked rows, and delete the ticked rows (`multisel.rs`, `close_all.rs`, `delete.rs`).
+    CloseMarked, DeleteMarked,
     /// The owner's choice for the sessions a close found still running more than their program (`close_all.rs`).
     Held(super::close_all::HeldAct),
     /// Keep the unreadable project registry beside itself and start with an empty one (`registry.rs`).
@@ -656,6 +658,8 @@ impl Ui {
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
             DialogAct::DeleteProject(id) => self.delete_project_now(id, cx),
             DialogAct::CloseProject(id) => self.close_project_answered(id, cx),
+            DialogAct::CloseMarked => self.close_marked_answered(cx),
+            DialogAct::DeleteMarked => self.delete_marked_answered(cx),
             DialogAct::Held(act) => self.held_answered(act, cx),
             DialogAct::SetAsideRegistry => self.set_aside_now(cx),
         }

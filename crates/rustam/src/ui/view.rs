@@ -34,6 +34,8 @@ pub fn background_key(id: u64) -> Key { Key::from_text("background-row").child_n
 pub struct ViewState {
     pub selected_project: u64,
     pub selected_session: Option<u64>,
+    /// The rows of the session column ticked for an act on all of them (Ctrl+click, Shift+click): see `selection.rs`.
+    pub marks: super::selection::Marks,
     pub collapsed: [bool; 4],
     /// The full widths (what a folded column goes back to), the folds and the hidden panel: the working copy while a
     /// divider is dragged; the state file is written from it when the drag ends (see `launch.rs`).
@@ -139,7 +141,7 @@ impl Room {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, open_folded: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, bar_icons: 0.0, bar_ladder: Default::default(), columns_over: false, bar_more: false, column_least: [0.0; 2], kept_open: None, measured: Measured::default(), draft_h: 0 } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, marks: Default::default(), collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, open_folded: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, bar_icons: 0.0, bar_ladder: Default::default(), columns_over: false, bar_more: false, column_least: [0.0; 2], kept_open: None, measured: Measured::default(), draft_h: 0 } }
 }
 impl ViewState {
     /// The height the columns have: the window's less the notice lane over them.
@@ -538,6 +540,8 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         let shaped = (h, super::memory::with_row_mark(shaped, s.terminal.as_deref().and_then(|id| state.memory.row_mark(id))));
         (shaped.0, super::permission::with_row_mark(super::ask::with_row_badge(shaped.1, asks_of(state, s)), super::permission::asks(model, s.terminal.as_deref())))
     };
+    // A row ticked for an act on several (`selection::Marks`) is lit and carries the accent strip (`multisel::tick`).
+    let ticked = |(h, n): (f32, Node), id: u64| (h, if state.marks.contains(id) { super::multisel::tick(n, h) } else { n });
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
     // band before it looks at the tabs).
     out.push((HEAD_H,open_band()));
@@ -548,6 +552,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     out.extend(open.into_iter().map(|s| {
         let (h, mut item) = row(s);
         if lane.drags(s.id) { item.behave.drag = true; item = lane.look(s.id, item); }
+        let (h, item) = ticked((h, item), s.id);
         (h, match lane.line.filter(|slot| slot.row == s.id) { Some(slot) => super::reorder::mark(item, slot.after), None => item })
     }));
     // The project's background jobs follow the open rows under "Open", with no header of their own (the old hub's
@@ -561,13 +566,13 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     // of the runs is there only while "Sessions" is open); both are folded until clicked. The header is there always, with
     // nothing under it too (the old hub's `workspace.rs:448`).
     out.push((HEAD_H,sessions_band()));
-    if state.sessions_open { out.extend(saved.into_iter().map(&row)); }
+    if state.sessions_open { out.extend(saved.into_iter().map(|s| ticked(row(s), s.id))); }
     if state.sessions_open && !delegates.is_empty() {
         let label = trf("{0} Delegate runs ({1})", &[&if state.delegates_open { "▾" } else { "▸" }, &delegates.len()]);
         let mut fold = plain_row(delegates_key(), &label, None);
         fold.size.h = fixed(SESSION_ROW_H);
         out.push((SESSION_ROW_H, fold));
-        if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
+        if state.delegates_open { out.extend(delegates.into_iter().map(|s| ticked(row(s), s.id))); }
     }
     let mut out = lined(out, rustam_style::Role::RailLine.color());
     // A project with no session of any kind says so under the bands (no line under the words: they are no row).

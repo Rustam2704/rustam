@@ -11,6 +11,7 @@
 1 older report ↓	1 старіший звіт ↓
 1 question from {0}	1 питання від {0}
 1 running session was started by an older rustam and will not be shown by {0} until it is ended and resumed. It keeps running.	1 працююча сесія запущена старішим rustam і не буде показана в {0}, доки її не завершать і не відновлять. Вона продовжує працювати.
+1 of them runs. Its program stops; the conversation stays and can be resumed.	З них працює 1. Її програма зупиниться; розмова залишиться, її можна продовжити.
 1 session runs in it. Its program stops; the conversation stays and can be resumed.	У ньому працює 1 сесія. Її програма зупиниться; розмова залишиться, її можна продовжити.
 5h	5 год
 A developer build installed by xtask ({0}).	Збірка для розробника, встановлена через xtask ({0}).
@@ -63,6 +64,8 @@ Claude+GPT Week	Claude+GPT, тиждень
 Clear	Очистити
 Click: show in the terminal. Shift+drag: select the text	Клік: показати в терміналі. Shift+перетягування: позначити текст
 Close	Закрити
+Close 1 session	Закрити 1 сесію
+Close 1 session?	Закрити 1 сесію?
 Close all	Закрити всі
 Close all sessions	Закрити всі сесії
 Close all sessions of {0}?	Закрити всі сесії проєкту {0}?
@@ -70,6 +73,8 @@ Close its sessions first	Спершу закрийте його сесії
 Close program	Закрити програму
 Close programs only	Закрити лише програми
 Close the session first	Спершу закрийте сесію
+Close {0} sessions	Закрити сесії: {0}
+Close {0} sessions?	Закрити сесії: {0}?
 Closed sessions	Закриті сесії
 Codex daemon	Демон Codex
 Codex starts its own server	Codex сам запускає свій сервер
@@ -149,6 +154,10 @@ Delete project {0}?	Видалити проєкт {0}?
 Delete session “{0}”?	Видалити сесію «{0}»?
 Deleted and moved sessions	Видалені та переміщені сесії
 Delete…	Видалити…
+Delete {0} sessions?	Видалити сесії: {0}?
+Delete {0}…	Видалити: {0}…
+Deleted {0}.	Видалено: {0}.
+Each is moved to {0} and disappears from /resume. A running session is closed first.	Кожна переміщується до {0} і зникає з /resume. Працююча сесія спершу закривається.
 Deleting is off: this window may not change the project list	Видалення вимкнено: це вікно не може змінювати список проєктів
 Details	Подробиці
 Discard	Відкинути
@@ -526,6 +535,7 @@ it is still starting	вона ще запускається
 its program has exited	її програма завершилася
 its program has left processes behind	її програма залишила по собі процеси
 its tab	його вкладка
+its conversation file is not known	файл розмови невідомий
 its tab is closed	його вкладку закрито
 killed by signal {0}	вбито сигналом {0}
 last process list, {0}: empty	останній список процесів, {0}: порожній
@@ -591,6 +601,7 @@ the project has no folder	у проєкту немає теки
 the project is not in the list	проєкту немає в списку
 the question who is alive is already on its way	перевірка, які сесії живі, вже триває
 the session ended	сесія завершилася
+the session is gone	сесії більше немає
 the session has no conversation yet	у сесії ще немає розмови
 the session is closing	сесія закривається
 the session was not started	сесію не запущено
@@ -616,6 +627,9 @@ your messages	ваші повідомлення
 {0} From closed tabs ({1})	{0} Із закритих вкладок ({1})
 {0} asks permission	{0} просить дозволу
 {0} asks permission: {1}	{0} просить дозволу: {1}
+{0} not deleted: {1}	Не видалено ({0}): {1}
+{0} of them run. Their programs stop; the conversations stay and can be resumed.	З них працюють: {0}. Їхні програми зупиняться; розмови залишаться, їх можна продовжити.
+{0} will be deleted once closed.	Буде видалено після закриття: {0}.
 {0} commands held	Утримується команд: {0}
 {0} copies ({1}) are removed for good.	Копій: {0} ({1}) буде видалено назавжди.
 {0} copies · {1} · {2}	копій: {0} · {1} · {2}

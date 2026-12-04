@@ -109,12 +109,7 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
                 .is_some_and(|c| node.style.fill.as_ref().is_some_and(|f| c != f.normal));
         item.dim = if node.overlay.is_some_and(|o| o.modal) || node.behave.modal {
             laid.modal_top = Some(index);
-            Some(state.overlay_dim.get(&node.key).copied().unwrap_or(Color {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 160,
-            }))
+            Some(state.overlay_dim.get(&node.key).copied().unwrap_or(rustam_style::Role::ModalDim.color()))
         } else {
             None
         };

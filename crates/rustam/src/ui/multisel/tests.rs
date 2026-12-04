@@ -1,0 +1,224 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use rustam_proto::frame::Message;
+use super::super::dialog::Dialog;
+use super::super::foreign::tests::{Rig, rig};
+use super::super::menu::{Act, Target};
+use super::super::model::{ProjectRow, SessionRow, Status};
+use super::super::registry::Gate;
+use super::super::{ScriptAction, parse_script};
+use super::*;
+
+/// The window of `foreign.rs` with one project holding the rows (model order = column order, the saved ones under an open
+/// "Sessions"): the tabs 1, 4, 5, 6 (running) and the saved conversations 7, 8. The tab 4 is shown.
+fn window(name: &str) -> Rig {
+    let mut r = rig(name);
+    let base = r.ui.model.sessions[0].clone();
+    let tab = |id: u64| SessionRow { id, name: format!("s{id}"), terminal: Some(format!("s{id}")), claude: Some(format!("c{id}")), ..base.clone() };
+    let saved = |id: u64| SessionRow { id, name: format!("s{id}"), live: false, terminal: None, own: None, claude: Some(format!("c{id}")), transcript: Some("/nonexistent/t.jsonl".into()), foreign_pid: None, ..base.clone() };
+    let mut model = r.ui.model.clone();
+    model.sessions = vec![tab(1), tab(4), tab(5), tab(6), saved(7), saved(8)];
+    r.ui.apply_model(model, &mut r.cx);
+    r.ui.state.sessions_open = true;
+    r.ui.select_session(4, &mut r.cx);
+    r.ui.rebuild(&mut r.cx);
+    r
+}
+fn run(r: &mut Rig, line: &str) { for a in parse_script(line).unwrap() { r.ui.run_script(a, &mut r.cx); } }
+fn ticked(r: &Rig) -> Vec<u64> { r.ui.state.marks.ids() }
+fn shown(r: &Rig) -> Option<u64> { r.ui.state.selected_session }
+fn alert(r: &Rig) -> (String, String) { match r.ui.dialog.as_ref() { Some(Dialog::Alert { title, body, .. }) => (title.clone(), body.clone()), other => panic!("no question: {other:?}") } }
+fn shown_items(r: &Rig) -> Vec<String> { r.ui.menu.as_ref().unwrap().items.iter().map(|i| i.shown.clone().unwrap_or_else(|| i.label.to_owned())).collect() }
+
+/// Ctrl+click puts a row into the set or takes it out and leaves the shown row alone; a set begins with the one row clicked
+/// (the shown row is not in it); a ticked row is lit and has the accent strip, the shown row beside the set has not.
+#[test]
+fn ctrl_click_ticks_and_unticks_rows_and_the_shown_row_stays() {
+    let mut r = window("ms-ctrl");
+    assert!(ticked(&r).is_empty());
+    run(&mut r, "ctrl-click-session 2");
+    assert_eq!((ticked(&r), shown(&r)), (vec![5], Some(4)), "a set of the one row clicked; the shown row is not in it");
+    run(&mut r, "ctrl-click-session 3;ctrl-click-session 4");
+    assert_eq!((ticked(&r), shown(&r)), (vec![5, 6, 7], Some(4)));
+    run(&mut r, "ctrl-click-session 3");
+    assert_eq!(ticked(&r), vec![5, 7], "the same row again takes it out");
+    let node = |id: u64| r.ui.laid.get(session_key(id)).unwrap_or_else(|| panic!("row {id} is not laid out"));
+    assert!(node(5).behave.selected && node(7).behave.selected, "a ticked row is lit as the chosen one");
+    assert!(node(4).behave.selected, "the shown row keeps its fill");
+    assert!(r.ui.laid.get(strip_key(5)).is_some() && r.ui.laid.get(strip_key(7)).is_some(), "a ticked row has the strip");
+    assert!(r.ui.laid.get(strip_key(4)).is_none(), "the shown row beside a set has none");
+    assert!(!node(6).behave.selected && r.ui.laid.get(strip_key(6)).is_none(), "an untouched row is plain");
+}
+
+/// Shift+click ticks the rows from the anchor to the clicked one in the order of the column; the anchor is the shown row
+/// until a row was clicked with Ctrl, and the range replaces the set; only the rows the column shows count.
+#[test]
+fn shift_click_ticks_the_range_from_the_anchor_over_the_rows_as_shown() {
+    let mut r = window("ms-shift");
+    run(&mut r, "shift-click-session 3");
+    assert_eq!((ticked(&r), shown(&r)), (vec![4, 5, 6], Some(4)), "no set: the shown row is the anchor and is in the range");
+    run(&mut r, "shift-click-session 0");
+    assert_eq!(ticked(&r), vec![1, 4], "the same anchor, the other way: the range replaces the set");
+    run(&mut r, "ctrl-click-session 4;shift-click-session 5");
+    assert_eq!(ticked(&r), vec![7, 8], "the row clicked with Ctrl is the anchor now");
+    // A section folded away is not walked: with the open rows folded the anchor (the shown row) is not on the screen.
+    let mut r = window("ms-shift-folded");
+    r.ui.state.open_folded = true;
+    r.ui.rebuild(&mut r.cx);
+    run(&mut r, "shift-click-session 5");
+    assert_eq!(ticked(&r), vec![8], "the rows between are not on the screen, the clicked one stands alone");
+    // The saved rows folded: a range over the open rows does not take them.
+    let mut r = window("ms-shift-saved");
+    r.ui.state.sessions_open = false;
+    r.ui.rebuild(&mut r.cx);
+    run(&mut r, "shift-click-session 3");
+    assert_eq!(ticked(&r), vec![4, 5, 6]);
+    assert!(r.ui.laid.get(session_key(7)).is_none());
+}
+
+/// A plain click shows the row and lets the set go; so does Esc (not while a dialog or a menu is open), and so does another
+/// project.
+#[test]
+fn a_plain_click_esc_and_another_project_let_the_set_go() {
+    let mut r = window("ms-clear");
+    run(&mut r, "ctrl-click-session 2;ctrl-click-session 3");
+    assert_eq!(ticked(&r), vec![5, 6]);
+    run(&mut r, "click-session 3");
+    assert_eq!((ticked(&r), shown(&r)), (vec![], Some(6)), "a plain click: the row is shown and the set is gone");
+    // Esc
+    run(&mut r, "ctrl-click-session 0;ctrl-click-session 1");
+    assert_eq!(ticked(&r), vec![1, 4]);
+    run(&mut r, "key esc");
+    assert!(ticked(&r).is_empty(), "Esc let it go");
+    // a question on the screen takes Esc for itself
+    run(&mut r, "ctrl-click-session 0;ctrl-click-session 1");
+    r.ui.ask_delete_marked(&mut r.cx);
+    assert!(r.ui.dialog.is_some());
+    run(&mut r, "key esc");
+    assert!(r.ui.dialog.is_none() && ticked(&r) == vec![1, 4], "Esc closed the question, the set stays");
+    // an open menu too
+    run(&mut r, "menu session 0");
+    assert_eq!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Marked));
+    run(&mut r, "key esc");
+    assert!(r.ui.menu.is_none() && ticked(&r) == vec![1, 4], "Esc closed the menu, the set stays");
+    run(&mut r, "key esc");
+    assert!(ticked(&r).is_empty());
+    // another project
+    run(&mut r, "ctrl-click-session 0;ctrl-click-session 1");
+    assert_eq!(ticked(&r), vec![1, 4]);
+    r.ui.model.projects.push(ProjectRow { id: 2, name: "q".into(), path: "/q".into(), dir: "/q".into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None });
+    r.ui.reselect(&mut r.cx, |s| s.project = 2);
+    assert!(ticked(&r).is_empty(), "the set lives within the shown project");
+}
+
+/// A row that is not in the shown project's list any more (closed away, moved, deleted) leaves the set when the model is shown.
+#[test]
+fn a_row_that_left_the_list_leaves_the_set_with_the_new_model() {
+    let mut r = window("ms-follow");
+    run(&mut r, "ctrl-click-session 1;ctrl-click-session 2;ctrl-click-session 3;ctrl-click-session 4");
+    assert_eq!(ticked(&r), vec![4, 5, 6, 7]);
+    let mut next = r.ui.model.clone();
+    next.sessions.retain(|s| s.id != 5);
+    next.sessions.iter_mut().find(|s| s.id == 7).unwrap().project_id = 2;
+    assert!(r.ui.apply_model(next, &mut r.cx));
+    assert_eq!(ticked(&r), vec![4, 6], "a row that went and a row under another project are out");
+    // a model that changes nothing of it keeps it
+    let mut next = r.ui.model.clone();
+    next.sessions.iter_mut().find(|s| s.id == 6).unwrap().subtitle = "x".into();
+    r.ui.apply_model(next, &mut r.cx);
+    assert_eq!(ticked(&r), vec![4, 6]);
+}
+
+/// The right button on a ticked row of a set of two or more opens the menu of the set: "Close N sessions" with N the open tabs
+/// among them (no item without one), and the red "Delete N…". A row outside the set lets it go and opens its own menu; a set
+/// of one row keeps its row's own menu.
+#[test]
+fn the_menu_of_the_set_counts_what_is_ticked_and_a_row_outside_lets_it_go() {
+    let mut r = window("ms-menu");
+    run(&mut r, "ctrl-click-session 1;ctrl-click-session 2;ctrl-click-session 4");
+    run(&mut r, "menu session 2");
+    let menu = r.ui.menu.as_ref().unwrap();
+    assert_eq!(menu.target, Target::Marked);
+    assert_eq!(shown_items(&r), ["Close 2 sessions", "Delete 3…"], "two of the three are open tabs");
+    assert_eq!(menu.items[0].act, Some(Act::CloseMarked));
+    assert!(menu.items[1].danger && menu.items[1].act.is_none() && menu.items[1].why.is_some(), "a window without the right: dimmed, says why");
+    assert!(menu.items.iter().all(|i| !["Copy reference", "Rename…", "Continue in new session…", "Close", "Delete…"].contains(&i.label)), "none of the one-row items");
+    // with the right to delete
+    r.ui.registry = Gate::granted(Box::new(|| Err("not opened".into()))).with_delete();
+    run(&mut r, "menu-close;menu session 2");
+    assert_eq!(r.ui.menu.as_ref().unwrap().items[1].act, Some(Act::DeleteMarked));
+    // only saved rows: nothing to close
+    run(&mut r, "menu-close;ctrl-click-session 1;ctrl-click-session 2");
+    assert_eq!(ticked(&r), vec![7]);
+    run(&mut r, "ctrl-click-session 5");
+    run(&mut r, "menu session 4");
+    assert_eq!(shown_items(&r), ["Delete 2…"], "no open tab ticked: no close item");
+    // a row outside the set: the set goes, the row's own menu opens
+    run(&mut r, "menu-close;menu session 2");
+    assert_eq!(r.ui.menu.as_ref().unwrap().target, Target::Session(5));
+    assert!(ticked(&r).is_empty());
+    assert!(shown_items(&r).iter().any(|i| i == "Close") && shown_items(&r).iter().any(|i| i == "Delete…"), "the single menu, as before");
+    // a set of one row: the row's own menu, the set stays
+    run(&mut r, "menu-close;ctrl-click-session 3;menu session 3");
+    assert_eq!((r.ui.menu.as_ref().unwrap().target, ticked(&r)), (Target::Session(6), vec![6]));
+}
+
+/// "Close N sessions" asks once when a ticked tab runs, then asks each running tab who is alive — the ticked ones and no other,
+/// the saved row among them is not touched — and the set goes.
+#[test]
+fn close_n_reaches_every_ticked_open_tab_and_no_other() {
+    let mut r = window("ms-close");
+    let sent: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+    let log = sent.clone();
+    r.ui.link.hooks.send = Some(Box::new(move |id, m| { log.borrow_mut().push((id.to_owned(), if matches!(m, Message::WhoIsAlive) { "who".into() } else { format!("{m:?}") })); Ok(()) }));
+    run(&mut r, "ctrl-click-session 1;ctrl-click-session 2;ctrl-click-session 4");
+    run(&mut r, "menu session 1");
+    run(&mut r, "menu-item 0");
+    let (title, body) = alert(&r);
+    assert_eq!(title, "Close 2 sessions?");
+    assert!(body.starts_with("2 of them run."), "{body}");
+    assert!(sent.borrow().is_empty() && ticked(&r) == vec![4, 5, 7], "nothing before the answer; Cancel would keep the set");
+    assert!(r.ui.dialog_button(1, &mut r.cx));
+    let mut asked: Vec<String> = sent.borrow().iter().map(|(id, w)| format!("{id} {w}")).collect();
+    asked.sort();
+    assert_eq!(asked, ["s4 who", "s5 who"], "the ticked tabs; not s1, s6, nor the saved rows");
+    assert!(ticked(&r).is_empty(), "the set goes with the act");
+    // the question can be cancelled and then the set stays
+    run(&mut r, "ctrl-click-session 0;ctrl-click-session 3");
+    run(&mut r, "menu session 0;menu-item 0");
+    r.ui.dialog_button(0, &mut r.cx);
+    assert_eq!(ticked(&r), vec![1, 6]);
+    assert_eq!(sent.borrow().len(), 2);
+}
+
+/// "Delete N…" asks once and names the ticked rows (up to eight, then "and M more").
+#[test]
+fn the_question_of_a_deletion_names_the_rows_up_to_eight_and_counts_the_rest() {
+    let mut r = window("ms-ask");
+    run(&mut r, "ctrl-click-session 0;ctrl-click-session 1");
+    r.ui.ask_delete_marked(&mut r.cx);
+    let (title, body) = alert(&r);
+    assert_eq!(title, "Delete 2 sessions?");
+    assert!(body.starts_with("• s1\n• s4\n\nEach is moved to "), "{body}");
+    r.ui.dialog = None;
+    let mut model = r.ui.model.clone();
+    let template = model.sessions[4].clone();
+    model.sessions.extend((20..30).map(|id| SessionRow { id, name: format!("s{id}"), claude: Some(format!("c{id}")), ..template.clone() }));
+    r.ui.apply_model(model, &mut r.cx);
+    for id in 20..30 { r.ui.marks_pick(id, Pick::Toggle); }
+    r.ui.ask_delete_marked(&mut r.cx);
+    let (title, body) = alert(&r);
+    assert_eq!(title, "Delete 12 sessions?");
+    assert_eq!(body.lines().filter(|l| l.starts_with("• ")).count(), 8);
+    assert!(body.contains("\nand 4 more\n"), "{body}");
+}
+
+#[test]
+fn the_script_steps_parse() {
+    use super::super::selection::Pick;
+    let step = |text: &str| match parse_script(text).unwrap().remove(0) { ScriptAction::ClickSession(n, pick) => (n, pick), other => panic!("{other:?}") };
+    assert_eq!(step("click-session 3"), (3, Pick::Show));
+    assert_eq!(step("ctrl-click-session 1"), (1, Pick::Toggle));
+    assert_eq!(step("shift-click-session 0"), (0, Pick::Range));
+    assert!(parse_script("ctrl-click-session x").is_err());
+}
