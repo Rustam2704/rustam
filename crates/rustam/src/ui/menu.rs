@@ -293,10 +293,39 @@ fn target_of(model: &Model, key: Key) -> Option<Target> {
 fn px(logical: f32, scale120: u32) -> i32 { (logical * scale120 as f32 / 120.0).round() as i32 }
 /// The menu's height (logical): all its item rows, or the window's height less `EDGE` above and below when they do not
 /// fit (the rest scrolls); never less than one row.
+/// A menu opened from a node that fits on neither side of it (a finger's menu of 40-point rows by a row low in a short
+/// window) is cut to the room on its side (`pointer`): the rest scrolls, and the menu never covers the node it points at.
 fn height(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
+    let full = full_height(menu, viewport, scale120);
+    placed(menu, viewport, scale120).and_then(|(_, room)| room).map_or(full, |room| full.min(room))
+}
+/// The menu's height with all its rows, as far as the window allows.
+fn full_height(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
     // The lane's list shows `permission::LIST_ROWS` lines at a time, the rest scrolls (owner 28.11).
     let rows = if menu.target == Target::Notices { menu.items.len().min(super::permission::LIST_ROWS) } else { menu.items.len() };
     rows_height(rows, menu.row(), viewport, scale120)
+}
+/// The side of its node a menu opened from a node stands on, and the room there (logical) when the whole menu fits on
+/// neither side: then it takes the side with more room. Under the node first; a menu over a finger's selection
+/// (`selection_key`) above it first, as the touch menus of text do (the finger is under it). The terminal's menu over a
+/// selection is decided for all the items it may get (`TERM_ITEMS`), so the path's items that come later do not move it
+/// to the other side. `None` for a menu at a point.
+fn placed(menu: &Menu, viewport: SizePx, scale120: u32) -> Option<(Side, Option<f32>)> {
+    let (owner, node) = menu.around?;
+    let arrow_h = px(ARROW_H, scale120);
+    let rows = if menu.target == Target::Terminal { menu.items.len().max(TERM_ITEMS) } else { menu.items.len() };
+    let h = if menu.target == Target::Terminal { px(rows_height(rows, menu.row(), viewport, scale120), scale120) } else { px(full_height(menu, viewport, scale120), scale120) };
+    let (room_below, room_above) = (viewport.h - (node.y + node.h) - arrow_h, node.y - arrow_h);
+    let (below, above) = (h <= room_below, h <= room_above);
+    if !below && !above {
+        let (side, room) = if room_below >= room_above { (Side::Below, room_below) } else { (Side::Above, room_above) };
+        let room = (room as f32 * 120.0 / scale120 as f32 - EDGE).max(2.0 * PAD + menu.row());
+        return Some((side, Some(room)));
+    }
+    let side = if owner == selection_key() {
+        if above { Side::Above } else { Side::Below }
+    } else if below { Side::Below } else { Side::Above };
+    Some((side, None))
 }
 /// The height (logical) of a menu of `rows` items `row` high in the window `viewport`.
 fn rows_height(rows: usize, row: f32, viewport: SizePx, scale120: u32) -> f32 {
@@ -341,21 +370,10 @@ pub const ARROW_H: f32 = 12.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pointer { side: Side, arrow_x: i32 }
 fn pointer(menu: &Menu, viewport: SizePx, scale120: u32) -> Option<Pointer> {
-    let (owner, node) = menu.around?;
+    let (_, node) = menu.around?;
     let size = size(menu, viewport, scale120);
-    let (arrow_w, arrow_h) = (px(ARROW_W, scale120), px(ARROW_H, scale120));
-    // The terminal's menu over a finger's selection is decided for all the items it may get (`TERM_ITEMS`), so the
-    // path's items that come later do not move it to the other side. A menu over a finger's selection (the terminal's,
-    // the text's of the window, `selection_key`) stands above it first, as the touch menus of text do (the finger is
-    // under it), and under it when there is no room above.
-    let terminal = menu.target == Target::Terminal;
-    let h = if terminal { px(rows_height(menu.items.len().max(TERM_ITEMS), menu.row(), viewport, scale120), scale120) } else { size.h };
-    let tall = h + arrow_h;
-    let below = node.y + node.h + tall <= viewport.h;
-    let above = node.y - tall >= 0;
-    let side = if owner == selection_key() {
-        if above || !below { Side::Above } else { Side::Below }
-    } else if below || !above { Side::Below } else { Side::Above };
+    let arrow_w = px(ARROW_W, scale120);
+    let (side, _) = placed(menu, viewport, scale120)?;
     let middle = node.x + node.w / 2;
     let x = (middle - size.w / 2).clamp(0, (viewport.w - size.w).max(0));
     let corner = px(8.0, scale120);
@@ -934,6 +952,31 @@ mod tests {
         assert!(body.bottom() <= sel.y, "above the selection: {body:?} {sel:?}");
         let arrow = ui.laid.get(menu_key().child_text("arrow")).expect("the arrow").rect;
         assert!(arrow.bottom() <= sel.y + 1 && arrow.x <= sel.x + 30 && arrow.right() >= sel.x + 30, "pointing at it: {arrow:?}");
+    }
+    /// A menu opened from a row that fits on neither side of it (a finger's 40-point rows in a short window, critic 4.12:
+    /// the menu of «Session 3» covered its own row and pointed at the one above) takes the side with more room and is cut
+    /// to that room: it never covers its row, the rest of its items scroll.
+    #[test]
+    fn a_menu_that_fits_on_neither_side_of_its_row_is_cut_to_the_larger_side() {
+        let viewport = SizePx { w: 800, h: 600 };
+        let items = (0..11).map(|_| item("Item", Act::Term(crate::term::MenuAct::Paste), true)).collect::<Vec<_>>();
+        let menu = |y: i32| Menu { anchor: Point { x: 100, y }, around: Some((session_key(3), RectPx { x: 50, y, w: 170, h: 58 })), target: Target::Session(3), items: items.clone(), actions: true, sends: false, width: WIDTH, finger: true };
+        assert!(full_height(&menu(250), viewport, 120) > 400.0, "eleven rows of a fingertip do not fit in 600 either way");
+        for y in [150, 250, 380] {
+            let m = menu(y);
+            let p = pointer(&m, viewport, 120).expect("an arrow at the row");
+            let h = size(&m, viewport, 120).h + px(ARROW_H, 120);
+            let (room_below, room_above) = (viewport.h - (y + 58), y);
+            assert_eq!(p.side, if room_below >= room_above { Side::Below } else { Side::Above }, "row at {y}: the larger side");
+            match p.side {
+                Side::Below => assert!(y + 58 + h <= viewport.h, "row at {y}: under the row, inside the window"),
+                _ => assert!(y - h >= 0, "row at {y}: over the row, inside the window"),
+            }
+        }
+        // a menu that fits keeps its whole height and its usual side
+        let short = Menu { items: items[..3].to_vec(), ..menu(250) };
+        assert_eq!(size(&short, viewport, 120).h, px(full_height(&short, viewport, 120), 120));
+        assert_eq!(pointer(&short, viewport, 120).map(|p| p.side), Some(Side::Below));
     }
     fn rows(r: &Rig) -> usize { (0..16).filter(|k| r.ui.laid.get(item_key(*k)).is_some()).count() }
     #[test]

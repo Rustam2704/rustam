@@ -135,7 +135,8 @@ impl Touch {
     pub(super) fn stop_glide(&mut self) { self.glide = None; self.rest = 0.0; }
     fn index(&self, id: i32) -> Option<usize> { self.fingers.iter().position(|f| f.id == id) }
     /// A finger other than `id` holds the pointer (a divider, a row in the hand): the pointer is one, the others only scroll.
-    fn pointer_held(&self, but: i32) -> bool { self.fingers.iter().any(|f| f.id != but && f.grab.is_some()) }
+    /// A finger holding text holds the pointer's button too (its selection runs on its moves until it lifts).
+    fn pointer_held(&self, but: i32) -> bool { self.fingers.iter().any(|f| f.id != but && (f.grab.is_some() || f.hold == Some(Hold::Text))) }
 }
 
 impl Ui {
@@ -196,6 +197,7 @@ impl Ui {
         let Some(i) = self.touch.index(id) else { return };
         let held = self.touch.pointer_held(id);
         let other_scrolls = self.touch.fingers.iter().any(|f| f.id != id && f.scrolls);
+        let viewer = self.gallery_is_open();
         let finger = &mut self.touch.fingers[i];
         finger.at = (x, y);
         let gone = (x - finger.down.0).hypot(y - finger.down.1);
@@ -215,7 +217,10 @@ impl Ui {
         if finger.axis.is_none() {
             if gone <= SLOP { return; }
             let (dx, dy) = (x - finger.down.0, y - finger.down.1);
-            let axis = if dx.abs() > dy.abs() { Axis::Sideways } else { Axis::UpDown };
+            // Sideways means something only where a sideways gesture is: a handle within reach, the picture viewer.
+            // Anywhere else a finger that starts a little aslant still scrolls (the window scrolls only up and down).
+            let sideways_here = finger.handle.is_some() || viewer;
+            let axis = if sideways_here && dx.abs() > dy.abs() { Axis::Sideways } else { Axis::UpDown };
             finger.axis = Some(axis);
             finger.press_due = None;
             finger.long_due = None;
@@ -334,7 +339,8 @@ impl Ui {
             finger.press_due = None;
             let (pressing, at) = (std::mem::take(&mut finger.pressing), finger.down);
             if pressing { self.unshow_press(cx); }
-            let hold = self.hold(at, cx);
+            // While another finger holds the pointer (a handle, a row in the hand, text) this one's hold does nothing.
+            let hold = if self.touch.pointer_held(id) { Hold::Nothing } else { self.hold(at, cx) };
             if let Some(i) = self.touch.index(id) { self.touch.fingers[i].hold = Some(hold); }
         }
         // A finger on text standing past its view's edge: the next step of the scroll.
@@ -796,6 +802,38 @@ mod tests {
             else { ui.schedule = Schedule::new(Vec::new()); }
         }
         assert_eq!(ui.dues(), crate::app::Dues::Full(None), "all four were in the slot, one after the other; none is left to wake at");
+    }
+    /// A finger that starts a little aslant (its first move past the slop more sideways than up) still scrolls the list:
+    /// sideways means something only by a handle or in the picture viewer (critic 4.12: the list stood still until the
+    /// lift). Far from any handle.
+    #[test]
+    fn a_finger_that_starts_aslant_still_scrolls_the_list() {
+        let (mut ui, mut cx) = fresh();
+        let (x, y) = spot(&ui);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, (x, y), 0, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x + 9.0, y - 7.0), 20, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x + 12.0, y - 100.0), 40, t0);
+        assert!(offset(&ui) >= 90, "the list follows the finger: {}", offset(&ui));
+        finger(&mut ui, &mut cx, TouchPhase::Up, (x + 12.0, y - 100.0), 1000, t0);
+    }
+    /// While one finger holds text (its selection runs on its moves), another finger's tap clicks nothing and its hold
+    /// takes nothing: the pointer's button is the first finger's (critic 4.12).
+    #[test]
+    fn a_finger_holding_text_keeps_the_pointer_from_another() {
+        let (mut ui, mut cx) = fresh();
+        let t0 = Instant::now();
+        let (a, b) = (row_centre(&ui, 0), row_centre(&ui, 1));
+        finger(&mut ui, &mut cx, TouchPhase::Down, a, 0, t0);
+        // the first finger's hold went to text (as `touch_text_hold` marks it)
+        ui.touch.fingers[0].hold = Some(Hold::Text);
+        ui.touch.fingers[0].long_due = None;
+        ui.touch.fingers[0].press_due = None;
+        let selected = ui.state.selected_project;
+        ui.finger_event(Sample { id: 1, phase: TouchPhase::Down, x: b.0, y: b.1, time_ms: 100 }, t0, &mut cx);
+        assert!(ui.touch.due().is_none_or(|due| due > t0 + LONG_PRESS), "the second finger waits for no hold");
+        ui.finger_event(Sample { id: 1, phase: TouchPhase::Up, x: b.0, y: b.1, time_ms: 150 }, t0, &mut cx);
+        assert_eq!(ui.state.selected_project, selected, "its tap clicked nothing");
     }
     #[test]
     fn a_finger_that_began_in_the_terminal_does_not_reach_the_list() {
