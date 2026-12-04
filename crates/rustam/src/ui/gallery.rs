@@ -30,7 +30,7 @@ use tiny_skia::Pixmap;
 use super::Ui;
 use super::menu::{Act, Menu, Target, WIDTH, item};
 use super::reader::{fit_in, is_image_file, shrink, thumbable};
-use super::widgets::{HOVER, MUTED, PRESSED, fill, fixed, text};
+use super::widgets::{fill, fixed, text};
 use crate::app::{Board, Cx, ImageCopy};
 use crate::wl::input::InputEvent;
 
@@ -87,7 +87,7 @@ fn thumb(key: Key, path: &Path, gallery: &Gallery) -> Node {
     n.flex.align = Align::Center; n.flex.justify = Justify::Center;
     n.style.radius = 4.0;
     n.style.padding = Edges { left: 2.0, top: 2.0, right: 2.0, bottom: 2.0 };
-    n.style.fill = Some(Fills { normal: PLATE, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: PLATE, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.behave.tooltip = Some(name_of(path));
     if shows(path) {
@@ -95,7 +95,7 @@ fn thumb(key: Key, path: &Path, gallery: &Gallery) -> Node {
         picture.size.w = fill(); picture.size.h = fill();
         n.children.push(picture);
     } else {
-        let mut plate = text(key.child_text("plate"), name_of(path), MUTED, 12.0, true);
+        let mut plate = text(key.child_text("plate"), name_of(path), rustam_style::Role::TextMuted.color(), 12.0, true);
         plate.size.w = fixed(THUMB_W - 12.0);
         n.children.push(plate);
     }

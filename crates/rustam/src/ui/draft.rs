@@ -32,7 +32,7 @@ use super::Ui;
 use super::ask::VoiceTarget;
 use super::keyboard::Holder;
 use super::lines::{LinesField, PAD_X};
-use super::widgets::{ACCENT, BUTTON_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, TEXT, fill, fixed, text, text_button};
+use super::widgets::{fill, fixed, text, text_button};
 use crate::app::{Board, Content, Cx, Pasted};
 use crate::i18n::{tr, trf};
 use crate::wl::input::InputEvent;
@@ -109,11 +109,11 @@ pub fn strip(look: &StripLook) -> Node {
     n.size.w = fill(); n.size.h = fixed(STRIP_H);
     n.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: LANE, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: LANE, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if look.open { tr("Hide the draft editor (Ctrl+Shift+D)") } else { tr("Open the draft editor (Ctrl+Shift+D)") }.into_owned()), ..Behave::default() };
     let content = |mut node: Node| { node.size.w = AxisRule::new(SizeRule::Content); node };
-    n.children.push(content(text(strip_key().child_text("sign"), "✎", ACCENT, 14.0, false)));
-    let mut label = content(text(strip_key().child_text("label"), tr("Draft"), TEXT, 13.0, false));
+    n.children.push(content(text(strip_key().child_text("sign"), "✎", rustam_style::Role::Accent.color(), 14.0, false)));
+    let mut label = content(text(strip_key().child_text("label"), tr("Draft"), rustam_style::Role::Text.color(), 13.0, false));
     if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.weight = 700; } }
     n.children.push(label);
     let said = match (&look.preview, &look.name) {
@@ -121,12 +121,12 @@ pub fn strip(look: &StripLook) -> Node {
         (None, Some(name)) => trf("Write a reply to «{0}» here", &[&name]),
         (None, None) => String::new(),
     };
-    let color = if look.preview.is_some() { TEXT } else { MUTED };
+    let color = if look.preview.is_some() { rustam_style::Role::Text.color() } else { rustam_style::Role::TextMuted.color() };
     let mut preview = text(strip_key().child_text("preview"), said, color, 12.0, true);
     preview.size.w = fill();
     n.children.push(preview);
-    if !look.narrow { n.children.push(content(text(strip_key().child_text("keys"), KEY_HINT, MUTED, 11.0, false))); }
-    n.children.push(content(text(strip_key().child_text("arrow"), if look.open { "▾" } else { "▴" }, MUTED, 12.0, false)));
+    if !look.narrow { n.children.push(content(text(strip_key().child_text("keys"), KEY_HINT, rustam_style::Role::TextMuted.color(), 11.0, false))); }
+    n.children.push(content(text(strip_key().child_text("arrow"), if look.open { "▾" } else { "▴" }, rustam_style::Role::TextMuted.color(), 12.0, false)));
     n
 }
 
@@ -146,8 +146,8 @@ fn preview_of(text: &str) -> Option<String> {
 fn button(key: Key, label: &str, tooltip: String, enabled: bool, suggested: bool) -> Node {
     let mut b = text_button(key, label);
     if suggested { b = super::dialog::suggested(b); } else {
-        b.style.fill = Some(Fills { normal: BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-        b.style.stroke = Some(Stroke { color: EDGE, width: 1.0 });
+        b.style.fill = Some(Fills { normal: rustam_style::Role::Button.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+        b.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
     }
     // At least `BUTTON_W`, wider when the label is (another language): the label is never cut.
     let mut b = super::widgets::fit_label(b, BUTTON_W); b.size.h = fixed(30.0);
@@ -254,24 +254,24 @@ impl Ui {
         let focused = self.draft_keys();
         let mut panel = Node::new(panel_key(), Kind::Col);
         panel.size.w = fill(); panel.size.h = fixed(height);
-        panel.style.fill = Some(Fills { normal: PANEL_BG, hover: None, pressed: None, disabled: None, selected: None });
+        panel.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: None, pressed: None, disabled: None, selected: None });
         let mut edge = Node::new(edge_key(), Kind::Row);
         edge.size.w = fill(); edge.size.h = fixed(EDGE_H);
-        edge.style.fill = Some(Fills { normal: EDGE, hover: Some(ACCENT), pressed: Some(ACCENT), disabled: None, selected: None });
+        edge.style.fill = Some(Fills { normal: rustam_style::Role::Edge.color(), hover: Some(rustam_style::Role::Accent.color()), pressed: Some(rustam_style::Role::Accent.color()), disabled: None, selected: None });
         edge.behave = Behave { hover: true, cursor: Cursor::ResizeVertical, tooltip: Some(tr("Drag to change the height of the draft editor").into_owned()), ..Behave::default() };
         panel.children.push(edge);
         let mut head = Node::new(head_key(), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(HEAD_H);
         head.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
         head.style.padding = Edges { left: PAD, top: 0.0, right: 10.0, bottom: 0.0 };
-        head.style.fill = Some(Fills { normal: PANEL_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+        head.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tr("Hide the draft editor (Esc, Ctrl+Shift+D); the text stays").into_owned()), ..Behave::default() };
         let title = match &target { Some(t) => trf("Draft for «{0}»", &[&t.name]), None => tr("Draft").into_owned() };
-        let mut said = text(head_key().child_text("title"), title, TEXT, 13.0, true);
+        let mut said = text(head_key().child_text("title"), title, rustam_style::Role::Text.color(), 13.0, true);
         if let Kind::Leaf(Leaf::Text(spec)) = &mut said.kind { for s in &mut spec.spans { s.weight = 700; } }
         said.size.w = fill();
         head.children.push(said);
-        let mut hide = text(head_key().child_text("hide"), tr("Hide ▾"), MUTED, 12.0, false);
+        let mut hide = text(head_key().child_text("hide"), tr("Hide ▾"), rustam_style::Role::TextMuted.color(), 12.0, false);
         hide.size.w = AxisRule::new(SizeRule::Content);
         head.children.push(hide);
         panel.children.push(head);
@@ -284,7 +284,7 @@ impl Ui {
                 body.children.push(self.questions.voice_meter(&t.session, &VoiceTarget::Draft, node));
             }
             None => {
-                let mut none = text(panel_key().child_text("none"), tr("No session is selected: choose a session in the list to write a draft for it."), MUTED, 13.0, false);
+                let mut none = text(panel_key().child_text("none"), tr("No session is selected: choose a session in the list to write a draft for it."), rustam_style::Role::TextMuted.color(), 13.0, false);
                 if let Kind::Leaf(Leaf::Text(spec)) = &mut none.kind { spec.wrap = true; }
                 none.size.w = fill();
                 body.children.push(none);
@@ -306,7 +306,7 @@ impl Ui {
             Some(t) if self.draft_box_has_text(t) => (trf("«{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)", &[&t.name]), true),
             Some(t) => (trf("Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide", &[&t.name]), true),
         };
-        let mut line = text(panel_key().child_text("status"), status, MUTED, 12.0, true);
+        let mut line = text(panel_key().child_text("status"), status, rustam_style::Role::TextMuted.color(), 12.0, true);
         line.size.w = fill();
         foot.children.push(line);
         let name = target.as_ref().map_or_else(String::new, |t| t.name.clone());

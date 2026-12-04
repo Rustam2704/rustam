@@ -35,7 +35,7 @@ use super::markdown::{self, Doc};
 use super::read_select::{CopyOf, Join, ReadSelect};
 use super::report::Right;
 use super::text::{MeasureCache, TextMeasure, rgba};
-use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, icon_button, panel, text};
+use super::widgets::{fill, fixed, icon_button, panel, text};
 use crate::app::Cx;
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
@@ -230,11 +230,11 @@ fn label_of(block: &Block) -> String {
 /// The text of a message: its label line and its body's Markdown rendered (`markdown.rs`, as the reader shows it).
 fn spec_of(block: &Block, doc: &Doc) -> TextSpec {
     let (label_color, color, italic) = match Sort::of(block.role) {
-        Sort::You => (ACCENT, TEXT, false),
-        Sort::Claude => (TEXT, TEXT, false),
-        Sort::Thinking => (MUTED, MUTED, true),
-        Sort::Tools | Sort::Output => (MUTED, MUTED, false),
-        Sort::Other => (MUTED, MUTED, true),
+        Sort::You => (rustam_style::Role::Accent.color(), rustam_style::Role::Text.color(), false),
+        Sort::Claude => (rustam_style::Role::Text.color(), rustam_style::Role::Text.color(), false),
+        Sort::Thinking => (rustam_style::Role::TextMuted.color(), rustam_style::Role::TextMuted.color(), true),
+        Sort::Tools | Sort::Output => (rustam_style::Role::TextMuted.color(), rustam_style::Role::TextMuted.color(), false),
+        Sort::Other => (rustam_style::Role::TextMuted.color(), rustam_style::Role::TextMuted.color(), true),
     };
     let mut spans = vec![Span { text: label_of(block), color: label_color, size: SIZE, weight: 700, italic: false, image: None, family: None }];
     spans.extend(markdown::spans(doc, &markdown::Base { size: SIZE, color, family: None, italic }));
@@ -277,7 +277,7 @@ fn plates_of(spec: &TextSpec, at: usize, doc: &Doc, (width, scale): (i32, u32), 
 fn chip_spec(sort: Sort, on: bool, count: usize) -> TextSpec {
     let label = if on { format!("✓ {} ", tr(sort.label())) } else { format!("{} ", tr(sort.label())) };
     let span = |text: String, color| Span { text, color, size: 12.0, weight: 400, italic: false, image: None, family: None };
-    TextSpec { spans: vec![span(label, if on { TEXT } else { MUTED }), span(count_words(count), MUTED)], wrap: false, ellipsis: false, selectable: false, caret: None }
+    TextSpec { spans: vec![span(label, if on { rustam_style::Role::Text.color() } else { rustam_style::Role::TextMuted.color() }), span(count_words(count), rustam_style::Role::TextMuted.color())], wrap: false, ellipsis: false, selectable: false, caret: None }
 }
 /// The words of the note line (why a click found no place), wrapped whole.
 fn note_spec(note: &str) -> TextSpec {
@@ -520,12 +520,12 @@ impl Chat {
         head.size.w = fill(); head.size.h = fixed(HEAD);
         head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
         head.style.padding = Edges { left: PAD + 2.0, top: 0.0, right: PAD + CARD_PAD, bottom: 0.0 };
-        let mut title = text(Key::from_text("chat-title"), tr("Chat"), TEXT, 14.0, true);
+        let mut title = text(Key::from_text("chat-title"), tr("Chat"), rustam_style::Role::Text.color(), 14.0, true);
         title.size.w = content_w();
         title.behave.tooltip = Some(tr("The conversation with Claude Code without the work between. Click a message to see it in the terminal.").into_owned());
         head.children.push(title);
         // The newest messages of a long conversation are shown while the older ones are read.
-        let mut more = text(Key::from_text("chat-reading"), if self.partial { tr("reading the earlier messages…") } else { std::borrow::Cow::Borrowed("") }, MUTED, 12.0, false);
+        let mut more = text(Key::from_text("chat-reading"), if self.partial { tr("reading the earlier messages…") } else { std::borrow::Cow::Borrowed("") }, rustam_style::Role::TextMuted.color(), 12.0, false);
         more.size.w = fill();
         head.children.push(more);
         let mut close = icon_button(close_key(), "×");
@@ -577,9 +577,9 @@ impl Chat {
         button.flex.align = Align::Center;
         button.style.radius = 12.0;
         button.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 };
-        button.style.fill = Some(Fills { normal: rgba(32, 74, 110), hover: Some(rgba(42, 92, 136)), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+        button.style.fill = Some(Fills { normal: rgba(32, 74, 110), hover: Some(rgba(42, 92, 136)), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(tr("Go to the newest message").into_owned()), ..Behave::default() };
-        button.children.push(text(newer_key().child_text("label"), words, TEXT, 12.0, false));
+        button.children.push(text(newer_key().child_text("label"), words, rustam_style::Role::Text.color(), 12.0, false));
         line.children.push(button);
         Some(line)
     }
@@ -615,8 +615,8 @@ impl Chat {
         n.size.w = fill(); n.size.h = fill();
         n.style.padding = Edges { left: CARD_PAD, top: CARD_PAD, right: CARD_PAD, bottom: CARD_PAD };
         n.style.radius = 6.0;
-        n.style.fill = Some(Fills { normal: plate_of(sort), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
-        if self.marked == Some(card.id) { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.5 }); }
+        n.style.fill = Some(Fills { normal: plate_of(sort), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+        if self.marked == Some(card.id) { n.style.stroke = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 1.5 }); }
         n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(tr("Click: show in the terminal. Shift+drag: select the text").into_owned()), ..Behave::default() };
         let mut words = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(spec_of(block, &doc))));
         words.size.w = fill(); words.size.h = fill();
@@ -654,10 +654,10 @@ impl Chat {
             more.flex.align = Align::Center;
             more.style.radius = 4.0;
             more.style.padding = Edges { left: 4.0, top: 0.0, right: 6.0, bottom: 0.0 };
-            more.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+            more.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             more.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
             let label = if unfolded { tr("▴ Show less").into_owned() } else { trf("▾ Show all ({0} more characters)", &[&hidden]) };
-            more.children.push(text(more_key(card.id).child_text("label"), label, ACCENT, 12.0, false));
+            more.children.push(text(more_key(card.id).child_text("label"), label, rustam_style::Role::Accent.color(), 12.0, false));
             n.children.push(more);
         }
         slot.children.push(n);
@@ -679,7 +679,7 @@ impl Chat {
             Body::Ready => None,
         };
         if let Some(words) = words {
-            let mut line = Node::new(Key::from_text("chat-empty"), Kind::Leaf(Leaf::Text(TextSpec { spans: vec![Span { text: words, color: MUTED, size: 12.0, weight: 400, italic: false, image: None, family: None }], wrap: true, ellipsis: false, selectable: false, caret: None })));
+            let mut line = Node::new(Key::from_text("chat-empty"), Kind::Leaf(Leaf::Text(TextSpec { spans: vec![Span { text: words, color: rustam_style::Role::TextMuted.color(), size: 12.0, weight: 400, italic: false, image: None, family: None }], wrap: true, ellipsis: false, selectable: false, caret: None })));
             line.size.w = fill();
             line.style.padding = Edges { left: 2.0, top: 6.0, right: 0.0, bottom: 0.0 };
             content.children.push(line);
@@ -713,7 +713,7 @@ pub fn button(open: bool) -> Node {
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(super::widgets::toggle_fill(open));
     n.behave.tooltip = Some(if open { tr("Hide the chat") } else { tr("Show only the conversation: your messages and Claude's answers") }.into_owned());
-    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = rustam_style::Role::Text.color(); s.size = 12.0; } }
     n
 }
 

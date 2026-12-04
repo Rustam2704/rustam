@@ -19,7 +19,7 @@ use crate::wl::Win;
 use super::menu::{Item, Target};
 use super::text::rgba;
 use super::view::dimmed;
-use super::widgets::{MUTED, TEXT, fill, fixed, text};
+use super::widgets::{fill, fixed, text};
 use crate::i18n::tr;
 
 /// The height of the bar (the rail's plate sits in a row of the same height).
@@ -101,10 +101,10 @@ fn menu_row(key: Key, label: &str, icon: &str) -> Node {
     row.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
     row.style.radius = 6.0;
     row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+    row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     row.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-    row.children.push(super::theme_icons::symbol(key.child_text("icon"), icon, "", TEXT));
-    row.children.push(text(key.child_text("label"), label, TEXT, 13.0, true));
+    row.children.push(super::theme_icons::symbol(key.child_text("icon"), icon, "", rustam_style::Role::Text.color()));
+    row.children.push(text(key.child_text("label"), label, rustam_style::Role::Text.color(), 13.0, true));
     row
 }
 /// A separator of the menu: a line of the menu's stroke across the middle of its strip.
@@ -114,7 +114,7 @@ fn separator(key: Key) -> Node {
     strip.flex.justify = Justify::Center;
     let mut line = Node::new(key.child_text("line"), Kind::Row);
     line.size.w = fill(); line.size.h = fixed(1.0);
-    line.style.fill = Some(Fills { normal: super::widgets::EDGE, hover: None, pressed: None, disabled: None, selected: None });
+    line.style.fill = Some(Fills { normal: rustam_style::Role::Edge.color(), hover: None, pressed: None, disabled: None, selected: None });
     strip.children.push(line);
     strip
 }
@@ -212,7 +212,7 @@ impl Strip {
         badge.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         badge.style.radius = side / 2.0;
         badge.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: None, pressed: None, disabled: None, selected: None });
-        let letter = text(key.child_text("letter"), self.letter(), TEXT, 13.0, false);
+        let letter = text(key.child_text("letter"), self.letter(), rustam_style::Role::Text.color(), 13.0, false);
         if !dot { badge.children.push(letter); return badge; }
         let mut centre = Node::new(key.child_text("centre"), Kind::Row);
         centre.size.w = fill(); centre.size.h = fill();
@@ -224,7 +224,7 @@ impl Strip {
         let mut mark = Node::new(dot_key(), Kind::Row);
         mark.size.w = fixed(DOT); mark.size.h = fixed(DOT);
         mark.style.radius = DOT / 2.0;
-        mark.style.fill = Some(Fills { normal: super::widgets::ACCENT, hover: None, pressed: None, disabled: None, selected: None });
+        mark.style.fill = Some(Fills { normal: rustam_style::Role::Accent.color(), hover: None, pressed: None, disabled: None, selected: None });
         mark.style.stroke = Some(Stroke { color: MENU_BG, width: 1.5 });
         corner.children.push(mark);
         badge.children.push(centre);
@@ -243,8 +243,8 @@ impl Strip {
             row.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
             let mut plate = self.badge(bar_key(), 40.0, dot);
             // The plate of an open menu stays lit, as the full bar does.
-            let normal = if self.open { super::widgets::PRESSED } else { super::widgets::SELECTED };
-            plate.style.fill = Some(Fills { normal, hover: Some(super::widgets::PRESSED), pressed: Some(super::widgets::ROW_PRESSED), disabled: None, selected: None });
+            let normal = if self.open { rustam_style::Role::Pressed.color() } else { rustam_style::Role::Selected.color() };
+            plate.style.fill = Some(Fills { normal, hover: Some(rustam_style::Role::Pressed.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: None });
             plate.behave = behave;
             row.children.push(plate);
             return row;
@@ -258,12 +258,12 @@ impl Strip {
         bar.children.push(self.badge(bar_key().child_text("badge"), 28.0, dot));
         let mut labels = Node::new(bar_key().child_text("labels"), Kind::Col);
         labels.size.w = fill();
-        labels.children.push(text(bar_key().child_text("name"), self.shown_name(), TEXT, 13.0, true));
-        if !self.plan().is_empty() { labels.children.push(text(bar_key().child_text("plan"), self.plan(), MUTED, 11.0, true)); }
+        labels.children.push(text(bar_key().child_text("name"), self.shown_name(), rustam_style::Role::Text.color(), 13.0, true));
+        if !self.plan().is_empty() { labels.children.push(text(bar_key().child_text("plan"), self.plan(), rustam_style::Role::TextMuted.color(), 11.0, true)); }
         bar.children.push(labels);
         // The chevron says which way the bar goes: up to open the menu, down to close it.
         let (icon, glyph) = if self.open { ("pan-down-symbolic", "⌄") } else { ("pan-up-symbolic", "⌃") };
-        bar.children.push(super::theme_icons::symbol(chevron_key(), icon, glyph, MUTED));
+        bar.children.push(super::theme_icons::symbol(chevron_key(), icon, glyph, rustam_style::Role::TextMuted.color()));
         bar
     }
     /// The head of the menu: who is signed in — the plate, the name, the e-mail under it and the plan at the right.
@@ -276,14 +276,14 @@ impl Strip {
         head.children.push(self.badge(key.child_text("badge"), 32.0, false));
         let mut labels = Node::new(key.child_text("labels"), Kind::Col);
         labels.size.w = fill();
-        labels.children.push(text(key.child_text("name"), self.shown_name(), TEXT, 13.0, true));
-        if !self.email().is_empty() { labels.children.push(text(menu_key().child_text("email"), self.email(), MUTED, 11.0, true)); }
+        labels.children.push(text(key.child_text("name"), self.shown_name(), rustam_style::Role::Text.color(), 13.0, true));
+        if !self.email().is_empty() { labels.children.push(text(menu_key().child_text("email"), self.email(), rustam_style::Role::TextMuted.color(), 11.0, true)); }
         head.children.push(labels);
         if !self.plan().is_empty() {
-            let mut plan = text(key.child_text("plan"), self.plan(), MUTED, 11.0, false);
+            let mut plan = text(key.child_text("plan"), self.plan(), rustam_style::Role::TextMuted.color(), 11.0, false);
             plan.style.padding = Edges { left: 7.0, top: 2.0, right: 7.0, bottom: 2.0 };
             plan.style.radius = 9.0;
-            plan.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
+            plan.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
             head.children.push(plan);
         }
         head
@@ -300,7 +300,7 @@ impl Strip {
         panel.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
         panel.style.radius = 10.0;
         panel.style.fill = Some(Fills { normal: MENU_BG, hover: None, pressed: None, disabled: None, selected: None });
-        panel.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
+        panel.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
         panel.children.push(self.head());
         panel.children.push(separator(menu_key().child_text("separator-head")));
         for (k, own) in rows.iter().enumerate() {

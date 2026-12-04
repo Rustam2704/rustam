@@ -29,13 +29,12 @@ use super::model::ProjectRow;
 use super::reader::{EDGE_STEP, ViewPointer, view_spot};
 use super::text::rgba;
 use super::view::dimmed;
-use super::widgets::{ACCENT, MUTED, fill, fixed, panel, text, text_button};
+use super::widgets::{fill, fixed, panel, text, text_button};
 use crate::app::{Board, Cx, Pasted};
 use crate::i18n::{tr, tr_key, tr_known, trf};
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
 
-use super::widgets::TEXT;
 /// The room kept between the caret's line and the page's edge when the page scrolls to the caret, logical points.
 const CARET_MARGIN: f32 = 4.0;
 const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
@@ -149,7 +148,7 @@ fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or(""
 /// The editor's text as spans (the selected text a span of its own, the input method's preview at the caret) and its caret
 /// (`TextSpec::caret`: after the preview; drawn as a line over the text that takes no room, `caret.rs`). The selected spans
 /// are named in `Caret::selection` and drawn on boxes of the selection's ground from the same layout (GTK's `selection`).
-fn edit_spans(editor: &Editor, size: f32) -> (Vec<Span>, Option<Caret>) { let (spans, caret) = edit_spans_with(editor, size, ACCENT); (spans, Some(caret)) }
+fn edit_spans(editor: &Editor, size: f32) -> (Vec<Span>, Option<Caret>) { let (spans, caret) = edit_spans_with(editor, size, rustam_style::Role::Accent.color()); (spans, Some(caret)) }
 /// The same with the colour of the caret's line given (clear: the field has no keyboard and shows no caret). A field with the
 /// keyboard keeps its caret in view from the editor's scroll (`Caret::scroll`; a one-line field scrolls, a wrapped one does not
 /// use it); one without shows its text from the start, shortened as before.
@@ -179,7 +178,7 @@ pub(super) fn edit_spans_in(editor: &Editor, shown: std::ops::RangeInclusive<usi
     let mut placed = None;
     // The preview, and the caret at the start of what follows it.
     let put_caret = |out: &mut Vec<Span>| {
-        if let Some((preview, _)) = editor.preedit().filter(|_| caret_shown) { out.push(span(preview, ACCENT)); }
+        if let Some((preview, _)) = editor.preedit().filter(|_| caret_shown) { out.push(span(preview, rustam_style::Role::Accent.color())); }
         Caret { span: out.len(), at: 0, color: caret_color, size, scroll, selection: None }
     };
     // The selected spans: one cut piece, the preview never inside it (an edit with a preview has no selection).
@@ -188,10 +187,10 @@ pub(super) fn edit_spans_in(editor: &Editor, shown: std::ops::RangeInclusive<usi
         let (a, b) = (w[0], w[1]);
         if a == caret && placed.is_none() { placed = Some(put_caret(&mut out)); }
         if selection.is_some_and(|(s, t)| a >= s && b <= t) { selected_spans = Some((out.len(), out.len() + 1)); }
-        out.push(span(&full[a..b], TEXT));
+        out.push(span(&full[a..b], rustam_style::Role::Text.color()));
     }
     let mut caret = match placed { Some(c) => c, None => put_caret(&mut out) };
-    let ground = if lit { super::widgets::SELECTION_BG } else { super::widgets::SELECTION_BG_BACKDROP };
+    let ground = if lit { rustam_style::Role::TextSelection.color() } else { rustam_style::Role::TextSelectionUnfocused.color() };
     caret.selection = selected_spans.map(|(from, to)| (from, to, ground));
     (out, caret)
 }
@@ -202,7 +201,7 @@ fn wrapped(key: Key, value: impl Into<String>, color: Color, size: f32) -> Node 
     n.size.w = fill();
     n
 }
-fn label(key: &str, value: &str) -> Node { text(Key::from_text(key), value, MUTED, 12.0, false) }
+fn label(key: &str, value: &str) -> Node { text(Key::from_text(key), value, rustam_style::Role::TextMuted.color(), 12.0, false) }
 /// A button of the page; `off`: why it is dimmed now (`None`: it works). A dimmed button says that reason as its tooltip,
 /// so the pointer on it tells what the line under the title (or the menu's item, when clicked) tells.
 fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
@@ -211,7 +210,7 @@ fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
     // The old hub's label of a button ends in "…" when the button is narrower than it (`project_page.rs:105-108`): a
     // flow narrows a button wider than its line (`flow`). The owner's word of 25.11: cut with "…", as the old hub.
     if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = true; label.size.w = fill(); }
-    n.style.fill = Some(Fills { normal: if on { rgba(13, 52, 73) } else { rgba(18, 28, 34) }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: if on { rgba(13, 52, 73) } else { rgba(18, 28, 34) }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave.selected = on;
     match off {
         None => n,
@@ -246,7 +245,7 @@ fn pin_button(pinned: bool, off: Option<&str>) -> Node {
     for child in &mut n.children {
         if let Kind::Leaf(Leaf::Image(spec)) = &mut child.kind {
             child.size.w = fixed(31.0); child.size.h = fixed(31.0);
-            let base = spec.tint.unwrap_or(super::widgets::TEXT);
+            let base = spec.tint.unwrap_or(rustam_style::Role::Text.color());
             spec.tint = Some(Color { a: if pinned { 255 } else { 115 }, ..base });
         }
     }
@@ -278,7 +277,7 @@ fn framed(key: Key, (spans, caret): (Vec<Span>, Option<Caret>), wrap: bool, focu
     n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     // The title being edited is the old hub's GtkEntry: with the keyboard, libadwaita's `entry:focus-within` outline (2 px,
     // the accent at 50 %, inside the edge — `FOCUS_RING`). The summary's frame keeps its own accent edge.
-    let edge = match (focused, wrap) { (true, false) => super::widgets::FOCUS_RING, (true, true) => Stroke { color: ACCENT, width: 2.0 }, (false, _) => Stroke { color: super::widgets::EDGE, width: 1.0 } };
+    let edge = match (focused, wrap) { (true, false) => super::widgets::focus_ring(), (true, true) => Stroke { color: rustam_style::Role::Accent.color(), width: 2.0 }, (false, _) => Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 } };
     n.style.stroke = Some(edge);
     n.behave.click = enabled && !focused; n.behave.hover = n.behave.click;
     // A stop of the window's Tab walk that takes the keyboard when the walk reaches it (the old hub's entry and text view
@@ -310,7 +309,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     let title = match editing(Field::Title) {
         Some(e) => framed(title_key(), edit_spans(&e.editor, 18.0), false, true, true),
         None => {
-            let mut title = text(title_key(), p.name.as_str(), TEXT, 22.0, true);
+            let mut title = text(title_key(), p.name.as_str(), rustam_style::Role::Text.color(), 22.0, true);
             if writable { title.behave.click = true; title.behave.hover = true; title.behave.cursor = rustam_tree::Cursor::Arrow; }
             title
         }
@@ -329,7 +328,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     // The old hub's button is the theme's `user-trash-symbolic` alone on a flat button, red (`destructive-action`;
     // dimmed it is grey, `style.css:103`), with its tooltip (`project_page.rs:320-323`).
     let mut delete = flat_icon(delete_key(), "user-trash-symbolic", "✕", 34.0, super::theme_icons::SIZE, &tr("Move the project folder to the Trash and its session history to the hub trash"), delete_off);
-    if delete_off.is_some() { delete.behave.disabled = false; delete.behave.click = true; } else { tint_icon(&mut delete, super::widgets::DANGER); }
+    if delete_off.is_some() { delete.behave.disabled = false; delete.behave.click = true; } else { tint_icon(&mut delete, rustam_style::Role::Danger.color()); }
     controls.children.push(delete);
     // A line of a GTK flow box is as tall as its tallest child and the others fill it: Archive and the trash are as tall
     // as the pin.
@@ -343,7 +342,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     if let Some(phrase) = off { col.children.push(wrapped(off_key(), tr_known(phrase), WARN, 12.0)); }
 
     let mut place = row("ov-place", 8.0);
-    let mut path = text(path_key(), p.path.as_str(), ACCENT, 13.0, true);
+    let mut path = text(path_key(), p.path.as_str(), rustam_style::Role::Accent.color(), 13.0, true);
     // The path takes the click (it copies itself), so under the pointer it gets the faint plate of a flat row; the plate
     // hugs the text (the room left over is the spacer's) and its padding is the page's `PATH_PLATE_PAD`, which the page's
     // other rows are inset by, so the text stays where it stood. The cursor is the arrow as on the page's other clickable
@@ -365,8 +364,8 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     col.children.push(label("ov-summary-label", &tr("Summary")));
     col.children.push(match editing(Field::Summary) {
         Some(e) => framed(summary_key(), edit_spans(&e.editor, 13.0), true, true, true),
-        None if p.summary.is_empty() => framed(summary_key(), (vec![Span { text: tr("No summary yet").into_owned(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None, family: None }], None), true, false, writable),
-        None => framed(summary_key(), (vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { MUTED }, size: 13.0, weight: 400, italic: false, image: None, family: None }], None), true, false, writable),
+        None if p.summary.is_empty() => framed(summary_key(), (vec![Span { text: tr("No summary yet").into_owned(), color: rustam_style::Role::TextMuted.color(), size: 13.0, weight: 400, italic: true, image: None, family: None }], None), true, false, writable),
+        None => framed(summary_key(), (vec![Span { text: p.summary.clone(), color: if writable { rustam_style::Role::Text.color() } else { rustam_style::Role::TextMuted.color() }, size: 13.0, weight: 400, italic: false, image: None, family: None }], None), true, false, writable),
     });
     let mut tools = flow("ov-tools", 8.0);
     // While Claude writes this project's summary the button is held down and dimmed (the old hub: insensitive, with a
@@ -1141,13 +1140,13 @@ mod tests {
         let icon_of = |key: Key| -> (String, f32, Color) {
             let n = find(&unpinned, key).expect("the button");
             n.children.iter().find_map(|c| match &c.kind {
-                Kind::Leaf(Leaf::Image(spec)) => match &spec.source { rustam_tree::ImageSource::Theme(t) => super::super::theme_icons::decode(t).map(|(name, _)| (name.to_owned(), match c.size.w.rule { SizeRule::Fixed(w) => w, _ => 0.0 }, spec.tint.unwrap_or(TEXT))), _ => None },
+                Kind::Leaf(Leaf::Image(spec)) => match &spec.source { rustam_tree::ImageSource::Theme(t) => super::super::theme_icons::decode(t).map(|(name, _)| (name.to_owned(), match c.size.w.rule { SizeRule::Fixed(w) => w, _ => 0.0 }, spec.tint.unwrap_or(rustam_style::Role::Text.color()))), _ => None },
                 _ => None,
             }).unwrap_or_else(|| panic!("{key:?} has an icon"))
         };
         let (name, side, tint) = icon_of(pin_key());
         assert_eq!((name.as_str(), side, tint.a), (super::super::theme_icons::PIN, 31.0, 115));
-        assert_eq!(icon_of(delete_key()), ("user-trash-symbolic".to_owned(), 16.0, super::super::widgets::DANGER));
+        assert_eq!(icon_of(delete_key()), ("user-trash-symbolic".to_owned(), 16.0, rustam_style::Role::Danger.color()));
         assert_eq!(icon_of(folder_key()).0.as_str(), super::super::theme_icons::FOLDER);
         assert_eq!(icon_of(folder_key()).1, 20.0);
         assert_eq!((icon_of(reference_key()).0.as_str(), icon_of(reference_key()).1), (super::super::theme_icons::LINK, 16.0));
@@ -1425,7 +1424,7 @@ mod tests {
         r.ui.event(InputEvent::PointerMove { x: to.0, y: to.1 }, &mut r.cx);
         assert_eq!(summary_editor(&mut r).selected_text().as_deref(), Some("line here\nsecond line of text\nthi"), "the selection follows the pointer");
         let (spec, _) = crate::ui::caret::laid_text(&r.ui.root, &r.ui.laid, summary_key().child_text("text")).unwrap();
-        assert_eq!(spec.caret.as_ref().and_then(|c| c.selection).map(|s| s.2), Some(super::super::widgets::SELECTION_BG), "drawn on the selection's ground");
+        assert_eq!(spec.caret.as_ref().and_then(|c| c.selection).map(|s| s.2), Some(rustam_style::Role::TextSelection.color()), "drawn on the selection's ground");
         button_at(&mut r, to, false);
         assert_eq!(r.cx.take_copies(), vec![(Board::Primary, "line here\nsecond line of text\nthi".to_string())]);
         r.ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut r.cx);
@@ -1831,14 +1830,14 @@ mod tests {
         e.set_text("ab\ncd");
         let (spans, caret) = edit_spans(&e, 13.0);
         assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<String>(), "ab\ncd", "the caret adds no text");
-        assert_eq!(caret.map(|c| (c.span, c.at, c.color)), Some((spans.len(), 0, ACCENT)), "it stands after the last span");
+        assert_eq!(caret.map(|c| (c.span, c.at, c.color)), Some((spans.len(), 0, rustam_style::Role::Accent.color())), "it stands after the last span");
         e.select_all();
         let (spans, caret) = edit_spans(&e, 13.0);
         let selection = caret.and_then(|c| c.selection);
         let (from, to, ground) = selection.expect("a selection");
-        assert_eq!((spans[from..to].iter().map(|s| s.text.as_str()).collect::<String>(), ground), ("ab\ncd".to_string(), super::super::widgets::SELECTION_BG), "the selected spans, on the ground of a field with the keyboard");
-        assert!(spans.iter().all(|s| s.color == super::super::widgets::TEXT), "the selected text keeps its colour (GTK's `selection {{ color: transparent }}`)");
+        assert_eq!((spans[from..to].iter().map(|s| s.text.as_str()).collect::<String>(), ground), ("ab\ncd".to_string(), rustam_style::Role::TextSelection.color()), "the selected spans, on the ground of a field with the keyboard");
+        assert!(spans.iter().all(|s| s.color == rustam_style::Role::Text.color()), "the selected text keeps its colour (GTK's `selection {{ color: transparent }}`)");
         let (_, without) = edit_spans_with(&e, 13.0, Color { r: 0, g: 0, b: 0, a: 0 });
-        assert_eq!(without.selection.map(|s| s.2), Some(super::super::widgets::SELECTION_BG_BACKDROP), "without the keyboard: the backdrop ground");
+        assert_eq!(without.selection.map(|s| s.2), Some(rustam_style::Role::TextSelectionUnfocused.color()), "without the keyboard: the backdrop ground");
     }
 }

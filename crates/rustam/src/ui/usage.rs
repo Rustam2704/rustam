@@ -37,7 +37,7 @@ use crate::i18n::{tr, tr_key, tr_known, trf};
 use crate::wl::Win;
 use super::account::pipe;
 use super::text::rgba;
-use super::widgets::{MUTED, TEXT, fill, fixed, text, vscroll};
+use super::widgets::{fill, fixed, text, vscroll};
 
 /// The image of the ring in the tree: its low 32 bits; the high ones are the picture's generation (`Picture::source`).
 pub const RING_ASSET: u64 = 0x5249_4e47;
@@ -478,7 +478,7 @@ impl Usage {
         button.size.w = fixed(BUTTON); button.size.h = fixed(BUTTON);
         button.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         button.style.radius = BUTTON / 2.0;
-        button.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+        button.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(self.tooltip()), ..Behave::default() };
         let mut ring = Node::new(ring_key().child_text("ring"), Kind::Leaf(Leaf::Image(ImageSpec { source: self.picture.source(), tint: None, round: false })));
         ring.size.w = fixed(RING); ring.size.h = fixed(RING);
@@ -511,12 +511,12 @@ impl Usage {
             tip = match tip.split_once('\n') { Some((name, tail)) => format!("{name}\n{line}\n{tail}"), None => format!("{tip}\n{line}") };
         }
         row.behave.tooltip = Some(tip);
-        let mut short = text(key.child_text("short"), tr_known(&pool.short), TEXT, 12.0, true);
+        let mut short = text(key.child_text("short"), tr_known(&pool.short), rustam_style::Role::Text.color(), 12.0, true);
         short.size.w = fixed(columns.name);
         row.children.push(short);
         if pool.used_percent.is_none() {
             // no number to draw: a limit that is switched off, or a row the source prints without saying what it counts
-            let off = text(key.child_text("off"), if pool.detail == "disabled" { tr("off") } else { std::borrow::Cow::Borrowed(pool.detail.as_str()) }, MUTED, 11.0, true);
+            let off = text(key.child_text("off"), if pool.detail == "disabled" { tr("off") } else { std::borrow::Cow::Borrowed(pool.detail.as_str()) }, rustam_style::Role::TextMuted.color(), 11.0, true);
             row.children.push(off);
             return (24.0, row);
         }
@@ -542,13 +542,13 @@ impl Usage {
             }
         }
         row.children.push(track);
-        let mut percent = text(key.child_text("percent"), pool.used_percent.map(|n| format!("{n:.0}%")).unwrap_or_default(), TEXT, 12.0, true);
+        let mut percent = text(key.child_text("percent"), pool.used_percent.map(|n| format!("{n:.0}%")).unwrap_or_default(), rustam_style::Role::Text.color(), 12.0, true);
         percent.size.w = fixed(40.0);
         row.children.push(percent);
         // The reset column is the time of the reset (`HH:MM` within a day, else the day), as the old hub's `pool_row`.
         let reset = pool.resets_at.map(|at| store::reset_label(at, wall)).unwrap_or_default();
         let reset = tr_known(&reset).into_owned();
-        row.children.push(text(key.child_text("detail"), reset, MUTED, 11.0, true));
+        row.children.push(text(key.child_text("detail"), reset, rustam_style::Role::TextMuted.color(), 11.0, true));
         (24.0, row)
     }
     /// The sections of the window: one for each source that has answered (the rows of its limits, or its error), as the
@@ -556,7 +556,7 @@ impl Usage {
     fn entries(&self, columns: Columns) -> Vec<(f32, Node)> {
         let mut out = Vec::new();
         if !self.slots.iter().any(|s| s.answered) {
-            out.push(Self::message(Key::from_text("usage-empty"), &tr("Open to load usage"), MUTED));
+            out.push(Self::message(Key::from_text("usage-empty"), &tr("Open to load usage"), rustam_style::Role::TextMuted.color()));
             return out;
         }
         for source in Source::ALL {
@@ -567,10 +567,10 @@ impl Usage {
             head.size.w = fill(); head.size.h = fixed(26.0);
             head.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
             head.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 0.0 };
-            head.children.push(text(key.child_text("title"), tr(source.title()), TEXT, 12.0, true));
+            head.children.push(text(key.child_text("title"), tr(source.title()), rustam_style::Role::Text.color(), 12.0, true));
             let credits = slot.pools.first().filter(|_| source.one_line());
             if let Some(pool) = credits {
-                head.children.push(text(key.child_text("credits"), pool.short.as_str(), TEXT, 12.0, false));
+                head.children.push(text(key.child_text("credits"), pool.short.as_str(), rustam_style::Role::Text.color(), 12.0, false));
                 head.behave.tooltip = Some(tooltip(pool));
             }
             out.push((26.0, head));
@@ -579,7 +579,7 @@ impl Usage {
             let note = key.child_text("note");
             if let Some(error) = &slot.error {
                 let line = if slot.pools.is_empty() { tr_known(error).into_owned() } else { trf("Not updated — the last read failed: {0}", &[&tr_known(error)]) };
-                let mut message = Self::message(note, &line, super::widgets::DANGER);
+                let mut message = Self::message(note, &line, rustam_style::Role::Danger.color());
                 message.1.behave.tooltip = Some(line);
                 out.push(message);
             }
@@ -588,7 +588,7 @@ impl Usage {
     }
     /// The name's column is as wide as the widest name needs (a name in another language is longer), `SHORT` at least.
     pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
-        let widest = self.slots.iter().flat_map(|slot| slot.pools.iter()).filter_map(|pool| match &text(Key::from_text("fit"), tr_known(&pool.short), TEXT, 12.0, true).kind {
+        let widest = self.slots.iter().flat_map(|slot| slot.pools.iter()).filter_map(|pool| match &text(Key::from_text("fit"), tr_known(&pool.short), rustam_style::Role::Text.color(), 12.0, true).kind {
             Kind::Leaf(Leaf::Text(spec)) => Some(measure.text(spec, None, scale120).w),
             _ => None,
         }).max().unwrap_or(0);
@@ -609,8 +609,8 @@ impl Usage {
         col.flex.gap = FOOTER_GAP;
         col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
         col.style.radius = 8.0;
-        col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
-        col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
+        col.style.fill = Some(Fills { normal: rustam_style::Role::Popup.color(), hover: None, pressed: None, disabled: None, selected: None });
+        col.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
         col.overlay = Some(Overlay { anchor: Anchor::NodeRect(ring_key()), min_width_of_anchor: false, prefer: Side::Below, modal: true });
         col.children.push(vscroll(USAGE_SCROLL, entries, offset_px, logical_px(list, scale120), scale120));
         col.children.push(self.footer());
@@ -623,14 +623,14 @@ impl Usage {
         row.size.w = fill(); row.size.h = fixed(FOOTER);
         row.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
         row.style.padding = Edges { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 };
-        row.children.push(text(key.child_text("updated"), self.footer_text(), MUTED, 11.0, true));
+        row.children.push(text(key.child_text("updated"), self.footer_text(), rustam_style::Role::TextMuted.color(), 11.0, true));
         let mut button = Node::new(refresh_key(), Kind::Row);
         button.size.w = fixed(76.0); button.size.h = fixed(26.0);
         button.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         button.style.radius = 6.0;
-        button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
+        button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-        button.children.push(text(refresh_key().child_text("label"), tr("Refresh"), TEXT, 12.0, false));
+        button.children.push(text(refresh_key().child_text("label"), tr("Refresh"), rustam_style::Role::Text.color(), 12.0, false));
         row.children.push(button);
         row
     }

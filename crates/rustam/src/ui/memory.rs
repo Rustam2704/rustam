@@ -15,7 +15,7 @@ use rustam_tree::{Align, AxisRule, Edges, Fills, Flex, Key, Kind, Node, SizeRule
 use super::Ui;
 use super::text::rgba;
 use super::view::dimmed;
-use super::widgets::{TEXT, fill, fixed, text, text_button};
+use super::widgets::{fill, fixed, text, text_button};
 use crate::app::Cx;
 use crate::i18n::{tr, trf};
 
@@ -348,7 +348,7 @@ fn list(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Node {
     let shown = m.consumers().len().min(LIST_MAX);
     let mut height = 8.0;
     if m.consumers().is_empty() {
-        let mut empty = text(Key::from_text("memory-empty"), tr("Nothing heavy is running right now."), TEXT, 12.0, false);
+        let mut empty = text(Key::from_text("memory-empty"), tr("Nothing heavy is running right now."), rustam_style::Role::Text.color(), 12.0, false);
         empty.size.h = fixed(LINE_H);
         list.children.push(empty);
         height += LINE_H;
@@ -359,7 +359,7 @@ fn list(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Node {
         let mut row = Node::new(Key::from_text("memory-consumer").child_number(i as u64), Kind::Row);
         row.size.w = fill(); row.size.h = fixed(LINE_H);
         row.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
-        let mut label = text(Key::from_text("memory-consumer-words").child_number(i as u64), words.clone(), if c.cap.is_some() { AMBER } else { TEXT }, 12.0, true);
+        let mut label = text(Key::from_text("memory-consumer-words").child_number(i as u64), words.clone(), if c.cap.is_some() { AMBER } else { rustam_style::Role::Text.color() }, 12.0, true);
         label.size.w = fill(); label.size.h = fixed(18.0);
         label.behave.tooltip = Some(words);
         let stopping = m.stopping.contains(&c.unit);
@@ -369,7 +369,7 @@ fn list(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Node {
         height += LINE_H;
     }
     if m.consumers().len() > shown {
-        let mut more = text(Key::from_text("memory-more"), trf("…{0} more", &[&(m.consumers().len() - shown)]), TEXT, 12.0, false);
+        let mut more = text(Key::from_text("memory-more"), trf("…{0} more", &[&(m.consumers().len() - shown)]), rustam_style::Role::Text.color(), 12.0, false);
         more.size.h = fixed(LINE_H);
         list.children.push(more);
         height += LINE_H;

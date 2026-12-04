@@ -29,7 +29,7 @@ use rustam_tree::{AxisRule, Edges, Fills, Justify, Kind, Node, SizeRule};
 use rustam_voice::{Breaker, Env, Event, Hold, Mic};
 use super::Spot;
 use crate::ui::lines::{LinesField, PAD_X};
-use crate::ui::widgets::{ACCENT, EDGE, fill, fixed};
+use crate::ui::widgets::{fill, fixed};
 use crate::app::Cx;
 use crate::ui::Ui;
 use crate::wl::Win;
@@ -161,14 +161,14 @@ impl Voice {
         let mut track = Node::new(key.child_text("track"), Kind::Row);
         track.size.w = fill(); track.size.h = fixed(2.0);
         track.style.radius = 1.0;
-        track.style.fill = Some(Fills { normal: EDGE, hover: None, pressed: None, disabled: None, selected: None });
+        track.style.fill = Some(Fills { normal: rustam_style::Role::Edge.color(), hover: None, pressed: None, disabled: None, selected: None });
         // The level and the rest of the line are always there (a side of no width at silence and at full), so that a new level
         // moves the edge between them in the laid tree without a new layout (`Ui::level_moved`).
         let part = |steps: u8| AxisRule::new(if steps == 0 { SizeRule::Fixed(0.0) } else { SizeRule::Fill(u16::from(steps)) });
         let mut bar = Node::new(key.child_text("level"), Kind::Row);
         bar.size.w = part(run.level); bar.size.h = fill();
         bar.style.radius = 1.0;
-        bar.style.fill = Some(Fills { normal: ACCENT, hover: None, pressed: None, disabled: None, selected: None });
+        bar.style.fill = Some(Fills { normal: rustam_style::Role::Accent.color(), hover: None, pressed: None, disabled: None, selected: None });
         track.children.push(bar);
         let mut rest = Node::new(key.child_text("rest"), Kind::Row);
         rest.size.w = part(STEPS - run.level); rest.size.h = fill();

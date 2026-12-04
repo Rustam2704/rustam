@@ -21,7 +21,7 @@ use super::menu::NO_MOVE;
 use super::model::Model;
 use super::overview::edit_key;
 use super::view::session_key;
-use super::widgets::{MUTED, fill, fixed};
+use super::widgets::{fill, fixed};
 use crate::app::{Cx, Pasted};
 use crate::i18n::{tr, tr_key, tr_known, trf};
 use crate::wl::input::InputEvent;
@@ -94,10 +94,10 @@ fn row(c: &Choice, chosen: bool) -> Node {
     n.flex = Flex { justify: Justify::Center, gap: 2.0, ..Flex::default() };
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: Some(super::widgets::SELECTED) });
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: Some(rustam_style::Role::Selected.color()) });
     n.behave = Behave { hover: true, click: true, selected: chosen, cursor: Cursor::Arrow, ..Behave::default() };
-    n.children.push(line(key.child_text("title"), &c.title, super::widgets::TEXT, 13.0));
-    n.children.push(line(key.child_text("path"), &c.path, MUTED, 11.0));
+    n.children.push(line(key.child_text("title"), &c.title, rustam_style::Role::Text.color(), 13.0));
+    n.children.push(line(key.child_text("path"), &c.path, rustam_style::Role::TextMuted.color(), 11.0));
     n
 }
 /// The frame of a chooser over the window (this one and "Quick reference", `quick_ref.rs`): a column of `width` x
@@ -108,15 +108,15 @@ pub(super) fn popup_frame(key: Key, width: f32, height: f32, at: Point) -> Node 
     col.flex.gap = GAP;
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
-    col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
-    col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
+    col.style.fill = Some(Fills { normal: rustam_style::Role::Popup.color(), hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
     col
 }
 /// What a chooser's list shows when the typed text matches nothing: the side search's muted "Nothing found" line
 /// (`search::rows`), so an empty box is not taken for a list still coming. `key` is the list's key.
 pub(super) fn nothing_found(key: Key, width: f32) -> Node {
-    let mut n = super::widgets::text(key.child_text("none"), tr(NOTHING_FOUND), MUTED, 11.0, true);
+    let mut n = super::widgets::text(key.child_text("none"), tr(NOTHING_FOUND), rustam_style::Role::TextMuted.color(), 11.0, true);
     n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Fill(1), min: None, max: Some(width) }; n.size.h = fixed(30.0);
     n.style.padding = Edges { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 };
     n

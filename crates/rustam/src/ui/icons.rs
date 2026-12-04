@@ -91,9 +91,6 @@ pub const GRID: &str = "\u{2}grid";
 /// The image source of one choice of the chooser's grid (`icon:<name>` or `emoji:<value>`).
 pub fn grid_source(icon: &str) -> ImageSource { source(GRID, Some(icon)) }
 
-/// The colour a symbolic badge is drawn in (the text of the menus).
-const SYMBOLIC: [u8; 3] = [super::widgets::TEXT.r, super::widgets::TEXT.g, super::widgets::TEXT.b];
-
 /// The pictures of the project sections' bands: the old hub's PNGs (`data/icons/section-*.png`, 62 px drawn at 44
 /// logical px, `sidebar.rs:159-180`), built into the binary as the old hub built them in.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -160,8 +157,8 @@ impl Arrow {
         let half = edge / 2.0;
         let (base, tip, side_end) = (h, half, h - edge + half);
         let y = |v: f32| match self { Self::Up => v, Self::Down => h - v };
-        let bg = super::widgets::POPUP_BG;
-        let line = super::widgets::EDGE;
+        let bg = rustam_style::Role::Popup.color();
+        let line = rustam_style::Role::Edge.color();
         format!(concat!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"##,
             r##"<path d="M0 {b}L{m} {t}L{w} {b}Z" fill="rgb({br},{bg},{bb})"/>"##,
@@ -283,7 +280,7 @@ fn scaled_png(bytes: &[u8], side: u32) -> Option<Pixmap> {
 /// `None` when nothing was drawn.
 fn named(path: &Path, symbolic: bool, glyph: u32, size: u32) -> Option<Pixmap> {
     let mut drawn = super::theme_icons::draw(&std::fs::read(path).ok()?, glyph.min(size).max(1))?;
-    if symbolic { super::theme_icons::recolour(&mut drawn, SYMBOLIC); }
+    if symbolic { super::theme_icons::recolour(&mut drawn, rustam_style::Role::Text.rgb()); }
     if drawn.pixels().iter().all(|p| p.alpha() == 0) { return None; }
     let mut out = Pixmap::new(size, size)?;
     let at = ((size - drawn.width()) / 2) as i32;

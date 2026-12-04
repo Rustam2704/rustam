@@ -20,7 +20,7 @@ use crate::i18n::tr;
 use rustam_tree::{Align, Behave, Color, Edges, Fills, Key, Kind, Node};
 use super::columns::{Column, DIVIDER, HANDLE, MIN_WORK};
 use super::view::{Room, ViewState};
-use super::widgets::{BG, TOP_H, fill, fixed, icon_button};
+use super::widgets::{TOP_H, fill, fixed, icon_button};
 
 /// How much of its buttons the bar over the work area shows whole (`Room::bar`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,7 +133,7 @@ pub fn handle(open: bool) -> Node {
     strip.size.w = fixed(HANDLE); strip.size.h = fill();
     strip.flex.align = Align::Center;
     strip.style.padding = Edges { left: 0.0, top: (TOP_H - 26.0) / 2.0, right: 0.0, bottom: 0.0 };
-    strip.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });
+    strip.style.fill = Some(Fills { normal: rustam_style::Role::Ground.color(), hover: None, pressed: None, disabled: None, selected: None });
     strip.children.push(button);
     strip
 }

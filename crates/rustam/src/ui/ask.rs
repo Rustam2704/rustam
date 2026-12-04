@@ -27,7 +27,7 @@ use rustam_data::ask::{self as store, Answer, AskChange, AskSet, AskWatch, Draft
 use rustam_tree::{Align, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Stroke};
 use super::{Holder, Ui};
 use super::lines::LinesField;
-use super::widgets::{ACCENT, CHOICE_BG, HOVER, MUTED, PRESSED, TEXT, fill, fixed, icon_button, panel, text, text_button};
+use super::widgets::{fill, fixed, icon_button, panel, text, text_button};
 use crate::app::{Board, Content, Cx, Pasted};
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
@@ -460,14 +460,14 @@ fn wrapped(key: Key, value: impl Into<String>, color: rustam_tree::Color, size: 
     n
 }
 /// The ring of the place that has the keyboard.
-fn ring(node: &mut Node, on: bool) { if on { node.style.stroke = Some(Stroke { color: ACCENT, width: 2.0 }); } }
+fn ring(node: &mut Node, on: bool) { if on { node.style.stroke = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 2.0 }); } }
 fn click_row(key: Key) -> Node {
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fill();
     n.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
     n.style.padding = Edges { left: 4.0, top: 3.0, right: 4.0, bottom: 3.0 };
     n.style.radius = 4.0;
-    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n
 }
@@ -483,7 +483,7 @@ const SEND_ALL_BG: rustam_tree::Color = rustam_tree::Color { r: 0x12, g: 0x6e, b
 const SEND_ALL_HOVER: rustam_tree::Color = rustam_tree::Color { r: 0x19, g: 0x84, b: 0xbd, a: 255 };
 /// The ground of the set's «Dismiss all» and «Cancel», brighter than a question's «Dismiss».
 fn plain_fill() -> Fills {
-    Fills { normal: rustam_tree::Color { r: 0x3a, g: 0x47, b: 0x52, a: 255 }, hover: Some(rustam_tree::Color { r: 0x48, g: 0x57, b: 0x64, a: 255 }), pressed: Some(PRESSED), disabled: None, selected: None }
+    Fills { normal: rustam_tree::Color { r: 0x3a, g: 0x47, b: 0x52, a: 255 }, hover: Some(rustam_tree::Color { r: 0x48, g: 0x57, b: 0x64, a: 255 }), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None }
 }
 /// A button of the set's foot: a step taller and wider than a question's, its label a step bigger and bold.
 fn big_button(key: Key, label: &str, fills: Fills) -> Node {
@@ -503,7 +503,7 @@ pub fn button(count: usize, open: bool) -> Node {
     // On exactly while the panel shows the questions; the count is the button's own mark of them.
     n.style.fill = Some(super::widgets::toggle_fill(open));
     n.behave.tooltip = Some(if open { tr("Hide the questions") } else { tr("Show the questions") }.into_owned());
-    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = rustam_style::Role::Text.color(); s.size = 12.0; } }
     n
 }
 /// The mark of a session row whose session waits for answers: the number of its questions on an accent plate.
@@ -514,7 +514,7 @@ pub fn row_badge(key: Key, count: usize) -> Node {
     n.flex = Flex { align: Align::Center, justify: rustam_tree::Justify::Center, ..Flex::default() };
     n.style.padding = Edges { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 };
     n.style.radius = 9.0;
-    n.style.fill = Some(Fills { normal: ACCENT, hover: None, pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Accent.color(), hover: None, pressed: None, disabled: None, selected: None });
     n.children.push(text(key.child_text("ask-count"), format!("?{count}"), rustam_tree::Color { r: 0, g: 0, b: 0, a: 255 }, 11.0, false));
     n
 }
@@ -535,7 +535,7 @@ impl Questions {
         head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
         // The close button's box ends where the cards' own "×" boxes end, and its glyph is in the middle of it.
         head.style.padding = Edges { left: PAD + 2.0, top: 0.0, right: PAD + CARD_PAD, bottom: 0.0 };
-        head.children.push(text(Key::from_text("ask-title"), tr("Questions"), TEXT, 14.0, true));
+        head.children.push(text(Key::from_text("ask-title"), tr("Questions"), rustam_style::Role::Text.color(), 14.0, true));
         let mut close = icon_button(close_key(), "×");
         close.size.w = fixed(28.0); close.size.h = fixed(28.0); close.flex.justify = Justify::Center;
         close.behave.tooltip = Some(tr("Hide the questions").into_owned());
@@ -548,7 +548,7 @@ impl Questions {
             let id = &shown.set.id;
             let mut block = Node::new(set_key(id), Kind::Col);
             block.size.w = fill(); block.flex.gap = 8.0;
-            if let Some(title) = shown.set.title.as_deref().filter(|t| !t.trim().is_empty()) { block.children.push(wrapped(set_key(id).child_text("title"), title, ACCENT, 14.0)); }
+            if let Some(title) = shown.set.title.as_deref().filter(|t| !t.trim().is_empty()) { block.children.push(wrapped(set_key(id).child_text("title"), title, rustam_style::Role::Accent.color(), 14.0)); }
             let several = shown.left_count() > 1;
             for (q, question) in shown.set.questions.iter().enumerate() {
                 // Each set is numbered from 1, as its answer is (a second set showed 4 and 5 and was answered as 1 and 2);
@@ -560,23 +560,23 @@ impl Questions {
                 node.size.w = fill(); node.flex.gap = 6.0;
                 node.style.padding = Edges { left: CARD_PAD, top: CARD_PAD, right: CARD_PAD, bottom: CARD_PAD };
                 node.style.radius = 6.0;
-                node.style.fill = Some(Fills { normal: CHOICE_BG, hover: None, pressed: None, disabled: None, selected: None });
-                node.children.push(wrapped(question_key(id, q).child_text("short"), format!("{number}. {}", question.short), TEXT, SIZE));
+                node.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: None, pressed: None, disabled: None, selected: None });
+                node.children.push(wrapped(question_key(id, q).child_text("short"), format!("{number}. {}", question.short), rustam_style::Role::Text.color(), SIZE));
                 if !question.images.is_empty() { node.children.push(super::gallery::strip(images_key(id, q), &question.images.iter().map(PathBuf::from).collect::<Vec<_>>(), gallery)); }
                 if let Some(details) = question.details.as_deref().filter(|d| !d.trim().is_empty()) {
                     let mut toggle = click_row(details_key(id, q));
-                    toggle.children.push(text(details_key(id, q).child_text("label"), if card.details { tr("▾ Details") } else { tr("▸ Details") }, ACCENT, 12.0, false));
+                    toggle.children.push(text(details_key(id, q).child_text("label"), if card.details { tr("▾ Details") } else { tr("▸ Details") }, rustam_style::Role::Accent.color(), 12.0, false));
                     ring(&mut toggle, focus == Some(Spot::Details(k, q)));
                     node.children.push(toggle);
-                    if card.details { node.children.push(wrapped(details_key(id, q).child_text("text"), details, MUTED, 12.0)); }
+                    if card.details { node.children.push(wrapped(details_key(id, q).child_text("text"), details, rustam_style::Role::TextMuted.color(), 12.0)); }
                 }
                 for (o, option) in question.options.iter().enumerate() {
                     let mut row = click_row(option_key(id, q, o));
                     let glyph = match (question.multi, card.chosen[o]) { (true, true) => "☑", (true, false) => "☐", (false, true) => "●", (false, false) => "○" };
-                    let mut mark = text(option_key(id, q, o).child_text("mark"), glyph, ACCENT, 14.0, false);
+                    let mut mark = text(option_key(id, q, o).child_text("mark"), glyph, rustam_style::Role::Accent.color(), 14.0, false);
                     mark.size.w = fixed(16.0);
                     row.children.push(mark);
-                    row.children.push(wrapped(option_key(id, q, o).child_text("label"), option, TEXT, SIZE));
+                    row.children.push(wrapped(option_key(id, q, o).child_text("label"), option, rustam_style::Role::Text.color(), SIZE));
                     ring(&mut row, focus == Some(Spot::Choice(k, q, o)));
                     node.children.push(row);
                 }
@@ -588,12 +588,12 @@ impl Questions {
                     let mut send = text_button(send_one_key(id, q), &if sending { tr("Sending…") } else { tr("Send") });
                     send.size.w = button_w(); send.size.h = fixed(32.0);
                     send.behave.tooltip = Some(tr("Send the answer to this question only").into_owned());
-                    send.style.fill = Some(Fills { normal: SEND_BG, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+                    send.style.fill = Some(Fills { normal: SEND_BG, hover: Some(rustam_style::Role::ChosenHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
                     ring(&mut send, focus == Some(Spot::SendOne(k, q)));
                     let mut dismiss = text_button(dismiss_one_key(id, q), &tr("Dismiss"));
                     dismiss.size.w = button_w(); dismiss.size.h = fixed(32.0);
                     dismiss.behave.tooltip = Some(tr("Drop this question only, without an answer").into_owned());
-                    dismiss.style.fill = Some(Fills { normal: super::widgets::BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+                    dismiss.style.fill = Some(Fills { normal: rustam_style::Role::Button.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
                     ring(&mut dismiss, focus == Some(Spot::DismissOne(k, q)));
                     let mut buttons = Node::new(question_key(id, q).child_text("buttons"), Kind::Row);
                     buttons.size.w = fill(); buttons.flex.gap = 8.0;
@@ -626,15 +626,15 @@ impl Questions {
         foot.style.padding.top = 6.0; foot.style.padding.bottom = SET_GAP;
         let mut line = Node::new(set_key(id).child_text("line"), Kind::Row);
         line.size.w = fill(); line.size.h = fixed(1.0);
-        line.style.fill = Some(Fills { normal: super::widgets::EDGE, hover: None, pressed: None, disabled: None, selected: None });
+        line.style.fill = Some(Fills { normal: rustam_style::Role::Edge.color(), hover: None, pressed: None, disabled: None, selected: None });
         foot.children.push(line);
         let mut buttons = Node::new(set_key(id).child_text("buttons"), Kind::Row);
         buttons.size.w = fill(); buttons.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
         if self.confirming(session, k) {
             let mut confirm = Node::new(confirm_key(id), Kind::Col);
             confirm.size.w = fill(); confirm.flex.gap = 8.0;
-            confirm.children.push(wrapped(confirm_key(id).child_text("text"), trf("Dismiss all {0} questions?", &[&left]), TEXT, SIZE));
-            let mut yes = big_button(confirm_yes_key(id), &tr("Dismiss all"), Fills { normal: super::widgets::DANGER_BG, hover: Some(super::widgets::DANGER_HOVER), pressed: Some(super::widgets::DANGER_PRESSED), disabled: None, selected: None });
+            confirm.children.push(wrapped(confirm_key(id).child_text("text"), trf("Dismiss all {0} questions?", &[&left]), rustam_style::Role::Text.color(), SIZE));
+            let mut yes = big_button(confirm_yes_key(id), &tr("Dismiss all"), Fills { normal: rustam_style::Role::DangerButton.color(), hover: Some(rustam_style::Role::DangerButtonHover.color()), pressed: Some(rustam_style::Role::DangerButtonPressed.color()), disabled: None, selected: None });
             yes.behave.tooltip = Some(trf("Drop all {0} questions of this set without an answer", &[&left]));
             ring(&mut yes, focus == Some(Spot::DismissYes(k)));
             let mut no = big_button(confirm_no_key(id), &tr("Cancel"), plain_fill());
@@ -667,17 +667,17 @@ impl Questions {
         let cards = self.own_cards(session);
         let mut section = Node::new(own_key(), Kind::Col);
         section.size.w = fill(); section.flex.gap = 8.0;
-        if !self.list(session).is_empty() { section.children.push(text(own_key().child_text("title"), tr("Your points"), MUTED, 12.0, true)); }
+        if !self.list(session).is_empty() { section.children.push(text(own_key().child_text("title"), tr("Your points"), rustam_style::Role::TextMuted.color(), 12.0, true)); }
         for (i, card) in cards.iter().enumerate() {
             let n = card.n;
             let mut node = Node::new(own_card_key(n), Kind::Col);
             node.size.w = fill(); node.flex.gap = 4.0;
             node.style.padding = Edges { left: CARD_PAD, top: 4.0, right: CARD_PAD, bottom: CARD_PAD };
             node.style.radius = 6.0;
-            node.style.fill = Some(Fills { normal: CHOICE_BG, hover: None, pressed: None, disabled: None, selected: None });
+            node.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: None, pressed: None, disabled: None, selected: None });
             let mut top = Node::new(own_card_key(n).child_text("top"), Kind::Row);
             top.size.w = fill(); top.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
-            let mut number = text(own_card_key(n).child_text("number"), format!("{}.", i + 1), MUTED, SIZE, false);
+            let mut number = text(own_card_key(n).child_text("number"), format!("{}.", i + 1), rustam_style::Role::TextMuted.color(), SIZE, false);
             number.size.w = fill();
             top.children.push(number);
             let mut remove = icon_button(own_remove_key(n), "×");
@@ -695,7 +695,7 @@ impl Questions {
         let mut add = icon_button(own_add_key(), "+");
         add.size.w = fixed(40.0); add.size.h = fixed(32.0); add.flex.justify = Justify::Center;
         add.behave.tooltip = Some(tr("Add a card").into_owned());
-        add.style.fill = Some(Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+        add.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         if let Some(label) = add.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size = 18.0; } }
         ring(&mut add, focus == Some(Spot::OwnAdd));
         buttons.children.push(add);
@@ -704,7 +704,7 @@ impl Questions {
             let mut send = text_button(own_send_key(), &if sending { tr("Sending…") } else { tr("Send") });
             send.size.w = button_w(); send.size.h = fixed(32.0);
             send.behave.tooltip = Some(tr("Send your cards to the session as one message (Ctrl+Enter)").into_owned());
-            send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+            send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(rustam_style::Role::ChosenHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             ring(&mut send, focus == Some(Spot::OwnSend));
             buttons.children.push(if sending { super::view::dimmed(send) } else { send });
         }

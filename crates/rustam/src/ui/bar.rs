@@ -27,7 +27,7 @@ use super::menu::{self, Target};
 use super::model::{OwnState, SessionRow};
 use super::text::rgba;
 use super::view::{dimmed, selected_terminal};
-use super::widgets::{MUTED, TEXT, fill, fixed, icon_button, text, text_button};
+use super::widgets::{fill, fixed, icon_button, text, text_button};
 use crate::app::Cx;
 
 /// One thing the bar or the choice can do. The same ones are run by the buttons and by the script.
@@ -137,7 +137,7 @@ fn ended_strip(can_resume: bool) -> Node {
     strip.style.fill = Some(Fills { normal: rgba(28, 36, 44), hover: None, pressed: None, disabled: None, selected: None });
     strip.style.radius = 6.0;
     strip.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 };
-    let mut label = text(ended_key().child_text("label"), tr("Session ended —"), TEXT, 13.0, false);
+    let mut label = text(ended_key().child_text("label"), tr("Session ended —"), rustam_style::Role::Text.color(), 13.0, false);
     label.size.w = fixed(112.0);
     strip.children.push(label);
     for tool in [Tool::EndedResume, Tool::EndedClose] {
@@ -325,7 +325,7 @@ fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
     panel.style.fill = Some(Fills { normal: rgba(11, 15, 19), hover: None, pressed: None, disabled: None, selected: None });
     panel.style.padding = Edges { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 };
     for (i, (line, pid)) in all.into_iter().enumerate() {
-        let mut t = text(Key::from_text("bar-line").child_number(i as u64), line, if entry.choice && i == 0 { TEXT } else { MUTED }, 12.0, true);
+        let mut t = text(Key::from_text("bar-line").child_number(i as u64), line, if entry.choice && i == 0 { rustam_style::Role::Text.color() } else { rustam_style::Role::TextMuted.color() }, 12.0, true);
         t.size.h = fixed(LINE);
         let Some(pid) = pid else { panel.children.push(t); continue };
         // A process: its words, then "Stop" (dimmed while its stop is on its way or the window is cut off).
@@ -368,7 +368,7 @@ fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>, fit: BarFit, acts: Ve
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     bar.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
-    bar.children.push(text(Key::from_text("bar-name"), format!("{} · {words}", row.name), MUTED, 12.0, true));
+    bar.children.push(text(Key::from_text("bar-name"), format!("{} · {words}", row.name), rustam_style::Role::TextMuted.color(), 12.0, true));
     // The narrowest work area: the name and «⋯», which lists every button (`more_branch`).
     if fit == BarFit::More { bar.children.push(more_button()); return bar; }
     let ask = if fit >= BarFit::Icons { ask.into_iter().map(iconified).collect() } else { ask };
@@ -582,7 +582,7 @@ pub fn iconified(mut node: Node) -> Node {
     let Some(i) = node.children.iter().position(|c| matches!(c.kind, Kind::Leaf(Leaf::Text(_)))) else { return node };
     let Kind::Leaf(Leaf::Text(spec)) = &node.children[i].kind else { return node };
     let words: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
-    let color = spec.spans.first().map_or(TEXT, |s| s.color);
+    let color = spec.spans.first().map_or(rustam_style::Role::Text.color(), |s| s.color);
     let count = words.rsplit_once(' ').map(|(_, n)| n.to_owned()).filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
     node.children[i] = super::theme_icons::symbol(node.children[i].key, icon, glyph, color);
     if let Some(count) = count { node.children.insert(i + 1, text(node.key.child_text("count"), count, color, 12.0, true)); }
@@ -616,7 +616,7 @@ pub fn more_branch(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>, acts
     list.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     list.style.radius = 8.0;
     list.style.fill = Some(Fills { normal: rgba(22, 26, 30), hover: None, pressed: None, disabled: None, selected: None });
-    list.style.stroke = Some(rustam_tree::Stroke { color: super::widgets::EDGE, width: 1.0 });
+    list.style.stroke = Some(rustam_tree::Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
     let height = 2.0 * PAD + items.len() as f32 * (ROW + GAP) - GAP;
     list.size.h = fixed(height);
     list.children = items;

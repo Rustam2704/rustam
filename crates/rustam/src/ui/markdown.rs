@@ -8,7 +8,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 use rustam_tree::{Color, Span};
-use super::widgets::{ACCENT, MUTED};
 
 /// How a run of the text shown is drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -145,7 +144,7 @@ pub(in crate::ui) fn spans(doc: &Doc, base: &Base) -> Vec<Span> {
     let mut out: Vec<Span> = doc.runs().iter().map(|(r, s)| {
         let code = s.code || s.block || s.table;
         let size = base.size * match s.heading { 1 => 1.25, 2 => 1.15, _ => 1.0 } * if code { 0.95 } else { 1.0 };
-        let color = if s.link { ACCENT } else if s.marker { MUTED } else { base.color };
+        let color = if s.link { rustam_style::Role::Accent.color() } else if s.marker { rustam_style::Role::TextMuted.color() } else { base.color };
         Span { text: doc.text[r.clone()].to_owned(), color, size, weight: if s.strong || s.heading > 0 { 700 } else { 400 }, italic: base.italic || s.em, image: None,
             family: if code { Some(mono.clone()) } else { base.family.clone() } }
     }).collect();
@@ -641,8 +640,8 @@ mod tests {
         assert!(of("i").italic);
         assert_eq!(of("c").family.as_deref(), Some("monospace"));
         assert!((of("c").size - 9.5).abs() < 1e-4);
-        assert_eq!(of("l").color, ACCENT);
-        assert_eq!(of("• ").color, MUTED);
+        assert_eq!(of("l").color, rustam_style::Role::Accent.color());
+        assert_eq!(of("• ").color, rustam_style::Role::TextMuted.color());
         assert_eq!(s.iter().map(|x| x.text.as_str()).collect::<String>(), d.text());
         assert_eq!(spans(&parse(""), &base).len(), 1, "an empty text is one empty span");
     }

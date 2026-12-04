@@ -18,6 +18,7 @@ unicode-segmentation = "1.13"
 # The build of the window that handed over travels in the environment of the next one as JSON (`takeover.rs`).
 serde_json.workspace = true
 rustam-tree = { path = "../rustam-tree" }
+rustam-style = { path = "../rustam-style" }
 rustam-pager = { path = "../rustam-pager" }
 rustam-data = { path = "../rustam-data" }
 rustam-state = { path = "../rustam-state" }

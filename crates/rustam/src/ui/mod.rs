@@ -448,8 +448,8 @@ impl Ui {
     }
     fn with_places_at(places: Arc<rustam_data::load::Places>, model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>, now: Instant) -> Self {
         let mut state = ViewState::default();
-        state.tree.focus_ring = Some(widgets::FOCUS_RING);
-        state.tree.focus_ring_on_accent = Some(widgets::FOCUS_RING_ON_ACCENT);
+        state.tree.focus_ring = Some(widgets::focus_ring());
+        state.tree.focus_ring_on_accent = Some(widgets::focus_ring_on_accent());
         let mut link = launch::Link::default();
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
@@ -1751,7 +1751,7 @@ mod tests {
         assert_eq!(ui.state.tree.hover, None);
         toast_with_button(&mut ui, &mut cx);
         assert_eq!(ui.state.tree.hover, Some(toast::toast_button_key()), "lit without a move");
-        assert_eq!(ui.laid.get(toast::toast_button_key()).and_then(|i| i.fill), Some(widgets::HOVER));
+        assert_eq!(ui.laid.get(toast::toast_button_key()).and_then(|i| i.fill), Some(rustam_style::Role::Hover.color()));
         // The pointer leaves the window: the next layout lights nothing.
         crate::app::Content::event(&mut ui, InputEvent::PointerLeave, &mut cx);
         ui.rebuild(&mut cx);

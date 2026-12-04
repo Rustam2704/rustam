@@ -47,7 +47,7 @@ impl Composer {
     /// The place of the editor's joined text under the point (`x`, `y`), device pixels inside the field's text laid out
     /// `width` wide, as the painter lays it out (the thumbnails in it); with the lines on screen, as bytes of the same text.
     fn spot(&self, (x, y): (i32, i32), width: i32, scale: u32, measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy) -> (usize, Rows) {
-        let spec = Self::wrapped(self.spans(TEXT_SIZE * self.zoom, TEXT));
+        let spec = Self::wrapped(self.spans(TEXT_SIZE * self.zoom, rustam_style::Role::Text.color()));
         let lines = text::layout(&spec, Some(width), scale.max(1), measure);
         let drawn: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
         let hidden = |c: char| self.anchor_of(c).is_some();
@@ -161,7 +161,7 @@ impl Composer {
     /// The field's text as spans (selection, caret) with the thumbnails in it.
     fn spans(&self, size: f32, caret: Color) -> (Vec<Span>, Option<Caret>) { let (spans, at) = edit_spans_with(&self.editor, size, caret); self.with_thumbs(spans, Some(at)) }
     fn wrapped((spans, caret): (Vec<Span>, Option<Caret>)) -> TextSpec { TextSpec { spans, wrap: true, ellipsis: false, selectable: false, caret } }
-    pub(super) fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: TEXT, size, weight: 400, italic: false, image: None, family: None }] }
+    pub(super) fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: rustam_style::Role::Text.color(), size, weight: 400, italic: false, image: None, family: None }] }
     /// Send's width: its label (in the window's language) with the button's padding on either side, `SEND_W` at least.
     fn measure_send(&self, m: &dyn Measure, scale: u32) -> f32 {
         let k = |v: f32| v * self.zoom;
@@ -252,12 +252,12 @@ pub(super) fn composer(c: &Composer, focused: bool, waiting: bool, running: bool
     field.size.w = fill(); field.size.h = fixed(c.box_h);
     field.style.radius = 6.0;
     field.style.padding = Edges { left: k(FIELD_PAD_X), top: k(FIELD_PAD_Y), right: k(FIELD_PAD_X), bottom: k(FIELD_PAD_Y) };
-    field.style.fill = Some(Fills { normal: super::super::widgets::PANEL_BG, hover: None, pressed: None, disabled: None, selected: None });
-    field.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
+    field.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: None, pressed: None, disabled: None, selected: None });
+    field.style.stroke = Some(Stroke { color: if focused { rustam_style::Role::Accent.color() } else { rustam_style::Role::Edge.color() }, width: if focused { 2.0 } else { 1.0 } });
     field.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     let size = TEXT_SIZE * c.zoom;
-    if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), tr(if running { HINT_RUNNING } else { HINT }), MUTED, size, true)); }
-    let mut body = Node::new(compose_text_key(), Kind::Leaf(Leaf::Text(Composer::wrapped(c.spans(size, if focused { ACCENT } else { CLEAR })))));
+    if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), tr(if running { HINT_RUNNING } else { HINT }), rustam_style::Role::TextMuted.color(), size, true)); }
+    let mut body = Node::new(compose_text_key(), Kind::Leaf(Leaf::Text(Composer::wrapped(c.spans(size, if focused { rustam_style::Role::Accent.color() } else { CLEAR })))));
     body.size.w = fill();
     let mut content = Node::new(Key::from_text("reader-compose-content"), Kind::Col);
     content.size.w = fill();

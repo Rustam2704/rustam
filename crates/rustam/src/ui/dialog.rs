@@ -17,7 +17,7 @@ use super::overview::edit_spans_with;
 use super::menu::Target;
 use super::new_session::{Field, Form, Program};
 use super::text::rgba;
-use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, text};
+use super::widgets::{fill, fixed, text};
 use crate::app::Cx;
 use crate::wl::input::Modifiers;
 use crate::i18n::{tr, tr_known};
@@ -347,15 +347,15 @@ fn field(key: Key, focused: bool, editor: &Editor, placeholder: &str) -> Node {
     n.style.radius = 6.0;
     n.style.padding = Edges { left: FIELD_PAD, top: 0.0, right: FIELD_PAD, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
-    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
+    n.style.stroke = Some(Stroke { color: if focused { rustam_style::Role::Accent.color() } else { rustam_style::Role::Edge.color() }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     // The caret's line is the text's colour (GTK's entry); a clear one (no keyboard) is not drawn and does not scroll.
     let (mut spans, caret) = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
-        let (spans, caret) = edit_spans_with(editor, FIELD_TEXT, if focused { TEXT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
+        let (spans, caret) = edit_spans_with(editor, FIELD_TEXT, if focused { rustam_style::Role::Text.color() } else { Color { r: 0, g: 0, b: 0, a: 0 } });
         (spans, Some(caret))
     } else { (Vec::new(), None) };
     if editor.text().is_empty() && editor.preedit().is_none() {
-        spans.push(Span { text: placeholder.into(), color: MUTED, size: FIELD_TEXT, weight: 400, italic: false, image: None, family: None });
+        spans.push(Span { text: placeholder.into(), color: rustam_style::Role::TextMuted.color(), size: FIELD_TEXT, weight: 400, italic: false, image: None, family: None });
     }
     let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
     body.size.w = fill();
@@ -369,9 +369,9 @@ pub(super) fn text_box(key: Key, focused: bool, editor: &Editor) -> Node {
     n.style.radius = 6.0;
     n.style.padding = Edges { left: FIELD_PAD, top: 6.0, right: FIELD_PAD, bottom: 6.0 };
     n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
-    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
+    n.style.stroke = Some(Stroke { color: if focused { rustam_style::Role::Accent.color() } else { rustam_style::Role::Edge.color() }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
-    let (spans, caret) = edit_spans_with(editor, FIELD_TEXT, if focused { TEXT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
+    let (spans, caret) = edit_spans_with(editor, FIELD_TEXT, if focused { rustam_style::Role::Text.color() } else { Color { r: 0, g: 0, b: 0, a: 0 } });
     let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: true, caret: Some(caret), ..TextSpec::default() })));
     body.size.w = fill();
     n.children.push(body);
@@ -385,14 +385,13 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
     n.flex.align = Align::Center;
     n.style.radius = 6.0;
     n.style.padding = Edges { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 };
-    use super::widgets::{BUTTON_BG, DANGER_BG, DANGER_HOVER, DANGER_PRESSED, HOVER, PRESSED};
-    let (normal, hover, pressed) = if danger { (DANGER_BG, DANGER_HOVER, DANGER_PRESSED) } else { (BUTTON_BG, HOVER, PRESSED) };
+    let (normal, hover, pressed) = if danger { (rustam_style::Role::DangerButton.color(), rustam_style::Role::DangerButtonHover.color(), rustam_style::Role::DangerButtonPressed.color()) } else { (rustam_style::Role::Button.color(), rustam_style::Role::Hover.color(), rustam_style::Role::Pressed.color()) };
     n.style.fill = Some(Fills { normal, hover: Some(hover), pressed: Some(pressed), disabled: None, selected: None });
-    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
+    n.style.stroke = Some(Stroke { color: if focused { rustam_style::Role::Accent.color() } else { rustam_style::Role::Edge.color() }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     // The label keeps its own width while the button has room and is shortened with "…" when the button is narrowed to
     // its box (a long conversation's name in the chooser, "Go back to rustam …" in a narrow window).
-    let mut label = text(key.child_text("label"), label, if danger { super::widgets::DANGER } else { TEXT }, 13.0, false);
+    let mut label = text(key.child_text("label"), label, if danger { rustam_style::Role::Danger.color() } else { rustam_style::Role::Text.color() }, 13.0, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = true; }
     n.children.push(label);
     n
@@ -400,7 +399,7 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
 /// The old hub's `suggested-action` button (Create, Start, the reader's Send; `style.css:10-11`): the accent with black
 /// text, lighter under the pointer.
 pub(super) fn suggested(mut n: Node) -> Node {
-    if let Some(fills) = &mut n.style.fill { fills.normal = ACCENT; fills.hover = Some(rgba(0x52, 0xbf, 0xf1)); fills.disabled = Some(rgba(18, 70, 96)); }
+    if let Some(fills) = &mut n.style.fill { fills.normal = rustam_style::Role::Accent.color(); fills.hover = Some(rgba(0x52, 0xbf, 0xf1)); fills.disabled = Some(rgba(18, 70, 96)); }
     for child in &mut n.children {
         if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for s in &mut spec.spans { s.color = rgba(0, 0, 0); } }
     }
@@ -409,8 +408,7 @@ pub(super) fn suggested(mut n: Node) -> Node {
 /// One of two buttons of a choice (the program of a new session): the chosen one is filled.
 pub(super) fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node {
     let mut n = button(k, label, false, focused);
-    use super::widgets::{CHOSEN_HOVER, PRESSED};
-    if chosen { n.style.fill = Some(Fills { normal: PRESSED, hover: Some(CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None }); }
+    if chosen { n.style.fill = Some(Fills { normal: rustam_style::Role::Pressed.color(), hover: Some(rustam_style::Role::ChosenHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None }); }
     n
 }
 /// A line of text across the dialog, wrapped.
@@ -431,15 +429,15 @@ fn check(k: usize, label: &str, on: bool, focused: bool) -> Node {
     n.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
     n.style.radius = 6.0;
     n.style.padding = Edges { left: 4.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.stroke = focused.then_some(Stroke { color: ACCENT, width: 2.0 });
+    n.style.stroke = focused.then_some(Stroke { color: rustam_style::Role::Accent.color(), width: 2.0 });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     let mut mark = Node::new(key.child_text("box"), Kind::Stack);
     mark.size.w = fixed(16.0); mark.size.h = fixed(16.0);
     mark.style.radius = 3.0;
-    mark.style.fill = Some(Fills { normal: if on { ACCENT } else { rgba(14, 17, 20) }, hover: None, pressed: None, disabled: None, selected: None });
-    mark.style.stroke = Some(Stroke { color: if on { ACCENT } else { rgba(90, 100, 108) }, width: 1.0 });
+    mark.style.fill = Some(Fills { normal: if on { rustam_style::Role::Accent.color() } else { rgba(14, 17, 20) }, hover: None, pressed: None, disabled: None, selected: None });
+    mark.style.stroke = Some(Stroke { color: if on { rustam_style::Role::Accent.color() } else { rgba(90, 100, 108) }, width: 1.0 });
     n.children.push(mark);
-    n.children.push(text(key.child_text("label"), label, TEXT, 13.0, false));
+    n.children.push(text(key.child_text("label"), label, rustam_style::Role::Text.color(), 13.0, false));
     n
 }
 /// The first field of a form with its "Choose…" (button `k`) beside it.
@@ -458,16 +456,16 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
     let mut buttons: Vec<Node> = Vec::new();
     match dialog {
         Dialog::Alert { title, body, buttons: list, focus } => {
-            col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, true));
-            let mut b = text(dialog_key().child_text("body"), body.as_str(), TEXT, 13.0, false);
+            col.children.push(text(dialog_key().child_text("title"), title.as_str(), rustam_style::Role::Text.color(), 16.0, true));
+            let mut b = text(dialog_key().child_text("body"), body.as_str(), rustam_style::Role::Text.color(), 13.0, false);
             if let Kind::Leaf(Leaf::Text(spec)) = &mut b.kind { spec.wrap = true; }
             b.size.w = fill();
             col.children.push(b);
             buttons.extend(list.iter().enumerate().map(|(k, b)| button(k, &b.label, b.danger, *focus == k)));
         }
         Dialog::Prompt { title, label, ok_label, editor, focus, .. } => {
-            col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, true));
-            col.children.push(wrapped(dialog_key().child_text("label"), label.as_str(), MUTED));
+            col.children.push(text(dialog_key().child_text("title"), title.as_str(), rustam_style::Role::Text.color(), 16.0, true));
+            col.children.push(wrapped(dialog_key().child_text("label"), label.as_str(), rustam_style::Role::TextMuted.color()));
             col.children.push(field(field_key(), *focus == 0, editor, ""));
             buttons.push(button(0, &tr("Cancel"), false, *focus == 1));
             buttons.push(button(1, ok_label, false, *focus == 2));
@@ -491,14 +489,14 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             }
         },
         Dialog::Form(form) => {
-            col.children.push(text(dialog_key().child_text("title"), tr("New session"), TEXT, 16.0, false));
+            col.children.push(text(dialog_key().child_text("title"), tr("New session"), rustam_style::Role::Text.color(), 16.0, false));
             for (k, f) in form.fields.iter().enumerate() {
-                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), tr(f.label), MUTED, 12.0, false));
+                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), tr(f.label), rustam_style::Role::TextMuted.color(), 12.0, false));
                 // The folder and its "Choose…" (button 4) stand in one row.
                 if k == 0 { col.children.push(chooser_row(f, form.focus, 4)); } else { col.children.push(field(field_n_key(k), form.focus == k, &f.editor, &tr(f.placeholder))); }
             }
-            col.children.push(wrapped(dialog_key().child_text("hint"), &tr(super::new_session::HINT), MUTED));
-            col.children.push(text(dialog_key().child_text("label-program"), tr("Program"), MUTED, 12.0, false));
+            col.children.push(wrapped(dialog_key().child_text("hint"), &tr(super::new_session::HINT), rustam_style::Role::TextMuted.color()));
+            col.children.push(text(dialog_key().child_text("label-program"), tr("Program"), rustam_style::Role::TextMuted.color(), 12.0, false));
             let mut choices = flow(dialog_key().child_text("program"), vec![
                 choice(2, "Claude Code", form.program == Program::Claude, form.focus == 2 && form.program == Program::Claude),
                 choice(3, "Codex", form.program == Program::Codex, form.focus == 2 && form.program == Program::Codex),
@@ -506,7 +504,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             choices.size.w = fill(); choices.size.h = AxisRule { rule: SizeRule::Content, min: Some(BUTTONS_H), max: None };
             col.children.push(choices);
             if let Some(error) = &form.error {
-                let mut e = text(dialog_key().child_text("error"), error.as_str(), super::widgets::DANGER, 12.0, false);
+                let mut e = text(dialog_key().child_text("error"), error.as_str(), rustam_style::Role::Danger.color(), 12.0, false);
                 if let Kind::Leaf(Leaf::Text(spec)) = &mut e.kind { spec.wrap = true; }
                 e.size.w = fill();
                 col.children.push(e);
@@ -515,9 +513,9 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             buttons.push(suggested(button(1, &tr(form.start_label()), false, form.focus == 4)));
         }
         Dialog::NewProject(form) => {
-            col.children.push(text(dialog_key().child_text("title"), tr("New project"), TEXT, 16.0, false));
+            col.children.push(text(dialog_key().child_text("title"), tr("New project"), rustam_style::Role::Text.color(), 16.0, false));
             for (k, f) in form.fields.iter().enumerate() {
-                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), tr(f.label), MUTED, 12.0, false));
+                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), tr(f.label), rustam_style::Role::TextMuted.color(), 12.0, false));
                 // Each field stands in a row of its own: "Choose…" of the parent folder goes beside it.
                 let mut row = Node::new(dialog_key().child_text("field-row").child_number(k as u64), Kind::Row);
                 row.size.w = fill(); row.size.h = fixed(FIELD_H);
@@ -526,10 +524,10 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 if k == 0 { row.children.push(button(3, &tr("Choose…"), false, form.focus == FOCUS_CHOOSE)); }
                 col.children.push(row);
             }
-            col.children.push(wrapped(dialog_key().child_text("preview"), &form.preview, MUTED));
+            col.children.push(wrapped(dialog_key().child_text("preview"), &form.preview, rustam_style::Role::TextMuted.color()));
             col.children.push(check(2, &tr("Start a session"), form.start_session, form.focus == 2));
             if let Some(note) = &form.note {
-                col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { super::widgets::DANGER } else { TEXT }));
+                col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { rustam_style::Role::Danger.color() } else { rustam_style::Role::Text.color() }));
             }
             if let Some(why) = &form.denied {
                 col.children.push(wrapped(dialog_key().child_text("denied"), &tr_known(why), rgba(240, 138, 60)));
@@ -582,8 +580,8 @@ pub(super) fn card(key: Key, width: f32) -> Node {
     col.flex = Flex { gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: None };
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 10.0;
-    col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
-    col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
+    col.style.fill = Some(Fills { normal: rustam_style::Role::Popup.color(), hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
     col
 }
 /// The row of `buttons` at the bottom of the frame `col`, and the frame made a modal branch at `anchor` (`upper_third`,
@@ -783,8 +781,8 @@ mod tests {
         for script in [ScriptAction::NewDialog, ScriptAction::NewProject] {
             let mut r = rig();
             r.0.run_script(script.clone(), &mut r.1);
-            assert_eq!(look(&r, 1), (Some(ACCENT), rgba(0, 0, 0)), "{script:?}: Start / Create");
-            assert_eq!(look(&r, 0), (Some(super::super::widgets::BUTTON_BG), TEXT), "{script:?}: Cancel is a plain button");
+            assert_eq!(look(&r, 1), (Some(rustam_style::Role::Accent.color()), rgba(0, 0, 0)), "{script:?}: Start / Create");
+            assert_eq!(look(&r, 0), (Some(rustam_style::Role::Button.color()), rustam_style::Role::Text.color()), "{script:?}: Cancel is a plain button");
         }
     }
     #[test]
@@ -974,9 +972,9 @@ mod tests {
         form.focus = 1;
         let view = SizePx { w: 1405, h: 942 };
         let node = branch(r.0.dialog.as_ref().unwrap(), view, 120);
-        assert_eq!(find(&node, field_n_key(1).child_text("text")).map(spans), Some(("session name (for @mentions)".to_string(), MUTED)), "shown while empty, in focus too");
+        assert_eq!(find(&node, field_n_key(1).child_text("text")).map(spans), Some(("session name (for @mentions)".to_string(), rustam_style::Role::TextMuted.color())), "shown while empty, in focus too");
         let caret = find(&node, field_n_key(1).child_text("text")).and_then(|n| if let Kind::Leaf(Leaf::Text(s)) = &n.kind { s.caret } else { None });
-        assert_eq!(caret.map(|c| (c.span, c.at, c.color)), Some((0, 0, TEXT)), "the caret's line before the placeholder");
+        assert_eq!(caret.map(|c| (c.span, c.at, c.color)), Some((0, 0, rustam_style::Role::Text.color())), "the caret's line before the placeholder");
         assert_eq!(find(&node, dialog_key().child_text("hint")).map(|n| spans(n).0).as_deref(), Some(super::super::new_session::HINT));
         // A field with text shows the text.
         r.0.dialog = None;

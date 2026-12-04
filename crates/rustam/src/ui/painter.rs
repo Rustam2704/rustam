@@ -195,7 +195,7 @@ impl Painter for CanvasPainter<'_, '_> {
             // A column's fold toggle: the old hub's drawn chevron at the leaf's side, centred, in the tint.
             let side = rect.w.min(rect.h).max(1);
             let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
-            let tint = spec.tint.unwrap_or(super::widgets::TEXT);
+            let tint = spec.tint.unwrap_or(rustam_style::Role::Text.color());
             let Some(pixmap) = self.icons.as_deref_mut().and_then(|icons| icons.chevron(chevron, side as u32, [tint.r, tint.g, tint.b])) else { return };
             square(self.canvas, clip, (x0, y0), side, pixmap, opacity * f32::from(tint.a) / 255.0);
             return;
@@ -208,7 +208,7 @@ impl Painter for CanvasPainter<'_, '_> {
             return;
         }
         if let ImageSource::Theme(text) = &spec.source && let Some((name, glyph)) = super::theme_icons::decode(text) {
-            self.symbol(rect, clip, name, glyph, spec.tint.unwrap_or(super::widgets::TEXT), opacity);
+            self.symbol(rect, clip, name, glyph, spec.tint.unwrap_or(rustam_style::Role::Text.color()), opacity);
             return;
         }
         if let ImageSource::Theme(text) = &spec.source && let Some(badge) = super::icons::decode_badge(text) {
@@ -264,7 +264,7 @@ mod tests {
         let (plate, plate14) = (measured("AB", &plate_style(40, 120, 1.0), 120), measured("AB", &plate_style(56, 168, 1.0), 168));
         near(plate14.h, plate.h as f32 * 1.4, "initials' height");
         near(plate14.w, plate.w as f32 * 1.4, "initials' width");
-        let (glyph, glyph14) = (measured("?", &glyph_style(super::super::widgets::TEXT, 1.0), 120), measured("?", &glyph_style(super::super::widgets::TEXT, 1.0), 168));
+        let (glyph, glyph14) = (measured("?", &glyph_style(rustam_style::Role::Text.color(), 1.0), 120), measured("?", &glyph_style(rustam_style::Role::Text.color(), 1.0), 168));
         near(glyph14.h, glyph.h as f32 * 1.4, "stand-in glyph's height");
     }
 }

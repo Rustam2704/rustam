@@ -181,7 +181,7 @@ mod tests {
     use super::super::testing::*;
     fn stub(s: &str, _: &TextStyle) -> crate::app::Size { crate::app::Size { w: s.chars().count() as u32 * 8, h: 16 } }
     /// The search field's text as the reader draws it while the field has the keyboard.
-    fn drawn(e: &Editor) -> TextSpec { let (spans, caret) = edit_spans_with(e, FIND_SIZE, ACCENT); TextSpec { spans, caret: Some(caret), ..TextSpec::default() } }
+    fn drawn(e: &Editor) -> TextSpec { let (spans, caret) = edit_spans_with(e, FIND_SIZE, rustam_style::Role::Accent.color()); TextSpec { spans, caret: Some(caret), ..TextSpec::default() } }
 
     /// A drag after two clicks carries the selection on by words, from the word the clicks selected (the composer's way):
     /// forward to the end of the word under the pointer, back to the start of it with the clicked word kept; after three

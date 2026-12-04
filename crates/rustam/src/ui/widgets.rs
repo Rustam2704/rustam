@@ -2,54 +2,15 @@ use rustam_tree::{Align, AnimSpec, AxisRule, Behave, Color, Cursor, Edges, Fills
 use super::model::Status;
 use super::text::rgba;
 
-pub const BG: Color = Color { r: 0, g: 0, b: 0, a: 255 };
-pub const PANEL_BG: Color = Color { r: 14, g: 17, b: 20, a: 255 };
-/// The accent of the old hub (`style.css`: selected row, suggested button, usage bar: `#1ba7e9`).
-pub const ACCENT: Color = Color { r: 0x1b, g: 0xa7, b: 0xe9, a: 255 };
 /// The ring of the focus the keyboard walk shows (libadwaita's `:focus-visible` of a row, a button, an entry: an outline
 /// `2px`, `color-mix(in srgb, var(--accent-color) 50%, transparent)`, offset `-2px`, so inside the node's edge): the
 /// accent at half its opacity.
-pub const FOCUS_RING: Stroke = Stroke { color: Color { a: 128, ..ACCENT }, width: 2.0 };
+pub fn focus_ring() -> Stroke { Stroke { color: rustam_style::Role::FocusRing.color(), width: 2.0 } }
 /// The ring on a node filled with the accent (the chosen project's row): libadwaita's ring on a coloured ground (its OSD
 /// `$osd_focus_ring_color`, white), inside the edge, at 85 % so it reads on the light accent (p-crit4 C1: the accent's
 /// half-opaque ring 1 px out of the fill was hardly seen on the dark column).
-pub const FOCUS_RING_ON_ACCENT: Stroke = Stroke { color: Color { r: 255, g: 255, b: 255, a: 217 }, width: 2.0 };
-/// The text of the old hub's window (`style.css`: `window { color: #d8d8d8 }`).
-pub const TEXT: Color = Color { r: 0xd8, g: 0xd8, b: 0xd8, a: 255 };
-/// The dimmed text of the old hub (`style.css`: `.dim-label`, `.section-title { color: #8a8a8a }`).
-pub const MUTED: Color = Color { r: 0x8a, g: 0x8a, b: 0x8a, a: 255 };
+pub fn focus_ring_on_accent() -> Stroke { Stroke { color: rustam_style::Role::FocusRingOnAccent.color(), width: 2.0 } }
 const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
-/// The fill of a button, a menu item or a list choice under the pointer.
-pub const HOVER: Color = Color { r: 28, g: 50, b: 62, a: 255 };
-/// The fill of a pressed button, menu item or list choice (and of a chosen one in a dialog's list).
-pub const PRESSED: Color = Color { r: 20, g: 65, b: 87, a: 255 };
-/// The one-pixel edge of the popups, the fields and the dialogs' buttons.
-pub const EDGE: Color = Color { r: 58, g: 66, b: 73, a: 255 };
-/// The ground of the popups: the menus, the usage and account panels, the pickers, the dialogs.
-pub const POPUP_BG: Color = Color { r: 24, g: 29, b: 33, a: 255 };
-/// The red of an error and of a dangerous item.
-pub const DANGER: Color = Color { r: 240, g: 106, b: 96, a: 255 };
-/// The fill of a selected row, a chosen choice and the account plate.
-pub const SELECTED: Color = Color { r: 13, g: 52, b: 73, a: 255 };
-/// The ground under the selected text of a field with the keyboard. The old hub runs libadwaita (1.10, `ForceDark`, no
-/// selection colours of its own in `style.css`): `selection:focus-within { background-color: color-mix(in srgb,
-/// var(--accent-bg-color) 30%, transparent) }`, the accent "blue" `#3584e4`; the text keeps its colour (`color: transparent`).
-pub const SELECTION_BG: Color = Color { r: 0x35, g: 0x84, b: 0xe4, a: 77 };
-/// The same without the keyboard: `selection { background-color: color-mix(in srgb, var(--view-fg-color) 10%, transparent) }`,
-/// the dark view's text `#ffffff`.
-pub const SELECTION_BG_BACKDROP: Color = Color { r: 255, g: 255, b: 255, a: 26 };
-/// The fill of a pressed list row and of the pressed account plate.
-pub const ROW_PRESSED: Color = Color { r: 24, g: 58, b: 75, a: 255 };
-/// The ground of a choice that is not chosen (the reader's tool buttons, the pickers' tiles).
-pub const CHOICE_BG: Color = Color { r: 18, g: 28, b: 34, a: 255 };
-/// The ground of a dialog's button.
-pub const BUTTON_BG: Color = Color { r: 30, g: 38, b: 44, a: 255 };
-/// The fill of a chosen dialog choice under the pointer.
-pub const CHOSEN_HOVER: Color = Color { r: 24, g: 76, b: 102, a: 255 };
-/// The ground of a dialog's dangerous button, plain, under the pointer and pressed.
-pub const DANGER_BG: Color = Color { r: 78, g: 32, b: 32, a: 255 };
-pub const DANGER_HOVER: Color = Color { r: 104, g: 40, b: 38, a: 255 };
-pub const DANGER_PRESSED: Color = Color { r: 130, g: 48, b: 44, a: 255 };
 /// The height of a row of the lists (projects, sessions, the rail) and of an icon button.
 pub const ROW_H: f32 = 40.0;
 /// The height of a section head of the lists (`section_header`).
@@ -68,7 +29,7 @@ pub fn panel(key: Key, width: Option<f32>, children: Vec<Node>) -> Node {
     let mut n = Node::new(key, Kind::Col);
     n.size.w = width.map_or_else(fill, fixed);
     n.size.h = fill();
-    n.style.fill = Some(Fills { normal: PANEL_BG, hover: None, pressed: None, disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: None, pressed: None, disabled: None, selected: None });
     n.children = children;
     n
 }
@@ -87,10 +48,10 @@ pub fn icon_button(key: Key, label: &str) -> Node {
     n.size.w = fixed(40.0); n.size.h = fixed(ROW_H);
     n.flex.align = Align::Center;
     n.style.radius = 6.0;
-    n.style.fill = Some(Fills { normal: CLEAR, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     // A button is a stop of the keyboard walk, as a GtkButton is focusable (a dimmed one is passed over).
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tab_stop: true, tooltip: Some(label.into()), ..Behave::default() };
-    n.children.push(text(key.child_text("label"), label, TEXT, 13.0, false)); n
+    n.children.push(text(key.child_text("label"), label, rustam_style::Role::Text.color(), 13.0, false)); n
 }
 /// The space on either side of a labelled button's label (`fit_label`).
 pub const LABEL_PAD_X: f32 = 12.0;
@@ -105,7 +66,7 @@ pub fn fit_label(mut button: Node, least: f32) -> Node {
 pub fn text_button(key: Key, label: &str) -> Node {
     let mut n = icon_button(key, label);
     n.size.w = fixed(170.0); n.style.padding.left = 12.0;
-    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave.tooltip = None;
     n
 }
@@ -113,8 +74,8 @@ pub fn text_button(key: Key, label: &str) -> Node {
 /// choice, as a pressed toggle (`dialog::choice`) — exactly while what it opens is shown; off, a text button's. A "new"
 /// mark of the button is its own (a dot, a count) and does not change this.
 pub fn toggle_fill(on: bool) -> Fills {
-    if on { Fills { normal: PRESSED, hover: Some(CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None } }
-    else { Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None } }
+    if on { Fills { normal: rustam_style::Role::Pressed.color(), hover: Some(rustam_style::Role::ChosenHover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None } }
+    else { Fills { normal: rustam_style::Role::Choice.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None } }
 }
 /// The side of a section band's picture (the old hub's `SECTION_PX`).
 pub const SECTION_PX: f32 = 44.0;
@@ -167,12 +128,12 @@ pub fn project_row(key: Key, p: &super::model::ProjectRow, selected: bool) -> No
     row.children[0] = project_badge(key, &p.name, p.status);
     let mut row = with_badge(row, &p.name, p.icon.as_deref());
     row.style.padding.left = 12.0; row.style.padding.right = 12.0;
-    if let Some(fills) = &mut row.style.fill { fills.hover = Some(PROJECT_HOVER); fills.selected = Some(ACCENT); }
+    if let Some(fills) = &mut row.style.fill { fills.hover = Some(rustam_style::Role::ProjectHover.color()); fills.selected = Some(rustam_style::Role::Accent.color()); }
     fn words(node: &mut Node, title: Key, selected: bool) {
         if let Kind::Leaf(Leaf::Text(spec)) = &mut node.kind {
             for span in &mut spec.spans {
                 if node.key == title { span.size = 15.0; span.weight = 700; }
-                if selected { span.color = BG; }
+                if selected { span.color = rustam_style::Role::Ground.color(); }
             }
         }
         for child in &mut node.children { words(child, title, selected); }
@@ -180,10 +141,6 @@ pub fn project_row(key: Key, p: &super::model::ProjectRow, selected: bool) -> No
     words(&mut row, key.child_text("title"), selected);
     row
 }
-/// The fill of a row of the project column under the pointer (the old hub's `.sidebar row:hover`, `.rail-button:hover`).
-pub const PROJECT_HOVER: Color = Color { r: 0x28, g: 0x28, b: 0x28, a: 255 };
-/// The fill of the chosen project's row in the rail (the old hub's `.rail-row.rail-selected`).
-pub const RAIL_SELECTED: Color = Color { r: 0x14, g: 0x38, b: 0x4a, a: 255 };
 /// The status dot of a row: the film of the blinking dot for a working session or project, else the still disc.
 fn status_dot(key: Key, status: Status) -> Node { dot(key, if status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) }) }
 /// A project in the rail: the badge with the status dot over its bottom right corner, no text (the old hub's rail: the
@@ -259,7 +216,7 @@ pub fn rail_letters(key: Key, title: &str, status: Status, selected: bool) -> No
     let mut n = rail_row(key, title, selected);
     n.flex.gap = 3.0; n.flex.justify = Justify::Center;
     n.style.padding = Edges { left: 2.0, top: 0.0, right: 2.0, bottom: 0.0 };
-    let mut letters = text(key.child_text("letters"), abbreviation(title), MUTED, 13.0, false);
+    let mut letters = text(key.child_text("letters"), abbreviation(title), rustam_style::Role::TextMuted.color(), 13.0, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut letters.kind { for s in &mut spec.spans { s.weight = 700; } }
     n.children.push(letters);
     if status != Status::Gone {
@@ -296,9 +253,9 @@ pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: S
     n.children.push(icon);
     let mut labels = Node::new(key.child_text("labels"), Kind::Col);
     labels.size.w = fill(); labels.size.h = fixed(34.0);
-    labels.children.push(text(key.child_text("title"), title, TEXT, 13.0, true));
+    labels.children.push(text(key.child_text("title"), title, rustam_style::Role::Text.color(), 13.0, true));
     // A row without a second line has no node for it, and its title stands in the middle (the old hub hides the empty label).
-    if !subtitle.is_empty() { labels.children.push(text(key.child_text("subtitle"), subtitle, MUTED, 11.0, true)); }
+    if !subtitle.is_empty() { labels.children.push(text(key.child_text("subtitle"), subtitle, rustam_style::Role::TextMuted.color(), 11.0, true)); }
     else { labels.flex.justify = Justify::Center; }
     n.children.push(labels);
     let mut right = Node::new(key.child_text("right"), Kind::Col);
@@ -306,7 +263,7 @@ pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: S
     // time label did not shrink).
     right.size.w = AxisRule { rule: SizeRule::Content, min: Some(27.0), max: None }; right.size.h = fixed(34.0);
     if status == Status::Gone {
-        right.children.push(text(key.child_text("time"), trailing, MUTED, 11.0, false));
+        right.children.push(text(key.child_text("time"), trailing, rustam_style::Role::TextMuted.color(), 11.0, false));
         n.children.push(right); return n;
     }
     let look = if animated && status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) };
@@ -323,8 +280,8 @@ pub enum Mark { Stop, Ring }
 pub fn with_mark(mut row: Node, mark: Mark, tip: &str) -> Node {
     let key = row.key;
     let node = match mark {
-        Mark::Stop => stop(key.child_text("stop"), MUTED),
-        Mark::Ring => dot(key.child_text("ring"), Dot::Ring(MUTED)),
+        Mark::Stop => stop(key.child_text("stop"), rustam_style::Role::TextMuted.color()),
+        Mark::Ring => dot(key.child_text("ring"), Dot::Ring(rustam_style::Role::TextMuted.color())),
     };
     // Centred across the column, as the dot of `row_item` is.
     if let Some(right) = row.children.iter_mut().find(|c| c.key == key.child_text("right")) { right.flex.align = Align::Center; right.children = vec![node]; }
@@ -422,7 +379,7 @@ mod tests {
         let Kind::Leaf(Leaf::Image(spec)) = &stop.kind else { panic!("the stop is a picture: {:?}", stop.kind) };
         let rustam_tree::ImageSource::Theme(text) = &spec.source else { panic!("a theme icon: {:?}", spec.source) };
         assert_eq!(super::super::theme_icons::decode(text), Some(("media-playback-stop-symbolic", "■")));
-        assert_eq!(spec.tint, Some(super::MUTED));
+        assert_eq!(spec.tint, Some(rustam_style::Role::TextMuted.color()));
         assert!(stop.style.fill.is_none(), "no square of the tree's own fill");
     }
     /// GTK's buttons and rows of the old hub keep the arrow (it sets no cursor; GTK gives the hand to links only, and

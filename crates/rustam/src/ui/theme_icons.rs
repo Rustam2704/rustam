@@ -44,7 +44,7 @@ pub fn with_symbol(mut button: Node, name: &str) -> Node {
     for child in &mut button.children {
         let Kind::Leaf(Leaf::Text(spec)) = &child.kind else { continue };
         let glyph: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
-        let color = spec.spans.first().map_or(super::widgets::TEXT, |s| s.color);
+        let color = spec.spans.first().map_or(rustam_style::Role::Text.color(), |s| s.color);
         *child = symbol(child.key, name, &glyph, color);
         // The icon is in the middle of its button, as GTK's image in an icon button.
         button.flex.align = Align::Center; button.flex.justify = Justify::Center;
@@ -412,7 +412,7 @@ mod tests {
         let Some(Kind::Leaf(Leaf::Image(spec))) = button.children.first().map(|c| &c.kind) else { panic!("an image node") };
         let ImageSource::Theme(text) = &spec.source else { panic!("a theme source") };
         assert_eq!(decode(text), Some(("no-such-name-symbolic", "+")), "the glyph goes with the name");
-        assert_eq!(spec.tint, Some(super::super::widgets::TEXT));
+        assert_eq!(spec.tint, Some(rustam_style::Role::Text.color()));
         assert_eq!(button.children[0].key, Key::from_text("b").child_text("label"));
         assert_eq!(super::super::icons::decode(text), None, "not taken for a project's badge");
     }
