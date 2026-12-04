@@ -64,15 +64,21 @@ impl Ui {
         self.open_dialog(Dialog::alert(trf("Close all sessions of {0}?", &[&super::delete::shorten_name(&name)]), body, buttons), cx);
     }
     /// "Close N sessions" of the menu of the ticked rows (`multisel.rs`): the same path over the open tabs among them — one
-    /// question when one of them runs, then each closes as its own "Close" does, then the window of what still runs. The set
-    /// is let go when they are closed (asked, or at once when none runs), not when the question is cancelled.
+    /// question always, naming the rows, then each closes as its own "Close" does, then the window of what still runs. The
+    /// set is let go when they are closed, not when the question is cancelled.
     pub(super) fn ask_close_marked(&mut self, cx: &mut Cx) {
-        let rows = self.marked_open();
-        if rows.is_empty() { return; }
-        let running = self.model.sessions.iter().filter(|s| rows.contains(&s.id) && runs(s)).count();
-        if running == 0 { self.marks_clear(); self.close_rows(&rows, cx); return; }
-        let body = if running == 1 { tr("1 of them runs. Its program stops; the conversation stays and can be resumed.").into_owned() }
-            else { trf("{0} of them run. Their programs stop; the conversations stay and can be resumed.", &[&running]) };
+        let open = self.marked_open();
+        if open.is_empty() { return; }
+        let rows: Vec<&super::model::SessionRow> = self.model.sessions.iter().filter(|s| open.contains(&s.id)).collect();
+        let running = rows.iter().filter(|s| runs(s)).count();
+        let names: Vec<&str> = rows.iter().map(|s| s.name.as_str()).collect();
+        let mut body = super::multisel::named_lines(&names).join("\n");
+        if running > 0 {
+            let runs = if running == 1 { tr("1 of them runs. Its program stops; the conversation stays and can be resumed.").into_owned() }
+                else { trf("{0} of them run. Their programs stop; the conversations stay and can be resumed.", &[&running]) };
+            body = format!("{body}\n\n{runs}");
+        }
+        let rows = open;
         let title = if rows.len() == 1 { tr("Close 1 session?").into_owned() } else { trf("Close {0} sessions?", &[&rows.len()]) };
         let buttons = vec![
             Button { label: tr("Cancel").into_owned(), act: DialogAct::Close, danger: false },

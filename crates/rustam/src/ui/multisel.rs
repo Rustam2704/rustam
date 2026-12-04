@@ -24,6 +24,13 @@ use crate::wl::input::{InputEvent, Modifiers};
 
 /// How many sessions the question of a deletion names one by one; the rest are counted.
 const NAMED: usize = 8;
+/// The lines that name the rows an act of the set is asked about: one "• name" for each of the first `NAMED`, then the count
+/// of the rest ("and M more"). The questions "Delete N sessions?" and "Close N sessions?" both say it this way.
+pub(super) fn named_lines(names: &[&str]) -> Vec<String> {
+    let mut lines: Vec<String> = names.iter().take(NAMED).map(|name| format!("• {name}")).collect();
+    if names.len() > NAMED { lines.push(trf("and {0} more", &[&(names.len() - NAMED)])); }
+    lines
+}
 /// The width of the accent strip of a ticked row, logical.
 const STRIP: f32 = 4.0;
 
@@ -106,8 +113,7 @@ impl Ui {
     pub(super) fn ask_delete_marked(&mut self, cx: &mut Cx) {
         let names: Vec<&str> = self.marked_rows().iter().map(|s| s.name.as_str()).collect();
         if names.is_empty() { return; }
-        let mut lines: Vec<String> = names.iter().take(NAMED).map(|name| format!("• {name}")).collect();
-        if names.len() > NAMED { lines.push(trf("and {0} more", &[&(names.len() - NAMED)])); }
+        let lines = named_lines(&names);
         let trash = rustam_data::store::sessions_fs::trash_root(&self.places).display().to_string();
         let body = format!("{}\n\n{}", lines.join("\n"), trf("Each is moved to {0} and disappears from /resume. A running session is closed first.", &[&trash]));
         let title = trf("Delete {0} sessions?", &[&names.len()]);

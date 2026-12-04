@@ -202,7 +202,7 @@ fn close_n_reaches_every_ticked_open_tab_and_no_other() {
     run(&mut r, "menu-item 0");
     let (title, body) = alert(&r);
     assert_eq!(title, "Close 2 sessions?");
-    assert!(body.starts_with("2 of them run."), "{body}");
+    assert_eq!(body, "• s4\n• s5\n\n2 of them run. Their programs stop; the conversations stay and can be resumed.");
     assert!(sent.borrow().is_empty() && ticked(&r) == vec![4, 5, 7], "nothing before the answer; Cancel would keep the set");
     assert!(r.ui.dialog_button(1, &mut r.cx));
     let mut asked: Vec<String> = sent.borrow().iter().map(|(id, w)| format!("{id} {w}")).collect();
@@ -215,6 +215,38 @@ fn close_n_reaches_every_ticked_open_tab_and_no_other() {
     r.ui.dialog_button(0, &mut r.cx);
     assert_eq!(ticked(&r), vec![1, 6]);
     assert_eq!(sent.borrow().len(), 2);
+}
+
+/// "Close N sessions" asks and names the rows also when none of them runs (their programs have ended), and closes only after
+/// the answer; with more than eight it counts the rest.
+#[test]
+fn close_n_asks_and_names_the_rows_when_none_runs() {
+    let mut r = window("ms-close-ended");
+    let mut model = r.ui.model.clone();
+    for s in &mut model.sessions { if let Some(own) = &mut s.own { own.state = Some(rustam_proto::ProgramState::Exited { code: Some(0), signal: None }); } }
+    r.ui.apply_model(model, &mut r.cx);
+    let sent: Rc<RefCell<Vec<String>>> = Rc::default();
+    let log = sent.clone();
+    r.ui.link.hooks.send = Some(Box::new(move |id, _| { log.borrow_mut().push(id.to_owned()); Ok(()) }));
+    run(&mut r, "ctrl-click-session 1;ctrl-click-session 2");
+    run(&mut r, "menu session 1;menu-item 0");
+    let (title, body) = alert(&r);
+    assert_eq!(title, "Close 2 sessions?");
+    assert_eq!(body, "• s4\n• s5", "the rows are named; nothing runs, so no word about running");
+    assert_eq!(ticked(&r), vec![4, 5], "nothing closed before the answer");
+    r.ui.dialog_button(0, &mut r.cx);
+    assert_eq!(ticked(&r), vec![4, 5], "Cancel keeps the set");
+    // more than eight rows: the rest are counted
+    let mut model = r.ui.model.clone();
+    let template = model.sessions[1].clone();
+    model.sessions.extend((20..30).map(|id| SessionRow { id, name: format!("s{id}"), terminal: Some(format!("s{id}")), claude: Some(format!("c{id}")), ..template.clone() }));
+    r.ui.apply_model(model, &mut r.cx);
+    for id in 20..30 { r.ui.marks_pick(id, Pick::Toggle); }
+    r.ui.ask_close_marked(&mut r.cx);
+    let (title, body) = alert(&r);
+    assert_eq!(title, "Close 12 sessions?");
+    assert_eq!(body.lines().filter(|l| l.starts_with("• ")).count(), 8);
+    assert!(body.ends_with("\nand 4 more"), "{body}");
 }
 
 /// "Delete N…" asks once and names the ticked rows (up to eight, then "and M more").
