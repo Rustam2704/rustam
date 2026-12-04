@@ -101,6 +101,15 @@ fn put(style: Style) { rustam_style::set(style); }
 /// The built-in look for the window's thread before anything of the window is made (`main`): a window that has not read
 /// its settings yet, and the modes that never read them (`--sample`, `--attach`, `--demo`), draw in it.
 pub fn standalone() { put(Style::builtin()); }
+/// A window that keeps no settings of its own (`--attach`: one session's terminal in a window) takes the style
+/// `config.toml` names, read once at its start: its terminal is drawn in the same colours as the main window's. It does
+/// not follow a later change (it has no watch); a file that does not read is the built-in look.
+pub fn standalone_named(config_dir: &std::path::Path) {
+    let config = rustam_data::store::projects::load_config(&config_dir.join("config.toml"), None);
+    let id = if config.load_error.is_none() { normal(&config.style) } else { String::new() };
+    let dir = config_dir.join("styles").join(&id);
+    put(if is_folder_name(&id) && dir.is_dir() { Style::load(&dir).0 } else { Style::builtin() });
+}
 
 /// A problem in words, in the window's language.
 pub fn problem_words(problem: &Problem) -> String {

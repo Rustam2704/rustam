@@ -274,7 +274,9 @@ fn start() -> Result<(), Box<dyn Error>> {
     let term_stats = term::Stats::default();
     let mut before: wl::BeforeWindow = Box::new(|_| Ok(Some(Box::new(()) as wl::Guard)));
     let content: Box<dyn app::Content> = if let Some(id) = &options.attach {
-        // The node in a window of its own, with its menu and its toasts over it (`ui/attached.rs`).
+        // The node in a window of its own, with its menu and its toasts over it (`ui/attached.rs`), in the style the
+        // settings name.
+        ui::style_owner::standalone_named(&places.paths.config);
         let mut attached = ui::Attached::new(Pane::new(id.clone(), options.take, term_stats.clone())?, id, render_stats.clone(), options.script);
         attached.initial(&mut cx);
         Box::new(attached)
