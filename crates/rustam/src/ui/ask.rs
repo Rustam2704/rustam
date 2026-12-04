@@ -2212,6 +2212,8 @@ mod tests {
         click(&mut r, own_add_key());
         own_type(&mut r, 2, "третий пункт");
         key(&mut r, 0xff0d, None, Modifiers { ctrl: true, ..Modifiers::default() });
+        // Ctrl is let go, as the compositor says it: a later click is a plain click (a Ctrl+click on a session row ticks it).
+        r.ui.event(InputEvent::Modifiers(Modifiers::default()), &mut r.cx);
         assert_eq!(sent.borrow().len(), 2, "Ctrl+Enter in a card sends them");
         assert_eq!(sent.borrow()[1].1, "1. only\n   second line\n\n2. третий пункт", "several: a numbered list, the empty card left out");
         let id = r.ui.questions.own["s1"].sending.unwrap();

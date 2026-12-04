@@ -334,3 +334,67 @@ fn a_long_name_in_a_title_ends_in_an_ellipsis_and_the_title_text_ellipsizes() {
     let Some(rustam_tree::Node { kind: rustam_tree::Kind::Leaf(rustam_tree::Leaf::Text(spec)), .. }) = title(&node) else { panic!("no title") };
     assert!(spec.ellipsis, "a title longer than the card is cut with an ellipsis, not by the edge");
 }
+
+/// «Delete N…» of the ticked rows (`multisel.rs`): one question, then each row goes as its own «Delete» does it — a running
+/// tab is closed first and deleted at its end, a saved conversation at once, a row the menu would not delete is refused —
+/// and one message says it all. A row that is not ticked is not touched, and the set goes.
+#[test]
+fn deleting_the_ticked_rows_runs_each_ones_own_deletion_and_says_it_once() {
+    use super::super::selection::Pick;
+    let (mut r, calls, sent) = granted("ms-delete", None);
+    // a fourth row: a saved conversation whose file is not known, which the menu does not offer to delete
+    let mut model = r.ui.model.clone();
+    let mut four = model.sessions[2].clone();
+    (four.id, four.name, four.claude, four.transcript) = (4, "s4".into(), Some("c4".into()), None);
+    model.sessions.push(four);
+    r.ui.apply_model(model, &mut r.cx);
+    for id in [1, 3, 4] { r.ui.marks_pick(id, Pick::Toggle); }
+    r.ui.run_act(Act::DeleteMarked, Target::Marked, &mut r.cx);
+    let (title, body) = alert(&r);
+    assert_eq!(title, "Delete 3 sessions?");
+    assert!(body.starts_with("• s1\n• s3\n• s4\n\nEach is moved to "), "{body}");
+    assert!(calls.borrow().is_empty() && sent.borrow().is_empty() && r.ui.state.marks.len() == 3, "nothing before the answer");
+    assert!(r.ui.dialog_button(1, &mut r.cx));
+    assert_eq!(messages(&sent), ["s1 who"], "the running tab is asked, as by its «Close»; the row 2 is not touched");
+    assert_eq!(*calls.borrow(), ["delete c3 false"], "the saved conversation goes at once, as its single deletion");
+    assert_eq!(toast(&r).as_deref(), Some("Deleted 1. 1 will be deleted once closed. 1 not deleted: s4: its conversation file is not known"));
+    assert!(r.ui.state.marks.is_empty(), "the set goes with the act");
+    assert_eq!(r.ui.deleting.waits_for("s1"), Some("c1"));
+    // its end comes: it is trashed, with no second message of its own
+    clear(&mut r);
+    r.ui.session_event(SessionEvent::Alive("s1".into(), alive(1)), &mut r.cx);
+    r.ui.session_event(SessionEvent::Removed("s1".into(), None), &mut r.cx);
+    assert_eq!(*calls.borrow(), ["delete c3 false", "delete c1 true"]);
+    assert_eq!(toast(&r), None, "the message was said once, when the rows were asked");
+    // what the single deletion refuses is refused here, with its reason: a conversation a background agent holds
+    let (mut r, calls, _) = granted("ms-delete-bg", None);
+    let dir = r.dir.clone();
+    r.ui.deleting.bg = vec![job("job-1", "c3", &dir)];
+    for id in [1, 3] { r.ui.marks_pick(id, Pick::Toggle); }
+    r.ui.run_act(Act::DeleteMarked, Target::Marked, &mut r.cx);
+    r.ui.dialog_button(1, &mut r.cx);
+    assert!(calls.borrow().is_empty());
+    assert_eq!(toast(&r).as_deref(), Some(format!("1 will be deleted once closed. 1 not deleted: s3: {BACKGROUND}").as_str()));
+    assert_eq!(r.ui.toasts.current().map(|(_, error)| error), Some(true), "a refusal is told as an error");
+    // without the right: the reason, nothing is called
+    let mut r = rig("ms-delete-off");
+    r.ui.registry = Gate::off("sample data");
+    for id in [1, 3] { r.ui.marks_pick(id, Pick::Toggle); }
+    r.ui.run_act(Act::DeleteMarked, Target::Marked, &mut r.cx);
+    r.ui.dialog_button(1, &mut r.cx);
+    assert_eq!(toast(&r).as_deref(), Some("sample data"));
+    assert!(r.ui.state.marks.is_empty());
+}
+/// The menu of two ticked rows has the red «Delete N…» that works with the right to delete (its question is the one above).
+#[test]
+fn the_delete_item_of_the_menu_of_the_set_works_with_the_right() {
+    let (mut r, _, _) = granted("ms-delete-menu", None);
+    run(&mut r, "ctrl-click-session 0;ctrl-click-session 2;menu session 2");
+    let menu = r.ui.menu.as_ref().expect("the menu of the set");
+    assert_eq!(menu.target, Target::Marked);
+    let delete = menu.items.last().unwrap();
+    assert_eq!((delete.shown.as_deref(), delete.act, delete.danger), (Some("Delete 2…"), Some(Act::DeleteMarked), true));
+    let last = menu.items.len() - 1;
+    run(&mut r, &format!("menu-item {last}"));
+    assert_eq!(alert(&r).0, "Delete 2 sessions?");
+}

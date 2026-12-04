@@ -63,6 +63,29 @@ impl Ui {
         self.close_all.asked = Some((id, rows));
         self.open_dialog(Dialog::alert(trf("Close all sessions of {0}?", &[&super::delete::shorten_name(&name)]), body, buttons), cx);
     }
+    /// "Close N sessions" of the menu of the ticked rows (`multisel.rs`): the same path over the open tabs among them — one
+    /// question when one of them runs, then each closes as its own "Close" does, then the window of what still runs. The set
+    /// is let go when they are closed (asked, or at once when none runs), not when the question is cancelled.
+    pub(super) fn ask_close_marked(&mut self, cx: &mut Cx) {
+        let rows = self.marked_open();
+        if rows.is_empty() { return; }
+        let running = self.model.sessions.iter().filter(|s| rows.contains(&s.id) && runs(s)).count();
+        if running == 0 { self.marks_clear(); self.close_rows(&rows, cx); return; }
+        let body = if running == 1 { tr("1 of them runs. Its program stops; the conversation stays and can be resumed.").into_owned() }
+            else { trf("{0} of them run. Their programs stop; the conversations stay and can be resumed.", &[&running]) };
+        let title = if rows.len() == 1 { tr("Close 1 session?").into_owned() } else { trf("Close {0} sessions?", &[&rows.len()]) };
+        let buttons = vec![
+            Button { label: tr("Cancel").into_owned(), act: DialogAct::Close, danger: false },
+            Button { label: tr("Close").into_owned(), act: DialogAct::CloseMarked, danger: true },
+        ];
+        self.open_dialog(Dialog::alert(title, body, buttons), cx);
+    }
+    /// "Close" of that question: the open tabs among the ticked rows, as they are now.
+    pub(super) fn close_marked_answered(&mut self, cx: &mut Cx) {
+        let rows = self.marked_open();
+        self.marks_clear();
+        self.close_rows(&rows, cx);
+    }
     /// "Close all" of that question: the tabs it was asked about that are still there.
     pub(super) fn close_project_answered(&mut self, id: u64, cx: &mut Cx) {
         let Some((_, rows)) = self.close_all.asked.take().filter(|(project, _)| *project == id) else { return };

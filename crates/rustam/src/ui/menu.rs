@@ -38,6 +38,8 @@ pub enum Act {
     Attach, StopJob, Delete,
     /// "Close all sessions" of a project: every tab of the project in this window closes as its own Close does.
     CloseAll,
+    /// The items of the menu of the ticked rows (`Target::Marked`, `multisel.rs`): close the open ones among them, delete them.
+    CloseMarked, DeleteMarked,
     /// One live session of the page's "Send to session" list (its row): the reference of the menu's project goes there.
     SendTo(u64),
     /// The items of the menu of the window's header (`header_menu.rs`).
@@ -71,6 +73,9 @@ pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of t
     Image,
     /// The menu of the one-line field that has the keyboard (right button on it): Cut, Copy, Paste, Delete, Select All.
     Field,
+    /// The menu of the rows ticked in the session column (right button on one of two or more): made from the set, not
+    /// from one row (`Ui::marked_items`).
+    Marked,
     /// The list of all that the notice lane tells (a click on the lane while it tells of more than one): `permission.rs`.
     Notices }
 #[derive(Clone, Debug, PartialEq)]
@@ -84,7 +89,7 @@ pub struct Item {
 /// What the owner may do to the registry and the files, as the items are made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rights { pub write: bool, pub delete: bool }
-const NO_DELETE: &str = tr_key("Deleting is off: this window may not change the project list");
+pub(super) const NO_DELETE: &str = tr_key("Deleting is off: this window may not change the project list");
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
     pub anchor: Point, pub target: Target, pub items: Vec<Item>,
@@ -250,6 +255,8 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
         Target::Image => None,
         // Made by the field from its editor when the menu is asked for (`open_field_menu`).
         Target::Field => None,
+        // Made from the set of ticked rows (`Ui::marked_items`).
+        Target::Marked => None,
         Target::Notices => None,
     }
 }
@@ -478,6 +485,9 @@ impl Ui {
     /// True when something changed on screen.
     pub(super) fn open_menu(&mut self, key: Key, at: Point) -> bool {
         let Some(target) = target_of(&self.model, key) else { return false };
+        // On a ticked row of a set of two or more, the menu of the set; on any other row of the session column the set is
+        // let go and that row's own menu opens (`multisel.rs`).
+        if let Target::Session(id) = target && self.marks_before_menu(id) { return self.open_marked_menu(key, at); }
         let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
         let around = self.laid.get(key).map(|i| (key, i.rect));
         self.show_menu(Menu { anchor: at, around, target, items, actions: false, sends: false, width: WIDTH });
@@ -507,7 +517,7 @@ impl Ui {
         true
     }
     /// What the registry gate says the owner may do now.
-    fn rights(&self) -> Rights { Rights { write: self.registry_writable(), delete: self.registry.why_delete_off().is_none() } }
+    pub(super) fn rights(&self) -> Rights { Rights { write: self.registry_writable(), delete: self.registry.why_delete_off().is_none() } }
     /// True when a menu was open.
     pub(super) fn close_menu(&mut self) -> bool { self.menu.take().is_some() }
     /// Before every layout: the menu is what the model says of its row, or it is gone with the row.
@@ -520,7 +530,13 @@ impl Ui {
         let report = self.report_menu_holds();
         let image = self.image_menu_holds();
         let lane = if self.menu.as_ref().is_some_and(|m| m.target == Target::Notices) { self.lane_items() } else { Vec::new() };
+        let marked = if self.menu.as_ref().is_some_and(|m| m.target == Target::Marked) { self.marked_items() } else { Vec::new() };
         let Some(menu) = self.menu.as_mut() else { return };
+        // The set's menu is what the set is now; with less than two rows ticked it is gone.
+        if menu.target == Target::Marked {
+            if marked.is_empty() { self.menu = None; } else { menu.items = marked; }
+            return;
+        }
         if menu.target == Target::Image { if !image { self.menu = None; } return; }
         // The text's menu keeps its items too; it goes with the text it was opened on.
         if menu.target == Target::Reader { if !text { self.menu = None; } return; }
@@ -592,6 +608,8 @@ impl Ui {
             (Act::Delete, Target::Session(_)) => self.ask_delete(target, cx),
             (Act::Delete, Target::Project(id)) => { self.ask_delete_project(id, false, cx); }
             (Act::CloseAll, Target::Project(id)) => self.ask_close_project(id, cx),
+            (Act::CloseMarked, Target::Marked) => self.ask_close_marked(cx),
+            (Act::DeleteMarked, Target::Marked) => self.ask_delete_marked(cx),
             (Act::StopJob, Target::Background(id)) => self.stop_background(id, cx),
             (Act::Rename, Target::Session(id)) => {
                 let Some(name) = self.model.sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()) else { return };
@@ -720,7 +738,7 @@ impl Ui {
     /// A row a script step acts on comes into view first, as the owner scrolls to a row before he presses it: its list
     /// moves the least that shows the whole row (the rule of the search results' keyboard pick, `view::in_view`), and the
     /// window is laid out again so that the row is there to be pressed.
-    fn reveal_row(&mut self, key: Key, cx: &mut Cx) {
+    pub(super) fn reveal_row(&mut self, key: Key, cx: &mut Cx) {
         if self.scroll_to_row(key) { self.rebuild(cx); }
     }
     /// The list holding `key` moves the least that shows the whole row (only its scroll offset; the caller lays the
