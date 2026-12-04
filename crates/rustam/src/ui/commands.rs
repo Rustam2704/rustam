@@ -19,8 +19,7 @@ use std::rc::Rc;
 use rustam_instance::{Answer, Command, Request};
 use super::Ui;
 use crate::app::{Cx, HandOverAsk};
-use crate::i18n::{tr, tr_key, trf};
-use super::dialog::{Dialog, DialogAct};
+use crate::i18n::{tr_key, trf};
 
 /// How the commands look up the environment (the install's folders): the process's own, or a test's.
 pub(super) type Env = Box<dyn Fn(&str) -> Option<std::ffi::OsString>>;
@@ -270,43 +269,6 @@ impl Ui {
             (Some(session), _) | (None, Some(session)) => if self.close_nonlive(None, Some(&session), cx) { Ok(()) } else { self.no_such_tab(id, cx) },
             (None, None) => if self.close_reader(row_id, cx) { Ok(()) } else { self.no_such_tab(id, cx) },
         }
-    }
-    /// "Close all sessions" of a project's menu. With a session that runs, one question first (closing them stops their
-    /// programs; the conversations stay and can be resumed); with only ended tabs, cards and readers, at once.
-    pub(super) fn ask_close_project(&mut self, id: u64, cx: &mut Cx) {
-        let running = self.model.project_tabs(id).filter(|s| s.terminal.is_some() && !super::view::ended(s)).count();
-        if running == 0 { self.close_project_tabs(id, cx); return; }
-        let Some(name) = self.model.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()) else { return };
-        let body = if running == 1 { tr("1 session runs in it. Its program stops; the conversation stays and can be resumed.").into_owned() }
-            else { trf("{0} sessions run in it. Their programs stop; the conversations stay and can be resumed.", &[&running]) };
-        let buttons = vec![
-            super::dialog::Button { label: tr("Cancel").into_owned(), act: DialogAct::Close, danger: false },
-            super::dialog::Button { label: tr("Close all").into_owned(), act: DialogAct::CloseProject(id), danger: true },
-        ];
-        self.open_dialog(Dialog::alert(trf("Close all sessions of {0}?", &[&super::delete::shorten_name(&name)]), body, buttons), cx);
-    }
-    /// Every tab of the project `id` in this window closes as its own "Close" does (`try_close_tab`, without moving the
-    /// selection): a running session is asked who is alive and closes, or shows its choice under its bar when other
-    /// processes live; an ended session, a dead tab's card and a reader tab go. Sessions that cannot be asked now are
-    /// counted in one toast with the first reason.
-    pub(super) fn close_project_tabs(&mut self, id: u64, cx: &mut Cx) {
-        let rows: Vec<(u64, Option<String>, Option<String>, bool)> = self.model.project_tabs(id)
-            .map(|s| (s.id, s.terminal.clone(), s.card.as_ref().map(|c| c.session.clone()), !super::view::ended(s))).collect();
-        let mut refused: Vec<String> = Vec::new();
-        for (row, terminal, card, running) in rows {
-            match (terminal, card) {
-                (Some(terminal), _) if running => match self.close_refusal(&terminal) {
-                    Some(why) => refused.push(why),
-                    None => { self.bar_do_on(&terminal, super::bar::Act::Close, cx); }
-                },
-                (Some(session), _) | (None, Some(session)) => { self.close_nonlive(None, Some(&session), cx); }
-                (None, None) => { self.close_reader(row, cx); }
-            }
-        }
-        if let Some(first) = refused.first() {
-            self.toast_error(trf("Sessions that cannot be closed now: {0} ({1})", &[&refused.len(), first]), cx);
-        }
-        self.rebuild(cx);
     }
     fn no_such_tab(&mut self, id: &str, cx: &mut Cx) -> Result<(), String> {
         self.toast_error(trf("No tab with id {0}", &[&id]), cx);
@@ -622,32 +584,6 @@ mod tests {
         r.ui.take_inbox();
         r.ui.run_commands(&mut r.cx);
         assert_eq!(known_told.get(), Some(Ok(())), "its own close was asked: the other request's refusal is not its outcome");
-    }
-    /// "Close all sessions" of a project's menu: with a running session, one question; its "Close all" asks every
-    /// running tab of the project who is alive (as each tab's own Close), and no tab of another project.
-    #[test]
-    fn close_all_sessions_of_a_project_asks_once_then_closes_each_tab_as_its_own_close() {
-        let mut r = rig("close-all-project");
-        let sent: Rc<RefCell<Vec<String>>> = Rc::default();
-        let log = sent.clone();
-        r.ui.link.hooks.send = Some(Box::new(move |id, message| { if matches!(message, Message::WhoIsAlive) { log.borrow_mut().push(id.to_string()); } Ok(()) }));
-        let project = r.ui.model.sessions.iter().find(|s| s.terminal.as_deref() == Some("s1")).unwrap().project_id;
-        let mut running: Vec<String> = r.ui.model.project_tabs(project).filter(|s| !super::super::view::ended(s)).filter_map(|s| s.terminal.clone()).collect();
-        running.sort();
-        assert!(!running.is_empty());
-        r.ui.run_act(super::super::menu::Act::CloseAll, super::super::menu::Target::Project(project), &mut r.cx);
-        assert!(r.ui.dialog.is_some() && sent.borrow().is_empty(), "a question first, nothing closed yet");
-        r.ui.dialog = None;
-        r.ui.close_project_tabs(project, &mut r.cx);
-        let mut asked = sent.borrow().clone();
-        asked.sort();
-        assert_eq!(asked, running, "every running tab of the project, and only those");
-        // a menu of a project without tabs has the item off
-        let other = r.ui.model.projects.iter().map(|p| p.id).find(|p| r.ui.model.project_tabs(*p).next().is_none());
-        if let Some(other) = other {
-            let items = super::super::menu::items_of(&r.ui.model, super::super::menu::Target::Project(other), super::super::menu::Rights { write: true, delete: true }).unwrap();
-            assert!(items.iter().any(|i| i.label == "Close all sessions" && i.act.is_none()));
-        }
     }
     #[test]
     fn close_tab_of_a_running_session_that_cannot_be_asked_says_why_in_every_case() {

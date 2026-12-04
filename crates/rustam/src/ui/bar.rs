@@ -177,6 +177,8 @@ pub struct Bars { by: HashMap<String, Entry>, leftover: HashSet<String>, closed:
 impl Bars {
     /// The owner's end of `id` went out.
     pub(super) fn closing(&mut self, id: &str) { self.closed.insert(id.to_string()); }
+    /// The owner's end of `id` went out and the session has not gone yet.
+    pub fn is_closing(&self, id: &str) -> bool { self.closed.contains(id) }
     /// The session `id` went: true when it went because the owner ended it from this window (the mark is taken).
     pub fn closed_by_owner(&mut self, id: &str) -> bool { self.closed.remove(id) }
     pub fn get(&self, id: &str) -> Option<&Entry> { self.by.get(id) }
@@ -787,6 +789,24 @@ impl Ui {
         let deleting = self.after_close_pending(id);
         self.after_close_dropped(id);
         Some(if deleting { tr(super::delete::NOT_NOW).into_owned() } else { why })
+    }
+    /// "Close" of the session `id` asked from where its bar is not seen (`close_all.rs`): the same question as the bar's
+    /// button, said back instead of shown. `Err`: why it cannot be asked now, or why the question did not go out.
+    pub(super) fn bar_ask_close(&mut self, id: &str) -> Result<(), String> {
+        if let Some(why) = self.close_refusal(id) { return Err(why); }
+        match self.bar_ask_quiet(id, Then::Close) {
+            (_, Some(failure)) => Err(failure),
+            (true, None) => Ok(()),
+            (false, None) => Err(tr("the question who is alive is already on its way").into_owned()),
+        }
+    }
+    /// What is alive in the session's last answer, in one line: the processes by name, then the agents and tasks.
+    pub(super) fn alive_line(&self, id: &str) -> String {
+        let Some(alive) = self.state.bars.get(id).and_then(|e| e.last.as_ref()) else { return String::new() };
+        let mut parts: Vec<String> = alive.processes.iter().map(|p| if p.comm.is_empty() { format!("pid {}", p.pid) } else { p.comm.clone() }).collect();
+        if !alive.agents.by_id.is_empty() { parts.push(trf("agents: {0}", &[&alive.agents.by_id.len()])); }
+        if !alive.agents.tasks.is_empty() { parts.push(trf("tasks: {0}", &[&alive.agents.tasks.len()])); }
+        parts.join(", ")
     }
     /// The program's state came in the news: entering "processes left" asks for the list. The second value is the
     /// sentence of a question that could not be sent.

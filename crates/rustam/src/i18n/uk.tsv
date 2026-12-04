@@ -33,6 +33,7 @@ Argon Week	Argon, тиждень
 Asked of claude -p in the project's folder. An empty field is the default.	Запитується в claude -p у теці проєкту. Порожнє поле означає значення за замовчуванням.
 Attach	Під’єднатися
 Aug {0}	{0} серп.
+Besides the program, these still run. Killing them may lose their unsaved work.	Крім програми, ще працюють ці процеси. Якщо їх убити, незбережена робота може зникнути.
 Can't check for updates	Не вдається перевірити оновлення
 Can't check for updates: {0}	Не вдається перевірити оновлення: {0}
 Can't restart now: {0}	Зараз не можна перезапустити: {0}
@@ -67,6 +68,7 @@ Close all sessions	Закрити всі сесії
 Close all sessions of {0}?	Закрити всі сесії проєкту {0}?
 Close its sessions first	Спершу закрийте його сесії
 Close program	Закрити програму
+Close programs only	Закрити лише програми
 Close the session first	Спершу закрийте сесію
 Closed sessions	Закриті сесії
 Codex daemon	Демон Codex
@@ -225,9 +227,11 @@ Jun {0}	{0} черв.
 Keep the questions	Залишити питання
 Key files	Ключові файли
 Kill all	Завершити все
+Kill all and close	Убити все й закрити
 Language	Мова
 Last screen	Останній екран
 Later	Пізніше
+Leave open	Залишити відкритими
 Loading…	Завантаження…
 Mar {0}	{0} бер.
 May {0}	{0} трав.
@@ -264,6 +268,7 @@ No summary yet — Regenerate with Claude	Підсумку ще немає — �
 No tab with id {0}	Немає вкладки з id {0}
 No transcript was found for this tab	Для цієї вкладки не знайдено запису розмови
 Not a number of GB: the last value stays.	Це не число ГБ: лишається попереднє значення.
+Not closed now: {0}	Зараз не закрито: {0}
 Not installed: it runs from {0}.	Не встановлено: запущено з {0}.
 Not sent: no session is selected	Не надіслано: сесію не вибрано
 Not sent: the input of «{0}» already has text; Insert adds the draft at its caret, or clear it first	Не надіслано: у полі введення «{0}» уже є текст; «Вставити» додасть чернетку біля курсора, або спершу очистіть поле
@@ -306,6 +311,8 @@ Previous	Назад
 Previous transcript	Попередня розмова
 Process monitor	Монітор процесів
 Processes left	Залишилися процеси
+Processes still run in 1 session	В 1 сесії ще працюють процеси
+Processes still run in {0} sessions	Сесій, у яких ще працюють процеси: {0}
 Program	Програма
 Project deleted ({0} session moved to the hub trash)	Проєкт видалено ({0} сесію переміщено до кошика хаба)
 Project deleted ({0} sessions moved to the hub trash)	Проєкт видалено (сесій переміщено до кошика хаба: {0})
@@ -385,7 +392,6 @@ Session exited with code {0}	Сесія завершилася з кодом {0}
 Session killed by signal {0}	Сесію вбито сигналом {0}
 Sessions	Сесії
 Sessions open, work finished	Сесії відкриті, роботу завершено
-Sessions that cannot be closed now: {0} ({1})	Сесій, які зараз не можна закрити: {0} ({1})
 Set aside and start empty	Відкласти й почати з порожнього
 Set the project registry aside?	Відкласти реєстр проєктів?
 Settings	Налаштування
@@ -499,6 +505,7 @@ a tool	інструмент
 agent {0}{1}	агент {0}{1}
 agents: {0}	агентів: {0}
 an unknown folder	невідомої теки
+and {0} more	і ще {0}
 asked to close	запит на закриття
 at the prompt	біля запрошення
 cut off with no end record (a reboot or a crash)	обірвалася без запису про завершення (перезавантаження або збій)
@@ -559,6 +566,7 @@ swap {0} of {1} GB	підкачка {0} з {1} ГБ
 task {0} · {1}	завдання {0} · {1}
 tasks: {0}	завдань: {0}
 the chooser's worker stopped	робочий потік вибору зупинився
+the close could not be sent	не вдалося надіслати закриття
 the commands and tools Claude ran	команди та інструменти, які запускав Claude
 the connection closed ({0})	з’єднання закрилося ({0})
 the conversation is not in the list	розмови немає в списку

@@ -609,7 +609,10 @@ impl Ui {
                 let row = self.model.sessions.iter().find(|s| s.id == id);
                 let (terminal, card) = (row.and_then(|s| s.terminal.clone()), row.and_then(|s| s.card.as_ref().map(|c| c.session.clone())));
                 // A running tab is asked to close; a dead tab's card goes as by its "Discard"; a reader tab closes (`launch.rs`).
-                if let Some(terminal) = terminal { self.bar_do_on(&terminal, bar::Act::Close, cx); }
+                // A tab that is not the one shown closes watched: a choice its close finds is shown in a window
+                // (`close_all.rs`), not left under a bar nobody sees.
+                if terminal.is_some() && self.state.selected_session != Some(id) { self.close_rows(&[id], cx); }
+                else if let Some(terminal) = terminal { self.bar_do_on(&terminal, bar::Act::Close, cx); }
                 else if let Some(session) = card { self.drop_dead(&session, cx); }
                 else { self.close_reader(id, cx); }
             }

@@ -33,6 +33,7 @@ Argon Week	Argon, неделя
 Asked of claude -p in the project's folder. An empty field is the default.	Запрашивается у claude -p в папке проекта. Пустое поле означает значение по умолчанию.
 Attach	Подключиться
 Aug {0}	{0} авг.
+Besides the program, these still run. Killing them may lose their unsaved work.	Кроме программы, ещё работают эти процессы. Если их убить, несохранённая работа может пропасть.
 Can't check for updates	Не удаётся проверить обновления
 Can't check for updates: {0}	Не удаётся проверить обновления: {0}
 Can't restart now: {0}	Сейчас нельзя перезапустить: {0}
@@ -67,6 +68,7 @@ Close all sessions	Закрыть все сессии
 Close all sessions of {0}?	Закрыть все сессии проекта {0}?
 Close its sessions first	Сначала закройте его сессии
 Close program	Закрыть программу
+Close programs only	Закрыть только программы
 Close the session first	Сначала закройте сессию
 Closed sessions	Закрытые сессии
 Codex daemon	Демон Codex
@@ -225,9 +227,11 @@ Jun {0}	{0} июн.
 Keep the questions	Оставить вопросы
 Key files	Ключевые файлы
 Kill all	Завершить всё
+Kill all and close	Убить всё и закрыть
 Language	Язык
 Last screen	Последний экран
 Later	Позже
+Leave open	Оставить открытыми
 Loading…	Загрузка…
 Mar {0}	{0} мар.
 May {0}	{0} мая
@@ -264,6 +268,7 @@ No summary yet — Regenerate with Claude	Сводки пока нет — со�
 No tab with id {0}	Нет вкладки с id {0}
 No transcript was found for this tab	Для этой вкладки не найдена запись разговора
 Not a number of GB: the last value stays.	Это не число ГБ: остаётся прежнее значение.
+Not closed now: {0}	Сейчас не закрыты: {0}
 Not installed: it runs from {0}.	Не установлен: запущен из {0}.
 Not sent: no session is selected	Не отправлено: сессия не выбрана
 Not sent: the input of «{0}» already has text; Insert adds the draft at its caret, or clear it first	Не отправлено: в поле ввода «{0}» уже есть текст; «Вставить» добавит черновик у курсора, или сначала очистите поле
@@ -306,6 +311,8 @@ Previous	Назад
 Previous transcript	Предыдущий разговор
 Process monitor	Монитор процессов
 Processes left	Остались процессы
+Processes still run in 1 session	В 1 сессии ещё работают процессы
+Processes still run in {0} sessions	Сессий, в которых ещё работают процессы: {0}
 Program	Программа
 Project deleted ({0} session moved to the hub trash)	Проект удалён ({0} сессия перемещена в корзину хаба)
 Project deleted ({0} sessions moved to the hub trash)	Проект удалён (сессий перемещено в корзину хаба: {0})
@@ -385,7 +392,6 @@ Session exited with code {0}	Сессия завершилась с кодом {
 Session killed by signal {0}	Сессия убита сигналом {0}
 Sessions	Сессии
 Sessions open, work finished	Сессии открыты, работа закончена
-Sessions that cannot be closed now: {0} ({1})	Сессий, которые сейчас нельзя закрыть: {0} ({1})
 Set aside and start empty	Отложить и начать с пустого
 Set the project registry aside?	Отложить реестр проектов?
 Settings	Настройки
@@ -499,6 +505,7 @@ a tool	инструмент
 agent {0}{1}	агент {0}{1}
 agents: {0}	агентов: {0}
 an unknown folder	неизвестной папки
+and {0} more	и ещё {0}
 asked to close	просьба закрыться
 at the prompt	у приглашения
 cut off with no end record (a reboot or a crash)	оборвалась без записи о завершении (перезагрузка или сбой)
@@ -559,6 +566,7 @@ swap {0} of {1} GB	подкачка {0} из {1} ГБ
 task {0} · {1}	задача {0} · {1}
 tasks: {0}	задач: {0}
 the chooser's worker stopped	рабочий поток выбора остановился
+the close could not be sent	не удалось отправить закрытие
 the commands and tools Claude ran	команды и инструменты, которые запускал Claude
 the connection closed ({0})	соединение закрылось ({0})
 the conversation is not in the list	разговора нет в списке

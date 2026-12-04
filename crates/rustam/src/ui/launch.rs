@@ -1265,6 +1265,8 @@ impl Ui {
         self.land_when_known(cx);
         // A session that ended while its conversation waited for that to be deleted (`delete.rs`).
         self.after_close_news(&events, cx);
+        // The answers to closes asked where the tab's bar is not seen (`close_all.rs`).
+        self.close_all_news(&events, cx);
         // The sessions' answers to the texts this window asked them to paste: a message each (`conversation.rs`).
         for event in events {
             if let SessionEvent::Pasted(id, answer) = event {
