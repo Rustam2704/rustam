@@ -70,6 +70,7 @@ mod tooltip;
 #[cfg(test)]
 pub(crate) mod test_dir;
 mod touch;
+mod touch_text;
 pub mod tray;
 mod usage;
 mod card_screen;
@@ -872,6 +873,8 @@ impl Ui {
                 Action::DismissOverlay(id) if id == bar::more_branch_key() => changed |= std::mem::take(&mut self.state.bar_more),
                 // The first owner in `CLICK_OWNERS` that knows the key takes the click.
                 Action::Click(key) | Action::DoubleClick(key) => {
+                    #[cfg(test)]
+                    self.touch.clicks.push(self.by_finger());
                     // An item of the list «⋯» opens is its button's click, and the list closes with it (`fold.rs`).
                     if key != bar::more_key() { changed |= std::mem::take(&mut self.state.bar_more); }
                     if let Some(done) = CLICK_OWNERS.iter().find_map(|owner| owner(self, key, cx)) {
@@ -879,7 +882,7 @@ impl Ui {
                     }
                 }
                 // A row taken in the hand is dimmed in its list at once (`reorder`, the old hub's `drag-source`).
-                Action::DragStart(key, point) => if self.reorder_start(key, point) { changed = true; } else if self.ask_drag_start(key, point.x) {} else {
+                Action::DragStart(key, point) => if self.reorder_start(key, point) { changed = true; } else if self.ask_drag_start(key, point.x) || self.draft_drag_start(key, point.y) {} else {
                     let side = if key == Key::from_text("project-divider") { Some(Side::Projects) } else if key == Key::from_text("session-divider") { Some(Side::Sessions) } else { None };
                     // The drag starts from the column as shown (narrowed in a narrow window), where the divider stands.
                     let shown = self.state.shown_columns();
@@ -890,6 +893,7 @@ impl Ui {
                 Action::DragMove(point) => {
                     changed |= self.reorder_move(point);
                     changed |= self.ask_drag_move(point.x);
+                    changed |= self.draft_drag_move(point.y);
                     if let Some(drag) = self.drag.as_mut() { drag.to = Some((point.x, drag.to.map_or(cx.now(), |(_, at)| at))); }
                 }
                 // The result is written once, here: the working copy in `ViewState` was the owner while the pointer held the divider.
@@ -898,6 +902,7 @@ impl Ui {
                 Action::DragEnd(_) => {
                     changed |= self.reorder_end(cx);
                     changed |= self.drag_apply();
+                    self.draft_drag_end();
                     if self.drag.take().is_some() | self.ask_drag_end() { self.persist_columns(); }
                 }
                 Action::Scrolled(key, _) => {
@@ -1045,6 +1050,8 @@ impl Ui {
         // A press elsewhere takes the Reports panel's selection away, before any part takes the press (`report.rs`).
         self.report_select_elsewhere(&ev, cx);
         self.chat_select_elsewhere(&ev, cx);
+        // A finger's press off the session rows lets the ticked set go (`selection.rs`).
+        self.marks_finger_elsewhere(&ev, cx);
         // A press on the chat panel or its button: the terminal keeps its keyboard (`chat.rs`).
         self.chat_press(&ev);
         // Any other input ends the glide of the finger on the lists.
@@ -1108,6 +1115,9 @@ impl Ui {
         // rectangle, a held button on its side, a finger where it went down; a press decides where the keyboard goes.
         let inside = node_host::point_of(&ev).is_some_and(|(x, y)| self.in_term(x, y));
         let routed = self.route.route(&ev, inside, menu);
+        // A finger that comes down in the terminal ends the glide of the window's lists too (the window's own finger ends
+        // the terminal's, `touch.rs`): one touch stops whatever glides.
+        if let InputEvent::Touch { phase: crate::wl::input::TouchPhase::Down, .. } = ev && routed.is_some_and(|r| r.node) { self.touch.stop_glide(); }
         // A press inside the terminal gives it the keyboard. A press outside it takes the keyboard from it only where the
         // pressed thing takes the keyboard itself (a field, the reports' text, a layer: the places above and `keyboard.rs`);
         // a button, a toggle, a divider, a bar, a list row or a blank place leaves it where it was, so the next key goes on
@@ -1129,7 +1139,10 @@ impl Ui {
             let pointer = matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. });
             // over the terminal the text bar, as over VTE's view in the old hub
             if pointer { self.set_cursor(Cursor::Text, cx); }
-            self.with_pane(cx, |pane, cx| pane.event(for_pane, cx));
+            let tapped = self.with_pane(cx, |pane, cx| { pane.event(for_pane, cx); pane.take_tapped() }) == Some(true);
+            // A finger's tap is its press inside the terminal: the keyboard goes there as for a press above. Its touch-down,
+            // a scroll, a hold or a touch that stopped a glide leave the keyboard where it was (an answer, the draft).
+            if tapped { self.give_keys(Holder::Terminal); }
             if routed.is_some_and(|r| r.entered) {
                 let out = self.state.tree.pointer_leave(&self.laid);
                 self.apply(out, cx);
@@ -1145,8 +1158,9 @@ impl Ui {
         if routed.is_some_and(|r| r.left) { self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx)); }
         // The events whose outcome the tree computes at the pointer's place, and so names its shape (the leave: the
         // gestures held were let go in `event`, the tree forgets its hover and capture).
+        let finger = self.by_finger();
         let (wheel_step, look, pane) = (&mut self.wheel_step, &self.settings.look, self.pane.as_ref().map(|open| &open.pane));
-        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
+        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), finger, |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);
@@ -1182,7 +1196,10 @@ impl Ui {
     /// The pointer's part for the scroll bars: a move over a list shows its bar, near its edge swells it (a new width of
     /// what takes the pointer: the tree is laid out again); what changed of the bars is marked.
     fn bars_pointer(&mut self, ev: &InputEvent, cx: &mut Cx) {
-        if node_host::bars_pointer(&mut self.state.tree, &self.laid, ev, self.state.scale120, cx.now()) {
+        // The bars are a pointer's thing: a finger's move or press neither shows a bar nor swells it (its leave still lets
+        // a swollen one go).
+        let by_finger = self.by_finger() &&!matches!(ev, InputEvent::PointerLeave);
+        if !by_finger && node_host::bars_pointer(&mut self.state.tree, &self.laid, ev, self.state.scale120, cx.now()) {
             self.rebuild(cx);
         } else {
             node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
@@ -1823,15 +1840,16 @@ mod tests {
         let r = ui.laid.get(Key::from_text("project-divider")).unwrap().rect;
         let (x, y) = (f64::from(r.x + 2), 400.0);
         ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut cx);
-        // The first move starts the drag (the tree's capture).
+        // The first move starts the drag (the tree's capture) and is its first move: its width is asked for at once.
         ui.event(InputEvent::PointerMove { x: x + 10.0, y }, &mut cx);
+        assert!(ui.drag_due().is_some(), "the move that started the drag is a move of it");
         crate::app::Content::tick(&mut ui, cx.now(), &mut cx);
         let before = ui.stats.counts().0;
         for step in 11..=40 { ui.event(InputEvent::PointerMove { x: x + f64::from(step), y }, &mut cx); }
         assert_eq!(ui.stats.counts().0, before, "no layout per report of the pointer");
-        assert_eq!(ui.state.project_width, 234.0, "the width waits for the frame (the drag began at the first move)");
+        assert_eq!(ui.state.project_width, 244.0, "the first move's width is applied; the later ones wait for the frame");
         let due = ui.drag_due().expect("the held divider asks for the frame's tick");
-        assert!(due <= cx.now(), "asked at the first move: no frame waits, the tick comes at once");
+        assert!(due <= cx.now(), "no frame waits: the tick comes at once");
         assert!(matches!(crate::app::Content::ticks(&ui), crate::app::Dues::Full(Some(at)) if at <= due), "the window's frame ticks hold it");
         crate::app::Content::tick(&mut ui, cx.now(), &mut cx);
         assert_eq!(ui.stats.counts().0, before + 1, "one layout for the thirty moves");

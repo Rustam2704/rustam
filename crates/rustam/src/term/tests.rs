@@ -2224,7 +2224,7 @@ fn the_alternate_screen_gets_arrows_from_the_finger() {
 }
 
 #[test]
-fn cancel_sends_nothing_and_a_second_finger_is_ignored() {
+fn cancel_sends_nothing_and_a_second_finger_does_not_scroll_while_the_first_does() {
     let (mut p, mut cx) = pane_sized(40, 6);
     box_screen(&mut p, &mut cx);
     let at = pt(&p, 5, 3, false);
@@ -2234,20 +2234,112 @@ fn cancel_sends_nothing_and_a_second_finger_is_ignored() {
     assert!(inputs(&mut p).is_empty());
     assert!(p.touch.fling.is_none());
 
-    // two fingers: the first scrolls, the second does nothing
+    // two fingers moving: the one that began scrolls, the other does nothing
     let (mut p, mut cx) = pane_sized(20, 5);
     history(&mut p, &mut cx);
     let h = cell_h(&p);
     p.event(finger(0, TouchPhase::Down, (5.0, 0.0), 0), &mut cx);
     p.event(finger(1, TouchPhase::Down, (9.0, 0.0), 2), &mut cx);
-    p.event(finger(1, TouchPhase::Move, (9.0, 5.0 * h), 16), &mut cx);
-    assert_eq!(p.core.display_offset(), 0);
-    p.event(finger(0, TouchPhase::Move, (5.0, 3.0 * h), 18), &mut cx);
+    p.event(finger(0, TouchPhase::Move, (5.0, 3.0 * h), 16), &mut cx);
     assert_eq!(p.core.display_offset(), 3);
+    p.event(finger(1, TouchPhase::Move, (9.0, 5.0 * h), 18), &mut cx);
+    assert_eq!(p.core.display_offset(), 3, "the second finger does not scroll too");
     p.event(finger(1, TouchPhase::Up, (9.0, 5.0 * h), 20), &mut cx);
     assert!(p.touch.fling.is_none(), "its lift starts nothing");
     p.event(finger(0, TouchPhase::Move, (5.0, 4.0 * h), 22), &mut cx);
     assert_eq!(p.core.display_offset(), 4, "the first finger still scrolls");
+}
+
+/// A finger standing still (the thumb holding the tablet) takes nothing from another one, by its id: the other's tap
+/// clicks and asks for the keyboard, the other's drag scrolls; the standing finger's own lift, late, is no click.
+#[test]
+fn a_finger_standing_still_does_not_mute_another_one() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    let h = cell_h(&p);
+    p.event(finger(7, TouchPhase::Down, (2.0, 2.0), 0), &mut cx);
+    p.event(finger(8, TouchPhase::Down, (60.0, 2.0 * h), 100), &mut cx);
+    p.event(finger(8, TouchPhase::Up, (60.0, 2.0 * h), 180), &mut cx);
+    assert!(p.local.clicks.is_some(), "the second finger's tap is a click");
+    assert!(p.take_tapped(), "and the window's sign for the keyboard");
+    assert!(!p.take_tapped(), "taken once");
+    p.event(finger(9, TouchPhase::Down, (60.0, 0.0), 300), &mut cx);
+    p.event(finger(9, TouchPhase::Move, (60.0, 3.0 * h), 316), &mut cx);
+    assert_eq!(p.core.display_offset(), 3, "a third finger scrolls past the standing one");
+    p.event(finger(9, TouchPhase::Up, (60.0, 3.0 * h), 500), &mut cx);
+    // the standing finger's long touch was given up when another came down: no menu under the hand that works
+    p.timer(cx.now() + Duration::from_secs(1), &mut cx);
+    assert!(p.take_asks().is_empty() && !p.core.has_selection());
+    p.local.clicks = None;
+    p.event(finger(7, TouchPhase::Up, (2.0, 2.0), 2000), &mut cx);
+    assert!(p.local.clicks.is_none() && !p.take_tapped(), "the thumb's late lift is no click");
+}
+
+/// A touch that comes down while the glide still visibly moves only stops it: its lift is no click and asks for no
+/// keyboard. In the tail of the decay (slower than `kinetic`'s threshold) a tap is an ordinary one.
+#[test]
+fn a_tap_that_stops_a_moving_glide_is_no_click_but_one_in_its_tail_is() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    long_history(&mut p, &mut cx);
+    flick(&mut p, &mut cx);
+    assert!(p.touch.fling.is_some_and(|f| f.moving_at(cx.now())));
+    p.local.clicks = None;
+    p.event(finger(0, TouchPhase::Down, (5.0, 10.0), 100), &mut cx);
+    assert!(p.touch.fling.is_none(), "stopped");
+    p.event(finger(0, TouchPhase::Up, (5.0, 10.0), 160), &mut cx);
+    assert!(p.local.clicks.is_none(), "no click");
+    assert!(!p.take_tapped(), "no keyboard");
+
+    flick(&mut p, &mut cx);
+    let fling = p.touch.fling.expect("a glide");
+    cx.set_now(fling.done_at() - Duration::from_millis(5));
+    assert!(!fling.moving_at(cx.now()), "the tail");
+    p.event(finger(0, TouchPhase::Down, (5.0, 10.0), 3000), &mut cx);
+    p.event(finger(0, TouchPhase::Up, (5.0, 10.0), 3060), &mut cx);
+    assert!(p.local.clicks.is_some(), "a click");
+    assert!(p.take_tapped());
+}
+
+/// The finger that holds a selection and stands past the bottom (or the top) edge of the view scrolls the history on
+/// by the frame while it stands there, without events of its own — by the distance it is out — and the selection runs
+/// to the edge row; back inside, the steps end; at the end of the history they end too.
+#[test]
+fn a_selecting_finger_past_the_edge_scrolls_the_history_by_the_frame() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    long_history(&mut p, &mut cx);
+    p.scroll_view(20);
+    let h = cell_h(&p);
+    let t0 = cx.now();
+    p.event(finger(0, TouchPhase::Down, pt(&p, 1, 1, false), 0), &mut cx);
+    p.timer(t0 + LONG_PRESS, &mut cx);
+    assert!(p.core.has_selection(), "the word under the finger");
+    // two cells below the view: the first step at once, two lines
+    let below = (5.0, 5.0 * h + 2.0 * h - 1.0);
+    p.event(finger(0, TouchPhase::Move, below, 600), &mut cx);
+    assert_eq!(p.core.display_offset(), 18, "two lines towards the newer ones");
+    let due = p.touch_due().expect("the next step");
+    p.timer(due - Duration::from_millis(1), &mut cx);
+    assert_eq!(p.core.display_offset(), 18, "not before its time");
+    p.timer(due, &mut cx);
+    assert_eq!(p.core.display_offset(), 16, "a frame later, standing still: two more");
+    let text = p.core.selection_text().unwrap();
+    assert!(text.starts_with("line277\n") && text.ends_with("\nline284"), "from the held word to the edge row: {text:?}");
+    for _ in 0..20 {
+        let Some(due) = p.touch_due() else { break };
+        p.timer(due, &mut cx);
+    }
+    assert_eq!(p.core.display_offset(), 0, "down to the end of the history");
+    assert_eq!(p.touch_due(), None, "and no step after it");
+    // above the top: towards older lines; back inside: no step
+    p.event(finger(0, TouchPhase::Move, (5.0, -h / 2.0), 900), &mut cx);
+    assert!(p.core.display_offset() == 0 && p.touch_due().is_some(), "half a line out: the rest waits for the next step");
+    let due = p.touch_due().unwrap();
+    p.timer(due, &mut cx);
+    assert_eq!(p.core.display_offset(), 1);
+    p.event(finger(0, TouchPhase::Move, (5.0, 2.0 * h), 950), &mut cx);
+    assert_eq!(p.touch_due(), None, "inside: no step");
+    p.event(finger(0, TouchPhase::Up, (5.0, 2.0 * h), 1000), &mut cx);
+    assert!(p.touch_due().is_none() && p.core.has_selection(), "the lift keeps the selection");
 }
 
 /// One changed row is copied into the canvas alone: the node marks the picture rows it painted, the window draws only

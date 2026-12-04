@@ -845,7 +845,7 @@ impl Ui {
                 if !rustam_tree::hit(&self.laid, p).contains(&panel_key()) { return false; }
                 self.keys_off_terminal();
                 match *button {
-                    0x110 => { if self.reports.select.press(&self.laid, p, (*x, *y), cx.now(), scale, false, cx) { self.rebuild(cx); } false }
+                    0x110 => { if self.reports.select.press(&self.laid, p, ((*x, *y), cx.now(), self.press_kind()), scale, false, cx) { self.rebuild(cx); } false }
                     0x111 => { self.open_report_menu(p, cx); true }
                     _ => false,
                 }
@@ -899,7 +899,7 @@ impl Ui {
     /// text has the same menu (`chat.rs`).
     pub(super) fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
         let copy = self.right_select().selected().is_some();
-        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item(tr_key("Copy"), super::menu::Act::ReportCopy, copy), super::menu::item(tr_key("Select All"), super::menu::Act::ReportSelectAll, true)], actions: false, sends: false, width: super::menu::WIDTH });
+        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item(tr_key("Copy"), super::menu::Act::ReportCopy, copy), super::menu::item(tr_key("Select All"), super::menu::Act::ReportSelectAll, true)], actions: false, sends: false, width: super::menu::WIDTH, finger: false });
         self.rebuild(cx);
     }
     /// An item of the text's menu.
@@ -1747,6 +1747,40 @@ mod tests {
         }
     }
 
+    /// A finger held on a word of the panel's text selects it at once (the press of the panel's selection by words) and
+    /// clicks nothing under it; its lift opens the text's menu over the selection, made for a finger. Before: the hold
+    /// opened the menu at the finger with nothing selected.
+    #[test]
+    fn a_finger_held_on_the_panels_text_selects_a_word_and_its_lift_opens_the_menu_over_it() {
+        use super::super::touch::{LONG_PRESS, Sample};
+        use crate::app::Content;
+        use crate::wl::input::TouchPhase;
+        let full_of = |spec: &rustam_tree::TextSpec| spec.spans.iter().map(|s| s.text.as_str()).collect::<String>();
+        if !std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let (mut r, root, opened) = window("report-finger");
+        // The text with widths: the selection is drawn as boxes the menu stands over.
+        r.cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, r.cx.now());
+        report(&mut r, &root, "s1", &input("Selected first"));
+        let panel = r.ui.laid.get(panel_key()).unwrap().rect;
+        // A text of the panel's selection, wholly in view.
+        let text = r.ui.laid.items.iter().filter(|i| !i.culled && i.rect.w > 20 && i.rect.y > panel.y && i.rect.bottom() < panel.bottom())
+            .find(|i| super::super::caret::laid_text(&r.ui.root, &r.ui.laid, i.key).is_some_and(|(spec, _)| spec.selectable && full_of(spec).starts_with("All done")))
+            .map(|i| i.rect).expect("the summary is laid out");
+        let at = (f64::from(text.x + 2), f64::from(text.y + text.h / 2));
+        let t0 = r.cx.now();
+        r.ui.finger_event(Sample { id: 0, phase: TouchPhase::Down, x: at.0, y: at.1, time_ms: 0 }, t0, &mut r.cx);
+        r.ui.timer(t0 + LONG_PRESS, &mut r.cx);
+        let word = r.ui.reports.select.selected().expect("the hold selected a word");
+        assert!(!word.is_empty() && !word.contains(' '), "one word: {word:?}");
+        assert!(r.ui.menu.is_none());
+        r.ui.finger_event(Sample { id: 0, phase: TouchPhase::Up, x: at.0, y: at.1, time_ms: 700 }, t0 + std::time::Duration::from_millis(700), &mut r.cx);
+        assert_eq!(r.ui.reports.select.selected(), Some(word), "the lift keeps it");
+        let menu = r.ui.menu.clone().expect("the text's menu");
+        assert_eq!(menu.target, super::super::menu::Target::Report);
+        assert!(menu.finger && menu.items[0].act.is_some(), "made for a finger, Copy works");
+        assert!(menu.around.is_some_and(|(key, over)| key == super::super::menu::selection_key() && over.y >= text.y - 2 && over.bottom() <= text.bottom() + 2), "over the selection: {:?}", menu.around);
+        assert!(opened.borrow().is_empty(), "nothing under the text was clicked");
+    }
     #[test]
     fn script_steps_parse() {
         assert_eq!(parse_step("report-toggle"), Some(Ok(Step::Toggle)));

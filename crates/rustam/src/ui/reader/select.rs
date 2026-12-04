@@ -355,6 +355,60 @@ mod tests {
         let (s, e) = ready_of(&ui).chosen.unwrap();
         assert!(e.block < s.block, "the selection ends above where it began: {s:?} {e:?}");
     }
+    /// A finger held on the conversation's text selects the word there at once (one press by words, `Press::Word`), the
+    /// same finger dragged to another paragraph carries the selection there by words, past the reader's top it scrolls the
+    /// text a step a frame (the reader's own drag), and its lift puts the selection on the primary selection and opens the
+    /// text's menu over it, made for a finger. Before: the hold opened the menu at the finger with nothing selected.
+    #[test]
+    fn a_finger_held_on_the_text_selects_a_word_drags_it_and_its_lift_opens_the_menu_over_it() {
+        use crate::ui::touch::{LONG_PRESS, Sample};
+        use crate::wl::input::TouchPhase;
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let area = ui.laid.get(READER_SCROLL).unwrap().rect;
+        let on_screen: Vec<u64> = ui.reader.paragraphs().into_iter().filter(|id| ui.laid.get(para_key(*id)).is_some_and(|i| i.rect.y >= area.y && i.rect.bottom() <= area.bottom())).collect();
+        assert!(on_screen.len() >= 3, "{on_screen:?}");
+        let (a, c) = (on_screen[0], on_screen[2]);
+        let (from, to) = (centre(&ui, para_key(a).child_text("text")), centre(&ui, para_key(c).child_text("text")));
+        let t0 = cx.now();
+        let finger = |ui: &mut Ui, cx: &mut Cx, phase, (x, y): (f64, f64), ms: u64| ui.finger_event(Sample { id: 0, phase, x, y, time_ms: ms as u32 }, t0 + Interval::from_millis(ms), cx);
+        finger(&mut ui, &mut cx, TouchPhase::Down, from, 0);
+        ui.timer(t0 + LONG_PRESS, &mut cx);
+        let (s, e) = ready_of(&ui).chosen.expect("the hold selected");
+        // The test window has no fonts: a point inside a paragraph is the end of its text, whose word is its last.
+        let full = full_of(&ready_of(&ui).blocks[a as usize]);
+        assert_eq!((s.block, e.block), (a as usize, a as usize));
+        assert_eq!(&full[s.at.min(e.at)..s.at.max(e.at)], full.split_whitespace().last().unwrap(), "the word under the finger");
+        assert!(ui.menu.is_none(), "no menu while the finger stays");
+        finger(&mut ui, &mut cx, TouchPhase::Move, to, 600);
+        assert_eq!(ready_of(&ui).chosen.map(|(_, e)| e.block), Some(c as usize), "the drag carried it to the third paragraph");
+        // Past the top: the reader scrolls on its own moments while the finger stays.
+        let offset = ready_of(&ui).pager.offset();
+        finger(&mut ui, &mut cx, TouchPhase::Move, (from.0, f64::from(area.y) - 40.0), 650);
+        let due = ui.reader.edge_due().expect("past the top: the next step");
+        ui.timer(due, &mut cx);
+        assert!(ready_of(&ui).pager.offset() < offset, "scrolled up");
+        finger(&mut ui, &mut cx, TouchPhase::Move, to, 700);
+        cx.take_copies();
+        finger(&mut ui, &mut cx, TouchPhase::Up, to, 800);
+        assert!(ui.reader.edge_due().is_none(), "the lift ends the steps");
+        assert!(matches!(cx.take_copies().as_slice(), [(Board::Primary, text)] if !text.is_empty()), "the lift gives the primary selection");
+        let menu = ui.menu.clone().expect("the text's menu");
+        assert_eq!(menu.target, crate::ui::menu::Target::Reader);
+        assert!(menu.finger && menu.items[0].act.is_some(), "made for a finger, Copy works");
+        assert!(menu.around.is_some_and(|(key, over)| key == crate::ui::menu::selection_key() && over.h > 0), "it stands over the selection: {:?}", menu.around);
+        // The composer, a field of lines with no menu of its own for the pointer: the hold takes a word, the lift opens
+        // the fields' menu for a finger.
+        ui.run_script(ScriptAction::MenuClose, &mut cx);
+        ui.run_script(ScriptAction::Compose("hello world again".into()), &mut cx);
+        let field = centre(&ui, compose_text_key());
+        finger(&mut ui, &mut cx, TouchPhase::Down, field, 2000);
+        ui.timer(t0 + Interval::from_millis(2000) + LONG_PRESS, &mut cx);
+        finger(&mut ui, &mut cx, TouchPhase::Up, field, 2700);
+        assert!(ui.reader.open.as_ref().and_then(|r| r.compose.editor.selected_text()).is_some_and(|t| !t.is_empty() && !t.contains(' ')), "a word of the composer");
+        let menu = ui.menu.clone().expect("the fields' menu");
+        assert!(menu.target == crate::ui::menu::Target::Field && menu.finger, "{menu:?}");
+    }
     /// The pointer held still above the reader: at every moment of the drag (the loop's shared slot) the reader scrolls one
     /// step more and the selection grows; the button up takes the moment away.
     #[test]

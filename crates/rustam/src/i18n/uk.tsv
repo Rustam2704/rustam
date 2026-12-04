@@ -62,6 +62,7 @@ Claude's thinking (when the transcript keeps it)	роздуми Claude (якщо
 Claude+GPT 5h	Claude+GPT 5 год
 Claude+GPT Week	Claude+GPT, тиждень
 Clear	Очистити
+Clear selection	Зняти виділення
 Click: show in the terminal. Shift+drag: select the text	Клік: показати в терміналі. Shift+перетягування: позначити текст
 Close	Закрити
 Close 1 session	Закрити 1 сесію
@@ -161,6 +162,9 @@ Each is moved to {0} and disappears from /resume. A running session is closed fi
 Deleting is off: this window may not change the project list	Видалення вимкнено: це вікно не може змінювати список проєктів
 Details	Подробиці
 Discard	Відкинути
+Discard dictation	Відкинути диктування
+Dictate (or hold Space)	Диктувати (або утримувати пробіл)
+Stop and insert	Зупинити і вставити
 Disconnected: the window could not keep up with the output. Press Enter to reconnect	З’єднання розірвано: вікно не встигало за виводом. Натисніть Enter, щоб під’єднатися знову
 Disconnected: {0}. Press Enter to reconnect	З’єднання розірвано: {0}. Натисніть Enter, щоб під’єднатися знову
 Dismiss	Відхилити
@@ -379,6 +383,7 @@ Scroll to the beginning	На початок
 Search icons or emoji	Пошук значків і емодзі
 Search projects	Пошук проєктів
 Search projects and sessions	Пошук проєктів і сесій
+Select	Вибрати
 Select All	Виділити все
 Select a live session first	Спершу виберіть працюючу сесію
 Select all	Виділити все

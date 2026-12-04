@@ -11,6 +11,10 @@
 //!   preview (`Editor::commit_preedit`), with the spaces Claude Code puts around dictated words;
 //! - Esc, or the keyboard leaving the field, discards the hold: nothing is inserted.
 //!
+//! Without a held key (a finger on a screen keyboard, which sends a key whole when it lifts) every field has the same hold
+//! on a button under it (`Voice::buttons`): a press starts it, the next press releases it, and «×» beside it, while it runs,
+//! discards it. A press on the button puts the keyboard in its field if it was elsewhere, as the field's own press does.
+//!
 //! The same code serves every field of lines that takes dictation: the panel's answer fields and the draft editor at the
 //! bottom of the window (`draft.rs`). A field's owner hands its keys to `Ui::voice_key` with the field's `Target`; the
 //! window's change of the keyboard (`Ui::give_keys`) ends a hold whose field lost it.
@@ -25,12 +29,13 @@ use std::rc::Rc;
 use calloop::LoopHandle;
 use calloop::channel::{Event as Msg, Sender, channel};
 use rustam_edit::{Editor, Move};
-use rustam_tree::{AxisRule, Edges, Fills, Justify, Kind, Node, SizeRule};
+use rustam_tree::{Align, AxisRule, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, SizeRule};
 use rustam_voice::{Breaker, Env, Event, Hold, Mic};
 use super::Spot;
 use crate::ui::lines::{LinesField, PAD_X};
-use crate::ui::widgets::{fill, fixed};
+use crate::ui::widgets::{fill, fixed, icon_button};
 use crate::app::Cx;
+use crate::i18n::tr;
 use crate::ui::Ui;
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
@@ -65,6 +70,9 @@ impl Target {
     fn field_key(&self) -> rustam_tree::Key {
         match self { Target::Answer { set, question } => super::field_key(set, *question), Target::Own(n) => super::own_field_key(*n), Target::Draft => crate::ui::draft::field_key() }
     }
+    /// The key of the field's dictation button, and of the «×» beside it.
+    pub(in crate::ui) fn mic_key(&self) -> Key { self.field_key().child_text("mic") }
+    pub(in crate::ui) fn discard_key(&self) -> Key { self.field_key().child_text("discard") }
 }
 
 struct Running {
@@ -153,6 +161,37 @@ impl Voice {
     /// What the running hold's thread would send (`old: true` — a hold before it).
     #[cfg(test)]
     pub(in crate::ui) fn push(&mut self, event: Event, old: bool) { self.inbox.borrow_mut().push((self.serial - u64::from(old), event)); }
+    /// The dictation button of the field `target` of `session`, and, while a hold speaks into that field, «×» that discards
+    /// it. The button is lit exactly while the hold runs; its tooltip says what the next press does.
+    pub(in crate::ui) fn buttons(&self, session: &str, target: &Target) -> Vec<Node> {
+        let hold = self.running.as_ref().filter(|r| r.session == session && r.target == *target);
+        let on = hold.is_some();
+        let mut mic = crate::ui::theme_icons::with_symbol(icon_button(target.mic_key(), "🎤"), crate::ui::theme_icons::MIC);
+        mic.size.w = fixed(36.0); mic.size.h = fixed(28.0);
+        mic.behave.tooltip = Some(if on { tr("Stop and insert") } else { tr("Dictate (or hold Space)") }.into_owned());
+        mic.style.fill = Some(if on {
+            Fills { normal: rustam_style::Role::Accent.color(), hover: Some(rustam_style::Role::Accent.color()), pressed: Some(rustam_style::Role::Accent.color()), disabled: None, selected: None }
+        } else {
+            Fills { normal: rustam_style::Role::Button.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None }
+        });
+        // The lit button is the accent's: its icon is dark on it, as it is light on the dark one.
+        if on && let Some(Kind::Leaf(Leaf::Image(icon))) = mic.children.first_mut().map(|c| &mut c.kind) { icon.tint = Some(rustam_style::Role::Panel.color()); }
+        let mut out = vec![mic];
+        if on {
+            let mut discard = icon_button(target.discard_key(), "×");
+            discard.size.w = fixed(28.0); discard.size.h = fixed(28.0); discard.flex.justify = Justify::Center;
+            discard.behave.tooltip = Some(tr("Discard dictation").into_owned());
+            out.push(discard);
+        }
+        out
+    }
+    /// The same buttons as a row under the panel's field.
+    pub(in crate::ui) fn button_row(&self, session: &str, target: &Target) -> Node {
+        let mut row = Node::new(target.field_key().child_text("tools"), Kind::Row);
+        row.size.w = fill(); row.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+        row.children = self.buttons(session, target);
+        row
+    }
     /// The field as the panel draws it: while the key is held in it, with the level line of what the microphone hears
     /// along its bottom edge, inside the field's padding, so nothing around it moves.
     pub(in crate::ui) fn with_meter(&self, session: &str, target: &Target, field: Node) -> Node {
@@ -211,6 +250,22 @@ impl super::Questions {
             Target::Own(n) => self.own.get_mut(session)?.field_mut(*n),
             Target::Draft => None,
         }
+    }
+    /// The field of question `q` of the shown session's set at place `k` (`--script`).
+    pub(super) fn target_of_answer(&self, k: usize, q: usize) -> Option<Target> {
+        let session = self.shown.as_deref()?;
+        Some(Target::Answer { set: self.list(session).get(k)?.set.id.clone(), question: q })
+    }
+    /// A dictation button of the session's panel: the place of its field, the field's target, and whether the key is the «×»
+    /// beside the button (else the button).
+    pub(super) fn mic_at(&self, session: &str, key: Key) -> Option<(Spot, Target, bool)> {
+        let answers = self.list(session).iter().enumerate().flat_map(|(k, s)| s.left().map(move |q| (Spot::Field(k, q), Target::Answer { set: s.set.id.clone(), question: q })));
+        let own = self.own_cards(session).iter().map(|c| (Spot::Own(c.n), Target::Own(c.n)));
+        answers.chain(own).find_map(|(spot, target)| {
+            if key == target.mic_key() { Some((spot, target, false)) }
+            else if key == target.discard_key() { Some((spot, target, true)) }
+            else { None }
+        })
     }
     pub(super) fn target_touch(&mut self, session: &str, target: &Target) {
         match target {
@@ -276,6 +331,35 @@ impl Ui {
     fn voice_type_space(&mut self, session: &str, target: &Target, cx: &mut Cx) {
         let Some(field) = self.voice_field(session, target) else { return };
         if field.key(SPACE, SPACE, Modifiers::default(), Some(" "), cx) { self.voice_touch(session, target); }
+    }
+    /// A press on the dictation button of a field of the panel (`Questions::mic_at`); `None` when `key` is not one.
+    pub(super) fn mic_click(&mut self, session: &str, key: Key, cx: &mut Cx) -> Option<bool> {
+        let (spot, target, discard) = self.questions.mic_at(session, key)?;
+        // The hold speaks into the button's field, which has the keyboard from now on (a second press finds it there).
+        if !discard { self.ask_focus(Some(spot)); }
+        self.voice_press(session, target, discard, cx);
+        Some(true)
+    }
+    /// The button of a field was pressed (the field has the keyboard): it starts a hold, the next press releases it (the
+    /// words are inserted when the service has said the last of them). A press while the last words are awaited changes
+    /// nothing; a press of the «×» discards the hold that speaks into this field.
+    pub(in crate::ui) fn voice_press(&mut self, session: &str, target: Target, discard: bool, cx: &mut Cx) {
+        let mine = self.questions.voice.running.as_ref().map(|r| (r.session == session && r.target == target, r.released));
+        match (discard, mine) {
+            (true, Some((true, _))) => self.voice_cancel(),
+            (true, _) => {}
+            (false, Some((true, released))) => if !released { self.voice_release(); },
+            // A hold into another field ends as the button's field begins its own.
+            (false, _) => { self.voice_cancel(); self.voice_begin(session, target, cx); }
+        }
+        self.rebuild(cx);
+    }
+    /// For `--script`: the click on the button of `target` (or on its «×»), by the key the real click has. False: no such
+    /// field or button drawn.
+    pub(super) fn script_mic(&mut self, target: Option<Target>, discard: bool, cx: &mut Cx) -> bool {
+        let Some(target) = target else { return false };
+        let key = if discard { target.discard_key() } else { target.mic_key() };
+        self.laid.get(key).is_some() && self.ask_click(key, cx).is_some()
     }
     /// For `--script`: a hold into `target` that opens no microphone and no connection (what it hears comes from the script).
     pub(in crate::ui) fn voice_hold_inert(&mut self, session: &str, target: Target, cx: &mut Cx) {

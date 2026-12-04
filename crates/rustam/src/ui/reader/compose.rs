@@ -57,9 +57,9 @@ impl Composer {
     }
     /// A press of the left button at the point `at` (device pixels inside the field's text, see `spot`; `logical`: the same in
     /// logical points of the window, to count the clicks): the text view's press (`ViewPointer::press`).
-    pub(super) fn press(&mut self, at: (i32, i32), width: i32, scale: u32, (logical, now, shift): ((f64, f64), Instant, bool), measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy) {
+    pub(super) fn press(&mut self, at: (i32, i32), width: i32, scale: u32, (logical, now, press): ((f64, f64), Instant, impl Into<super::Press>), measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy) {
         let (byte, rows) = self.spot(at, width, scale, measure);
-        self.pointer.press(&mut self.editor, (byte, &rows), logical, now, shift);
+        self.pointer.press(&mut self.editor, (byte, &rows), logical, now, press);
     }
     /// The pointer moved with the button held since a press in the field: the selection runs on to the unit under the pointer
     /// (`ViewPointer::drag`). True when the caret or the selection moved.

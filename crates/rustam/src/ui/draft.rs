@@ -74,8 +74,8 @@ pub(super) struct Drafts {
     /// The owner's height, logical points; 0 until the state file or a drag gives one.
     height: f32,
     fields: HashMap<String, LinesField>,
-    /// The edge held: the pointer's y and the height when it went down (logical points).
-    resize: Option<(f64, f32)>,
+    /// The edge held: the pointer's y where the drag started (device pixels) and the height then (logical points).
+    resize: Option<(i32, f32)>,
     sending: Option<Sending>,
 }
 impl Drafts {
@@ -257,7 +257,9 @@ impl Ui {
         let mut edge = Node::new(edge_key(), Kind::Row);
         edge.size.w = fill(); edge.size.h = fixed(EDGE_H);
         edge.style.fill = Some(Fills { normal: rustam_style::Role::Edge.color(), hover: Some(rustam_style::Role::Accent.color()), pressed: Some(rustam_style::Role::Accent.color()), disabled: None, selected: None });
-        edge.behave = Behave { hover: true, cursor: Cursor::ResizeVertical, tooltip: Some(tr("Drag to change the height of the draft editor").into_owned()), ..Behave::default() };
+        // A node only for dragging, as the dividers of the columns: the tree's drag moves it (`draft_drag_*`), for the
+        // pointer and for a finger alike (`touch.rs` takes such a node by its properties).
+        edge.behave = Behave { hover: true, drag: true, cursor: Cursor::ResizeVertical, tooltip: Some(tr("Drag to change the height of the draft editor").into_owned()), ..Behave::default() };
         panel.children.push(edge);
         let mut head = Node::new(head_key(), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(HEAD_H);
@@ -305,6 +307,8 @@ impl Ui {
             Some(t) if self.draft_box_has_text(t) => (trf("«{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)", &[&t.name]), true),
             Some(t) => (trf("Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide", &[&t.name]), true),
         };
+        // The dictation button first, so it keeps its place whatever the status line says; «×» while a hold runs.
+        if let Some(t) = &target { foot.children.extend(self.questions.voice_buttons(&t.session, &VoiceTarget::Draft)); }
         let mut line = text(panel_key().child_text("status"), status, rustam_style::Role::TextMuted.color(), 12.0, true);
         line.size.w = fill();
         foot.children.push(line);
@@ -320,11 +324,40 @@ impl Ui {
         let Some(target) = self.draft_target() else { return };
         if let Some(area) = self.drafts.fields.get(&target.session).and_then(|f| f.ime_area(&self.root, &self.laid, field_key(), self.state.scale120, cx)) { cx.ime(Some(area)); }
     }
+    /// The edge taken, moved, let go (the tree's drag, `apply`): the panel is as high as the pointer makes it, within what
+    /// the window leaves (`draft_height_now`); the height is written when the drag ends. `y` is in device pixels.
+    pub(super) fn draft_drag_start(&mut self, key: Key, y: i32) -> bool {
+        if key != edge_key() { return false; }
+        self.drafts.resize = Some((y, self.draft_height_now()));
+        true
+    }
+    pub(super) fn draft_drag_move(&mut self, y: i32) -> bool {
+        let Some((from, height)) = self.drafts.resize else { return false };
+        let dy = (from - y) as f32 * 120.0 / self.state.scale120.max(1) as f32;
+        let wanted = (height + dy).max(MIN_H);
+        if (wanted - self.drafts.height()).abs() < 0.5 { return false; }
+        self.drafts.height = wanted;
+        true
+    }
+    pub(super) fn draft_drag_end(&mut self) {
+        if self.drafts.resize.take().is_none() { return; }
+        self.drafts.height = self.draft_height_now();
+        let height = self.drafts.height;
+        self.write(|w| w.draft_height = Some(height));
+    }
     /// A click on the strip, the panel's head or its buttons.
     pub(super) fn draft_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         if key == strip_key() || key == head_key() { return Some(self.draft_toggle()); }
         if key == send_key() { return Some(self.draft_send(true, cx)); }
         if key == insert_key() { return Some(self.draft_send(false, cx)); }
+        let discard = key == VoiceTarget::Draft.discard_key();
+        if discard || key == VoiceTarget::Draft.mic_key() {
+            let session = self.draft_target()?.session;
+            // The hold speaks into the editor, which has the keyboard from now on.
+            if !discard { self.give_keys(Holder::Draft); }
+            self.voice_press(&session, VoiceTarget::Draft, discard, cx);
+            return Some(true);
+        }
         None
     }
     /// The pointer on the panel (its edge, its editor), the keys, the paste and the input method while the editor has the
@@ -344,32 +377,15 @@ impl Ui {
                     // terminal, a field, a layer), as with the terminal: a button or a blank place leaves the draft being typed.
                     return false;
                 }
-                if hits.contains(&edge_key()) && matches!(ev, InputEvent::PointerButton { button: 0x110, .. }) {
-                    self.drafts.resize = Some((*y, self.draft_height_now()));
-                    return true;
-                }
                 if !hits.contains(&field_key()) { return false; }
                 let Some(session) = session else { return true };
                 self.give_keys(Holder::Draft);
                 if let InputEvent::PointerButton { button: 0x110, .. } = ev {
-                    let (now, shift, scale) = (cx.now(), self.fields.shift(), self.state.scale120);
+                    let (now, shift, scale) = (cx.now(), self.press_kind(), self.state.scale120);
                     let (root, laid) = (&self.root, &self.laid);
                     if let Some(field) = self.drafts.fields.get_mut(&session) { field.press(root, laid, field_key(), p, (*x, *y), now, shift, scale, cx); }
                 }
                 self.rebuild(cx);
-                true
-            }
-            InputEvent::PointerMove { y, .. } if self.drafts.resize.is_some() => {
-                let Some((from, height)) = self.drafts.resize else { return true };
-                let wanted = (height + (from - *y) as f32).max(MIN_H);
-                if (wanted - self.drafts.height()).abs() >= 0.5 { self.drafts.height = wanted; self.rebuild(cx); }
-                true
-            }
-            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.drafts.resize.is_some() => {
-                self.drafts.resize = None;
-                self.drafts.height = self.draft_height_now();
-                let height = self.drafts.height;
-                self.write(|w| w.draft_height = Some(height));
                 true
             }
             InputEvent::PointerMove { x, y } if held => {
@@ -525,6 +541,11 @@ impl Ui {
                 self.voice_hold_inert(&target.session, VoiceTarget::Draft, cx);
                 true
             }
+            // The click on the editor's dictation button (or its «×»), by the key the real click has.
+            Step::Mic | Step::MicDiscard => {
+                let key = if step == Step::Mic { VoiceTarget::Draft.mic_key() } else { VoiceTarget::Draft.discard_key() };
+                self.laid.get(key).is_some() && self.draft_click(key, cx).is_some()
+            }
         };
         if changed { self.rebuild(cx) } else { (0, 0) }
     }
@@ -533,14 +554,17 @@ impl Ui {
 /// The steps of `--script`: `draft-toggle` (the strip's click), `draft TEXT` (the panel opens, the editor takes the keyboard
 /// and the text is put at the caret, `\n` a new line), `draft-lines N` (N long lines pasted), `draft-send`, `draft-insert`,
 /// `draft-height H` (logical points), `draft-voice-hold` (Space held in the editor with no microphone and no connection: what
-/// it hears comes from `ask-voice-heard`).
+/// it hears comes from `ask-voice-heard`), `draft-mic` and `draft-mic-discard` (a press on the editor's dictation button and
+/// on the «×» beside it; `ask-voice-inert` first opens no microphone).
 #[derive(Clone, Debug, PartialEq)]
-pub enum Step { Toggle, Type(String), Paste(String), Lines(usize), Send, Insert, Height(f32), VoiceHold }
+pub enum Step { Toggle, Type(String), Paste(String), Lines(usize), Send, Insert, Height(f32), VoiceHold, Mic, MicDiscard }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
     match part {
         "draft-toggle" => return Some(Ok(Step::Toggle)),
         "draft-voice-hold" => return Some(Ok(Step::VoiceHold)),
+        "draft-mic" => return Some(Ok(Step::Mic)),
+        "draft-mic-discard" => return Some(Ok(Step::MicDiscard)),
         "draft-send" => return Some(Ok(Step::Send)),
         "draft-insert" => return Some(Ok(Step::Insert)),
         _ => {}
@@ -671,6 +695,8 @@ mod tests {
         let before = rect(&r, panel_key()).h;
         r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
         r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        // the tree's drag: the first move past its threshold takes the edge, the next ones move it
+        r.ui.event(InputEvent::PointerMove { x, y: y - 10.0 }, &mut r.cx);
         r.ui.event(InputEvent::PointerMove { x, y: y - 100.0 }, &mut r.cx);
         r.ui.event(InputEvent::PointerButton { x, y: y - 100.0, button: 0x110, pressed: false }, &mut r.cx);
         assert_eq!(rect(&r, panel_key()).h, before + 100);
@@ -826,5 +852,44 @@ mod tests {
         r.ui.voice_mut().push(rustam_voice::Event::Done(Some("lost".into())), false);
         r.ui.take_voice(&mut r.cx);
         assert_eq!(saved(&r, "s1").as_deref(), Some("hello big world"), "its late words go nowhere");
+    }
+
+    /// The button in the panel's foot dictates without a key held: a press starts, the next inserts, the cross discards.
+    #[test]
+    fn the_button_in_the_drafts_foot_starts_a_hold_the_second_press_inserts_and_the_cross_discards() {
+        let (mut r, _) = window("draft-mic");
+        let log = r.ui.voice_mut().fake();
+        click(&mut r, strip_key());
+        type_in(&mut r, "hello");
+        let preview = |r: &Rig| r.ui.drafts.fields.get("s1").and_then(|f| f.editor.preedit().map(|(p, _)| p.to_owned()));
+        let (mic, cross) = (VoiceTarget::Draft.mic_key(), VoiceTarget::Draft.discard_key());
+        assert!(r.ui.laid.get(mic).is_some() && r.ui.laid.get(cross).is_none(), "the button is in the foot, its cross is not");
+        // The keyboard is somewhere else: the press puts it in the editor.
+        r.ui.give_keys(Holder::Window);
+        assert!(!r.ui.draft_keys());
+        click(&mut r, mic);
+        assert!(r.ui.draft_keys(), "the editor has the keyboard");
+        assert!(log.borrow().first().is_some_and(|l| l.starts_with("start")), "{:?}", log.borrow());
+        assert_eq!(preview(&r).as_deref(), Some("…"), "listening");
+        assert!(r.ui.laid.get(cross).is_some(), "the cross is drawn while it listens");
+        click(&mut r, mic);
+        assert!(log.borrow().contains(&"release".to_string()), "the second press releases it");
+        r.ui.voice_mut().push(rustam_voice::Event::Done(Some("big world".into())), false);
+        r.ui.take_voice(&mut r.cx);
+        assert_eq!((saved(&r, "s1").as_deref(), preview(&r)), (Some("hello big world"), None), "the words at the caret, kept");
+        assert!(r.ui.laid.get(cross).is_none());
+        click(&mut r, mic);
+        r.ui.voice_mut().push(rustam_voice::Event::Interim("gone".into()), false);
+        r.ui.take_voice(&mut r.cx);
+        click(&mut r, cross);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"), "the cross discards the hold");
+        assert_eq!((saved(&r, "s1").as_deref(), preview(&r)), (Some("hello big world"), None), "nothing is inserted");
+        assert!(r.ui.draft_keys(), "the editor keeps the keyboard");
+        for (text, step) in [("draft-mic", Step::Mic), ("draft-mic-discard", Step::MicDiscard)] { assert_eq!(parse_step(text), Some(Ok(step))); }
+        let before = log.borrow().len();
+        r.ui.run_script(ScriptAction::Draft(Step::Mic), &mut r.cx);
+        assert_eq!(log.borrow().len(), before + 1, "the script step is a press of the button");
+        r.ui.run_script(ScriptAction::Draft(Step::MicDiscard), &mut r.cx);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"));
     }
 }

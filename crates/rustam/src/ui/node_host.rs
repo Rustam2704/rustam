@@ -84,7 +84,7 @@ pub(super) fn open_menu_input(slot: &mut Option<Menu>, tree: &mut TreeState, lai
     if slot.is_none() { return MenuInput::default(); }
     match ev {
         InputEvent::Key { keysym, pressed, .. } => {
-            let changed = if *pressed && *keysym == ESC { slot.take().is_some() } else { *pressed && menu::scroll_by_key(tree, laid, *keysym, scale120) };
+            let changed = if *pressed && *keysym == ESC { slot.take().is_some() } else { *pressed && menu::scroll_by_key(tree, laid, *keysym, slot.as_ref().map_or(menu::ROW, Menu::row), scale120) };
             MenuInput { taken: true, changed }
         }
         InputEvent::Pasted { .. } | InputEvent::Preedit { .. } | InputEvent::Commit(_) => MenuInput { taken: true, changed: false },
@@ -126,8 +126,8 @@ impl Overlays<'_> {
         match ask {
             Ask::Toast(text) => self.toasts.push_with(text, false, None, now),
             Ask::Say(text) => self.toasts.push_with(text, false, None, now),
-            Ask::Menu { at, items } => {
-                show_menu(self.menu, self.tree, menu::term_menu(at, items));
+            Ask::Menu { at, over, items, finger } => {
+                show_menu(self.menu, self.tree, Menu { finger, ..menu::term_menu(at, over, items) });
                 self.route.grab = false;
                 true
             }
@@ -184,7 +184,8 @@ pub(super) struct Routed {
     /// The pointer went from the node to the tree (or under a menu or a popup): the node is told it left, as when the
     /// pointer leaves the window, so what it shows under the pointer (the slider's highlight) goes.
     pub left: bool,
-    /// A press or a finger's touch-down said where the keyboard goes now (`true`: the terminal).
+    /// A press said where the keyboard goes now (`true`: the terminal). A finger's touch says nothing here: its tap gives
+    /// the keyboard when the node has taken it as one (`Pane::take_tapped`).
     pub focus: Option<bool>,
 }
 
@@ -206,9 +207,11 @@ impl PointerRoute {
             }
             InputEvent::PointerLeave => std::mem::take(&mut self.over_term),
             InputEvent::Touch { id, phase, .. } => match phase {
+                // A finger's touch-down says nothing of the keyboard: it may be a scroll, which leaves the keyboard in
+                // the field that has it. The node tells a tap after it (`Pane::take_tapped`).
                 TouchPhase::Down => {
                     let inside = !modal && inside;
-                    if inside { if !self.touch_term.contains(id) { self.touch_term.push(*id); } focus = Some(true); }
+                    if inside && !self.touch_term.contains(id) { self.touch_term.push(*id); }
                     inside
                 }
                 TouchPhase::Move => self.touch_term.contains(id),
@@ -244,13 +247,14 @@ pub(super) fn point_of(ev: &InputEvent) -> Option<(f64, f64)> {
 /// The tree's outcome of an event of the pointer that is not the node's, at the event's point: a move, the leave (the
 /// tree forgets its hover and capture), the left and the right button (`since`: the time since the window started, for
 /// the double click), the wheel (`wheel`: its steps and pixels in the tree's device px of the scroll it reaches, by that
-/// scroll's key, `WheelStep::delta`). `None` for any other event; an outcome here names the pointer's shape.
-pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, wheel: impl FnMut(Key, (f64, f64), (f64, f64)) -> (i32, i32)) -> Option<Outcome> {
+/// scroll's key, `WheelStep::delta`). `finger`: the press is a finger's tap, which takes no scroll bar (`button_by`).
+/// `None` for any other event; an outcome here names the pointer's shape.
+pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, finger: bool, wheel: impl FnMut(Key, (f64, f64), (f64, f64)) -> (i32, i32)) -> Option<Outcome> {
     Some(match *ev {
         InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => tree.pointer_move(laid, device_point(x, y, scale120)),
         InputEvent::PointerLeave => tree.pointer_leave(laid),
         InputEvent::PointerButton { x, y, button, pressed } if button == LEFT || button == RIGHT => {
-            tree.button(laid, pressed, device_point(x, y, scale120), if button == LEFT { Button::Primary } else { Button::Secondary }, since)
+            tree.button_by(laid, pressed, device_point(x, y, scale120), if button == LEFT { Button::Primary } else { Button::Secondary }, since, finger)
         }
         InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
             let wheel = std::cell::RefCell::new(wheel);
@@ -373,14 +377,14 @@ mod tests {
     fn an_open_menu_takes_the_keys_esc_closes_it_and_a_right_press_outside_closes_it_and_goes_on() {
         let mut tree = TreeState::default();
         let mut slot = None;
-        show_menu(&mut slot, &mut tree, menu::term_menu((10, 10), vec![("Copy", MenuAct::Copy, true)]));
+        show_menu(&mut slot, &mut tree, menu::term_menu((10, 10), None, vec![("Copy", MenuAct::Copy, true)]));
         // a key other than Esc is the menu's and changes nothing; the input method's text is swallowed
         assert_eq!(open_menu_input(&mut slot, &mut tree, &Laid::default(), &key(0x61), 120), MenuInput { taken: true, changed: false });
         assert_eq!(open_menu_input(&mut slot, &mut tree, &Laid::default(), &InputEvent::Commit("a".into()), 120), MenuInput { taken: true, changed: false });
         assert!(slot.is_some());
         assert_eq!(open_menu_input(&mut slot, &mut tree, &Laid::default(), &key(ESC), 120), MenuInput { taken: true, changed: true });
         assert!(slot.is_none(), "Esc closes it");
-        show_menu(&mut slot, &mut tree, menu::term_menu((10, 10), vec![("Copy", MenuAct::Copy, true)]));
+        show_menu(&mut slot, &mut tree, menu::term_menu((10, 10), None, vec![("Copy", MenuAct::Copy, true)]));
         // nothing is laid out: the press is outside the menu
         let ev = InputEvent::PointerButton { x: 5.0, y: 5.0, button: RIGHT, pressed: true };
         assert_eq!(open_menu_input(&mut slot, &mut tree, &Laid::default(), &ev, 120), MenuInput { taken: false, changed: true });
@@ -396,6 +400,26 @@ mod tests {
     }
     fn button(x: f64, pressed: bool) -> InputEvent { InputEvent::PointerButton { x, y: 1.0, button: LEFT, pressed } }
     fn moved(x: f64) -> InputEvent { InputEvent::PointerMove { x, y: 1.0 } }
+    /// Decision for the session divider's terminal side (the window's side keeps its 12 pt reach, `touch.rs`,
+    /// `a_finger_near_a_divider_takes_it_sideways_scrolls_up_and_down_and_taps_the_row`): a finger that comes down inside the
+    /// terminal's rectangle, even 6 pt from the divider, is the terminal's from its Down until it lifts, wherever it moves, so
+    /// the divider is not taken from that side (the reach there is 0). A finger that came down outside is never the node's.
+    #[test]
+    fn a_finger_down_inside_the_terminal_next_to_the_divider_stays_the_terminals_when_it_goes_sideways() {
+        let touch = |id: i32, phase: TouchPhase, x: f64| InputEvent::Touch { id, phase, x, y: 400.0, time_ms: 0 };
+        let mut r = PointerRoute::default();
+        // the divider is at x = 0; the terminal lies right of it, so the Down 6 pt inside is the terminal's
+        assert!(r.route(&touch(0, TouchPhase::Down, 6.0), true, false).unwrap().node);
+        assert_eq!(r.touch_term, [0]);
+        // moved 40 pt sideways, across the divider's place: still the node's, the tree gets nothing
+        assert!(r.route(&touch(0, TouchPhase::Move, -34.0), false, false).unwrap().node);
+        assert!(r.route(&touch(0, TouchPhase::Up, -34.0), false, false).unwrap().node);
+        assert!(r.touch_term.is_empty(), "the lift lets it go");
+        // a finger that came down on the window's side (within its reach of the divider) is the window's all the way
+        assert!(!r.route(&touch(1, TouchPhase::Down, -6.0), false, false).unwrap().node);
+        assert!(r.touch_term.is_empty());
+        assert!(!r.route(&touch(1, TouchPhase::Move, 34.0), true, false).unwrap().node, "it does not become the node's on crossing");
+    }
     /// The one set of rules both windows route the pointer by: a held button keeps its side, an open menu takes the
     /// pointer, the node is told when the pointer leaves it for the tree, a finger is the node's from where it went down.
     #[test]
@@ -424,7 +448,7 @@ mod tests {
         // a finger that went down under an open menu is not the node's; one that went down inside is, wherever it moves
         let touch = |id, phase| InputEvent::Touch { id, phase, x: 1.0, y: 1.0, time_ms: 0 };
         assert!(!node(&mut r, &touch(1, TouchPhase::Down), true, true) && !node(&mut r, &touch(1, TouchPhase::Move), true, false));
-        assert_eq!(r.route(&touch(2, TouchPhase::Down), true, false).and_then(|r| r.focus), Some(true));
+        assert_eq!(r.route(&touch(2, TouchPhase::Down), true, false).map(|r| (r.node, r.focus)), Some((true, None)), "the touch-down takes no keyboard");
         assert!(node(&mut r, &touch(2, TouchPhase::Move), false, false) && node(&mut r, &touch(2, TouchPhase::Up), false, false));
         assert!(r.touch_term.is_empty());
         // the keyboard is not the route's
@@ -438,13 +462,13 @@ mod tests {
         let t0 = Instant::now();
         let mut o = Overlays { menu: &mut menu, toasts: &mut toasts, tree: &mut tree, route: &mut route, viewport: rustam_tree::SizePx { w: 800, h: 600 }, scale120: 120 };
         assert_eq!(o.click(menu::item_key(0), t0), None, "no menu, no item");
-        assert!(o.asked(Ask::Menu { at: (5, 5), items: vec![("Copy", MenuAct::Copy, false), ("Paste", MenuAct::Paste, true)] }, t0));
+        assert!(o.asked(Ask::Menu { at: (5, 5), over: None, items: vec![("Copy", MenuAct::Copy, false), ("Paste", MenuAct::Paste, true)], finger: false }, t0));
         assert!(!o.route.grab, "the press that asked for the menu is no longer the node's");
         assert_eq!(o.click(menu::item_key(0), t0), Some(Picked::Changed(false)), "a dimmed item without a reason does nothing");
         assert_eq!(o.click(Key::from_text("elsewhere"), t0), None);
         assert_eq!(o.click(menu::item_key(1), t0), Some(Picked::Chosen(Act::Term(MenuAct::Paste), Target::Terminal)));
         assert!(o.menu.is_none() && !o.dismiss(menu::menu_key()), "the chosen item closed the menu");
-        *o.menu = Some(Menu { anchor: Point { x: 0, y: 0 }, around: None, target: Target::Project(1), items: vec![menu::Item { label: "Delete…", act: None, danger: true, why: Some("Not now"), shown: None }], actions: false, sends: false, width: 220.0 });
+        *o.menu = Some(Menu { anchor: Point { x: 0, y: 0 }, around: None, target: Target::Project(1), items: vec![menu::Item { label: "Delete…", act: None, danger: true, why: Some("Not now"), shown: None }], actions: false, sends: false, width: 220.0, finger: false });
         assert_eq!(o.click(menu::item_key(0), t0), Some(Picked::Changed(true)));
         assert!(o.menu.is_some() && o.toasts.current() == Some(("Not now", false)), "the reason is a toast and the menu stays");
         assert_eq!(o.click(toast::toast_key(), t0), Some(Picked::Changed(true)));

@@ -47,6 +47,13 @@ pub(super) fn pos_of(editor: &Editor, byte: usize) -> Pos {
     }
     Pos { line: editor.lines().len().saturating_sub(1), col: editor.lines().last().map_or(0, |l| l.graphemes(true).count()) }
 }
+/// How a press of the left button takes a text: a click, counted with the clicks before it (one puts the caret, two take
+/// the word, three the line); a click with Shift held, which carries the selection there; or a finger held on the text,
+/// which takes the word under it at once and counts no click (`touch_text.rs`: it is no second click of anything).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum Press { Click, Shift, Word }
+/// A press of the pointer: with Shift held or not.
+impl From<bool> for Press { fn from(shift: bool) -> Self { if shift { Press::Shift } else { Press::Click } } }
 /// What a press in a field selects by, and the drag after it: characters (one click), words (two) or lines (three), as a
 /// text view of GTK does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,11 +79,12 @@ fn select_bytes(editor: &mut Editor, anchor: usize, caret: usize) {
 }
 impl FieldPointer {
     /// A press of the left button at the logical point `at` on the place `pos` of `editor`.
-    pub(in crate::ui) fn press(&mut self, editor: &mut Editor, pos: Pos, at: (f64, f64), now: Instant, shift: bool) {
-        let n = self.count(at, now);
+    pub(in crate::ui) fn press(&mut self, editor: &mut Editor, pos: Pos, at: (f64, f64), now: Instant, press: impl Into<Press>) {
+        let press = press.into();
+        let n = self.clicks(at, now, press);
         let full = editor.lines().join("\n");
         let byte = text_offset(editor.lines(), pos).min(full.len());
-        if n == 1 && shift {
+        if n == 1 && press == Press::Shift {
             // Shift: the selection runs from its other end (the anchor stays) to the place, and a drag goes on by characters.
             editor.set_caret(pos, true);
             let anchor = editor.selection().map_or(byte, |(a, b)| text_offset(editor.lines(), if a == pos { b } else { a }));
@@ -97,6 +105,11 @@ impl FieldPointer {
         self.last = Some((now, at, n));
         self.held = true;
         n
+    }
+    /// The clicks `press` makes (`count`); a finger's hold is the word's two at once, and the run of clicks is left as it
+    /// was. The button is held.
+    fn clicks(&mut self, at: (f64, f64), now: Instant, press: Press) -> u8 {
+        if press == Press::Word { self.held = true; 2 } else { self.count(at, now) }
     }
     /// The button is held since a press in the field.
     pub(in crate::ui) fn held(&self) -> bool { self.held }
@@ -145,11 +158,12 @@ impl ViewPointer {
     pub(in crate::ui) fn release(&mut self) -> bool { self.origin = None; self.clicks.release() }
     /// A press at the logical point `at` (to count the clicks) on the byte `byte` of `editor`'s joined text, whose lines on
     /// screen are `rows`.
-    pub(in crate::ui) fn press(&mut self, editor: &mut Editor, (byte, rows): (usize, &[(usize, usize)]), at: (f64, f64), now: Instant, shift: bool) {
+    pub(in crate::ui) fn press(&mut self, editor: &mut Editor, (byte, rows): (usize, &[(usize, usize)]), at: (f64, f64), now: Instant, press: impl Into<Press>) {
+        let press = press.into();
         let full = editor.lines().join("\n");
         let byte = byte.min(full.len());
-        let n = self.clicks.count(at, now);
-        if n == 1 && shift {
+        let n = self.clicks.clicks(at, now, press);
+        if n == 1 && press == Press::Shift {
             // Shift: the selection runs from its other end (the anchor stays) to the place, and a drag goes on by characters.
             let pos = pos_of(editor, byte);
             editor.set_caret(pos, true);

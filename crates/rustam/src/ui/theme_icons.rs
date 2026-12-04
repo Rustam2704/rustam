@@ -226,9 +226,12 @@ pub(super) fn recolour(pixmap: &mut Pixmap, color: [u8; 3]) {
 pub const FOLDER: &str = "rustam-folder-symbolic";
 pub const LINK: &str = "rustam-link-symbolic";
 pub const PIN: &str = "rustam-section-pinned";
-const OWN: [(&str, &[u8]); 3] = [
+/// The microphone of the dictation button of a text field (`ask/voice.rs`), drawn as the chain link is.
+pub const MIC: &str = "rustam-mic-symbolic";
+const OWN: [(&str, &[u8]); 4] = [
     (FOLDER, include_bytes!("../../assets/icons/folder.svg")),
     (LINK, include_bytes!("../../assets/icons/link.svg")),
+    (MIC, include_bytes!("../../assets/icons/mic.svg")),
     (PIN, include_bytes!("../../assets/icons/section-pinned.png")),
 ];
 /// The fold toggle of a column head that points to the start (the column hides): the old hub's drawn chevron

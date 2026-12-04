@@ -399,7 +399,7 @@ impl Ui {
         let Some(path) = self.picture_at(p) else { return false };
         self.gallery.menu = Some(path);
         let items = vec![item(tr_key("Copy image"), Act::CopyImage, true), item(tr_key("Copy path"), Act::CopyImagePath, true)];
-        self.show_menu(Menu { anchor: p, around: None, target: Target::Image, items, actions: false, sends: false, width: WIDTH });
+        self.show_menu(Menu { anchor: p, around: None, target: Target::Image, items, actions: false, sends: false, width: WIDTH, finger: false });
         self.rebuild(cx);
         true
     }
@@ -445,6 +445,13 @@ impl Ui {
             _ => false,
         };
         if changed { self.rebuild(cx); }
+        true
+    }
+    /// A finger's sideways swipe (`touch.rs`): the open viewer shows the next picture (`by` 1: a swipe to the left, as
+    /// Right) or the one before (-1, as Left). False when no viewer is open.
+    pub(super) fn gallery_swipe(&mut self, by: isize, cx: &mut Cx) -> bool {
+        if !self.gallery_is_open() { return false; }
+        if self.gallery.step(by) { self.rebuild(cx); }
         true
     }
     /// A click on the viewer (anywhere in it) closes it.

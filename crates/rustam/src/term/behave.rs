@@ -9,7 +9,7 @@ use rustam_inputbox::{self as inputbox, LaidRow, SelectBox};
 use rustam_keys::MouseMode;
 use rustam_openpath::Target;
 use rustam_term::{RowChar, SelectKind};
-use rustam_tree::Cursor;
+use rustam_tree::{Cursor, RectPx};
 
 use super::input::cell_at;
 use super::open::{Answer, Job, Opener, PathText, Search};
@@ -81,8 +81,11 @@ pub enum Ask {
     Toast(&'static str),
     /// A message of the window made at run time (its toast): "Nothing to open: …", a program that did not start.
     Say(String),
-    /// The context menu at a point (device pixels of the window): each item's label, act and whether it works.
-    Menu { at: (i32, i32), items: Vec<(&'static str, MenuAct, bool)> },
+    /// The context menu at a point (device pixels of the window): each item's label, act and whether it works. `over`:
+    /// the selection a finger made and lifted from (device pixels of the window) — the menu stands over it, pointing at
+    /// it, not at the point; `None` for the right button and a long touch on a blank cell. `finger`: a finger asked for
+    /// it (a long touch, the lift of its selection): the window makes its items a fingertip high (`Menu::finger`).
+    Menu { at: (i32, i32), over: Option<RectPx>, items: Vec<(&'static str, MenuAct, bool)>, finger: bool },
     /// More items for the node's context menu opened at `at`, when it is still open: the path's items, which come
     /// after the menu, with the worker's answer. A menu that closed, or another one, takes nothing.
     MenuMore { at: (i32, i32), items: Vec<(&'static str, MenuAct, bool)> },
@@ -784,7 +787,7 @@ impl Pane {
             return;
         }
         if menu {
-            self.context_menu_for(vec![PathText::plain(text)]);
+            self.context_menu_for(vec![PathText::plain(text)], None, false);
         } else {
             self.start_job(Job::Open(PathText::plain(text)));
         }
@@ -1017,7 +1020,7 @@ impl Pane {
                 let ((col, row), _) = self.cell_and_half(self.pointer);
                 if let Some(text) = self.pointer_target(row as u16, col as u16) {
                     self.drop_box_selection();
-                    self.context_menu_for(vec![text]);
+                    self.context_menu_for(vec![text], None, false);
                 }
                 true
             }
@@ -1046,29 +1049,41 @@ impl Pane {
 
     /// The menu at the pointer for the text under it, else the selected text. (original :429-487)
     pub(super) fn context_menu(&mut self) {
+        self.context_menu_placed(None, false);
+    }
+
+    /// `context_menu`, standing at `over` instead of the pointer when given: the point the menu is anchored at and the
+    /// box of the selection it points at (the menu of a finger lifted from its selection, `term/touch.rs`). `finger`: a
+    /// finger asks for it (`Ask::Menu`).
+    pub(super) fn context_menu_placed(&mut self, over: Option<((i32, i32), RectPx)>, finger: bool) {
         // any press takes the input box highlight away (:161-162); it is not a selection of the original
         self.drop_box_selection();
         let ((col, row), _) = self.cell_and_half(self.pointer);
         let selected = self.core.selection_text().map(|t| lines_without_indent(&t)).filter(|t| !t.is_empty());
         let texts = self.pointer_target(row as u16, col as u16).into_iter().chain(selected.map(PathText::plain)).collect();
-        self.context_menu_for(texts);
+        self.context_menu_for(texts, over, finger);
     }
 
     /// The menu at the pointer at once — Copy, Paste and Select all do not wait for the disk — and, for the first of
     /// `texts` that names a path or an address, the path's items later: the worker resolves the texts (the disk is its)
     /// and its answer adds them to this menu (`opened`). Each menu has its number: only the last one's answer counts.
-    fn context_menu_for(&mut self, texts: Vec<PathText>) {
-        let at = (self.pointer.0.round() as i32, self.pointer.1.round() as i32);
+    fn context_menu_for(&mut self, texts: Vec<PathText>, over: Option<((i32, i32), RectPx)>, finger: bool) {
+        let (at, over) = match over {
+            Some((at, rect)) => (at, Some(rect)),
+            None => ((self.pointer.0.round() as i32, self.pointer.1.round() as i32), None),
+        };
         self.local.menu_serial += 1;
         let serial = self.local.menu_serial;
         self.local.menu_target = None;
         self.local.asks.push(Ask::Menu {
             at,
+            over,
             items: vec![
                 (tr_key("Copy"), MenuAct::Copy, self.core.has_selection()),
                 (tr_key("Paste"), MenuAct::Paste, true),
                 (tr_key("Select all"), MenuAct::SelectAll, true),
             ],
+            finger,
         });
         if !texts.is_empty() {
             self.start_job(Job::Menu { at, serial, texts });
@@ -1222,6 +1237,32 @@ impl Pane {
         }
         self.unconsumed = true;
         true
+    }
+
+    /// A selection by words begins at the device point `at` — the one entry a finger's long touch makes, not a
+    /// synthetic double click (that would leave its count in `local.clicks` for the next press). The selection is the
+    /// terminal's own whatever the program asked of the mouse, as with Shift. `false`, and nothing selected, on a blank
+    /// cell. The click count and the press of the mouse (`local.left`) are not touched.
+    pub(super) fn select_word_at(&mut self, at: (f64, f64)) -> bool {
+        let ((col, row), half) = self.cell_and_half(at);
+        let (col, row) = (col as u16, row as u16);
+        let cells = self.core.row_cells(row);
+        let text = cells.iter().any(|c| c.width > 0 && col >= c.col && col < c.col + c.width && !c.c.is_whitespace());
+        if !text {
+            return false;
+        }
+        self.drop_box_selection();
+        self.core.select_start(row, col, half, SelectKind::Word);
+        self.unconsumed = true;
+        true
+    }
+
+    /// The selection's moving end goes to the device point `at`, kept to the rows on screen (a finger's drag: the
+    /// scroll past the edges is its own, by the frame, `term/touch.rs`). The selection's kind (words) is kept.
+    pub(super) fn select_end_at(&mut self, at: (f64, f64)) {
+        let ((col, row), half) = self.cell_and_half(at);
+        self.core.select_update(row as u16, col as u16, half);
+        self.unconsumed = true;
     }
 
     /// The pointer moved with the selecting button held. (selection by dragging; the history scrolls one line per

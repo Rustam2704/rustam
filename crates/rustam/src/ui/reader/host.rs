@@ -445,11 +445,12 @@ impl Host {
     /// A press of the left button at `point` (logical) on the place `spot` of the text (`shift`: the window's Shift, held
     /// with it, carries the selection there; `ctrl`: one click with Ctrl opens what it is on, `Ready::ctrl_click`). True when
     /// the selection changed.
-    pub(super) fn text_press(&mut self, spot: Spot, point: (f64, f64), now: Instant, (shift, ctrl): (bool, bool)) -> bool {
+    pub(super) fn text_press(&mut self, spot: Spot, point: (f64, f64), now: Instant, (press, ctrl): (Press, bool)) -> bool {
         let Some(ready) = self.ready_mut() else { return false };
-        let n = ready.count_click(now, spot.block, point);
+        // A finger's hold takes the word at once and is no click of a run (`Press::Word`).
+        let n = if press == Press::Word { 2 } else { ready.count_click(now, spot.block, point) };
         let before = ready.chosen;
-        ready.press(spot, n, shift);
+        ready.press(spot, n, press == Press::Shift);
         if ctrl { ready.press_with_ctrl(); }
         ready.chosen != before || ready.chosen.is_some_and(|(a, b)| a != b)
     }

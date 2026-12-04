@@ -92,7 +92,7 @@ pub(super) use self::page::least_row as bar_least_row;
 pub(super) use self::attach::{TermPictures, paste_dir};
 // The gallery's pictures are decoded and scaled as the composer's thumbnails are (`gallery.rs`).
 pub(super) use self::attach::{fit_in, is_image_file, shrink, thumbable};
-pub(super) use self::field::{FieldPointer, ViewPointer, field_pos, view_spot};
+pub(super) use self::field::{FieldPointer, Press, ViewPointer, field_pos, view_spot};
 pub(super) use self::select::{EDGE_STEP, display_rows, range_boxes, spot_in};
 // The read-only selection of a panel's texts finds its places and clicks as the conversation's (`read_select.rs`).
 pub(super) use self::select::{CLICK_SLOP, MULTI_CLICK, word_at};

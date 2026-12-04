@@ -381,15 +381,15 @@ impl LinesField {
     /// (Shift extends, two clicks select the word, three the line on screen; `logical`: the point in logical points, to count
     /// the clicks). True when the press was on the field.
     #[allow(clippy::too_many_arguments)]
-    pub fn press(&mut self, root: &Node, laid: &Laid, key: Key, p: Point, logical: (f64, f64), now: Instant, shift: bool, scale120: u32, cx: &Cx) -> bool {
-        self.press_by(root, laid, key, p, (logical, now, shift), scale120, |s: &str, st: &TextStyle| cx.measure_text(s, st))
+    pub fn press(&mut self, root: &Node, laid: &Laid, key: Key, p: Point, logical: (f64, f64), now: Instant, press: impl Into<super::reader::Press>, scale120: u32, cx: &Cx) -> bool {
+        self.press_by(root, laid, key, p, (logical, now, press), scale120, |s: &str, st: &TextStyle| cx.measure_text(s, st))
     }
     #[allow(clippy::too_many_arguments)]
-    fn press_by(&mut self, root: &Node, laid: &Laid, key: Key, p: Point, (logical, now, shift): ((f64, f64), Instant, bool), scale120: u32, measure: impl Fn(&str, &TextStyle) -> Size + Copy) -> bool {
+    fn press_by(&mut self, root: &Node, laid: &Laid, key: Key, p: Point, (logical, now, press): ((f64, f64), Instant, impl Into<super::reader::Press>), scale120: u32, measure: impl Fn(&str, &TextStyle) -> Size + Copy) -> bool {
         if !rustam_tree::hit(laid, p).contains(&key) { return false; }
         let Some((spec, inner)) = caret::laid_text(root, laid, text_key(key)) else { return false };
         let (byte, rows) = self.spot(spec, inner.w, scale120, measure, (p.x - inner.x, p.y - inner.y));
-        self.pointer.press(&mut self.editor, (byte, &rows), logical, now, shift);
+        self.pointer.press(&mut self.editor, (byte, &rows), logical, now, press);
         true
     }
     /// The pointer moved with the button held since a press on the field: the selection runs on to the unit under `p` (past

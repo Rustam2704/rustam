@@ -9,6 +9,7 @@ use super::*;
 use super::open::{Answer, Job, PathText};
 use crate::app::Board;
 use rustam_openpath::Target;
+use rustam_tree::RectPx;
 use crate::wl::input::TouchPhase;
 
 const RIGHT: u32 = 0x111;
@@ -72,7 +73,7 @@ type Items = Vec<(&'static str, MenuAct, bool)>;
 fn menu(p: &mut Pane) -> ((i32, i32), Items) {
     let asks = p.take_asks();
     let (at, base) = match asks.first() {
-        Some(Ask::Menu { at, items }) => (*at, items.clone()),
+        Some(Ask::Menu { at, items, .. }) => (*at, items.clone()),
         other => panic!("not a menu: {other:?}"),
     };
     assert_eq!(labels(&base)[1..], [("Paste", true), ("Select all", true)], "the menu at once has no path's items");
@@ -228,11 +229,13 @@ fn finger(phase: TouchPhase, at: (f64, f64), time_ms: u32) -> InputEvent {
     InputEvent::Touch { id: 0, phase, x: at.0, y: at.1, time_ms }
 }
 
+/// A long touch on a blank cell opens the terminal's menu at once, at the point, as the right button there; its lift is
+/// no click and no scroll.
 #[test]
-fn a_long_touch_opens_the_menu_and_its_lift_is_no_click() {
+fn a_long_touch_on_a_blank_cell_opens_the_menu_and_its_lift_is_no_click() {
     let (mut p, mut cx) = live(40, 6);
     out(&mut p, &mut cx, b"see /tmp/a.rs now");
-    let at = pt(&p, 6, 0);
+    let at = pt(&p, 30, 0);
     p.event(finger(TouchPhase::Down, at, 1000), &mut cx);
     let due = cx.take_timer().expect("the one-shot time is asked for");
     assert_eq!(due, cx.now() + LONG_PRESS, "counted from the time of the pass the finger went down in");
@@ -240,15 +243,62 @@ fn a_long_touch_opens_the_menu_and_its_lift_is_no_click() {
     assert!(p.take_asks().is_empty(), "not yet");
     assert_eq!(cx.take_timer(), Some(due), "and asked for again");
     p.timer(due, &mut cx);
-    assert_eq!(answer_menu(&mut p, Some(target("/tmp/a.rs")))[0].text, "/tmp/a.rs", "the same menu as the right button there");
-    let (point, items) = menu(&mut p);
-    assert_eq!(point, (at.0 as i32, at.1 as i32));
-    assert_eq!(items[0].0, "Open");
+    assert!(!p.core.has_selection(), "nothing to select there");
+    let asks = p.take_asks();
+    assert!(matches!(asks.as_slice(), [Ask::Menu { at: point, over: None, finger: true, .. }] if *point == (at.0 as i32, at.1 as i32)), "{asks:?}");
     assert!(cx.take_timer().is_none(), "the time is spent");
     p.event(finger(TouchPhase::Move, (at.0 + 30.0, at.1 + 30.0), 1600), &mut cx);
     p.event(finger(TouchPhase::Up, (at.0 + 30.0, at.1 + 30.0), 1700), &mut cx);
     assert_eq!(inputs(&mut p), 0, "neither a click nor a scroll");
-    assert!(p.touch.fling.is_none() && p.core.display_offset() == 0 && p.take_asks().is_empty());
+    assert!(p.touch.fling.is_none() && p.core.display_offset() == 0 && p.take_asks().is_empty() && !p.take_tapped());
+}
+
+/// A long touch on a word selects the word by the one entry "select by words at the point" (the click count stays
+/// clean: the next click is a single one), even when the program has the mouse; the finger that goes on carries the
+/// selection by words; its lift opens the menu over the selection (anchored at the middle of its top edge, `over` its
+/// box), with the path's items of the word it held, and gives the selection to PRIMARY.
+#[test]
+fn a_long_touch_on_a_word_selects_it_the_drag_extends_by_words_and_the_lift_opens_the_menu_over_it() {
+    let (mut p, mut cx) = live(40, 6);
+    out(&mut p, &mut cx, b"see /tmp/a.rs now\r\nand more words here\x1b[?1000h");
+    sent(&mut p).clear();
+    let m = p.glyphs.metrics();
+    let at = pt(&p, 6, 0);
+    p.event(finger(TouchPhase::Down, at, 1000), &mut cx);
+    let due = cx.take_timer().unwrap();
+    p.timer(due, &mut cx);
+    assert!(p.take_asks().is_empty(), "no menu while the finger holds");
+    assert_eq!(p.core.selection_text().as_deref(), Some("/tmp/a.rs"), "the word under the finger");
+    assert!(p.local.clicks.is_none(), "no click was counted");
+    assert_eq!(inputs(&mut p), 0, "the program with the mouse got nothing");
+    // the finger moves on into the next line's second word: the selection grows by whole words
+    let to = pt(&p, 5, 1);
+    p.event(finger(TouchPhase::Move, to, 1600), &mut cx);
+    assert_eq!(p.core.selection_text().as_deref(), Some("/tmp/a.rs now\nand more"));
+    p.event(finger(TouchPhase::Up, to, 1700), &mut cx);
+    assert_eq!(inputs(&mut p), 0, "the lift is no click");
+    assert!(!p.take_tapped(), "and does not ask for the keyboard");
+    assert_eq!(cx.take_copies(), vec![(Board::Primary, "/tmp/a.rs now\nand more".to_string())]);
+    let asks = p.take_asks();
+    let Some(Ask::Menu { at: point, over: Some(over), items, finger: true }) = asks.first() else { panic!("{asks:?}") };
+    let (w, h) = (m.cell_w as i32, m.cell_h as i32);
+    assert_eq!(*over, RectPx { x: 0, y: 0, w: 40 * w, h: 2 * h }, "two rows: the box of the whole rows");
+    assert_eq!(*point, (20 * w, 0), "the middle of its top edge");
+    assert_eq!(items[0], ("Copy", MenuAct::Copy, true));
+    assert_eq!(answer_menu(&mut p, None)[0].text, "/tmp/a.rs", "the path's items are of the word the finger held");
+    // one word on one row: its own box
+    let (mut p, mut cx) = live(40, 6);
+    out(&mut p, &mut cx, b"see /tmp/a.rs now");
+    p.event(finger(TouchPhase::Down, pt(&p, 15, 0), 3000), &mut cx);
+    let due = cx.take_timer().unwrap();
+    p.timer(due, &mut cx);
+    p.event(finger(TouchPhase::Up, pt(&p, 15, 0), 3600), &mut cx);
+    let asks = p.take_asks();
+    assert!(matches!(asks.first(), Some(Ask::Menu { over: Some(r), .. }) if *r == RectPx { x: 14 * w, y: 0, w: 3 * w, h }), "{asks:?}");
+    // the next click there is a single one: a click leaves no selection
+    button(&mut p, &mut cx, (15, 0), 0x110, true);
+    button(&mut p, &mut cx, (15, 0), 0x110, false);
+    assert!(!p.core.has_selection(), "one click, not the third of a triple");
 }
 
 #[test]

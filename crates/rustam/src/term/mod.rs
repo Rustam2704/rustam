@@ -612,6 +612,9 @@ impl Pane {
     /// The owner selects all the terminal holds (tests of the chat panel's mark).
     #[cfg(test)]
     pub(crate) fn select_all_for_tests(&mut self) { self.core.select_all(); }
+    /// A touch on the window outside the terminal: the terminal's glide stops, as at its own touch (one touch stops
+    /// whatever glides).
+    pub fn stop_glide(&mut self) { self.stop_fling(); }
     /// Lines `first..=last` of `all_lines` brought into the view and marked (`TermCore::show_lines`), drawn at once.
     /// False when there is no such line.
     pub fn show_lines(&mut self, first: usize, last: usize, cx: &mut Cx) -> bool {
