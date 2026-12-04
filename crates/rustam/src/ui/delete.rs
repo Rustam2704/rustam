@@ -331,14 +331,17 @@ pub enum Step {
     OpenProject,
     /// `delete-open session N`: the question of the row N of the selected project's sessions (the menu's "Delete…").
     OpenSession(usize),
+    /// `delete-open marked`: the question of «Delete N…» for the ticked rows opens to be seen (`multisel.rs`).
+    OpenMarked,
 }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let words: Vec<&str> = part.split_whitespace().collect();
     Some(match words.as_slice() {
         ["overview-delete"] => Ok(Step::Overview),
         ["delete-open", "project"] => Ok(Step::OpenProject),
+        ["delete-open", "marked"] => Ok(Step::OpenMarked),
         ["delete-open", "session", n] => n.parse().map(Step::OpenSession).map_err(|_| format!("invalid session number: {n}")),
-        ["delete-open", ..] => Err(format!("delete-open project | session N: {part}")),
+        ["delete-open", ..] => Err(format!("delete-open project | session N | marked: {part}")),
         _ => return None,
     })
 }
@@ -348,6 +351,7 @@ impl Ui {
         let changed = match step {
             Step::Overview => self.ask_delete_project(project, false, cx),
             Step::OpenProject => self.ask_delete_project(project, true, cx),
+            Step::OpenMarked => { self.ask_delete_marked(cx); true }
             Step::OpenSession(n) => match self.model.sessions.iter().filter(|s| s.project_id == project).nth(n).map(|s| s.id) {
                 Some(row) => { self.ask_delete(Target::Session(row), cx); true }
                 None => false,
