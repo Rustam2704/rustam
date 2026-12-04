@@ -328,10 +328,17 @@ fn pointer(menu: &Menu, viewport: SizePx, scale120: u32) -> Option<Pointer> {
     let (_, node) = menu.around?;
     let size = size(menu, viewport, scale120);
     let (arrow_w, arrow_h) = (px(ARROW_W, scale120), px(ARROW_H, scale120));
-    let tall = size.h + arrow_h;
+    // The terminal's menu over a finger's selection is decided for all the items it may get (`TERM_ITEMS`), so the
+    // path's items that come later do not move it to the other side; it stands above the selection first, as the touch
+    // menus of text do (the finger is under it), and under it when there is no room above.
+    let terminal = menu.target == Target::Terminal;
+    let h = if terminal { px(rows_height(menu.items.len().max(TERM_ITEMS), viewport, scale120), scale120) } else { size.h };
+    let tall = h + arrow_h;
     let below = node.y + node.h + tall <= viewport.h;
     let above = node.y - tall >= 0;
-    let side = if below || !above { Side::Below } else { Side::Above };
+    let side = if terminal {
+        if above || !below { Side::Above } else { Side::Below }
+    } else if below || !above { Side::Below } else { Side::Above };
     let middle = node.x + node.w / 2;
     let x = (middle - size.w / 2).clamp(0, (viewport.w - size.w).max(0));
     let corner = px(8.0, scale120);
@@ -437,10 +444,16 @@ pub fn scroll_by_key(tree: &mut TreeState, laid: &Laid, keysym: u32, scale120: u
 }
 /// The terminal node's menu at the point `at` (device pixels of the window) with the items the node gave
 /// (`term::Ask::Menu`). Every window that shows the node makes it here: `Ui` and the window of `--attach` (`attached.rs`).
-pub fn term_menu(at: (i32, i32), items: Vec<(&'static str, crate::term::MenuAct, bool)>) -> Menu {
+/// `over`: the selection a finger lifted from — the menu stands over it with its arrow pointing at it, as a menu opened
+/// from a node (`Menu::around`, under the key `selection_key`, which no node of the tree has, so nothing is lit), and
+/// under it only when there is no room above.
+pub fn term_menu(at: (i32, i32), over: Option<RectPx>, items: Vec<(&'static str, crate::term::MenuAct, bool)>) -> Menu {
     let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
-    Menu { anchor: Point { x: at.0, y: at.1 }, around: None, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH }
+    let around = over.map(|rect| (selection_key(), rect));
+    Menu { anchor: Point { x: at.0, y: at.1 }, around, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH }
 }
+/// The key the terminal's menu over a selection is opened from (`term_menu`): not a node of the tree.
+fn selection_key() -> Key { menu_key().child_text("term-selection") }
 /// The most items the terminal's menu gets: Copy, Paste, Select all, and the path's three that may come later.
 const TERM_ITEMS: usize = 6;
 /// The side of its point the terminal's menu stands on: below, or above when the menu with all the items it may get
@@ -459,7 +472,8 @@ pub fn add_term_items(menu: &mut Menu, at: (i32, i32), items: Vec<(&'static str,
     let grown = menu.items.iter().any(|it| it.act == Some(Act::Term(crate::term::MenuAct::Open)));
     if menu.target != Target::Terminal || menu.anchor != (Point { x: at.0, y: at.1 }) || grown { return false; }
     let group = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works));
-    match term_side(menu, viewport, scale120) {
+    // over a selection the side is the arrow's (`pointer`), else the point's
+    match pointer(menu, viewport, scale120).map_or_else(|| term_side(menu, viewport, scale120), |p| p.side) {
         Side::Above => { menu.items.splice(0..0, group); }
         _ => menu.items.extend(group),
     }
@@ -845,18 +859,53 @@ mod tests {
         let base = || vec![("Copy", M::Copy, false), ("Paste", M::Paste, true), ("Select all", M::SelectAll, true)];
         let path = || vec![("Open", M::Open, true), ("Show in file manager", M::ShowLocation, true), ("Copy path", M::CopyPath, true)];
         let names = |m: &Menu| m.items.iter().map(|i| i.label).collect::<Vec<_>>();
-        let mut under = term_menu((100, 50), base());
+        let mut under = term_menu((100, 50), None, base());
         assert_eq!(term_side(&under, viewport, 120), Side::Below);
         assert!(!add_term_items(&mut under, (100, 51), path(), viewport, 120), "another menu's answer");
         assert!(add_term_items(&mut under, (100, 50), path(), viewport, 120));
         assert_eq!(names(&under), ["Copy", "Paste", "Select all", "Open", "Show in file manager", "Copy path"]);
         assert!(!add_term_items(&mut under, (100, 50), path(), viewport, 120), "once");
         // 3 rows would fit under y 480, the 6 rows of the grown menu do not: it stands above from the start
-        let mut over = term_menu((100, 480), base());
+        let mut over = term_menu((100, 480), None, base());
         assert_eq!(term_side(&over, viewport, 120), Side::Above);
         assert!(add_term_items(&mut over, (100, 480), path(), viewport, 120));
         assert_eq!(names(&over), ["Open", "Show in file manager", "Copy path", "Copy", "Paste", "Select all"]);
         assert_eq!(term_side(&over, viewport, 120), Side::Above, "the grown menu stays on its side");
+    }
+    /// The terminal's menu over a finger's selection stands above the selection, its arrow pointing at the selection's
+    /// middle, decided for the grown menu at once (the path's items join before Copy, away from the selection); with no
+    /// room above for the grown menu it stands under the selection and the path's items join after Select all. Its key
+    /// lights nothing and the item rows of the open menu lie above the selection in the window's layout.
+    #[test]
+    fn the_terminals_menu_over_a_fingers_selection_stands_above_it_and_points_at_it() {
+        use crate::term::MenuAct as M;
+        let viewport = SizePx { w: 800, h: 600 };
+        let base = || vec![("Copy", M::Copy, true), ("Paste", M::Paste, true), ("Select all", M::SelectAll, true)];
+        let path = || vec![("Open", M::Open, true), ("Show in file manager", M::ShowLocation, true), ("Copy path", M::CopyPath, true)];
+        let names = |m: &Menu| m.items.iter().map(|i| i.label).collect::<Vec<_>>();
+        let sel = RectPx { x: 200, y: 400, w: 60, h: 20 };
+        let mut menu = term_menu((230, 400), Some(sel), base());
+        let p = pointer(&menu, viewport, 120).expect("an arrow at the selection");
+        assert_eq!(p.side, Side::Above);
+        let w = size(&menu, viewport, 120).w;
+        assert_eq!(p.arrow_x, 230 - (230 - w / 2) - px(ARROW_W, 120) / 2, "under the selection's middle");
+        assert!(add_term_items(&mut menu, (230, 400), path(), viewport, 120));
+        assert_eq!(names(&menu), ["Open", "Show in file manager", "Copy path", "Copy", "Paste", "Select all"]);
+        assert_eq!(pointer(&menu, viewport, 120).map(|p| p.side), Some(Side::Above), "the grown menu stays above");
+        // a selection at the top of the window: no room above for six rows, so under it
+        let top = RectPx { x: 200, y: 60, w: 60, h: 20 };
+        let mut menu = term_menu((230, 60), Some(top), base());
+        assert_eq!(pointer(&menu, viewport, 120).map(|p| p.side), Some(Side::Below));
+        assert!(add_term_items(&mut menu, (230, 60), path(), viewport, 120));
+        assert_eq!(names(&menu), ["Copy", "Paste", "Select all", "Open", "Show in file manager", "Copy path"]);
+        // laid out in a window: the items stand above the selection, nothing of the tree is lit by its key
+        let (mut ui, mut cx, t) = with_term();
+        let sel = RectPx { x: t.x + 100, y: t.y + 200, w: 60, h: 20 };
+        ui.pane_asked(crate::term::Ask::Menu { at: (sel.x + 30, sel.y), over: Some(sel), items: base() }, &mut cx);
+        let body = ui.laid.get(body_key()).expect("the menu is laid out").rect;
+        assert!(body.bottom() <= sel.y, "above the selection: {body:?} {sel:?}");
+        let arrow = ui.laid.get(menu_key().child_text("arrow")).expect("the arrow").rect;
+        assert!(arrow.bottom() <= sel.y + 1 && arrow.x <= sel.x + 30 && arrow.right() >= sel.x + 30, "pointing at it: {arrow:?}");
     }
     fn rows(r: &Rig) -> usize { (0..16).filter(|k| r.ui.laid.get(item_key(*k)).is_some()).count() }
     #[test]
@@ -1061,7 +1110,7 @@ mod tests {
         let (m, arrow) = (menu_rect(&r), r.ui.laid.get(menu_key().child_text("arrow")).expect("the arrow").rect);
         assert!(m.bottom() <= bottom.1.y && arrow.bottom() == bottom.1.y, "above the row, the arrow at its bottom: {m:?} {arrow:?} {:?}", bottom.1);
         let viewport = SizePx { w: 1000, h: 800 };
-        assert_eq!(pointer(&term_menu((500, 300), vec![("Copy", crate::term::MenuAct::Copy, true)]), viewport, 120), None, "no arrow on the terminal's menu");
+        assert_eq!(pointer(&term_menu((500, 300), None, vec![("Copy", crate::term::MenuAct::Copy, true)]), viewport, 120), None, "no arrow on the terminal's menu");
     }
     /// The row's own drawn fill in the window's tree is its hover colour (it is lit).
     fn fill_of(r: &Rig, key: Key) -> bool {
@@ -1074,7 +1123,7 @@ mod tests {
     #[test]
     fn the_terminals_menu_is_centred_under_the_point_and_the_readers_starts_at_it() {
         let viewport = SizePx { w: 1000, h: 800 };
-        let mut menu = term_menu((500, 300), vec![("Copy", crate::term::MenuAct::Copy, true)]);
+        let mut menu = term_menu((500, 300), None, vec![("Copy", crate::term::MenuAct::Copy, true)]);
         let w = size(&menu, viewport, 120).w;
         assert!(matches!(anchor(&menu, viewport, 120), Anchor::Point(p) if p == Point { x: 500 - w / 2, y: 300 }));
         menu.target = Target::Reader;
@@ -1623,6 +1672,31 @@ mod tests {
         assert_eq!(term_labels(&ui).len(), 3);
         ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Up, x: at.0, y: at.1, time_ms: 900 }, &mut cx);
         assert!(ui.menu.is_some() && ui.route.touch_term.is_empty());
+    }
+    /// A finger in the terminal takes the keyboard only by a tap: its touch-down and a scroll leave it in the draft's
+    /// editor (dictation and typing there go on), a tap gives it to the terminal as a press inside it does.
+    #[test]
+    fn only_a_tap_in_the_terminal_takes_the_keyboard_a_scroll_leaves_it_in_the_draft() {
+        use crate::ui::Holder;
+        use crate::wl::input::TouchPhase;
+        let (mut ui, mut cx, _) = with_term();
+        let lines: String = (0..200).map(|i| format!("line{i}\r\n")).collect();
+        ui.run_script(ScriptAction::TermText(lines), &mut cx);
+        for step in parse_script("draft-toggle").unwrap() { ui.run_script(step, &mut cx); }
+        assert_eq!(ui.keys, Holder::Draft, "the draft's editor has the keyboard");
+        let t = ui.laid.get(crate::ui::view::TERM_VIEW).expect("the terminal beside the draft").rect;
+        let touch = |ui: &mut Ui, cx: &mut Cx, phase, y: f64, time_ms| ui.event(InputEvent::Touch { id: 4, phase, x: f64::from(t.x + 80), y, time_ms }, cx);
+        let y = f64::from(t.y + 40);
+        touch(&mut ui, &mut cx, TouchPhase::Down, y, 100);
+        assert_eq!(ui.keys, Holder::Draft, "the touch-down takes nothing");
+        touch(&mut ui, &mut cx, TouchPhase::Move, y + 60.0, 116);
+        touch(&mut ui, &mut cx, TouchPhase::Move, y + 120.0, 132);
+        touch(&mut ui, &mut cx, TouchPhase::Up, y + 120.0, 300);
+        assert!(ui.pane.as_ref().is_some_and(|open| open.pane.view_offset() > 0), "it scrolled");
+        assert_eq!(ui.keys, Holder::Draft, "a scroll leaves the keyboard in the draft");
+        ui.event(InputEvent::Touch { id: 5, phase: TouchPhase::Down, x: f64::from(t.x + 80), y, time_ms: 2000 }, &mut cx);
+        ui.event(InputEvent::Touch { id: 5, phase: TouchPhase::Up, x: f64::from(t.x + 80), y, time_ms: 2080 }, &mut cx);
+        assert_eq!(ui.keys, Holder::Terminal, "a tap gives it to the terminal");
     }
     #[test]
     /// A term the node drops (here a finger lifted before its long touch; a held trough let go is the same path,

@@ -296,6 +296,21 @@ mod tests {
         assert!(!Fling::start(90.0, t0).unwrap().moving_at(t0), "a slow glide is all tail");
     }
 
+    /// A glide moves noticeably from its lift until its speed falls to `MOVING` (`TAU · ln(|v0| / MOVING)`), whichever its
+    /// direction; after that, and for a glide that starts slower, it is the tail.
+    #[test]
+    fn a_glide_is_moving_until_its_speed_falls_to_the_threshold() {
+        let t0 = Instant::now();
+        for v in [2000.0, -2000.0] {
+            let f = Fling::start(v, t0).unwrap();
+            let turn = TAU * (2000.0_f64 / MOVING).ln();
+            assert!(f.moving_at(t0) && f.moving_at(t0 + Duration::from_secs_f64(turn - 0.01)), "{v}");
+            assert!(!f.moving_at(t0 + Duration::from_secs_f64(turn + 0.01)), "{v}: the tail");
+            assert!(!f.moving_at(f.done_at()));
+        }
+        assert!(!Fling::start(MOVING * 0.9, t0).unwrap().moving_at(t0), "a slow glide is a tail from the start");
+    }
+
     /// `reach` is the inverse of `offset`: at the moment it gives the glide has covered the distance, a hair before
     /// it has not; past the whole path there is no such moment. `done_at` is the moment `done` turns true.
     #[test]

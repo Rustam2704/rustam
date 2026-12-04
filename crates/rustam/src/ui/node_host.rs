@@ -126,8 +126,8 @@ impl Overlays<'_> {
         match ask {
             Ask::Toast(text) => self.toasts.push_with(text, false, None, now),
             Ask::Say(text) => self.toasts.push_with(text, false, None, now),
-            Ask::Menu { at, items } => {
-                show_menu(self.menu, self.tree, menu::term_menu(at, items));
+            Ask::Menu { at, over, items } => {
+                show_menu(self.menu, self.tree, menu::term_menu(at, over, items));
                 self.route.grab = false;
                 true
             }
@@ -184,7 +184,8 @@ pub(super) struct Routed {
     /// The pointer went from the node to the tree (or under a menu or a popup): the node is told it left, as when the
     /// pointer leaves the window, so what it shows under the pointer (the slider's highlight) goes.
     pub left: bool,
-    /// A press or a finger's touch-down said where the keyboard goes now (`true`: the terminal).
+    /// A press said where the keyboard goes now (`true`: the terminal). A finger's touch says nothing here: its tap gives
+    /// the keyboard when the node has taken it as one (`Pane::take_tapped`).
     pub focus: Option<bool>,
 }
 
@@ -206,9 +207,11 @@ impl PointerRoute {
             }
             InputEvent::PointerLeave => std::mem::take(&mut self.over_term),
             InputEvent::Touch { id, phase, .. } => match phase {
+                // A finger's touch-down says nothing of the keyboard: it may be a scroll, which leaves the keyboard in
+                // the field that has it. The node tells a tap after it (`Pane::take_tapped`).
                 TouchPhase::Down => {
                     let inside = !modal && inside;
-                    if inside { if !self.touch_term.contains(id) { self.touch_term.push(*id); } focus = Some(true); }
+                    if inside && !self.touch_term.contains(id) { self.touch_term.push(*id); }
                     inside
                 }
                 TouchPhase::Move => self.touch_term.contains(id),
@@ -373,14 +376,14 @@ mod tests {
     fn an_open_menu_takes_the_keys_esc_closes_it_and_a_right_press_outside_closes_it_and_goes_on() {
         let mut tree = TreeState::default();
         let mut slot = None;
-        show_menu(&mut slot, &mut tree, menu::term_menu((10, 10), vec![("Copy", MenuAct::Copy, true)]));
+        show_menu(&mut slot, &mut tree, menu::term_menu((10, 10), None, vec![("Copy", MenuAct::Copy, true)]));
         // a key other than Esc is the menu's and changes nothing; the input method's text is swallowed
         assert_eq!(open_menu_input(&mut slot, &mut tree, &Laid::default(), &key(0x61), 120), MenuInput { taken: true, changed: false });
         assert_eq!(open_menu_input(&mut slot, &mut tree, &Laid::default(), &InputEvent::Commit("a".into()), 120), MenuInput { taken: true, changed: false });
         assert!(slot.is_some());
         assert_eq!(open_menu_input(&mut slot, &mut tree, &Laid::default(), &key(ESC), 120), MenuInput { taken: true, changed: true });
         assert!(slot.is_none(), "Esc closes it");
-        show_menu(&mut slot, &mut tree, menu::term_menu((10, 10), vec![("Copy", MenuAct::Copy, true)]));
+        show_menu(&mut slot, &mut tree, menu::term_menu((10, 10), None, vec![("Copy", MenuAct::Copy, true)]));
         // nothing is laid out: the press is outside the menu
         let ev = InputEvent::PointerButton { x: 5.0, y: 5.0, button: RIGHT, pressed: true };
         assert_eq!(open_menu_input(&mut slot, &mut tree, &Laid::default(), &ev, 120), MenuInput { taken: false, changed: true });
@@ -424,7 +427,7 @@ mod tests {
         // a finger that went down under an open menu is not the node's; one that went down inside is, wherever it moves
         let touch = |id, phase| InputEvent::Touch { id, phase, x: 1.0, y: 1.0, time_ms: 0 };
         assert!(!node(&mut r, &touch(1, TouchPhase::Down), true, true) && !node(&mut r, &touch(1, TouchPhase::Move), true, false));
-        assert_eq!(r.route(&touch(2, TouchPhase::Down), true, false).and_then(|r| r.focus), Some(true));
+        assert_eq!(r.route(&touch(2, TouchPhase::Down), true, false).map(|r| (r.node, r.focus)), Some((true, None)), "the touch-down takes no keyboard");
         assert!(node(&mut r, &touch(2, TouchPhase::Move), false, false) && node(&mut r, &touch(2, TouchPhase::Up), false, false));
         assert!(r.touch_term.is_empty());
         // the keyboard is not the route's
@@ -438,7 +441,7 @@ mod tests {
         let t0 = Instant::now();
         let mut o = Overlays { menu: &mut menu, toasts: &mut toasts, tree: &mut tree, route: &mut route, viewport: rustam_tree::SizePx { w: 800, h: 600 }, scale120: 120 };
         assert_eq!(o.click(menu::item_key(0), t0), None, "no menu, no item");
-        assert!(o.asked(Ask::Menu { at: (5, 5), items: vec![("Copy", MenuAct::Copy, false), ("Paste", MenuAct::Paste, true)] }, t0));
+        assert!(o.asked(Ask::Menu { at: (5, 5), over: None, items: vec![("Copy", MenuAct::Copy, false), ("Paste", MenuAct::Paste, true)] }, t0));
         assert!(!o.route.grab, "the press that asked for the menu is no longer the node's");
         assert_eq!(o.click(menu::item_key(0), t0), Some(Picked::Changed(false)), "a dimmed item without a reason does nothing");
         assert_eq!(o.click(Key::from_text("elsewhere"), t0), None);
