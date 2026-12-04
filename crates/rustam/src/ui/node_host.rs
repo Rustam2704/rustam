@@ -247,13 +247,14 @@ pub(super) fn point_of(ev: &InputEvent) -> Option<(f64, f64)> {
 /// The tree's outcome of an event of the pointer that is not the node's, at the event's point: a move, the leave (the
 /// tree forgets its hover and capture), the left and the right button (`since`: the time since the window started, for
 /// the double click), the wheel (`wheel`: its steps and pixels in the tree's device px of the scroll it reaches, by that
-/// scroll's key, `WheelStep::delta`). `None` for any other event; an outcome here names the pointer's shape.
-pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, wheel: impl FnMut(Key, (f64, f64), (f64, f64)) -> (i32, i32)) -> Option<Outcome> {
+/// scroll's key, `WheelStep::delta`). `finger`: the press is a finger's tap, which takes no scroll bar (`button_by`).
+/// `None` for any other event; an outcome here names the pointer's shape.
+pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, finger: bool, wheel: impl FnMut(Key, (f64, f64), (f64, f64)) -> (i32, i32)) -> Option<Outcome> {
     Some(match *ev {
         InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => tree.pointer_move(laid, device_point(x, y, scale120)),
         InputEvent::PointerLeave => tree.pointer_leave(laid),
         InputEvent::PointerButton { x, y, button, pressed } if button == LEFT || button == RIGHT => {
-            tree.button(laid, pressed, device_point(x, y, scale120), if button == LEFT { Button::Primary } else { Button::Secondary }, since)
+            tree.button_by(laid, pressed, device_point(x, y, scale120), if button == LEFT { Button::Primary } else { Button::Secondary }, since, finger)
         }
         InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
             let wheel = std::cell::RefCell::new(wheel);

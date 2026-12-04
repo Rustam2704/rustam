@@ -435,6 +435,35 @@ mod tests {
     }
     /// A lane shorter than the shortest thumb: the thumb is the whole lane, and its drag moves nothing (no travel, never a
     /// negative one).
+    /// The bar is the pointer's: a press made by a finger takes neither the thumb nor the track (no page of scroll), the
+    /// pointer's press on the same places does.
+    #[test]
+    fn a_fingers_press_on_the_track_or_the_thumb_takes_nothing() {
+        let root = tree_of(100, 300.0);
+        let t0 = Instant::now();
+        let wide = |state: &mut TreeState| {
+            let mut laid = lay(&root, state);
+            bars_frame(state, &mut laid, 120, t0);
+            state.bars_pointer(&laid, Some(Point { x: 195, y: 20 }), 120, t0);
+            lay(&root, state)
+        };
+        let mut state = TreeState::default();
+        let laid = wide(&mut state);
+        let thumb = laid.get(scroll_key().service(2)).unwrap().rect;
+        let track = Point { x: 195, y: thumb.bottom() + 5 };
+        state.button_by(&laid, true, track, Button::Primary, Duration::ZERO, true);
+        state.button_by(&laid, false, track, Button::Primary, Duration::ZERO, true);
+        assert!(state.scroll.get(&scroll_key()).is_none_or(|o| o.y == 0), "no page of scroll for a finger");
+        state.button_by(&laid, true, Point { x: 195, y: thumb.y + 5 }, Button::Primary, Duration::ZERO, true);
+        assert_eq!(state.held_bar(), None, "no thumb in a finger's hand");
+        state.button_by(&laid, false, Point { x: 195, y: thumb.y + 5 }, Button::Primary, Duration::ZERO, true);
+        // the pointer's press there scrolls a page
+        let mut state = TreeState::default();
+        let laid = wide(&mut state);
+        state.button(&laid, true, track, Button::Primary, Duration::ZERO);
+        assert_eq!(state.scroll[&scroll_key()].y, 300, "a page for the pointer");
+    }
+
     #[test]
     fn a_lane_shorter_than_the_shortest_thumb_is_all_thumb() {
         let root = tree(20);

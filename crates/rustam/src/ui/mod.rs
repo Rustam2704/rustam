@@ -1141,8 +1141,9 @@ impl Ui {
         if routed.is_some_and(|r| r.left) { self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx)); }
         // The events whose outcome the tree computes at the pointer's place, and so names its shape (the leave: the
         // gestures held were let go in `event`, the tree forgets its hover and capture).
+        let finger = self.by_finger();
         let (wheel_step, look, pane) = (&mut self.wheel_step, &self.settings.look, self.pane.as_ref().map(|open| &open.pane));
-        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
+        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), finger, |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);
@@ -1178,7 +1179,10 @@ impl Ui {
     /// The pointer's part for the scroll bars: a move over a list shows its bar, near its edge swells it (a new width of
     /// what takes the pointer: the tree is laid out again); what changed of the bars is marked.
     fn bars_pointer(&mut self, ev: &InputEvent, cx: &mut Cx) {
-        if node_host::bars_pointer(&mut self.state.tree, &self.laid, ev, self.state.scale120, cx.now()) {
+        // The bars are a pointer's thing: a finger's move or press neither shows a bar nor swells it (its leave still lets
+        // a swollen one go).
+        let by_finger = self.by_finger() &&!matches!(ev, InputEvent::PointerLeave);
+        if !by_finger && node_host::bars_pointer(&mut self.state.tree, &self.laid, ev, self.state.scale120, cx.now()) {
             self.rebuild(cx);
         } else {
             node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
