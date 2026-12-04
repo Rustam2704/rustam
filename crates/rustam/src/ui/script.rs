@@ -553,12 +553,12 @@ impl Ui {
             ScriptAction::AccountMenu => if self.open_account_menu(cx.now()) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Search(text) => self.script_search(&text, cx),
             ScriptAction::SearchPick(n) => self.script_search_pick(n, cx),
-            ScriptAction::DelegatesToggle => { self.state.delegates_open = !self.state.delegates_open; self.rebuild(cx) }
+            ScriptAction::DelegatesToggle => { self.state.delegates_open = !self.state.delegates_open; self.marks_follow_model(); self.rebuild(cx) }
             ScriptAction::SearchDelegates => self.script_search_delegates(cx),
             ScriptAction::DragPinned(from, to) => self.script_drag(reorder::List::Pinned, from, to, cx),
             ScriptAction::DragOpen(from, to) => self.script_drag(reorder::List::Open, from, to, cx),
-            ScriptAction::SessionsToggle => { self.state.sessions_open = !self.state.sessions_open; self.rebuild(cx) }
-            ScriptAction::OpenToggle => { self.state.open_folded = !self.state.open_folded; self.rebuild(cx) }
+            ScriptAction::SessionsToggle => { self.state.sessions_open = !self.state.sessions_open; self.marks_follow_model(); self.rebuild(cx) }
+            ScriptAction::OpenToggle => { self.state.open_folded = !self.state.open_folded; self.marks_follow_model(); self.rebuild(cx) }
             ScriptAction::Wait(_) => (0, 0),
             ScriptAction::Touch(phase, at) => { self.script_touch(phase, at, cx); (0, 0) }
             ScriptAction::Pointer(step, x, y) => {

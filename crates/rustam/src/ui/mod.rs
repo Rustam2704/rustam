@@ -262,6 +262,8 @@ impl Ui {
         else if key == view::sessions_header_key() { self.state.sessions_open = !self.state.sessions_open; }
         else if key == view::open_header_key() { self.state.open_folded = !self.state.open_folded; }
         else { return None; }
+        // A row under a section folded now is not listed any more: it leaves the set of ticked rows.
+        self.marks_follow_model();
         Some(true)
     }
 }

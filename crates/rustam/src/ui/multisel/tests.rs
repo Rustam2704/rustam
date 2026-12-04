@@ -136,6 +136,25 @@ fn a_row_that_left_the_list_leaves_the_set_with_the_new_model() {
     assert_eq!(ticked(&r), vec![4, 6]);
 }
 
+/// A section folded away takes its ticked rows out of the set, at the fold itself; a row scrolled out of view stays in it.
+#[test]
+fn folding_a_section_takes_its_rows_out_of_the_set() {
+    let mut r = window("ms-fold");
+    run(&mut r, "ctrl-click-session 1;ctrl-click-session 2;ctrl-click-session 4;ctrl-click-session 5");
+    assert_eq!(ticked(&r), vec![4, 5, 7, 8]);
+    run(&mut r, "sessions-toggle");
+    assert_eq!(ticked(&r), vec![4, 5],"the saved rows went with their fold");
+    run(&mut r, "open-toggle");
+    assert!(ticked(&r).is_empty(), "the open rows went with theirs");
+    run(&mut r, "open-toggle;sessions-toggle");
+    assert!(ticked(&r).is_empty(), "unfolding does not bring them back");
+    // by the click on the header, as the owner folds
+    run(&mut r, "ctrl-click-session 1;ctrl-click-session 4");
+    assert_eq!(ticked(&r), vec![4, 7]);
+    assert_eq!(r.ui.click_toggle(super::super::view::sessions_header_key()), Some(true));
+    assert_eq!(ticked(&r), vec![4]);
+}
+
 /// The right button on a ticked row of a set of two or more opens the menu of the set: "Close N sessions" with N the open tabs
 /// among them (no item without one), and the red "Delete N…". A row outside the set lets it go and opens its own menu; a set
 /// of one row keeps its row's own menu.
