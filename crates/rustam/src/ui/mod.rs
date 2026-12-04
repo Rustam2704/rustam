@@ -67,6 +67,7 @@ mod tooltip;
 #[cfg(test)]
 pub(crate) mod test_dir;
 mod touch;
+mod touch_text;
 pub mod tray;
 mod usage;
 mod card_screen;
@@ -859,6 +860,8 @@ impl Ui {
                 Action::DismissOverlay(id) if id == bar::more_branch_key() => changed |= std::mem::take(&mut self.state.bar_more),
                 // The first owner in `CLICK_OWNERS` that knows the key takes the click.
                 Action::Click(key) | Action::DoubleClick(key) => {
+                    #[cfg(test)]
+                    self.touch.clicks.push(self.by_finger());
                     // An item of the list «⋯» opens is its button's click, and the list closes with it (`fold.rs`).
                     if key != bar::more_key() { changed |= std::mem::take(&mut self.state.bar_more); }
                     if let Some(done) = CLICK_OWNERS.iter().find_map(|owner| owner(self, key, cx)) {
@@ -866,7 +869,7 @@ impl Ui {
                     }
                 }
                 // A row taken in the hand is dimmed in its list at once (`reorder`, the old hub's `drag-source`).
-                Action::DragStart(key, point) => if self.reorder_start(key, point) { changed = true; } else if self.ask_drag_start(key, point.x) {} else {
+                Action::DragStart(key, point) => if self.reorder_start(key, point) { changed = true; } else if self.ask_drag_start(key, point.x) || self.draft_drag_start(key, point.y) {} else {
                     let side = if key == Key::from_text("project-divider") { Some(Side::Projects) } else if key == Key::from_text("session-divider") { Some(Side::Sessions) } else { None };
                     // The drag starts from the column as shown (narrowed in a narrow window), where the divider stands.
                     let shown = self.state.shown_columns();
@@ -877,6 +880,7 @@ impl Ui {
                 Action::DragMove(point) => {
                     changed |= self.reorder_move(point);
                     changed |= self.ask_drag_move(point.x);
+                    changed |= self.draft_drag_move(point.y);
                     if let Some(drag) = self.drag.as_mut() { drag.to = Some((point.x, drag.to.map_or(cx.now(), |(_, at)| at))); }
                 }
                 // The result is written once, here: the working copy in `ViewState` was the owner while the pointer held the divider.
@@ -885,6 +889,7 @@ impl Ui {
                 Action::DragEnd(_) => {
                     changed |= self.reorder_end(cx);
                     changed |= self.drag_apply();
+                    self.draft_drag_end();
                     if self.drag.take().is_some() | self.ask_drag_end() { self.persist_columns(); }
                 }
                 Action::Scrolled(key, _) => {
@@ -1093,6 +1098,9 @@ impl Ui {
         // rectangle, a held button on its side, a finger where it went down; a press decides where the keyboard goes.
         let inside = node_host::point_of(&ev).is_some_and(|(x, y)| self.in_term(x, y));
         let routed = self.route.route(&ev, inside, menu);
+        // A finger that comes down in the terminal ends the glide of the window's lists too (the window's own finger ends
+        // the terminal's, `touch.rs`): one touch stops whatever glides.
+        if let InputEvent::Touch { phase: crate::wl::input::TouchPhase::Down, .. } = ev && routed.is_some_and(|r| r.node) { self.touch.stop_glide(); }
         // A press inside the terminal gives it the keyboard. A press outside it takes the keyboard from it only where the
         // pressed thing takes the keyboard itself (a field, the reports' text, a layer: the places above and `keyboard.rs`);
         // a button, a toggle, a divider, a bar, a list row or a blank place leaves it where it was, so the next key goes on

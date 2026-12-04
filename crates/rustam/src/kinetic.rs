@@ -15,6 +15,9 @@ const START_MIN: f64 = 50.0;
 const STOP_BELOW: f64 = 20.0;
 /// Decay time of the speed (s): `v(t) = v0 * e^(-t / TAU)`.
 const TAU: f64 = 0.325;
+/// Faster than this (points per second) the glide is plainly moving: a touch that stops it was meant to stop it, not to
+/// tap what lies under it. Slower is the glide's tail (about the last half second), where a tap is a tap.
+const MOVING: f64 = 100.0;
 
 /// Collects the speed from the finger's latest moves along one axis.
 pub struct Tracker {
@@ -102,6 +105,17 @@ impl Fling {
     /// The distance covered by `now`, from the lift. Depends only on the time, not on earlier calls.
     pub fn offset(&self, now: Instant) -> f64 {
         self.v0 * TAU * (1.0 - (-self.secs(now) / TAU).exp())
+    }
+
+    /// The speed at `now` (points per second, the glide's own sign).
+    pub fn speed(&self, now: Instant) -> f64 {
+        self.v0 * (-self.secs(now) / TAU).exp()
+    }
+
+    /// The glide still moves plainly at `now` (faster than [`MOVING`]): a touch that comes down now stops it and clicks
+    /// nothing; in the tail of the glide a touch is an ordinary tap.
+    pub fn moving_at(&self, now: Instant) -> bool {
+        !self.done(now) && self.speed(now).abs() > MOVING
     }
 
     /// The speed has fallen below 20 points per second.
@@ -266,6 +280,20 @@ mod tests {
         let _ = (f.offset(a), f.done(a), f.offset(t0 + Duration::from_millis(400)));
         assert_eq!(f.offset(b), g.offset(b));
         assert_eq!(f.offset(a), g.offset(a));
+    }
+
+    /// A glide moves plainly while its speed is above `MOVING` and not in its tail: from 3000 points per second it does
+    /// for `TAU · ln(30)` ≈ 1.1 s.
+    #[test]
+    fn a_glide_moves_plainly_until_its_tail() {
+        let t0 = Instant::now();
+        for v in [3000.0, -3000.0] {
+            let f = Fling::start(v, t0).unwrap();
+            assert!(f.moving_at(t0) && f.moving_at(t0 + Duration::from_millis(1000)));
+            assert!(!f.moving_at(t0 + Duration::from_millis(1150)), "the tail");
+            assert!(!f.moving_at(f.done_at()));
+        }
+        assert!(!Fling::start(90.0, t0).unwrap().moving_at(t0), "a slow glide is all tail");
     }
 
     /// `reach` is the inverse of `offset`: at the moment it gives the glide has covered the distance, a hair before

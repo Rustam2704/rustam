@@ -450,6 +450,13 @@ impl Ui {
         if changed { self.rebuild(cx); }
         true
     }
+    /// A finger's sideways swipe (`touch.rs`): the open viewer shows the next picture (`by` 1: a swipe to the left, as
+    /// Right) or the one before (-1, as Left). False when no viewer is open.
+    pub(super) fn gallery_swipe(&mut self, by: isize, cx: &mut Cx) -> bool {
+        if !self.gallery_is_open() { return false; }
+        if self.gallery.step(by) { self.rebuild(cx); }
+        true
+    }
     /// A click on the viewer (anywhere in it) closes it.
     pub(super) fn gallery_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let viewer = viewer_key();

@@ -357,6 +357,34 @@ impl TreeState {
     pub fn pointer_on_node(&mut self, point: Option<Point>) {
         self.pointer = point;
     }
+    /// Only the look of a press: the clickable node at `point` is drawn pressed, and nothing else happens — no press is
+    /// held (its release clicks nothing), no focus moves, no overlay is dismissed. A finger that stands still may yet
+    /// become a scroll; its tap is the pointer's own press and release at the lift. Nothing while a real press is held.
+    pub fn show_pressed(&mut self, laid: &Laid, point: Point) -> Outcome {
+        let mut out = Outcome::default();
+        if self.down.is_some() || self.capture.is_some() {
+            return out;
+        }
+        let chain = hit(laid, point);
+        let Some(item) = active(laid, &chain, |i| i.behave.click) else { return out };
+        if self.pressed != Some(item.key) {
+            let old = self.pressed.and_then(|k| laid.get(k)).is_some_and(Item::fill_pressed_changes);
+            self.pressed = Some(item.key);
+            out.changed = old || item.fill_pressed_changes();
+        }
+        out
+    }
+    /// The look of a press `show_pressed` gave goes (a real press keeps its own).
+    pub fn drop_shown_pressed(&mut self, laid: &Laid) -> Outcome {
+        let mut out = Outcome::default();
+        if self.down.is_some() {
+            return out;
+        }
+        if let Some(key) = self.pressed.take() {
+            out.changed = laid.get(key).is_some_and(Item::fill_pressed_changes);
+        }
+        out
+    }
     pub fn pointer_leave(&mut self, laid: &Laid) -> Outcome {
         let changed = self
             .hover

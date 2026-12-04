@@ -75,8 +75,8 @@ pub(super) struct Drafts {
     /// The owner's height, logical points; 0 until the state file or a drag gives one.
     height: f32,
     fields: HashMap<String, LinesField>,
-    /// The edge held: the pointer's y and the height when it went down (logical points).
-    resize: Option<(f64, f32)>,
+    /// The edge held: the pointer's y where the drag started (device pixels) and the height then (logical points).
+    resize: Option<(i32, f32)>,
     sending: Option<Sending>,
 }
 impl Drafts {
@@ -258,7 +258,9 @@ impl Ui {
         let mut edge = Node::new(edge_key(), Kind::Row);
         edge.size.w = fill(); edge.size.h = fixed(EDGE_H);
         edge.style.fill = Some(Fills { normal: EDGE, hover: Some(ACCENT), pressed: Some(ACCENT), disabled: None, selected: None });
-        edge.behave = Behave { hover: true, cursor: Cursor::ResizeVertical, tooltip: Some(tr("Drag to change the height of the draft editor").into_owned()), ..Behave::default() };
+        // A node only for dragging, as the dividers of the columns: the tree's drag moves it (`draft_drag_*`), for the
+        // pointer and for a finger alike (`touch.rs` takes such a node by its properties).
+        edge.behave = Behave { hover: true, drag: true, cursor: Cursor::ResizeVertical, tooltip: Some(tr("Drag to change the height of the draft editor").into_owned()), ..Behave::default() };
         panel.children.push(edge);
         let mut head = Node::new(head_key(), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(HEAD_H);
@@ -321,6 +323,27 @@ impl Ui {
         let Some(target) = self.draft_target() else { return };
         if let Some(area) = self.drafts.fields.get(&target.session).and_then(|f| f.ime_area(&self.root, &self.laid, field_key(), self.state.scale120, cx)) { cx.ime(Some(area)); }
     }
+    /// The edge taken, moved, let go (the tree's drag, `apply`): the panel is as high as the pointer makes it, within what
+    /// the window leaves (`draft_height_now`); the height is written when the drag ends. `y` is in device pixels.
+    pub(super) fn draft_drag_start(&mut self, key: Key, y: i32) -> bool {
+        if key != edge_key() { return false; }
+        self.drafts.resize = Some((y, self.draft_height_now()));
+        true
+    }
+    pub(super) fn draft_drag_move(&mut self, y: i32) -> bool {
+        let Some((from, height)) = self.drafts.resize else { return false };
+        let dy = (from - y) as f32 * 120.0 / self.state.scale120.max(1) as f32;
+        let wanted = (height + dy).max(MIN_H);
+        if (wanted - self.drafts.height()).abs() < 0.5 { return false; }
+        self.drafts.height = wanted;
+        true
+    }
+    pub(super) fn draft_drag_end(&mut self) {
+        if self.drafts.resize.take().is_none() { return; }
+        self.drafts.height = self.draft_height_now();
+        let height = self.drafts.height;
+        self.write(|w| w.draft_height = Some(height));
+    }
     /// A click on the strip, the panel's head or its buttons.
     pub(super) fn draft_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         if key == strip_key() || key == head_key() { return Some(self.draft_toggle()); }
@@ -345,10 +368,6 @@ impl Ui {
                     // terminal, a field, a layer), as with the terminal: a button or a blank place leaves the draft being typed.
                     return false;
                 }
-                if hits.contains(&edge_key()) && matches!(ev, InputEvent::PointerButton { button: 0x110, .. }) {
-                    self.drafts.resize = Some((*y, self.draft_height_now()));
-                    return true;
-                }
                 if !hits.contains(&field_key()) { return false; }
                 let Some(session) = session else { return true };
                 self.give_keys(Holder::Draft);
@@ -358,19 +377,6 @@ impl Ui {
                     if let Some(field) = self.drafts.fields.get_mut(&session) { field.press(root, laid, field_key(), p, (*x, *y), now, shift, scale, cx); }
                 }
                 self.rebuild(cx);
-                true
-            }
-            InputEvent::PointerMove { y, .. } if self.drafts.resize.is_some() => {
-                let Some((from, height)) = self.drafts.resize else { return true };
-                let wanted = (height + (from - *y) as f32).max(MIN_H);
-                if (wanted - self.drafts.height()).abs() >= 0.5 { self.drafts.height = wanted; self.rebuild(cx); }
-                true
-            }
-            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.drafts.resize.is_some() => {
-                self.drafts.resize = None;
-                self.drafts.height = self.draft_height_now();
-                let height = self.drafts.height;
-                self.write(|w| w.draft_height = Some(height));
                 true
             }
             InputEvent::PointerMove { x, y } if held => {
@@ -672,6 +678,8 @@ mod tests {
         let before = rect(&r, panel_key()).h;
         r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
         r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        // the tree's drag: the first move past its threshold takes the edge, the next ones move it
+        r.ui.event(InputEvent::PointerMove { x, y: y - 10.0 }, &mut r.cx);
         r.ui.event(InputEvent::PointerMove { x, y: y - 100.0 }, &mut r.cx);
         r.ui.event(InputEvent::PointerButton { x, y: y - 100.0, button: 0x110, pressed: false }, &mut r.cx);
         assert_eq!(rect(&r, panel_key()).h, before + 100);

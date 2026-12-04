@@ -17,7 +17,7 @@
 //!   node to node, and for `BROWSE` after the last one went because the pointer left its node.
 use std::time::{Duration, Instant};
 use rustam_tree::{Anchor, Behave, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
-use crate::wl::input::InputEvent;
+use crate::wl::input::{InputEvent, TouchPhase};
 use super::text::rgba;
 use super::widgets::{TEXT, fixed, text};
 
@@ -29,6 +29,8 @@ pub const DELAY: Duration = Duration::from_millis(500);
 pub const BROWSE: Duration = Duration::from_millis(500);
 /// The box of the cursor under the pointer (logical px): the plate goes below it.
 const CURSOR: f32 = 20.0;
+/// How far a finger's pad reaches from its point (logical px): a tooltip shown by a finger stands clear of it.
+const FINGER: f32 = 28.0;
 const PAD_X: f32 = 8.0;
 const PAD_Y: f32 = 5.0;
 
@@ -44,7 +46,8 @@ const SIZE: f32 = 12.0;
 /// The measured plate (device px): its width, and the width its text wraps at (`None`: one line is narrow enough).
 #[derive(Clone, Copy, Default)]
 struct Fit { plate_w: i32, wrap_px: Option<i32> }
-struct Target { key: Key, text: String, point: Point, due: Option<Instant>, fit: Fit }
+/// `finger`: shown by a finger held on the node (`Tip::held`): it stands above the finger, which covers what is below it.
+struct Target { key: Key, text: String, point: Point, due: Option<Instant>, fit: Fit, finger: bool }
 
 #[derive(Default)]
 pub struct Tip {
@@ -76,7 +79,7 @@ impl Tip {
         if let Some(t) = self.target.as_mut().filter(|t| t.key == key) {
             if t.due.is_some() {
                 // Still waiting: the pointer has not rested yet.
-                *t = Target { key, text, point, due: Some(now + DELAY), fit: Fit::default() };
+                *t = Target { key, text, point, due: Some(now + DELAY), fit: Fit::default(), finger: false };
                 return false;
             }
             // Shown: it stays where it is; a new text of the same node is drawn.
@@ -87,7 +90,7 @@ impl Tip {
         let was_shown = self.is_shown();
         let at_once = was_shown || self.browse_until.is_some_and(|until| now < until);
         self.browse_until = None;
-        self.target = Some(Target { key, text, point, due: (!at_once).then_some(now + DELAY), fit: Fit::default() });
+        self.target = Some(Target { key, text, point, due: (!at_once).then_some(now + DELAY), fit: Fit::default(), finger: false });
         was_shown || at_once
     }
     /// A new layout under a still pointer at `point`, which now lies over the tooltip `under`. The tooltip of the node that
@@ -105,6 +108,15 @@ impl Tip {
         if shown { self.browse_until = Some(now + BROWSE); }
         self.target = None;
         shown
+    }
+    /// A finger held on the node (`Ui::touch_timer`, the hold of a node with neither text nor a menu): its tooltip shows at
+    /// once above the finger at `point` and stays until the next input (no time of its own: the next touch, the pointer,
+    /// a key or the wheel take it away, `tip_event`). True when the screen changed.
+    pub fn held(&mut self, key: Key, text: String, point: Point) -> bool {
+        self.quiet = None;
+        self.browse_until = None;
+        self.target = Some(Target { key, text, point, due: None, fit: Fit::default(), finger: true });
+        true
     }
     /// The node whose tooltip waits or is shown.
     fn key(&self) -> Option<Key> { self.target.as_ref().map(|t| t.key) }
@@ -160,8 +172,14 @@ impl Tip {
             label.size.w = fixed(px as f32 * 120.0 / scale120.max(1) as f32);
         }
         n.children.push(label);
-        let cursor = RectPx { x: t.point.x - t.fit.plate_w / 2, y: t.point.y, w: 0, h: logical_px(CURSOR, scale120) };
-        n.overlay = Some(Overlay { anchor: Anchor::Rect(cursor), min_width_of_anchor: false, prefer: Side::Below, modal: false });
+        // A finger's: above the pad of the finger (it hides what is below its point), below it when there is no room above.
+        let (cursor, prefer) = if t.finger {
+            let pad = logical_px(FINGER, scale120);
+            (RectPx { x: t.point.x - t.fit.plate_w / 2, y: t.point.y - pad, w: 0, h: 2 * pad }, Side::Above)
+        } else {
+            (RectPx { x: t.point.x - t.fit.plate_w / 2, y: t.point.y, w: 0, h: logical_px(CURSOR, scale120) }, Side::Below)
+        };
+        n.overlay = Some(Overlay { anchor: Anchor::Rect(cursor), min_width_of_anchor: false, prefer, modal: false });
         Some(n)
     }
 }
@@ -181,7 +199,9 @@ impl super::Ui {
             InputEvent::Key { pressed: true, .. } => { let quiet = self.tip.key(); self.tip.dismiss(quiet) }
             // The pointer is nowhere the tree can light or a layout can show a tooltip at (`relaid_pointer`) until it moves
             // again; the tree hears of a leave after this, and a finger is no pointer.
-            InputEvent::PointerLeave | InputEvent::Touch { .. } => { self.state.tree.pointer_on_node(None); self.tip.dismiss(None) }
+            InputEvent::PointerLeave | InputEvent::Touch { phase: TouchPhase::Down | TouchPhase::Cancel, .. } => { self.state.tree.pointer_on_node(None); self.tip.dismiss(None) }
+            // A finger's moves and its lift are not new input: the tooltip its hold showed stays after the lift (`Tip::held`).
+            InputEvent::Touch { .. } => { self.state.tree.pointer_on_node(None); false }
             _ => false,
         };
         if changed { self.rebuild(cx); }

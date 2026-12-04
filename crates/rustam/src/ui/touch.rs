@@ -1,15 +1,27 @@
-//! The finger on the window outside the terminal: one finger scrolls what is under it (the lists, the reader, the
-//! overview page, the window of limits — whatever the wheel would scroll at that point), a lift after scrolling starts
-//! a glide that runs on the frame clock (`Ui::tick`), a short touch is a click of the left button, a finger that stands
-//! still for half a second is a click of the right one (the menu of the row).
-//! The owner of all of it is `Touch`, one field of `Ui`: the finger, the glide and the one-shot time of the long touch.
-//! The speed and the glide are `kinetic`'s; the click and the menu are the pointer's own route (`event_inner`), so a
-//! touch on an open menu, dialog or window of limits is handled as the pointer is. A finger that went down inside the
-//! terminal belongs to the terminal (`term/touch.rs`) and never comes here.
+//! The fingers on the window outside the terminal. Each finger is its own gesture, by its id: a stand-still finger (the
+//! thumb that holds the tablet) takes nothing from the others.
+//! - A finger that leaves the slop decides its way once: up or down it scrolls what is under it (the lists, the reader,
+//!   the overview page, the window of limits — whatever the wheel would scroll there; one finger at a time, the first),
+//!   and its lift starts a glide on the frame clock (`Ui::tick`); sideways it is the window's only horizontal gesture: it
+//!   takes a handle across it (a divider of the columns), or its lift steps the picture viewer (`gallery_swipe`).
+//! - A short touch is a click of the left button at its lift; a finger that stands still for the tap's time shows the
+//!   pressed look of what it stands on (only the look, `TreeState::show_pressed`: nothing is pressed, nothing closes).
+//! - A finger held for half a second decides its target once (`touch_timer`): text under it (`touch_text_hold`), else
+//!   the node's menu (the right button), else the node's tooltip, shown at the finger until the next input. A row that
+//!   may be dragged goes into the hand when the finger, after its menu, goes on without lifting.
+//! - A touch that stops a glide still moving plainly (`Fling::moving_at`) clicks nothing: it was meant to stop it.
+//! - A node only for dragging (`behave.drag && !behave.click`: the dividers, the draft's edge) is taken from 12 points
+//!   around it: one across the scroll (a divider) when the finger moves along its own axis, one along it (the draft's
+//!   edge) at once. Taken, the finger is the pointer's press, moves and release there (the tree's drag).
+//!
+//! The owner of all of it is `Touch`, one field of `Ui`: the fingers, the glide and their one-shot times. The speed and
+//! the glide are `kinetic`'s; the click, the menu and the drags are the pointer's own route (`event_inner`), marked as the
+//! finger's (`Ui::by_finger`), so a touch on an open menu, dialog or window of limits is handled as the pointer is. A
+//! finger that went down inside the terminal belongs to the terminal (`term/touch.rs`) and never comes here.
 
 use std::time::{Duration, Instant};
 
-use rustam_tree::Action;
+use rustam_tree::{Action, Point, logical_px};
 
 use super::Ui;
 use crate::app::{Content, Cx};
@@ -22,8 +34,45 @@ const SLOP: f64 = 8.0;
 const TAP_MS: u32 = 500;
 /// A finger that stands this long without leaving the slop asks for the menu of the row.
 pub(super) const LONG_PRESS: Duration = crate::term::LONG_PRESS;
+/// A finger that stands this long shows the pressed look of what it is on (Android's tap timeout): sooner, a scroll that
+/// starts would light every row it begins on.
+pub(super) const PRESS_SHOWN: Duration = Duration::from_millis(100);
+/// How far from a handle (logical points) a finger takes it: a divider is a few points wide, a finger is not.
+const HANDLE_REACH: f32 = 12.0;
+/// After the menu of a hold, a finger that goes this far (logical points) without lifting takes the row in the hand: more
+/// than the slop, since a finger lifting from a long touch slides a little.
+const DRAG_AFTER_MENU: f64 = 16.0;
+/// A sideways swipe longer than this (logical points) steps the picture viewer.
+const SWIPE: f64 = 40.0;
 const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
+
+/// The way a finger went when it left the slop, decided once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Axis { Sideways, UpDown }
+
+/// What the hold of a finger did (decided once, `touch_timer`). After it the finger neither scrolls nor clicks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// Text under it took it (`touch_text_hold`).
+    Text,
+    /// The menu of the node opened; `drags`: the node may be dragged (a row with the right to be moved).
+    Menu { drags: bool },
+    /// The node's tooltip is shown at the finger.
+    Tip,
+    /// Nothing there answers a hold.
+    Nothing,
+}
+
+/// A node only for dragging within the finger's reach: the point in it the pointer presses (points of the window), and
+/// whether it moves sideways (a divider standing across the scroll) or up and down (the draft's edge).
+#[derive(Clone, Copy, Debug)]
+struct Handle { at: (f64, f64), sideways: bool }
+
+/// The finger holds the pointer: the press went down at the finger's point plus `offset` and the moves and the lift follow
+/// it. `tap`: a handle taken at the touch's Down — a lift that did not move is still a tap on what is under the finger.
+#[derive(Clone, Copy, Debug)]
+struct Grab { offset: (f64, f64), tap: bool }
 
 struct Finger {
     id: i32,
@@ -34,14 +83,22 @@ struct Finger {
     at: (f64, f64),
     /// The vertical position (points) up to which the movement is already scrolled.
     last_y: f64,
-    scrolling: bool,
-    /// When the long touch is due; `None` once the finger scrolls, or the menu was asked for.
+    /// `None` while the finger is inside the slop.
+    axis: Option<Axis>,
+    /// This finger scrolls (the first that went up or down while no other did).
+    scrolls: bool,
+    /// When the pressed look shows; `None` once shown, or the finger moved, or it stopped a glide.
+    press_due: Option<Instant>,
+    /// The pressed look of the node under it is shown.
+    pressing: bool,
+    /// When the long touch is due; `None` once the finger moved, or the hold came.
     long_due: Option<Instant>,
-    /// The long touch fired: the rest of this finger's life does nothing.
-    long_done: bool,
-    /// It came down on a divider of the columns: the whole life of this finger is the pointer's press, moves and
-    /// release there (the width changes by the pointer's own drag, and is written when the finger lifts).
-    divider: bool,
+    hold: Option<Hold>,
+    /// It came down on a glide still moving plainly: its lift clicks nothing and it shows no press.
+    stopper: bool,
+    /// A handle across the scroll within its reach: taken when the finger goes sideways.
+    handle: Option<Handle>,
+    grab: Option<Grab>,
     tracker: Tracker,
 }
 
@@ -54,20 +111,28 @@ struct Glide {
     applied: f64,
 }
 
-/// What the window keeps of the finger between events.
+/// What the window keeps of the fingers between events.
 #[derive(Default)]
 pub(super) struct Touch {
-    finger: Option<Finger>,
+    fingers: Vec<Finger>,
     glide: Option<Glide>,
     /// The part of a movement that has not made a whole device pixel yet.
     rest: f64,
+    /// The pointer's events being handled now were made by a finger (`Ui::by_finger`).
+    by_finger: bool,
+    /// What `Ui::by_finger` said at each click the tree made (`Ui::apply`), for the tests.
+    #[cfg(test)]
+    pub(super) clicks: Vec<bool>,
 }
 
 impl Touch {
-    /// The time of the long touch, if a finger is waiting for it (the fourth consumer of the loop's one slot).
-    pub(super) fn due(&self) -> Option<Instant> { self.finger.as_ref().and_then(|f| f.long_due) }
+    /// The next time of a finger: its pressed look or its long touch (the fourth consumer of the loop's one slot).
+    pub(super) fn due(&self) -> Option<Instant> { self.fingers.iter().flat_map(|f| [f.press_due, f.long_due]).flatten().min() }
     /// Any other input ends a glide.
     pub(super) fn stop_glide(&mut self) { self.glide = None; self.rest = 0.0; }
+    fn index(&self, id: i32) -> Option<usize> { self.fingers.iter().position(|f| f.id == id) }
+    /// A finger other than `id` holds the pointer (a divider, a row in the hand): the pointer is one, the others only scroll.
+    fn pointer_held(&self, but: i32) -> bool { self.fingers.iter().any(|f| f.id != but && f.grab.is_some()) }
 }
 
 impl Ui {
@@ -84,60 +149,143 @@ impl Ui {
     /// `now` is the loop's clock (the long touch and the glide run on it); the sample's time is the compositor's.
     pub(super) fn finger_event(&mut self, Sample { id, phase, x, y, time_ms }: Sample, now: Instant, cx: &mut Cx) {
         match phase {
-            TouchPhase::Down => {
-                // the first finger only; a second one is ignored from its Down to its Up
-                if self.touch.finger.is_some() { return; }
-                self.touch.stop_glide();
-                let mut tracker = Tracker::new();
-                tracker.push(time_ms, y);
-                let divider = self.on_divider(x, y);
-                let due = (!divider).then_some(now + LONG_PRESS);
-                self.touch.finger = Some(Finger { id, down: (x, y), down_ms: time_ms, at: (x, y), last_y: y, scrolling: false, long_due: due, long_done: false, divider, tracker });
-                if divider {
-                    self.event_inner(InputEvent::PointerMove { x, y }, cx);
-                    self.event_inner(InputEvent::PointerButton { x, y, button: LEFT, pressed: true }, cx);
-                }
+            TouchPhase::Down => self.finger_down(id, (x, y), time_ms, now, cx),
+            TouchPhase::Move => self.finger_move(id, (x, y), time_ms, cx),
+            TouchPhase::Up => self.finger_up(id, (x, y), time_ms, now, cx),
+            TouchPhase::Cancel => self.finger_cancel(id, cx),
+        }
+    }
+
+    fn finger_down(&mut self, id: i32, at: (f64, f64), time_ms: u32, now: Instant, cx: &mut Cx) {
+        if self.touch.index(id).is_some() { return; }
+        // A touch that stops a glide still moving plainly was meant to stop it: it clicks nothing and shows no press.
+        let stopper = self.touch.glide.is_some_and(|glide| glide.fling.moving_at(now));
+        self.touch.stop_glide();
+        // One touch stops whatever glides: the terminal's too (a finger in the terminal stops the window's, `event_inner`).
+        self.with_pane(cx, |pane, _| pane.stop_glide());
+        let held = self.touch.pointer_held(id);
+        let mut tracker = Tracker::new();
+        tracker.push(time_ms, at.1);
+        let mut finger = Finger {
+            id, down: at, down_ms: time_ms, at, last_y: at.1, axis: None, scrolls: false,
+            press_due: (!held && !stopper).then_some(now + PRESS_SHOWN), pressing: false,
+            long_due: (!held).then_some(now + LONG_PRESS), hold: None, stopper, handle: None, grab: None, tracker,
+        };
+        match (!held).then(|| self.handle_near(at)).flatten() {
+            // A handle moving up and down (the draft's edge) moves along the scroll's own way: within its reach the finger
+            // is the handle's from the Down.
+            Some(handle) if !handle.sideways => {
+                finger.press_due = None;
+                finger.long_due = None;
+                finger.grab = Some(Grab { offset: (handle.at.0 - at.0, handle.at.1 - at.1), tap: true });
+                self.touch.fingers.push(finger);
+                self.finger_pointer(InputEvent::PointerMove { x: handle.at.0, y: handle.at.1 }, cx);
+                self.finger_pointer(InputEvent::PointerButton { x: handle.at.0, y: handle.at.1, button: LEFT, pressed: true }, cx);
             }
-            TouchPhase::Move => {
-                let Some(finger) = self.touch.finger.as_mut().filter(|f| f.id == id) else { return };
-                finger.at = (x, y);
-                if finger.divider { self.event_inner(InputEvent::PointerMove { x, y }, cx); return; }
-                finger.tracker.push(time_ms, y);
-                if finger.long_done { return; }
-                if !finger.scrolling {
-                    finger.scrolling = (x - finger.down.0).hypot(y - finger.down.1) > SLOP;
-                    if finger.scrolling { finger.long_due = None; }
-                }
-                if !finger.scrolling { return; }
-                // the content follows the finger: a finger going up scrolls the wheel's way (down the list)
-                let (moved, at) = (y - finger.last_y, finger.down);
-                finger.last_y = y;
-                self.scroll_points(at, -moved, cx);
-            }
-            TouchPhase::Up => {
-                if self.touch.finger.as_ref().is_none_or(|f| f.id != id) { return; }
-                let Some(finger) = self.touch.finger.take() else { return };
-                if finger.divider { self.divider_lift(finger.at, cx); return; }
-                if finger.long_done { return; }
-                if finger.scrolling {
-                    if let Some(fling) = Fling::start(-finger.tracker.velocity(time_ms), now) {
-                        let glide = Glide { fling, at: finger.down, applied: 0.0 };
-                        self.touch.glide = Some(glide);
-                        self.touch.rest = 0.0;
-                        cx.request_tick_at(self.next_glide_tick(&glide));
-                    }
-                } else if time_ms.wrapping_sub(finger.down_ms) < TAP_MS {
-                    self.pointer_click(finger.down, LEFT, cx);
-                }
-            }
-            TouchPhase::Cancel => {
-                if self.touch.finger.as_ref().is_some_and(|f| f.id == id) {
-                    // a divider held by a cancelled finger is let go where it was last: the width it reached stays
-                    if let Some(finger) = self.touch.finger.take().filter(|f| f.divider) { self.divider_lift(finger.at, cx); }
-                    self.touch.rest = 0.0;
-                }
+            handle => {
+                finger.handle = handle;
+                self.touch.fingers.push(finger);
             }
         }
+    }
+
+    fn finger_move(&mut self, id: i32, (x, y): (f64, f64), time_ms: u32, cx: &mut Cx) {
+        let Some(i) = self.touch.index(id) else { return };
+        let held = self.touch.pointer_held(id);
+        let other_scrolls = self.touch.fingers.iter().any(|f| f.id != id && f.scrolls);
+        let finger = &mut self.touch.fingers[i];
+        finger.at = (x, y);
+        let gone = (x - finger.down.0).hypot(y - finger.down.1);
+        if let Some(grab) = finger.grab {
+            if gone > SLOP { finger.grab = Some(Grab { tap: false, ..grab }); }
+            self.finger_pointer(InputEvent::PointerMove { x: x + grab.offset.0, y: y + grab.offset.1 }, cx);
+            return;
+        }
+        finger.tracker.push(time_ms, y);
+        if let Some(hold) = finger.hold {
+            // A row that may be dragged: the finger that goes on after its menu takes it in the hand.
+            if hold == (Hold::Menu { drags: true }) && gone > DRAG_AFTER_MENU && !held { self.take_in_hand(i, cx); }
+            return;
+        }
+        if finger.axis.is_none() {
+            if gone <= SLOP { return; }
+            let (dx, dy) = (x - finger.down.0, y - finger.down.1);
+            let axis = if dx.abs() > dy.abs() { Axis::Sideways } else { Axis::UpDown };
+            finger.axis = Some(axis);
+            finger.press_due = None;
+            finger.long_due = None;
+            finger.scrolls = axis == Axis::UpDown && !other_scrolls;
+            let (pressing, handle, down) = (std::mem::take(&mut finger.pressing), finger.handle, finger.down);
+            if pressing { self.unshow_press(cx); }
+            if let (Axis::Sideways, Some(handle), false) = (axis, handle, held) {
+                let offset = (handle.at.0 - down.0, handle.at.1 - down.1);
+                self.touch.fingers[i].grab = Some(Grab { offset, tap: false });
+                self.finger_pointer(InputEvent::PointerMove { x: handle.at.0, y: handle.at.1 }, cx);
+                self.finger_pointer(InputEvent::PointerButton { x: handle.at.0, y: handle.at.1, button: LEFT, pressed: true }, cx);
+                self.finger_pointer(InputEvent::PointerMove { x: x + offset.0, y: y + offset.1 }, cx);
+                return;
+            }
+        }
+        let finger = &mut self.touch.fingers[i];
+        if !finger.scrolls { return; }
+        // the content follows the finger: a finger going up scrolls the wheel's way (down the list)
+        let (moved, at) = (y - finger.last_y, finger.down);
+        finger.last_y = y;
+        self.scroll_points(at, -moved, cx);
+    }
+
+    fn finger_up(&mut self, id: i32, at: (f64, f64), time_ms: u32, now: Instant, cx: &mut Cx) {
+        let Some(i) = self.touch.index(id) else { return };
+        let mut finger = self.touch.fingers.remove(i);
+        finger.at = at;
+        if finger.pressing { self.unshow_press(cx); }
+        let tap = time_ms.wrapping_sub(finger.down_ms) < TAP_MS;
+        if let Some(grab) = finger.grab {
+            self.pointer_lift((at.0 + grab.offset.0, at.1 + grab.offset.1), cx);
+            // A handle taken at the Down that did not move: the touch was a tap on what is under the finger.
+            if grab.tap && tap { self.pointer_click(finger.down, LEFT, cx); }
+            return;
+        }
+        if finger.hold.is_some() { return; }
+        match finger.axis {
+            Some(Axis::UpDown) if finger.scrolls => {
+                if let Some(fling) = Fling::start(-finger.tracker.velocity(time_ms), now) {
+                    let glide = Glide { fling, at: finger.down, applied: 0.0 };
+                    self.touch.glide = Some(glide);
+                    self.touch.rest = 0.0;
+                    cx.request_tick_at(self.next_glide_tick(&glide));
+                }
+            }
+            Some(Axis::Sideways) => {
+                let dx = at.0 - finger.down.0;
+                // a swipe to the left brings the next picture, as Right does
+                if dx.abs() > SWIPE { self.gallery_swipe(if dx < 0.0 { 1 } else { -1 }, cx); }
+            }
+            Some(Axis::UpDown) => {}
+            None => if tap && !finger.stopper && !self.touch.pointer_held(id) { self.pointer_click(finger.down, LEFT, cx); },
+        }
+    }
+
+    fn finger_cancel(&mut self, id: i32, cx: &mut Cx) {
+        let Some(i) = self.touch.index(id) else { return };
+        let finger = self.touch.fingers.remove(i);
+        if finger.pressing { self.unshow_press(cx); }
+        // What a cancelled finger held is let go where it was last: the width it reached stays.
+        if let Some(grab) = finger.grab { self.pointer_lift((finger.at.0 + grab.offset.0, finger.at.1 + grab.offset.1), cx); }
+        if finger.scrolls { self.touch.rest = 0.0; }
+    }
+
+    /// The finger `i` goes on after the menu of its hold on a row that may be dragged: the menu closes and the row is
+    /// taken by the pointer's own route — a press where the finger came down and a move to where it is (the tree's drag
+    /// starts past its threshold); the finger's moves and its lift follow.
+    fn take_in_hand(&mut self, i: usize, cx: &mut Cx) {
+        let finger = &mut self.touch.fingers[i];
+        finger.grab = Some(Grab { offset: (0.0, 0.0), tap: false });
+        let (down, at) = (finger.down, finger.at);
+        if self.close_menu() { self.rebuild(cx); }
+        self.finger_pointer(InputEvent::PointerMove { x: down.0, y: down.1 }, cx);
+        self.finger_pointer(InputEvent::PointerButton { x: down.0, y: down.1, button: LEFT, pressed: true }, cx);
+        self.finger_pointer(InputEvent::PointerMove { x: at.0, y: at.1 }, cx);
     }
 
     /// One frame of the glide: the distance by `now`, less what was applied. Asks for the next tick while the glide
@@ -155,20 +303,74 @@ impl Ui {
         }
     }
 
-    /// The time of the long touch: when it has come the finger asks for the menu of the row under it, as the right
-    /// button would. The time is one-shot and the finger's own.
+    /// The fingers' times. The tap's time: a finger still standing shows the pressed look of what it is on. The long
+    /// touch's: the hold's target is decided once, here (`hold`). Both are one-shot and each finger's own.
     pub(super) fn touch_timer(&mut self, now: Instant, cx: &mut Cx) {
-        let Some(finger) = self.touch.finger.as_mut().filter(|f| f.long_due.is_some_and(|due| due <= now)) else { return };
-        finger.long_due = None;
-        finger.long_done = true;
-        let at = finger.down;
-        self.pointer_click(at, RIGHT, cx);
+        let came = |due: Option<Instant>| due.is_some_and(|due| due <= now);
+        let pressed: Vec<i32> = self.touch.fingers.iter().filter(|f| came(f.press_due)).map(|f| f.id).collect();
+        for id in pressed {
+            let Some(i) = self.touch.index(id) else { continue };
+            self.touch.fingers[i].press_due = None;
+            let at = self.touch.fingers[i].down;
+            // the tree has one pressed look: the newest finger's
+            for finger in &mut self.touch.fingers { finger.pressing = false; }
+            let out = self.state.tree.show_pressed(&self.laid, self.point(at.0, at.1));
+            self.touch.fingers[i].pressing = self.state.tree.pressed.is_some();
+            self.apply(out, cx);
+        }
+        let held: Vec<i32> = self.touch.fingers.iter().filter(|f| came(f.long_due)).map(|f| f.id).collect();
+        for id in held {
+            let Some(i) = self.touch.index(id) else { continue };
+            let finger = &mut self.touch.fingers[i];
+            finger.long_due = None;
+            finger.press_due = None;
+            let (pressing, at) = (std::mem::take(&mut finger.pressing), finger.down);
+            if pressing { self.unshow_press(cx); }
+            let hold = self.hold(at, cx);
+            if let Some(i) = self.touch.index(id) { self.touch.fingers[i].hold = Some(hold); }
+        }
     }
+
+    /// The target of a finger held at `at`, decided once in this order: text under it (`touch_text_hold`), the menu of
+    /// the node (the right button, as the pointer's), the node's tooltip (shown at once at the finger, until the next
+    /// input), else nothing.
+    fn hold(&mut self, at: (f64, f64), cx: &mut Cx) -> Hold {
+        if self.touch_text_hold(at, cx) { return Hold::Text; }
+        let drags = self.drags_at(at);
+        let before = self.menu.as_ref().map(|menu| menu.anchor);
+        self.pointer_click(at, RIGHT, cx);
+        if self.menu.as_ref().is_some_and(|menu| Some(menu.anchor) != before) { return Hold::Menu { drags }; }
+        let p = self.point(at.0, at.1);
+        let Some((key, text)) = rustam_tree::tooltip_at(&self.laid, p) else { return Hold::Nothing };
+        if self.tip.held(key, text, p) { self.rebuild(cx); }
+        Hold::Tip
+    }
+    /// The node the pointer would press at `at` (the nearest that clicks or drags) may be dragged: a row with the right to
+    /// be moved (`reorder.rs`).
+    fn drags_at(&self, (x, y): (f64, f64)) -> bool {
+        rustam_tree::hit(&self.laid, self.point(x, y)).iter().filter_map(|key| self.laid.get(*key))
+            .find(|item| !item.behave.disabled && (item.behave.click || item.behave.drag)).is_some_and(|item| item.behave.drag)
+    }
+    /// The pressed look a finger showed goes.
+    fn unshow_press(&mut self, cx: &mut Cx) {
+        let out = self.state.tree.drop_shown_pressed(&self.laid);
+        self.apply(out, cx);
+    }
+    /// The pointer's events a finger makes go the pointer's route marked as the finger's.
+    fn finger_pointer(&mut self, ev: InputEvent, cx: &mut Cx) {
+        let was = std::mem::replace(&mut self.touch.by_finger, true);
+        self.event_inner(ev, cx);
+        self.touch.by_finger = was;
+    }
+    /// The pointer's event being handled was made by a finger (a tap, a hold, a drag of `touch.rs`): what the pointer
+    /// does differently for a finger asks this.
+    #[cfg_attr(not(test), allow(dead_code, reason = "the selection by finger of the next wave reads it"))]
+    pub(super) fn by_finger(&self) -> bool { self.touch.by_finger }
 
     /// The script's finger (`touch-down`, `touch-move`, `touch-up`): the same route as the real one, the time is the
     /// script clock's. `touch-up` has no point: it is the last one of the finger.
     pub(super) fn script_touch(&mut self, phase: TouchPhase, at: Option<(f64, f64)>, cx: &mut Cx) {
-        let (x, y) = at.or_else(|| self.touch.finger.as_ref().map(|f| f.at)).unwrap_or_default();
+        let (x, y) = at.or_else(|| self.touch.fingers.iter().find(|f| f.id == 0).map(|f| f.at)).unwrap_or_default();
         let time_ms = u32::try_from(cx.now().saturating_duration_since(self.started).as_millis()).unwrap_or(u32::MAX);
         self.event(InputEvent::Touch { id: 0, phase, x, y, time_ms }, cx);
     }
@@ -199,24 +401,43 @@ impl Ui {
         glide.fling.reach(next).map_or(end, |at| at.min(end))
     }
 
-    /// The point (points of the window) is on one of the dividers of the columns.
-    fn on_divider(&self, x: f64, y: f64) -> bool {
+    /// The node only for dragging (`behave.drag && !behave.click`: a divider, the draft's edge) within the finger's reach
+    /// of `at` (points of the window), the nearest; `None` when none is, or the finger is on a popup it does not lie in.
+    fn handle_near(&self, (x, y): (f64, f64)) -> Option<Handle> {
         let p = self.point(x, y);
-        ["project-divider", "session-divider"].into_iter().filter_map(|k| self.laid.get(rustam_tree::Key::from_text(k)))
-            .any(|i| p.x >= i.rect.x && p.x < i.rect.right() && p.y >= i.rect.y && p.y < i.rect.bottom())
+        let reach = logical_px(HANDLE_REACH, self.state.scale120);
+        let under = rustam_tree::hit(&self.laid, p);
+        let per_point = f64::from(self.state.scale120.max(1)) / 120.0;
+        self.laid.items.iter().filter(|i| i.behave.drag && !i.behave.click && !i.behave.disabled && !i.culled).filter_map(|item| {
+            let r = item.rect.intersect(item.clip);
+            if r.w <= 0 || r.h <= 0 { return None; }
+            let gap_x = (r.x - p.x).max(p.x - (r.right() - 1)).max(0);
+            let gap_y = (r.y - p.y).max(p.y - (r.bottom() - 1)).max(0);
+            if gap_x > reach || gap_y > reach { return None; }
+            // A tall handle moves sideways (a divider), a wide one up and down (the draft's edge). The pointer presses it in
+            // its middle across, at the finger's place along it.
+            let sideways = r.h > r.w;
+            let press = if sideways { Point { x: r.x + r.w / 2, y: p.y.clamp(r.y, r.bottom() - 1) } } else { Point { x: p.x.clamp(r.x, r.right() - 1), y: r.y + r.h / 2 } };
+            let there = rustam_tree::hit(&self.laid, press);
+            if !there.contains(&item.key) { return None; }
+            // A finger on a popup (a menu, a picker) the handle does not lie in does not reach through it.
+            if under.iter().any(|k| self.laid.get(*k).is_some_and(|o| o.overlay.is_some()) && !there.contains(k)) { return None; }
+            let at = ((f64::from(press.x) + 0.5) / per_point, (f64::from(press.y) + 0.5) / per_point);
+            Some((gap_x.max(gap_y), Handle { at, sideways }))
+        }).min_by_key(|(gap, _)| *gap).map(|(_, handle)| handle)
     }
-    /// The finger on a divider lifts: the pointer's release there (the drag ends and the width is written), and the hover
-    /// the finger left is let go.
-    fn divider_lift(&mut self, (x, y): (f64, f64), cx: &mut Cx) {
-        self.event_inner(InputEvent::PointerButton { x, y, button: LEFT, pressed: false }, cx);
-        self.event_inner(InputEvent::PointerLeave, cx);
+    /// A finger that held the pointer lifts: the pointer's release there (a drag ends: a width or a height is written, a
+    /// row is dropped), and the hover the finger left is let go.
+    fn pointer_lift(&mut self, (x, y): (f64, f64), cx: &mut Cx) {
+        self.finger_pointer(InputEvent::PointerButton { x, y, button: LEFT, pressed: false }, cx);
+        self.finger_pointer(InputEvent::PointerLeave, cx);
     }
     /// The press and the release of a button at the point, by the pointer's own route; the hover the touch left is let go.
     fn pointer_click(&mut self, (x, y): (f64, f64), button: u32, cx: &mut Cx) {
-        self.event_inner(InputEvent::PointerMove { x, y }, cx);
-        self.event_inner(InputEvent::PointerButton { x, y, button, pressed: true }, cx);
-        self.event_inner(InputEvent::PointerButton { x, y, button, pressed: false }, cx);
-        self.event_inner(InputEvent::PointerLeave, cx);
+        self.finger_pointer(InputEvent::PointerMove { x, y }, cx);
+        self.finger_pointer(InputEvent::PointerButton { x, y, button, pressed: true }, cx);
+        self.finger_pointer(InputEvent::PointerButton { x, y, button, pressed: false }, cx);
+        self.finger_pointer(InputEvent::PointerLeave, cx);
     }
 }
 
@@ -291,7 +512,7 @@ mod tests {
         finger(&mut ui, &mut cx, TouchPhase::Down, at, 1000, t0);
         finger(&mut ui, &mut cx, TouchPhase::Up, at, 1100, t0);
         assert_eq!(ui.state.selected_project, 1);
-        assert!(ui.touch.due().is_none() && ui.touch.finger.is_none());
+        assert!(ui.touch.due().is_none() && ui.touch.fingers.is_empty());
         // a touch that lasted half a second without the menu having come (the time never fired) is not a click
         let other = row_centre(&ui, 0);
         finger(&mut ui, &mut cx, TouchPhase::Down, other, 2000, t0);
@@ -511,6 +732,8 @@ mod tests {
         let at = row_centre(&ui, 1);
         let t0 = Instant::now();
         finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, t0);
+        assert_eq!(ui.touch.due(), Some(t0 + PRESS_SHOWN), "first the pressed look");
+        ui.timer(t0 + PRESS_SHOWN, &mut cx);
         assert_eq!(ui.touch.due(), Some(t0 + LONG_PRESS));
         assert!(ui.due().is_some_and(|due| due == t0 + LONG_PRESS), "the one-shot time is asked for");
         ui.timer(t0 + Duration::from_millis(499), &mut cx);
@@ -520,7 +743,7 @@ mod tests {
         assert!(ui.touch.due().is_none(), "the time is spent");
         finger(&mut ui, &mut cx, TouchPhase::Up, at, 700, t0 + Duration::from_millis(700));
         assert_eq!(ui.state.selected_project, selected);
-        assert!(ui.menu.is_some() && ui.touch.finger.is_none());
+        assert!(ui.menu.is_some() && ui.touch.fingers.is_empty());
     }
     #[test]
     fn a_movement_before_the_time_takes_the_long_touch_away() {
@@ -558,7 +781,7 @@ mod tests {
             let all = [ui.schedule.due(), ui.pane_due, ui.toasts.due(), ui.touch.due()];
             let min = all.iter().flatten().min().copied().unwrap();
             assert_eq!(ui.dues(), crate::app::Dues::Full(Some(min)));
-            if ui.touch.due() == Some(min) { ui.touch.finger = None; }
+            if ui.touch.due() == Some(min) { ui.touch.fingers.clear(); }
             else if ui.pane_due == Some(min) { ui.pane_due = None; }
             else if ui.toasts.due() == Some(min) { ui.toasts = Default::default(); }
             else { ui.schedule = Schedule::new(Vec::new()); }
@@ -573,7 +796,7 @@ mod tests {
         ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Move, x, y: y - 60.0, time_ms: 10 }, &mut cx);
         ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Move, x, y: y - 120.0, time_ms: 20 }, &mut cx);
         assert_eq!(offset(&ui), 0);
-        assert!(ui.touch.finger.is_none());
+        assert!(ui.touch.fingers.is_empty());
         ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Up, x, y: y - 120.0, time_ms: 30 }, &mut cx);
         assert!(ui.route.touch_term.is_empty() && ui.touch.glide.is_none());
     }
@@ -590,7 +813,7 @@ mod tests {
         let (before, selected) = (kept(&ui), ui.state.selected_project);
         let t0 = Instant::now();
         finger(&mut ui, &mut cx, TouchPhase::Down, (x, y), 0, t0);
-        assert!(ui.touch.due().is_none(), "a divider has no menu: no long touch waits");
+        assert!(ui.drag.is_none() && ui.state.tree.capture.is_none(), "a divider across the scroll is not taken at the Down");
         finger(&mut ui, &mut cx, TouchPhase::Move, (x + 60.0, y + 5.0), 20, t0);
         finger(&mut ui, &mut cx, TouchPhase::Move, (x + 60.0, y + 5.0), 40, t0);
         // The frame's tick applies the moves (`Ui::drag_tick`).
@@ -599,7 +822,7 @@ mod tests {
         assert!(ui.drag.is_some() && kept(&ui) == before, "nothing is written while the finger holds the divider");
         assert_eq!(offset(&ui), 0, "nothing scrolled");
         finger(&mut ui, &mut cx, TouchPhase::Up, (x + 60.0, y + 5.0), 60, t0);
-        assert!(ui.drag.is_none() && ui.touch.finger.is_none());
+        assert!(ui.drag.is_none() && ui.touch.fingers.is_empty());
         assert_eq!(kept(&ui), ui.state.project_width, "the lift writes the width");
         assert_ne!(kept(&ui), before);
         assert_eq!(ui.state.selected_project, selected, "no click");
@@ -623,6 +846,277 @@ mod tests {
         ui.run_script(ScriptAction::Touch(TouchPhase::Move, Some((x, y - 50.0))), &mut cx);
         assert_eq!(offset(&ui), 50);
         ui.run_script(ScriptAction::Touch(TouchPhase::Up, None), &mut cx);
-        assert!(ui.touch.finger.is_none());
+        assert!(ui.touch.fingers.is_empty());
+    }
+
+    fn finger_of(ui: &mut Ui, cx: &mut Cx, id: i32, phase: TouchPhase, (x, y): (f64, f64), ms: u32, now: Instant) { ui.finger_event(Sample { id, phase, x, y, time_ms: ms }, now, cx); }
+    /// The project row under the point, if one is.
+    fn row_under(ui: &Ui, (x, y): (f64, f64)) -> Option<u64> {
+        let p = ui.point(x, y);
+        (0..200).find(|&n| ui.laid.get(project_key(n)).is_some_and(|i| !i.culled && p.x >= i.rect.x && p.x < i.rect.right() && p.y >= i.rect.y && p.y < i.rect.bottom()))
+    }
+    fn ms(n: u64) -> Duration { Duration::from_millis(n) }
+
+    /// F9: a touch on a glide still moving plainly stops it and clicks nothing, and shows no press; in the glide's tail a
+    /// tap is a tap. Before, every touch on a glide clicked the row that happened to be under it.
+    #[test]
+    fn a_touch_that_stops_a_moving_glide_clicks_nothing_but_one_in_its_tail_taps() {
+        let (mut ui, mut cx) = fresh();
+        let t0 = Instant::now();
+        let at = spot(&ui);
+        swipe_up(&mut ui, &mut cx, at, 10.0, 6, t0);
+        assert!(ui.touch.glide.is_some_and(|g| g.fling.moving_at(t0 + ms(20))));
+        let selected = ui.state.selected_project;
+        let row = row_under(&ui, at).expect("a row under the finger");
+        assert_ne!(row, selected);
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 80, t0 + ms(20));
+        assert!(ui.touch.glide.is_none(), "the glide stopped");
+        assert_eq!(ui.touch.due(), Some(t0 + ms(20) + LONG_PRESS), "no pressed look waits, only the hold");
+        finger(&mut ui, &mut cx, TouchPhase::Up, at, 130, t0 + ms(70));
+        assert_eq!(ui.state.selected_project, selected, "the touch that stopped it clicked nothing");
+        // in the tail (the glide no longer moves plainly) a tap selects the row
+        swipe_up(&mut ui, &mut cx, at, 10.0, 6, t0 + ms(1000));
+        assert!(ui.touch.glide.is_some());
+        let row = row_under(&ui, at).expect("a row under the finger");
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 3000, t0 + ms(2400));
+        finger(&mut ui, &mut cx, TouchPhase::Up, at, 3050, t0 + ms(2450));
+        assert_eq!(ui.state.selected_project, row);
+    }
+    /// P8: a finger that comes down in the terminal ends the glide of the window's lists (the terminal's own touch ends its
+    /// glide, and the window's touch ends the terminal's through `Pane::stop_glide`).
+    #[test]
+    fn a_finger_down_in_the_terminal_stops_the_lists_glide() {
+        let (mut ui, mut cx) = fresh();
+        let t0 = Instant::now();
+        let at = spot(&ui);
+        swipe_up(&mut ui, &mut cx, at, 10.0, 6, t0);
+        assert!(ui.touch.glide.is_some());
+        // the sample's session 14 has a terminal; choosing it does not stop the glide
+        ui.run_script(ScriptAction::SelectSession(14), &mut cx);
+        assert!(ui.pane.is_some() && ui.touch.glide.is_some());
+        let t = ui.laid.get(crate::ui::view::TERM_VIEW).expect("the terminal").rect;
+        let (x, y) = (f64::from(t.x + t.w / 2), f64::from(t.y + t.h / 2));
+        ui.event(InputEvent::Touch { id: 3, phase: TouchPhase::Down, x, y, time_ms: 100 }, &mut cx);
+        assert_eq!(ui.route.touch_term, [3], "the terminal's finger");
+        assert!(ui.touch.glide.is_none(), "the list's glide stopped");
+    }
+    /// F10: a finger that stands still shows the pressed look of the row after the tap's time — only the look: nothing is
+    /// selected, nothing closes; it goes when the finger leaves the slop, at the hold and at the lift.
+    #[test]
+    fn a_still_finger_shows_the_pressed_look_and_nothing_else() {
+        let (mut ui, mut cx) = fresh();
+        let t0 = Instant::now();
+        let selected = ui.state.selected_project;
+        // the row is drawn pressed after the tap's time, nothing is selected; the slop takes the look away
+        let at = row_centre(&ui, 3);
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, t0);
+        ui.timer(t0 + ms(99), &mut cx);
+        assert_eq!(ui.state.tree.pressed, None, "not before the tap's time");
+        ui.timer(t0 + PRESS_SHOWN, &mut cx);
+        assert_eq!(ui.state.tree.pressed, Some(project_key(3)));
+        assert_eq!(ui.state.selected_project, selected);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (at.0, at.1 - 20.0), 150, t0 + ms(150));
+        assert_eq!(ui.state.tree.pressed, None, "a scroll takes it away");
+        finger(&mut ui, &mut cx, TouchPhase::Up, (at.0, at.1 - 20.0), 200, t0 + ms(200));
+        // the hold takes it away too, and opens the menu
+        let row1 = row_centre(&ui, 1);
+        let t1 = t0 + ms(1000);
+        finger(&mut ui, &mut cx, TouchPhase::Down, row1, 1000, t1);
+        ui.timer(t1 + PRESS_SHOWN, &mut cx);
+        assert_eq!(ui.state.tree.pressed, Some(project_key(1)));
+        ui.timer(t1 + LONG_PRESS, &mut cx);
+        assert_eq!(ui.state.tree.pressed, None);
+        assert!(ui.menu.is_some());
+        finger(&mut ui, &mut cx, TouchPhase::Up, row1, 1600, t1 + ms(600));
+        // an open menu stays open under a new finger's Down and its pressed look: a row clear of the menu
+        let menu = ui.laid.get(crate::ui::menu::menu_key()).expect("the menu").rect;
+        let at = row_centre(&ui, row_under(&ui, (row1.0, f64::from(menu.bottom()) + 30.0)).expect("a row below the menu"));
+        let t2 = t1 + ms(1000);
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 2000, t2);
+        ui.timer(t2 + PRESS_SHOWN, &mut cx);
+        assert!(ui.menu.is_some(), "the Down closes nothing");
+        // the look is of what the finger is on, if anything (the menu's dimming takes the pointer)
+        let under = rustam_tree::hit(&ui.laid, ui.point(at.0, at.1));
+        assert!(ui.state.tree.pressed.is_none_or(|k| under.contains(&k)));
+        finger(&mut ui, &mut cx, TouchPhase::Up, at, 2100, t2 + ms(100));
+        assert!(ui.menu.is_none(), "the tap outside closed the menu at the lift");
+        assert_eq!(ui.state.tree.pressed, None, "the lift takes the look away");
+    }
+    /// F3, F4: a divider of the columns is taken by a finger 10 points from it when the finger goes sideways; the same
+    /// finger going up scrolls the list, a tap there clicks the row under it. Before, only a finger right on the divider
+    /// took it, and at its Down.
+    #[test]
+    fn a_finger_near_a_divider_takes_it_sideways_scrolls_up_and_down_and_taps_the_row() {
+        let (mut ui, mut cx) = fresh();
+        let key = rustam_tree::Key::from_text("project-divider");
+        let d = ui.laid.get(key).unwrap().rect;
+        let near = (f64::from(d.x) - 10.0, 400.0);
+        let t0 = Instant::now();
+        // a tap 10 points right of it is a click of the session row there (left of it lies the project list's scroll bar,
+        // which takes a press as the pointer's does)
+        let right = (f64::from(d.right()) + 10.0, 400.0);
+        let session = ui.model.sessions.iter().map(|s| s.id).find(|&id| ui.laid.get(crate::ui::view::session_key(id)).is_some_and(|i| { let p = ui.point(right.0, right.1); p.y >= i.rect.y && p.y < i.rect.bottom() && p.x >= i.rect.x }));
+        let session = session.expect("a session row right of the divider");
+        finger(&mut ui, &mut cx, TouchPhase::Down, right, 0, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, right, 50, t0);
+        assert_eq!(ui.touch.clicks, [true], "a click");
+        assert_eq!(ui.state.selected_session, Some(session));
+        assert_eq!(ui.laid.get(key).unwrap().rect.x, d.x, "the divider stays");
+        finger(&mut ui, &mut cx, TouchPhase::Down, near, 0, t0);
+        assert!(ui.state.tree.capture.is_none());
+        finger(&mut ui, &mut cx, TouchPhase::Move, (near.0 + 50.0, near.1 + 4.0), 20, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (near.0 + 50.0, near.1 + 4.0), 40, t0);
+        crate::app::Content::tick(&mut ui, cx.now(), &mut cx);
+        assert_eq!(ui.laid.get(key).unwrap().rect.x, d.x + 50, "the column follows the finger");
+        assert_eq!(offset(&ui), 0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, (near.0 + 50.0, near.1 + 4.0), 60, t0);
+        assert!(ui.drag.is_none() && ui.state.tree.capture.is_none());
+        // up and down from the same place: the list scrolls, the divider stays
+        let d = ui.laid.get(key).unwrap().rect;
+        let near = (f64::from(d.x) - 10.0, 400.0);
+        finger(&mut ui, &mut cx, TouchPhase::Down, near, 1000, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (near.0 + 3.0, near.1 - 40.0), 1020, t0);
+        assert_eq!(offset(&ui), 40);
+        assert_eq!(ui.laid.get(key).unwrap().rect.x, d.x);
+        finger(&mut ui, &mut cx, TouchPhase::Up, (near.0 + 3.0, near.1 - 40.0), 2000, t0);
+        assert!(ui.drag.is_none() && ui.state.tree.capture.is_none());
+    }
+    /// F3, F4: the draft's edge is a node only for dragging: a finger 8 points above it takes it at once and the panel
+    /// grows with it; a tap 8 points below it is the head's (it hides the panel).
+    #[test]
+    fn the_drafts_edge_is_taken_by_a_finger_near_it_and_a_tap_there_is_the_heads() {
+        let (mut ui, mut cx) = fresh();
+        ui.draft_toggle();
+        ui.rebuild(&mut cx);
+        let edge = ui.laid.get(crate::ui::draft::edge_key()).expect("the open panel's edge").rect;
+        let panel = || crate::ui::draft::panel_key();
+        let before = ui.laid.get(panel()).unwrap().rect.h;
+        let at = (f64::from(edge.x + 300), f64::from(edge.y) - 8.0);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, t0);
+        for (k, up) in [(1, 50.0), (2, 100.0)] { finger(&mut ui, &mut cx, TouchPhase::Move, (at.0, at.1 - up), 20 * k, t0); }
+        finger(&mut ui, &mut cx, TouchPhase::Up, (at.0, at.1 - 100.0), 60, t0);
+        assert_eq!(ui.laid.get(panel()).unwrap().rect.h, before + 100, "the panel follows the finger");
+        assert_eq!(offset(&ui), 0);
+        let edge = ui.laid.get(crate::ui::draft::edge_key()).unwrap().rect;
+        let on_head = (f64::from(edge.x + 300), f64::from(edge.bottom()) + 8.0);
+        finger(&mut ui, &mut cx, TouchPhase::Down, on_head, 1000, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, on_head, 1050, t0);
+        assert!(!ui.drafts.is_open(), "the tap went to the head under the finger");
+    }
+    /// P3: each finger is its own gesture. A finger standing still (the thumb that holds the tablet) takes nothing from the
+    /// others: another's tap clicks, another's swipe scrolls; while one scrolls, a second one does not scroll too.
+    #[test]
+    fn a_finger_standing_still_does_not_take_the_touches_of_another() {
+        let (mut ui, mut cx) = fresh();
+        let t0 = Instant::now();
+        let thumb = spot(&ui);
+        finger_of(&mut ui, &mut cx, 1, TouchPhase::Down, thumb, 0, t0);
+        let row = row_centre(&ui, 2);
+        finger_of(&mut ui, &mut cx, 2, TouchPhase::Down, row, 100, t0);
+        finger_of(&mut ui, &mut cx, 2, TouchPhase::Up, row, 150, t0);
+        assert_eq!(ui.state.selected_project, 2, "the second finger's tap");
+        let from = (thumb.0, thumb.1 - 100.0);
+        finger_of(&mut ui, &mut cx, 3, TouchPhase::Down, from, 200, t0);
+        finger_of(&mut ui, &mut cx, 3, TouchPhase::Move, (from.0, from.1 - 40.0), 220, t0);
+        assert_eq!(offset(&ui), 40, "the third finger scrolls");
+        finger_of(&mut ui, &mut cx, 4, TouchPhase::Down, from, 230, t0);
+        finger_of(&mut ui, &mut cx, 4, TouchPhase::Move, (from.0, from.1 - 60.0), 240, t0);
+        assert_eq!(offset(&ui), 40, "one finger scrolls at a time");
+        finger_of(&mut ui, &mut cx, 3, TouchPhase::Move, (from.0, from.1 - 50.0), 250, t0);
+        assert_eq!(offset(&ui), 50);
+        for id in [3, 4] { finger_of(&mut ui, &mut cx, id, TouchPhase::Up, from, 2000, t0); }
+        finger_of(&mut ui, &mut cx, 1, TouchPhase::Up, thumb, 3000, t0);
+        assert!(ui.touch.fingers.is_empty());
+    }
+    /// F6, the hold's one dispatcher: on a button with a tooltip and no menu the hold shows the tooltip at once, above the
+    /// finger; the lift clicks nothing and leaves it there; the next touch takes it away. Before, any touch event hid it.
+    #[test]
+    fn a_hold_on_a_button_shows_its_tooltip_above_the_finger_until_the_next_touch() {
+        let (mut ui, mut cx) = fresh();
+        let b = ui.laid.get(rustam_tree::Key::from_text("new-project")).expect("the + of the projects").rect;
+        let at = (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2));
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, t0);
+        ui.timer(t0 + LONG_PRESS, &mut cx);
+        assert!(ui.menu.is_none());
+        assert_eq!(ui.tip.shown(), Some("New project (Ctrl+Shift+N)"));
+        let plate = ui.laid.get(super::super::tooltip::tip_key()).expect("the plate").rect;
+        let y = ui.point(at.0, at.1).y;
+        assert!(plate.bottom() <= y || plate.y >= y, "clear of the finger's point: {plate:?} {y}");
+        ui.event(InputEvent::Touch { id: 0, phase: TouchPhase::Up, x: at.0, y: at.1, time_ms: 800 }, &mut cx);
+        assert!(ui.touch.clicks.is_empty(), "the lift clicked nothing");
+        assert!(ui.tip.shown().is_some(), "it stays after the lift");
+        let elsewhere = spot(&ui);
+        ui.event(InputEvent::Touch { id: 5, phase: TouchPhase::Down, x: elsewhere.0, y: elsewhere.1, time_ms: 2000 }, &mut cx);
+        assert!(ui.tip.shown().is_none() && ui.laid.get(super::super::tooltip::tip_key()).is_none(), "the next touch took it away");
+    }
+    /// F2: after the menu of its hold, a finger that goes on more than 16 points without lifting takes a row that may be
+    /// dragged in the hand (the menu closes); less, the menu stays. A row that may not be dragged keeps its menu.
+    #[test]
+    fn after_the_menu_of_its_hold_a_finger_that_goes_on_takes_the_row_in_the_hand() {
+        for granted in [true, false] {
+            let (mut ui, mut cx) = fresh();
+            if granted { ui.registry = crate::ui::registry::Gate::granted(Box::new(|| Err("no registry in the test".to_owned()))); }
+            ui.rebuild(&mut cx);
+            let at = row_centre(&ui, 0);
+            assert_eq!(ui.laid.get(project_key(0)).unwrap().behave.drag, granted);
+            let t0 = Instant::now();
+            finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, t0);
+            ui.timer(t0 + LONG_PRESS, &mut cx);
+            assert!(ui.menu.is_some());
+            finger(&mut ui, &mut cx, TouchPhase::Move, (at.0, at.1 + 12.0), 600, t0);
+            assert!(ui.menu.is_some() && ui.reorder_lanes().pinned.held.is_none(), "a finger's slide at the lift keeps the menu");
+            finger(&mut ui, &mut cx, TouchPhase::Move, (at.0, at.1 + 30.0), 650, t0);
+            finger(&mut ui, &mut cx, TouchPhase::Move, (at.0, at.1 + 60.0), 700, t0);
+            if granted {
+                assert!(ui.menu.is_none(), "the menu closed");
+                assert_eq!(ui.reorder_lanes().pinned.held, Some(0), "the row is in the hand");
+            } else {
+                assert!(ui.menu.is_some() && ui.reorder_lanes().pinned.held.is_none());
+            }
+            finger(&mut ui, &mut cx, TouchPhase::Up, (at.0, at.1 + 60.0), 800, t0);
+            assert!(ui.reorder_lanes().pinned.held.is_none() && ui.state.tree.capture.is_none(), "the lift drops it");
+        }
+    }
+    /// F8: in the picture viewer a sideways swipe past 40 points steps to the next picture (to the left) or the one before
+    /// (to the right); a shorter one does nothing; a tap still closes the viewer.
+    #[test]
+    fn a_sideways_swipe_steps_the_picture_viewer_and_a_tap_closes_it() {
+        let (mut ui, mut cx) = fresh();
+        let paths = ["/nowhere/a.png", "/nowhere/b.png", "/nowhere/c.png"].map(std::path::PathBuf::from).to_vec();
+        ui.gallery_open(paths, 0, &mut cx);
+        let at = (700.0, 450.0);
+        let t0 = Instant::now();
+        let swipe = |ui: &mut Ui, cx: &mut Cx, dx: f64, ms: u32| {
+            finger(ui, cx, TouchPhase::Down, at, ms, t0);
+            finger(ui, cx, TouchPhase::Move, (at.0 + dx / 2.0, at.1 + 6.0), ms + 20, t0);
+            finger(ui, cx, TouchPhase::Up, (at.0 + dx, at.1 + 10.0), ms + 40, t0);
+        };
+        swipe(&mut ui, &mut cx, -60.0, 0);
+        assert_eq!(ui.gallery.position(), Some((1, 3)), "to the left: the next one");
+        swipe(&mut ui, &mut cx, -30.0, 1000);
+        assert_eq!(ui.gallery.position(), Some((1, 3)), "too short");
+        swipe(&mut ui, &mut cx, 60.0, 2000);
+        assert_eq!(ui.gallery.position(), Some((0, 3)), "to the right: the one before");
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 3000, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, at, 3050, t0);
+        assert!(!ui.gallery_is_open(), "a tap closes it");
+    }
+    /// The mark "made by a finger" (`Ui::by_finger`): the click of a finger's tap carries it, the pointer's own click does
+    /// not, and it is off outside the finger's events.
+    #[test]
+    fn a_fingers_click_is_marked_as_the_fingers() {
+        let (mut ui, mut cx) = fresh();
+        let at = row_centre(&ui, 2);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, at, 50, t0);
+        let (x, y) = row_centre(&ui, 3);
+        ui.event(InputEvent::PointerMove { x, y }, &mut cx);
+        ui.event(InputEvent::PointerButton { x, y, button: LEFT, pressed: true }, &mut cx);
+        ui.event(InputEvent::PointerButton { x, y, button: LEFT, pressed: false }, &mut cx);
+        assert_eq!(ui.touch.clicks, [true, false]);
+        assert!(!ui.by_finger());
     }
 }
