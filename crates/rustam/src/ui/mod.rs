@@ -1114,7 +1114,10 @@ impl Ui {
             let pointer = matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. });
             // over the terminal the text bar, as over VTE's view in the old hub
             if pointer { self.set_cursor(Cursor::Text, cx); }
-            self.with_pane(cx, |pane, cx| pane.event(for_pane, cx));
+            let tapped = self.with_pane(cx, |pane, cx| { pane.event(for_pane, cx); pane.take_tapped() }) == Some(true);
+            // A finger's tap is its press inside the terminal: the keyboard goes there as for a press above. Its touch-down,
+            // a scroll, a hold or a touch that stopped a glide leave the keyboard where it was (an answer, the draft).
+            if tapped { self.give_keys(Holder::Terminal); }
             if routed.is_some_and(|r| r.entered) {
                 let out = self.state.tree.pointer_leave(&self.laid);
                 self.apply(out, cx);
