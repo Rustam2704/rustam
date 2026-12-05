@@ -193,8 +193,8 @@ impl Ui {
             let mut buttons = Node::new(key.child_text("buttons"), Kind::Row);
             buttons.size.w = fill(); buttons.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
             let several = item.ends.iter().filter(|e| e.is_none_or(|e| e.fate == Fate::Open)).count() > 1;
-            let fills = Fills { normal: rustam_style::Role::AskSendAll.color(), hover: None, pressed: None, disabled: None, selected: None };
-            let mut send = big_button(key.child_text("send"), &if several { tr("Send all") } else { tr("Send") }, fills);
+            // Both on the plain ground: a bright «Send» would read as one that sends.
+            let mut send = big_button(key.child_text("send"), &if several { tr("Send all") } else { tr("Send") }, plain_fill());
             send.behave.tooltip = Some(why.to_owned());
             let mut dismiss = big_button(key.child_text("dismiss"), &if several { tr("Dismiss all") } else { tr("Dismiss") }, plain_fill());
             dismiss.behave.tooltip = Some(why.to_owned());
