@@ -933,6 +933,51 @@ fn a_click_on_a_real_wrapped_line_counts_the_blank_the_wrap_swallowed() {
     assert_eq!(click(&mut p, &mut cx, 4, 8), vec![rights(91)]);
 }
 
+/// Owner 05.12: in a session rustam started, a draft that begins with a number (`2. Звуковой режим …`, pasted or
+/// typed: Claude Code draws both alike) took no click or tap. Claude Code 2.1.322 started with `--name sky-panel-8`, as
+/// rustam starts it, carries the name in the rule over the box (`──── sky-panel-8 ─`): the rule was not seen as one, so
+/// the numbered draft was taken for a menu's option. Sent to the program 05.12: `Звуко#вой`, `наушники#` as clicked.
+#[test]
+fn a_numbered_draft_under_a_rule_with_the_sessions_name_takes_a_click_and_a_tap() {
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_paste_2_1_322.bin"));
+    assert!(p.core.row_text(5).ends_with(" sky-panel-8 \u{2500}"), "{:?}", p.core.row_text(5));
+    assert!(p.core.row_text(6).starts_with("\u{276F}\u{a0}2. Звуковой режим"));
+    assert_eq!(p.core.cursor_cell(), Some((7, 53)));
+    assert!(p.typed_in_box().is_some_and(|t| t.starts_with("2. Звуковой")), "the draft is typed text, not a menu");
+    assert_eq!(click(&mut p, &mut cx, 10, 6), vec![arrows(138, 0)]);
+    assert_eq!(click(&mut p, &mut cx, 10, 7), vec![arrows(43, 0)]);
+    // a finger's tap is the same click
+    sent(&mut p).clear();
+    p.local.clicks = None;
+    let at = pt(&p, 10, 7, false);
+    p.event(finger(0, TouchPhase::Down, at, 1000), &mut cx);
+    p.event(finger(0, TouchPhase::Up, at, 1100), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(43, 0)]);
+
+    // three numbered lines pasted at once
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_paste_lines_2_1_322.bin"));
+    assert_eq!(p.core.row_text(8), "  4. Нужно чтобы звуковой");
+    assert_eq!(p.core.cursor_cell(), Some((8, 25)));
+    assert_eq!(click(&mut p, &mut cx, 10, 6), vec![arrows(103, 0)]);
+    assert_eq!(click(&mut p, &mut cx, 10, 8), vec![arrows(15, 0)]);
+}
+
+/// A long paste is shown as one placeholder, and Claude Code's caret steps over it in one press (checked on 2.1.322,
+/// 05.12). `ab`, a paste of 30 lines, `cd`: row 6 `❯ ab[Pasted text #1 +29 lines]cd`, the caret after `d`. Four Left
+/// presses sent to the program put `#` before `b` (`a#b[Pasted …]cd`); a click inside the placeholder goes before it.
+#[test]
+fn a_paste_placeholder_is_one_step_of_the_caret() {
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_paste_placeholder_2_1_322.bin"));
+    assert_eq!(p.core.row_text(6), "\u{276F}\u{a0}ab[Pasted text #1 +29 lines]cd");
+    assert_eq!(p.core.cursor_cell(), Some((6, 32)));
+    assert_eq!(click(&mut p, &mut cx, 3, 6), vec![arrows(4, 0)], "on b");
+    assert_eq!(click(&mut p, &mut cx, 30, 6), vec![arrows(2, 0)], "on c");
+    assert_eq!(click(&mut p, &mut cx, 12, 6), vec![arrows(3, 0)], "inside the placeholder: before it");
+}
+
 /// A real hand trembles between the press and the release: a move of a pixel or two within the click's slop is still
 /// a click — the caret goes there and no selection is left behind (a left selection would take the next typed
 /// character's place: the clicked letter was replaced instead of the caret standing before it).

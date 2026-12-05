@@ -35,6 +35,14 @@ pub fn is_border(line: &str) -> bool {
     s.chars().count() >= 10 && s.chars().all(|c| c == '\u{2500}') // ─
 }
 
+/// The rule over Claude Code's input box: a plain rule (`is_border`), or the rule that carries the session's name near
+/// its right end (`──────── sky-panel-8 ─`), as Claude Code draws it when started with `--name` — and rustam starts
+/// every session so (Claude Code 2.1.322, 05.12). A row that begins with ten ─ and ends with one.
+pub fn is_top_rule(line: &str) -> bool {
+    let s = line.trim();
+    s.chars().take_while(|&c| c == '\u{2500}').count() >= 10 && s.ends_with('\u{2500}')
+}
+
 /// Drops up to `n` leading blanks (space or no-break space) of a box row.
 // original:`hub/ui/terminal.rs:325`
 pub fn strip_indent(line: &str, n: usize) -> &str {
@@ -58,7 +66,7 @@ pub fn input_box_rows<R: ScreenRow>(rows: &[R]) -> Option<(usize, usize)> {
         if rows[i].text().trim_start().starts_with(PROMPT) {
             return Some((i, bottom));
         }
-        if is_border(rows[i].text()) {
+        if is_top_rule(rows[i].text()) {
             return None;
         }
     }
@@ -228,7 +236,50 @@ pub fn parse_box_row<R: ScreenRow + ?Sized>(row: &R, first: bool) -> BoxRow {
     while body.last().is_some_and(|(c, _)| is_blank(*c)) {
         body = &body[..body.len() - 1];
     }
-    BoxRow { text_end: body.last().map_or(start, |(_, end)| *end), cells: body.to_vec(), widths: widths[skip..skip + body.len()].to_vec() }
+    let widths = &widths[skip..skip + body.len()];
+    // a paste placeholder is one character of the draft: its cells go as one
+    let chars: Vec<char> = body.iter().map(|&(c, _)| c).collect();
+    let (mut cells, mut merged) = (Vec::with_capacity(body.len()), Vec::with_capacity(body.len()));
+    let mut k = 0;
+    while k < body.len() {
+        let n = paste_placeholder(&chars[k..]).unwrap_or(1);
+        cells.push((body[k].0, body[k + n - 1].1));
+        merged.push(widths[k..k + n].iter().sum());
+        k += n;
+    }
+    BoxRow { text_end: body.last().map_or(start, |(_, end)| *end), cells, widths: merged }
+}
+
+/// Claude Code shows a long paste in the input box as one placeholder — `[Pasted text #1 +29 lines]`, or
+/// `[Pasted text #1]` for one long line — and its caret takes the placeholder as one character: one arrow press steps
+/// over all of it and one Backspace removes it whole (checked on 2.1.322, 05.12). The characters of the placeholder
+/// that `chars` begins with; `None` when it begins with none.
+fn paste_placeholder(chars: &[char]) -> Option<usize> {
+    const HEAD: &str = "[Pasted text #";
+    let mut k = HEAD.chars().count();
+    if chars.len() < k || !chars.iter().copied().take(k).eq(HEAD.chars()) {
+        return None;
+    }
+    let digits = |from: usize| chars[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let n = digits(k);
+    if n == 0 {
+        return None;
+    }
+    k += n;
+    let at = |k: usize, s: &str| chars.len() >= k + s.chars().count() && chars[k..].iter().copied().take(s.chars().count()).eq(s.chars());
+    if at(k, "]") {
+        return Some(k + 1);
+    }
+    if !at(k, " +") {
+        return None;
+    }
+    k += 2;
+    let n = digits(k);
+    if n == 0 {
+        return None;
+    }
+    k += n;
+    ["lines]", "line]"].into_iter().find(|s| at(k, &format!(" {s}"))).map(|s| k + 1 + s.chars().count())
 }
 
 impl BoxRow {
@@ -325,7 +376,7 @@ pub fn caret_steps<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), caret: (u
 /// rule and the first option (both seen on screen, Claude Code 2.1.322, 12.11).
 // original:`hub/ui/terminal.rs:672`
 pub fn looks_like_menu<R: ScreenRow>(rows: &[R], prompt: usize) -> bool {
-    if prompt.checked_sub(1).is_some_and(|above| is_border(rows[above].text())) {
+    if prompt.checked_sub(1).is_some_and(|above| is_top_rule(rows[above].text())) {
         return false;
     }
     let after = rows[prompt].text().trim_start()[PROMPT.len_utf8()..].trim_start_matches([' ', '\u{a0}']);
@@ -363,7 +414,7 @@ pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), care
         return None;
     }
     let (from, to) = span;
-    let top = first - usize::from(first > 0 && is_border(rows[first - 1].text()));
+    let top = first - usize::from(first > 0 && is_top_rule(rows[first - 1].text()));
     if from.0 < top || to < from {
         return None;
     }
@@ -733,6 +784,37 @@ mod tests {
             .iter().map(|s| s.to_string()).collect();
         assert_eq!(input_box_rows(&question), Some((5, 9)));
         assert!(looks_like_menu(&question, 5), "nothing is sent into a question");
+    }
+    /// Owner 05.12: rustam names every session, and Claude Code then writes the name into the rule over the box. A draft
+    /// that starts with a number under that rule is still the input box.
+    #[test]
+    fn the_rule_with_the_sessions_name_is_the_rule_over_the_box() {
+        let named = format!("{BORDER} sky-panel-8 \u{2500}");
+        assert!(is_top_rule(&named) && is_top_rule(BORDER) && !is_border(&named));
+        assert!(!is_top_rule("\u{2500}\u{2500} short \u{2500}") && !is_top_rule(&format!("{BORDER} name")));
+        let own: Vec<String> = [named.as_str(), "\u{276F}\u{a0}2. Звуковой режим", BORDER].iter().map(|s| s.to_string()).collect();
+        assert_eq!(input_box_rows(&own), Some((1, 2)));
+        assert!(!looks_like_menu(&own, 1));
+        assert_eq!(typed_text(&own).as_deref(), Some("2. Звуковой режим"));
+        // the upward look for the ❯ row stops at that rule: a ❯ of the output above it is not the box
+        let empty: Vec<String> = ["\u{276F} earlier prompt", named.as_str(), "no prompt mark", BORDER].iter().map(|s| s.to_string()).collect();
+        assert_eq!(input_box_rows(&empty), None);
+    }
+    #[test]
+    fn a_paste_placeholder_is_one_character() {
+        let n = |s: &str| paste_placeholder(&s.chars().collect::<Vec<_>>());
+        assert_eq!(n("[Pasted text #1 +29 lines]cd"), Some(26));
+        assert_eq!(n("[Pasted text #12]"), Some(17));
+        assert_eq!(n("[Pasted text #2 +1 line] x"), Some(24));
+        for no in ["[Pasted text #]", "[Pasted text #1 +lines]", "[Pasted text #1 +3 lines", "[Pasted text", "Pasted text #1]"] {
+            assert_eq!(n(no), None, "{no}");
+        }
+        // `ab`, the placeholder, `cd`: five characters; the caret after `d`, a click on `b` = 4 Left
+        let row = "\u{276F}\u{a0}ab[Pasted text #1 +29 lines]cd";
+        assert_eq!(parse_box_row(row, true).cells.len(), 5);
+        assert_eq!(steps(&[row], (0, 32), (0, 3), 100), Some(-4));
+        assert_eq!(steps(&[row], (0, 32), (0, 12), 100), Some(-3), "inside the placeholder: before it");
+        assert_eq!(steps(&[row], (0, 2), (0, 30), 100), Some(3), "after it");
     }
     #[test]
     fn box_rows_are_prompt_and_bottom_border() {
