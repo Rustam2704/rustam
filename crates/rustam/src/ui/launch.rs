@@ -1063,11 +1063,12 @@ impl Ui {
         }
         (self.data.as_ref().map(|d| d.session_counters().clone()).unwrap_or_default(), running)
     }
-    /// A running session of the project `project_id` (folder `dir`) shows the name `name`: its row (by the one rule of a
-    /// name), or the name a tab of the window was started with while it has no row yet — the test of the New session
-    /// dialog's name (`check_new_session`).
-    fn tab_shows(&self, project_id: u64, dir: &Path, name: &str) -> bool {
-        self.model.sessions.iter().any(|s| s.project_id == project_id && s.live && s.card.is_none() && s.name == name) || self.link.name_in_use(&[dir], name)
+    /// An open row of the project `project_id` (folder `dir`) that is not of the conversation `own` shows the name
+    /// `name`: its row (by the one rule of a name), or the name a tab of the window was started with while it has no
+    /// row yet. The rows of `own` itself (its reader, the reader of its dead tab) are the conversation being resumed,
+    /// not another session: their name is its own and the new tab takes it.
+    fn other_tab_shows(&self, project_id: u64, dir: &Path, name: &str, own: &str) -> bool {
+        self.model.sessions.iter().any(|s| s.project_id == project_id && s.live && s.card.is_none() && s.name == name && s.claude.as_deref() != Some(own)) || self.link.name_in_use(&[dir], name)
     }
     /// The name of a new session in `dir` when none is given: `<folder>-<N>` (`store::next_session_name`).
     pub(super) fn next_launch_name(&self, dir: &Path) -> String {
@@ -1146,9 +1147,8 @@ impl Ui {
         // name is the conversation's, so its owner finds it here, not each caller.
         // A name another open tab of the folder shows now is not taken (RU-127 C2: that tab ran this conversation and went
         // on to another one by `/resume` or `/clear`, under the same name): two open tabs of a folder never share a name,
-        // the resume takes the folder's next one.
-        let kept = || resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.kept_name(id))
-            .filter(|name| !self.tab_shows(project_id, &dir, name));
+        // the resume takes the folder's next one. The conversation's own reader is no other tab (`other_tab_shows`).
+        let kept = || resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.kept_name(id).filter(|name| !self.other_tab_shows(project_id, &dir, name, id)));
         let launch_name = known.or(launch_name).or_else(kept).unwrap_or_else(|| self.next_launch_name(&dir));
         let kind = if fork { TabKind::Fork } else if resume.is_some() { TabKind::Resume } else if program.get(1).is_some_and(|a| a == "attach") { TabKind::Attach } else { TabKind::New };
         let (cols, rows, cell_w, cell_h) = self.link.size.unwrap_or(DEFAULT_SIZE);

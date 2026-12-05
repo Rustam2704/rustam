@@ -2530,6 +2530,29 @@ mod ui_tests {
             assert_eq!((requests.borrow()[0].launch_name.as_str(), requests.borrow()[0].rename), (want, false), "the open session shows {a1_name}");
         }
     }
+    /// The reader of a conversation is that conversation's own open row, not another session that shows its name: a
+    /// resume of a conversation open in its reader keeps the name (owner 5.12: the resumed tab came up under the folder's
+    /// next number and took its own name seconds later).
+    #[test]
+    fn a_resume_of_a_conversation_open_in_its_reader_keeps_its_name() {
+        let mut l = loaded(Vec::new(), None);
+        l.projects[0].sessions[1].name = "pinned-2".into();
+        l.session_counters.insert(PathBuf::from("/w/pinned"), 7);
+        let mut w = World::default();
+        w.replace(l);
+        assert_eq!(w.kept_name("a2").as_deref(), Some("pinned-2"));
+        let (mut ui, mut cx, requests, _, path) = ui_with_state(&w, "kept-reader");
+        let root = path.parent().unwrap().join("data");
+        let mut data = Data::for_paths(rustam_data::load::Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
+        data.world = w;
+        ui.data = Some(data);
+        let row = ui.model.sessions.iter().find(|s| s.claude.as_deref() == Some("a2")).map(|s| s.id).expect("the saved conversation's row");
+        assert!(ui.read_saved(row), "its reader opens");
+        assert!(ui.model.sessions.iter().any(|s| s.id == row && s.live && s.name == "pinned-2"), "the reader is an open row under the conversation's name");
+        ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "a2".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!((requests.borrow()[0].launch_name.as_str(), requests.borrow()[0].resume.as_deref()), ("pinned-2", Some("a2")));
+    }
     /// o-rename (owner 26.11: "after the rename there is no refresh that would pull the new name"): "Rename…" is the
     /// conversation's name in the frame of the rename, without a load, a restart or a Resume, on every kind of row —
     /// the window's tab where Claude Code runs under the name it was started with, a Claude Code running outside the
