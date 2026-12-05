@@ -1,5 +1,6 @@
 //! Shared install, update, and go-back steps. Callers decide how to tell the user and start their program.
 
+use crate::app::App;
 use crate::feed::{Check, Release, Transport, Why};
 use crate::fetch::{self, FetchError, Fetched, Stage, UpdateLock};
 use crate::layout::{self, Dirs, Hold, Lock, Origin, Package, Step};
@@ -48,10 +49,12 @@ pub fn make_current(dirs: &Dirs, lock: &Lock, id: &str) -> io::Result<Current> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum NotHere { Developer, Outside }
 
-/// A build updates itself only when it runs from `versions/` and is a release.
-pub fn updates_itself(origin: &Origin) -> Result<(), NotHere> {
+/// A build updates itself only when it runs from `versions/` and is a release, or a developer build of a program whose
+/// developer builds update (`App::developer_builds_update`).
+pub fn updates_itself(app: &App, origin: &Origin) -> Result<(), NotHere> {
     match origin {
         Origin::Managed { release: true, .. } => Ok(()),
+        Origin::Managed { release: false, .. } if app.developer_builds_update => Ok(()),
         Origin::Managed { release: false, .. } => Err(NotHere::Developer),
         Origin::Outside => Err(NotHere::Outside),
     }
@@ -83,14 +86,14 @@ pub fn newer(
     available: &mut dyn FnMut(&Release),
     progress: &mut dyn FnMut(Stage),
 ) -> Newer {
-    if let Err(why) = updates_itself(origin) { return Newer::NotHere(why) }
+    if let Err(why) = updates_itself(dirs.app, origin) { return Newer::NotHere(why) }
     let one = match UpdateLock::try_take(cache) {
         Ok(Some(one)) => one,
         Ok(None) => return Newer::Busy,
         Err(why) => return Newer::NoLock(why.to_string()),
     };
     match check() {
-        Check::UpToDate => Newer::UpToDate,
+        Check::UpToDate { .. } => Newer::UpToDate,
         Check::NoBuildForThisPlatform { version } => Newer::NoBuildForThisPlatform { version },
         Check::Failed(why) => Newer::CheckFailed(why),
         Check::Available(release) => {
@@ -182,10 +185,14 @@ mod tests {
     }
 
     #[test]
-    fn only_managed_releases_update_themselves() {
-        assert_eq!(updates_itself(&Origin::Outside), Err(NotHere::Outside));
-        assert_eq!(updates_itself(&Origin::Managed { id: "one".into(), release: false }), Err(NotHere::Developer));
-        assert_eq!(updates_itself(&Origin::Managed { id: "one".into(), release: true }), Ok(()));
+    fn only_managed_releases_update_themselves_and_developer_builds_where_the_program_says() {
+        let follows = App { developer_builds_update: true, ..RUSTAM };
+        for app in [&RUSTAM, &follows] {
+            assert_eq!(updates_itself(app, &Origin::Outside), Err(NotHere::Outside));
+            assert_eq!(updates_itself(app, &Origin::Managed { id: "one".into(), release: true }), Ok(()));
+        }
+        assert_eq!(updates_itself(&RUSTAM, &Origin::Managed { id: "one".into(), release: false }), Err(NotHere::Developer));
+        assert_eq!(updates_itself(&follows, &Origin::Managed { id: "one".into(), release: false }), Ok(()));
     }
 
     #[test]
@@ -194,7 +201,7 @@ mod tests {
         let dirs = Dirs::under(&RUSTAM, &td.join("prefix"));
         let cache = td.join("cache");
         let called = Cell::new(false);
-        let check = || { called.set(true); Check::UpToDate };
+        let check = || { called.set(true); Check::UpToDate { published: None } };
         let origin = Origin::Managed { id: "one".into(), release: true };
         let mut available = |_: &Release| panic!("unexpected release");
         let mut progress = |_| panic!("unexpected progress");

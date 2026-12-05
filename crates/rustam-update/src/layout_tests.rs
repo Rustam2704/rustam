@@ -250,6 +250,7 @@ fn a_service_package_installs_its_program_and_unit() {
         feed: "https://example.test/update.json",
         feed_variable: "DAEMON_UPDATE_FEED",
         keys: "",
+        developer_builds_update: false,
         desktop: false,
         icons: false,
         files: &["share/systemd/user/daemon.service"],
