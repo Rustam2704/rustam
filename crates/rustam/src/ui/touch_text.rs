@@ -219,16 +219,18 @@ mod tests {
         assert_eq!(item_h(&ui), ROW as i32);
     }
 
-    /// A finger ticks session rows without Ctrl: "Select" of a row's menu starts the set; while it is there a finger's tap
-    /// on a row ticks it or lets it go (the shown row stays), "Clear selection" of the set's menu and a finger's tap off the
-    /// session rows let it go. "Select" is dimmed on a ticked row. The pointer's plain click shows the row as before.
+    /// A finger ticks session rows without Ctrl, as on a phone: "Select" of a row's menu starts the mode; in it a finger's
+    /// tap on a row ticks it or lets it go (the shown row stays), the hold on a ticked row opens the set's menu (one row
+    /// too), on another row its own menu, and the set stays. A tap off the rows keeps the set; "Clear selection", the bar's
+    /// "✕" and letting the last row go end the mode, and then a tap shows its row again. The pointer's plain click in the
+    /// mode ticks as the finger's tap.
     #[test]
-    fn a_finger_ticks_rows_by_select_and_taps_and_lets_the_set_go_off_the_rows() {
+    fn a_finger_ticks_rows_in_the_mode_and_leaves_it_by_its_ways_only() {
         let (mut ui, mut cx) = fresh();
         let rows: Vec<u64> = ui.model.sessions.iter().filter(|s| s.project_id == ui.state.selected_project).map(|s| s.id).filter(|id| ui.laid.get(session_key(*id)).is_some()).take(3).collect();
         assert_eq!(rows.len(), 3, "three rows of the shown project are laid out");
         let (a, b, c) = (rows[0], rows[1], rows[2]);
-        let (pa, pb, pc, off) = (centre(&ui, session_key(a)), centre(&ui, session_key(b)), centre(&ui, session_key(c)), centre(&ui, project_key(3)));
+        let (pa, pb, pc) = (centre(&ui, session_key(a)), centre(&ui, session_key(b)), centre(&ui, session_key(c)));
         let shown = ui.state.selected_session;
         let t0 = Instant::now();
         let select = |ui: &mut Ui, cx: &mut Cx| {
@@ -244,39 +246,52 @@ mod tests {
         assert_eq!(ui.state.selected_session, shown, "and shows nothing");
         tap(&mut ui, &mut cx, pb, 2000, t0);
         assert_eq!(ui.state.marks.ids(), vec![a], "a tap on a ticked row lets it go");
-        // "Select" is dimmed on a ticked row (the set of one keeps the row's own menu).
+        // The hold on the one ticked row: the set's menu.
         hold(&mut ui, &mut cx, pa, 3000, t0);
         finger(&mut ui, &mut cx, TouchPhase::Up, pa, 3700, t0);
-        let item = ui.menu.as_ref().and_then(|m| m.items.iter().find(|i| i.label == "Select")).cloned().expect("Select");
-        assert!(item.act.is_none(), "dimmed on a ticked row");
+        assert_eq!(ui.menu.as_ref().map(|m| m.target), Some(Target::Marked), "a set of one has the set's menu");
         ui.run_script(ScriptAction::MenuClose, &mut cx);
-        // Two ticked: the set's menu, and its Clear selection.
-        tap(&mut ui, &mut cx, pc, 4000, t0);
-        hold(&mut ui, &mut cx, pc, 5000, t0);
-        finger(&mut ui, &mut cx, TouchPhase::Up, pc, 5700, t0);
+        // The hold on a row outside the set: its own menu, with "Select"; the set stays.
+        hold(&mut ui, &mut cx, pc, 4000, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, pc, 4700, t0);
+        assert_eq!(ui.state.marks.ids(), vec![a], "the set stays");
+        select(&mut ui, &mut cx);
+        assert_eq!(ui.state.marks.ids(), vec![a, c]);
+        // A tap off the rows (the bar's count) keeps the set.
+        let off = centre(&ui, super::super::selbar::count_key());
+        tap(&mut ui, &mut cx, off, 5000, t0);
+        assert_eq!(ui.state.marks.ids(), vec![a, c], "a tap off the rows keeps the set");
+        // The set's menu and its Clear selection.
+        hold(&mut ui, &mut cx, pc, 6000, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, pc, 6700, t0);
         let menu = ui.menu.clone().expect("the set's menu");
         assert_eq!(menu.target, Target::Marked);
         let k = menu.items.iter().position(|i| i.act == Some(Act::ClearMarks)).expect("Clear selection");
         ui.run_script(ScriptAction::MenuItem(k), &mut cx);
         assert!(ui.state.marks.is_empty(), "Clear selection lets the set go");
-        // A finger's tap off the session rows lets the set go.
-        hold(&mut ui, &mut cx, pa, 6000, t0);
-        finger(&mut ui, &mut cx, TouchPhase::Up, pa, 6700, t0);
+        // The bar's "✕" under a finger ends the mode; a tap then shows its row.
+        hold(&mut ui, &mut cx, pa, 7000, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, pa, 7700, t0);
         select(&mut ui, &mut cx);
         assert!(!ui.state.marks.is_empty());
-        tap(&mut ui, &mut cx, off, 7000, t0);
-        assert!(ui.state.marks.is_empty(), "a tap off the rows lets the set go");
-        // The pointer: a plain click on a row with a set shows the row and lets the set go, as before.
+        let exit = centre(&ui, super::super::selbar::Button::Exit.key());
+        tap(&mut ui, &mut cx, exit, 8000, t0);
+        assert!(ui.state.marks.is_empty(), "✕ ends the mode");
+        tap(&mut ui, &mut cx, pb, 9000, t0);
+        assert_eq!((ui.state.marks.ids(), ui.state.selected_session), (vec![], Some(b)), "a tap shows its row again");
+        // The pointer: a plain click on a row in the mode ticks it, as the finger's tap.
         ui.run_script(ScriptAction::SelectProject(0), &mut cx);
         let script = parse_script("ctrl-click-session 0;ctrl-click-session 1").unwrap();
         for step in script { ui.run_script(step, &mut cx); }
         assert_eq!(ui.state.marks.len(), 2);
-        let first = ui.model.sessions.iter().find(|s| s.project_id == ui.state.selected_project).map(|s| s.id).unwrap();
-        let at = centre(&ui, session_key(first));
+        let mut mine: Vec<u64> = ui.model.sessions.iter().filter(|s| s.project_id == ui.state.selected_project).map(|s| s.id).take(3).collect();
+        let shown = ui.state.selected_session;
+        let at = centre(&ui, session_key(mine[2]));
+        mine.sort_unstable();
         for ev in [InputEvent::PointerMove { x: at.0, y: at.1 }, InputEvent::PointerButton { x: at.0, y: at.1, button: 0x110, pressed: true }, InputEvent::PointerButton { x: at.0, y: at.1, button: 0x110, pressed: false }] {
             ui.event(ev, &mut cx);
         }
-        assert!(ui.state.marks.is_empty() && ui.state.selected_session == Some(first), "the pointer's click shows the row");
+        assert_eq!((ui.state.marks.ids(), ui.state.selected_session), (mine.clone(), shown), "the pointer's plain click ticks in the mode");
     }
 
     /// The window on the sample data with a real font (the text has widths to put a place in), or `None` without the fonts.

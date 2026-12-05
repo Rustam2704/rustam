@@ -151,14 +151,18 @@ Cut	Вирізати
 Dec {0}	{0} груд.
 Delegate runs ({0})	Запуски делегатів ({0})
 Delete	Видалити
+Delete 1 session	Видалити 1 сесію
+Delete 1 session?	Видалити 1 сесію?
 Delete project {0}?	Видалити проєкт {0}?
 Delete session “{0}”?	Видалити сесію «{0}»?
 Deleted and moved sessions	Видалені та переміщені сесії
 Delete…	Видалити…
+Delete {0} sessions	Видалити сесії: {0}
 Delete {0} sessions?	Видалити сесії: {0}?
 Delete {0}…	Видалити: {0}…
 Deleted {0}.	Видалено: {0}.
 Each is moved to {0} and disappears from /resume. A running session is closed first.	Кожна переміщується до {0} і зникає з /resume. Працююча сесія спершу закривається.
+Exit selection (Esc)	Вийти з виділення (Esc)
 Deleting is off: this window may not change the project list	Видалення вимкнено: це вікно не може змінювати список проєктів
 Details	Подробиці
 Discard	Відкинути
@@ -234,6 +238,7 @@ Installing rustam {0}…	Встановлення rustam {0}…
 Installing…	Встановлення…
 It is closed (the running claude stops), moved to {0} and disappears from /resume.	Її буде закрито (запущений claude зупиниться), переміщено до {0}, і вона зникне з /resume.
 It is moved to {0} and disappears from /resume.	Її буде переміщено до {0}, і вона зникне з /resume.
+It runs. Its program stops; the conversation stays and can be resumed.	Вона працює. Її програма зупиниться; розмова залишиться, її можна продовжити.
 Its output: journalctl --user -u {0}	Його вивід: journalctl --user -u {0}
 Jan {0}	{0} січ.
 Jul {0}	{0} лип.
@@ -648,6 +653,7 @@ your messages	ваші повідомлення
 {0} running sessions were started by an older rustam and will not be shown by {1} until they are ended and resumed. They keep running.	Працюючих сесій, запущених старішим rustam: {0}. {1} не покаже їх, доки їх не завершать і не відновлять. Вони продовжують працювати.
 {0} runs on to the fence ({1} GB): there the kernel stops it	{0} працює до межі ({1} ГБ): там ядро його зупинить
 {0} runs on to the fence: there the kernel stops it	{0} працює до межі: там ядро його зупинить
+{0} selected	Вибрано: {0}
 {0} sessions run in it. Their programs stop; the conversations stay and can be resumed.	У ньому працює сесій: {0}. Їхні програми зупиняться; розмови залишаться, їх можна продовжити.
 {0} unreadable copies	нечитабельних копій: {0}
 {0} {1}% of its limit ({2}% of the week)	{0} {1}% свого ліміту ({2}% тижня)

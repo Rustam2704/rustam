@@ -13,7 +13,8 @@ use super::view::{PROJECT_SCROLL, READER_SCROLL};
 #[derive(Clone, Debug)]
 pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderFindClear, ReaderScroll(i32), ReaderWheel(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, UsageReading(u8), AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle, OpenToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), Ask(ask::Step), Report(report::Step), Chat(super::chat::Step), Memory(super::memory::Step), SettingsMemory(String), Language(String), Style(String), StyleNew(String), StylePalette(String), StyleColor(String, String), StyleReset(String), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), /** The right button on the search field (`None`) or a dialog's field `k`. */ FieldMenu(Option<usize>), Leave, Key(KeyStep), Mods(Modifiers), TermPicture(std::path::PathBuf), Gallery(super::gallery::Step), Permission(super::permission::Step), Draft(super::draft::Step), /** A click on the row N of the session column with the modifier of the pick held (`multisel.rs`). */ ClickSession(usize, super::selection::Pick),
     /** `resize W H`: the window sizes itself, as a drag of its edge (logical points). */ Resize(u32, u32),
-    /** `columns-handle`: the handle of the hidden columns (`fold.rs`); `bar-more`: «⋯» of the narrowest bar. */ FoldClick(Key) }
+    /** `columns-handle`: the handle of the hidden columns (`fold.rs`); `bar-more`: «⋯» of the narrowest bar. */ FoldClick(Key),
+    /** `selection-exit`, `selection-close`, `selection-delete`: a button of the bar of the mode of selection (`selbar.rs`). */ SelBar(super::selbar::Button) }
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerStep { Press, Move, Release }
@@ -65,6 +66,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
         // `perm-ask ID TEXT`, `perm-clear ID`, `perm-show`: a session asks for permission (see `permission.rs`).
         if let Some(step) = super::permission::parse_step(part) { return step.map(ScriptAction::Permission); }
         if let Some(step) = super::draft::parse_step(part) { return step.map(ScriptAction::Draft); }
+        // `selection-exit`, `selection-close`, `selection-delete`: the bar of the mode of selection (see `selbar.rs`).
+        if let Some(button) = super::selbar::parse_step(part) { return Ok(ScriptAction::SelBar(button)); }
         // `gallery-open PATH… [@N]`, `gallery-next`, `gallery-prev`, `gallery-close`: the picture viewer; `gallery-menu`: the
         // right button on its picture; `image-copy`: "Copy image" of the open picture menu (see `gallery.rs`).
         if let Some(step) = super::gallery::parse_step(part) { return step.map(ScriptAction::Gallery); }
@@ -479,6 +482,7 @@ impl Ui {
             ScriptAction::Leave => { self.event(InputEvent::PointerLeave, cx); (0, 0) }
             ScriptAction::Resize(w, h) => { cx.resize(crate::app::Size { w, h }); (0, 0) }
             ScriptAction::FoldClick(key) => if self.fold_click(key).or_else(|| self.bar_click(key, cx)).unwrap_or(false) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::SelBar(button) => self.script_selbar(button, cx),
             ScriptAction::Key(step) => {
                 for ev in step.events() { self.event(ev, cx); }
                 (0, 0)
