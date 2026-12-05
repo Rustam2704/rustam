@@ -297,6 +297,7 @@ Not sent: the terminal of «{0}» is not shown; the draft stays here	Не отп
 Not sent: «{0}» has ended; the draft stays here	Не отправлено: «{0}» завершена; черновик остаётся здесь
 Not sent: «{0}» is read-only; Resume it and the draft goes with it	Не отправлено: «{0}» только для чтения; возобновите её, и черновик перейдёт вместе с ней
 Not sent: «{0}» is running {1}; the draft stays here	Не отправлено: в «{0}» выполняется {1}; черновик остаётся здесь
+Not sent: «{0}» is still starting; the draft stays here	Не отправлено: «{0}» ещё запускается; черновик остаётся здесь
 Not updated yet	Ещё не обновлялось
 Not updated — the last read failed: {0}	Не обновлено — последнее чтение не удалось: {0}
 Nothing found	Ничего не найдено
@@ -669,6 +670,7 @@ your messages	ваши сообщения
 «{0}» has ended: the draft stays here	«{0}» завершена: черновик остаётся здесь
 «{0}» in {1}	«{0}» в {1}
 «{0}» is read-only: Resume it to send; the draft goes with it	«{0}» только для чтения: возобновите, чтобы отправить; черновик перейдёт вместе с ней
+«{0}» is starting: the draft goes with it; send when it is up	«{0}» запускается: черновик перейдёт к ней; отправить можно, когда она запустится
 «{0}» paused: rustam memory almost full · {1}	«{0}» приостановлена: память rustam почти заполнена · {1}
 «{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	В поле ввода «{0}» уже есть текст: очистите его для отправки или вставьте у курсора (Ctrl+Shift+Enter)
 …{0} more	…ещё {0}

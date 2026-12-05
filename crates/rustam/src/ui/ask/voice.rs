@@ -290,6 +290,11 @@ impl Ui {
             _ => self.questions.target_field(session, target),
         }
     }
+    /// The draft of `from` is the draft of `to` now (`Ui::draft_carry`): a hold that speaks into it goes on into the same
+    /// editor under its new session, so words that come after the move land in the draft and not under a tab that is gone.
+    pub(in crate::ui) fn voice_draft_moved(&mut self, from: &str, to: &str) {
+        if let Some(run) = self.questions.voice.running.as_mut().filter(|r| r.session == from && r.target == Target::Draft) { to.clone_into(&mut run.session); }
+    }
     /// The target's text changed: its owner keeps it (the panel's drafts are written later, the draft goes to the state file).
     pub(super) fn voice_touch(&mut self, session: &str, target: &Target) {
         match target {

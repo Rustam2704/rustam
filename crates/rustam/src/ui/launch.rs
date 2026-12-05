@@ -598,6 +598,20 @@ impl Ui {
     /// change). True when the state changed.
     /// The draft of `session` as the state file keeps it (`draft.rs`).
     pub(super) fn saved_draft(&self, session: &str) -> Option<String> { self.link.store.as_ref()?.state().drafts.get(session).cloned() }
+    /// Of the tabs a start replaces, the one whose draft the new session takes: the first by place that has a draft, else
+    /// the first by place (the tab the reader row of their conversation stands for, `row_tab`). `None`: it replaces no
+    /// tab of the file.
+    fn draft_tab_of(&self, replaces: &[String]) -> Option<String> {
+        let state = self.link.store.as_ref()?.state();
+        let place = |session: &str| state.tabs.iter().position(|t| t.session == session).map(|i| (!state.drafts.contains_key(session), state.tabs[i].position, i));
+        replaces.iter().filter_map(|s| place(s).map(|at| (at, s))).min().map(|(_, s)| s.clone())
+    }
+    /// `session` is the session of the start on its way and that start resumes a tab: the tab whose draft it takes
+    /// (`draft_tab_of`). Until the session is up the draft is that tab's, and the draft panel writes for it.
+    pub(super) fn starting_draft_tab(&self, session: &str) -> Option<String> {
+        let waiting = self.link.waiting.as_ref().filter(|w| w.shown() == session)?;
+        self.draft_tab_of(&waiting.replaces)
+    }
     pub(super) fn write(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
         let Some(store) = self.link.store.as_mut() else { return false };
         let before: Vec<String> = store.state().tabs.iter().map(|t| t.session.clone()).collect();
@@ -1316,9 +1330,11 @@ impl Ui {
                     out.reader = waiting.reader;
                     if waiting.kind == TabKind::New { out.started = Some((waiting.dir.clone(), waiting.launch_name.clone())); }
                     let tab = Tab { session: id.clone(), project: waiting.dir, launch_name: waiting.launch_name, program: waiting.program.join(" "), claude_session_id: welcome.claude_session_id.clone().or(waiting.resume), kind: waiting.kind, position: 0 };
+                    // The draft of the tab it resumes goes over to it (`draft.rs`): the one the panel wrote for while the
+                    // session started, then the tabs leave the file (a draft of another of them goes with its tab).
+                    if let Some(from) = self.draft_tab_of(&waiting.replaces) { self.draft_carry(&from, id); }
                     for old in &waiting.replaces {
-                        // The draft of the tab it resumes goes over to it (`draft.rs`).
-                        self.write(|w| { w.carry_draft(old, id); w.remove_tab(old); });
+                        self.write(|w| w.remove_tab(old));
                         self.link.dead.retain(|d| d.tab.session != *old);
                     }
                     // A new tab takes the place after the last one (`put_tab`), as the old hub appends its page.
@@ -1785,6 +1801,49 @@ mod tests {
         // same conversation opened again showed the old draft).
         assert!(ui.close_reader(stable_id("c-a"), &mut cx));
         assert!(!ui.draft_editing("t-read") && ui.saved_draft("t-read").is_none(), "the draft went with its tab");
+    }
+    /// Owner 5.12: a draft written for a "Read-only" row was gone once the conversation was resumed. With the panel open
+    /// the tab of the start on its way is the chosen row, and the layout made its editor: an empty one, under the id of a
+    /// session that had no draft yet, which then hid the text the resume carried over. The draft of a start on its way is
+    /// the draft of the tab it resumes, and its editor goes over with the text.
+    #[test]
+    fn a_draft_written_for_a_reader_row_is_in_the_open_editor_of_the_session_that_resumes_it() {
+        let (mut ui, mut cx, starts, _path) = window("reader-draft-resume", |_| {});
+        ui.state.selected_session = Some(stable_id("c-a"));
+        assert!(ui.draft_toggle() && ui.drafts.is_open());
+        ui.draft_field("t-read").paste("later");
+        ui.draft_save("t-read");
+        assert!(ui.begin(P.into(), stable_id(P), None, Some("c-a".into()), None, &mut cx));
+        assert_eq!((starts.borrow().len(), ui.state.selected_session), (1, Some(stable_id("n1"))), "the tab of the start is chosen");
+        ui.rebuild(&mut cx);
+        let during = ui.draft_target().expect("the start on its way has a draft");
+        assert_eq!((during.session.as_str(), ui.draft_text(&during.session).as_str()), ("t-read", "later"), "the draft of the tab it resumes");
+        // written while the session starts: the same draft
+        ui.draft_field(&during.session).paste(" on");
+        ui.draft_save(&during.session);
+        ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
+        ui.rebuild(&mut cx);
+        let target = ui.draft_target().expect("the resumed session has a draft");
+        assert_eq!((target.session.as_str(), target.read_only), ("n1", false));
+        assert_eq!((ui.draft_text("n1").as_str(), ui.saved_draft("n1").as_deref(), ui.saved_draft("t-read")), ("later on", Some("later on"), None));
+        assert!(ui.draft_editing("n1") && !ui.draft_editing("t-read"), "the editor went over with its text");
+    }
+    /// A start that fails leaves the draft with the tab it was to resume.
+    #[test]
+    fn a_resume_that_fails_leaves_the_draft_with_its_tab() {
+        let (mut ui, mut cx, _starts, _path) = window("reader-draft-failed", |_| {});
+        ui.state.selected_session = Some(stable_id("c-a"));
+        assert!(ui.draft_toggle());
+        ui.draft_field("t-read").paste("later");
+        ui.draft_save("t-read");
+        assert!(ui.begin(P.into(), stable_id(P), None, Some("c-a".into()), None, &mut cx));
+        ui.rebuild(&mut cx);
+        ui.session_news(None, vec![SessionEvent::StartFailed(1)], &mut cx);
+        ui.rebuild(&mut cx);
+        assert_eq!(ui.saved_draft("t-read").as_deref(), Some("later"));
+        assert!(!ui.draft_editing("n1") && ui.saved_draft("n1").is_none(), "nothing is kept under the session that never came");
+        ui.state.selected_session = Some(stable_id("c-a"));
+        assert_eq!(ui.draft_target().map(|t| t.session), Some("t-read".to_owned()));
     }
     #[test]
     fn the_overview_comes_back_and_is_written_with_the_tab_kept() {

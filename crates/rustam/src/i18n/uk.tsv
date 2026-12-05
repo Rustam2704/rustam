@@ -297,6 +297,7 @@ Not sent: the terminal of «{0}» is not shown; the draft stays here	Не над
 Not sent: «{0}» has ended; the draft stays here	Не надіслано: «{0}» завершена; чернетка залишається тут
 Not sent: «{0}» is read-only; Resume it and the draft goes with it	Не надіслано: «{0}» лише для читання; відновіть її, і чернетка перейде разом із нею
 Not sent: «{0}» is running {1}; the draft stays here	Не надіслано: у «{0}» виконується {1}; чернетка залишається тут
+Not sent: «{0}» is still starting; the draft stays here	Не надіслано: «{0}» ще запускається; чернетка залишається тут
 Not updated yet	Ще не оновлювалось
 Not updated — the last read failed: {0}	Не оновлено — останнє читання не вдалося: {0}
 Nothing found	Нічого не знайдено
@@ -669,6 +670,7 @@ your messages	ваші повідомлення
 «{0}» has ended: the draft stays here	«{0}» завершена: чернетка залишається тут
 «{0}» in {1}	«{0}» у {1}
 «{0}» is read-only: Resume it to send; the draft goes with it	«{0}» лише для читання: відновіть, щоб надіслати; чернетка перейде разом із нею
+«{0}» is starting: the draft goes with it; send when it is up	«{0}» запускається: чернетка перейде до неї; надіслати можна, коли вона запуститься
 «{0}» paused: rustam memory almost full · {1}	«{0}» призупинено: пам’ять rustam майже заповнена · {1}
 «{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	У полі введення «{0}» уже є текст: очистіть його для надсилання або вставте біля курсора (Ctrl+Shift+Enter)
 …{0} more	…ще {0}
