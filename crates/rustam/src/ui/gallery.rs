@@ -74,7 +74,7 @@ fn shows(path: &Path) -> bool { is_image_file(path) && thumbable(path) }
 pub fn strip(key: Key, paths: &[PathBuf], gallery: &Gallery) -> Node {
     let mut row = Node::new(key, Kind::Row);
     row.size.w = fill();
-    row.flex = Flex { gap: GAP, align: Align::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }), ..Flex::default() };
+    row.flex = Flex { gap: GAP, align: Align::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true, whole: false }), ..Flex::default() };
     row.children = paths.iter().enumerate().map(|(i, path)| thumb(key.child_number(i as u64), path, gallery)).collect();
     row
 }

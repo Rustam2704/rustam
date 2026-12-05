@@ -115,11 +115,13 @@ impl Ui {
         marks.anchor = marks.anchor.filter(|id| !marks.rows.is_empty() && here(*id));
         self.state.marks = marks;
     }
-    /// Esc with a set, while no layer is open and no field has the keyboard (the layers took the key before this place):
-    /// the set goes, and the key is the window's — its release too, as for the bar's Esc. False without a set.
+    /// Esc with a set, while no layer is open and the window's own nodes have the keyboard (the layers took the key before
+    /// this place): the set goes, and the key is the window's — its release too, as for the bar's Esc. False without a set.
+    /// A terminal with the keyboard keeps its Esc (Claude Code's interrupt): the mode, which a click off the rows no longer
+    /// ends, would otherwise take it for as long as rows are ticked; "✕" of the bar ends the mode there.
     pub(super) fn marks_escape(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         let InputEvent::Key { raw, keysym: 0xff1b, pressed: true, mods, .. } = ev else { return false };
-        if self.state.marks.is_empty() || mods.shift || mods.ctrl || mods.alt || mods.logo || !matches!(self.keys, Holder::Window | Holder::Terminal) { return false; }
+        if self.state.marks.is_empty() || mods.shift || mods.ctrl || mods.alt || mods.logo || self.keys != Holder::Window { return false; }
         if !self.swallowed.contains(raw) { self.swallowed.push(*raw); }
         self.marks_clear();
         self.rebuild(cx);

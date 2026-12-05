@@ -93,7 +93,9 @@ fn exit_ends_the_mode_and_a_plain_click_shows_again() {
     run(&mut r, "click-session 2");
     assert_eq!((ticked(&r), shown(&r)), (vec![], Some(5)), "a plain click shows the row");
     // Esc too
-    run(&mut r, "ctrl-click-session 0;key esc");
+    run(&mut r, "ctrl-click-session 0");
+    r.ui.keys = super::super::keyboard::Holder::Window;
+    run(&mut r, "key esc");
     assert!(ticked(&r).is_empty() && !laid(&r, bar_key()));
 }
 
@@ -109,6 +111,18 @@ fn the_overview_takes_no_click_in_the_mode() {
     run(&mut r, "selection-exit");
     click(&mut r, overview);
     assert_eq!(shown(&r), None, "out of the mode it shows the overview");
+}
+
+/// A background job's row cannot be ticked, so in the mode it takes no click either (its click is "Attach").
+#[test]
+fn a_background_row_takes_no_click_in_the_mode() {
+    let mut r = window("sb-background");
+    let job = super::super::view::background_key(9);
+    assert!(r.ui.laid.get(job).is_some(), "the rig lists the job");
+    run(&mut r, "ctrl-click-session 2");
+    let shown_before = shown(&r);
+    click(&mut r, job);
+    assert_eq!((ticked(&r), shown(&r)), (vec![5], shown_before), "nothing changed");
 }
 
 /// "Close" is there while a ticked row is an open tab and asks the question of "Close N sessions"; "Delete" asks the one of

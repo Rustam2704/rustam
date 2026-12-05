@@ -304,7 +304,7 @@ impl Reports {
             }
             let mut flow = Node::new(line_key, Kind::Row);
             flow.size.w = fill();
-            flow.flex = Flex { gap: 0.0, align: Align::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }), ..Flex::default() };
+            flow.flex = Flex { gap: 0.0, align: Align::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true, whole: false }), ..Flex::default() };
             let mut n = 0u64;
             for part in parts {
                 match part {

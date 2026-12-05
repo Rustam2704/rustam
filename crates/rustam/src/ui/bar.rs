@@ -376,7 +376,7 @@ fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>, fit: BarFit, acts: Ve
     // stay in the bar. They give way from the last: Rename first, then Show location, Read, Copy reference, and the
     // questions button, which leads the flow, last. (The fit moves the secondary ones into «⋯» before that is needed.)
     let mut icons = Node::new(Key::from_text("bar-icons"), Kind::Row);
-    icons.flex = Flex { gap: 6.0, align: Align::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }), ..Flex::default() };
+    icons.flex = Flex { gap: 6.0, align: Align::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true, whole: false }), ..Flex::default() };
     icons.children.extend(ask);
     icons.children.extend(Tool::ICONS.into_iter().take(fit.tools_shown(Tool::ICONS.len())).map(|tool| tool_button(tool, row)));
     if !icons.children.is_empty() {

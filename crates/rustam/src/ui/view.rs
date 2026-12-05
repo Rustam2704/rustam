@@ -525,9 +525,11 @@ fn with_time((h, mut n): (f32, Node), time: &str) -> (f32, Node) {
 }
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    let (h, mut overview) = session_shape(row_item(Key::from_text("overview"), &tr("Overview"), "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H);
-    // In the mode of selection (rows ticked) the overview takes no click: a stray tap does not lead away from the set.
-    if !state.marks.is_empty() { overview.behave.click = false; overview.behave.hover = false; overview.behave.tab_stop = false; }
+    // In the mode of selection (rows ticked) the overview takes no click, so a stray tap does not lead away from the set,
+    // and it is not drawn chosen: its fill would run on into the bar of the mode above it and read as a live row.
+    let mode = !state.marks.is_empty();
+    let (h, mut overview) = session_shape(row_item(Key::from_text("overview"), &tr("Overview"), "", "", Status::Gone, state.selected_session.is_none() && !mode, false), OVERVIEW_ROW_H);
+    if mode { overview.behave.click = false; overview.behave.hover = false; overview.behave.tab_stop = false; }
     out.push((h, overview));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
@@ -563,6 +565,9 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     for b in background {
         let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
         item.behave.tooltip = Some(b.name.clone());
+        // A background job cannot be ticked: in the mode of selection its row takes no click (a click is "Attach", which
+        // would lead away from the set), as the overview's.
+        if mode { item.behave.click = false; item.behave.hover = false; item.behave.tab_stop = false; }
         out.push(with_time(session_shape(item, SESSION_ROW_H), &b.time));
     }
     // "Sessions" folds the saved conversations and the delegates' runs with their own fold (the old hub's rule: the fold

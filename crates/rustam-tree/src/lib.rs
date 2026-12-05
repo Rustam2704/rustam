@@ -205,6 +205,10 @@ pub struct Wrap {
     /// that does not fit after the others starts the next line, and a child wider than the line is narrowed to it
     /// (`cell_w` and `columns` are not used). The children give their width themselves (fixed or content).
     pub own_widths: bool,
+    /// With `own_widths`: a child is never narrowed. One wider than the room left — even on the first line, which then
+    /// stays empty — starts the next line at its whole width, so a flow in a clip one line high (a bar's buttons) shows
+    /// whole children or none, never the sliver of one cut to the room.
+    pub whole: bool,
 } // columns = 0: fit available width
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Flex {
@@ -1072,15 +1076,18 @@ impl Context<'_> {
         let gap = self.px(node.flex.gap);
         let mut lines: Vec<Vec<(usize, i32)>> = Vec::new();
         let mut used = 0_i32;
+        let whole = node.flex.wrap.is_some_and(|w| w.whole);
         for (i, child) in node.children.iter().enumerate() {
             let natural = self.intrinsic(child, None).w;
-            let w = width.map_or(natural, |line| natural.min(line.max(0)));
+            let w = if whole { natural } else { width.map_or(natural, |line| natural.min(line.max(0))) };
             match lines.last_mut() {
                 Some(line) if width.is_none_or(|line_w| used.saturating_add(gap).saturating_add(w) <= line_w) => {
                     line.push((i, w));
                     used = used.saturating_add(gap).saturating_add(w);
                 }
                 _ => {
+                    // A whole child wider than the first line leaves that line empty (`Wrap::whole`).
+                    if whole && lines.is_empty() && width.is_some_and(|line_w| w > line_w) { lines.push(Vec::new()); }
                     lines.push(vec![(i, w)]);
                     used = w;
                 }
@@ -1090,6 +1097,11 @@ impl Context<'_> {
     }
     /// A line of a flow is as tall as its tallest child at the width the line gives it.
     fn flow_line_height(&self, node: &Node, line: &[(usize, i32)]) -> i32 {
+        // The empty first line of a flow of whole children (`Wrap::whole`) is a line all the same, as tall as the
+        // tallest child: the line under it starts below it, so a clip one line high shows none of that line.
+        if line.is_empty() {
+            return node.children.iter().map(|c| self.intrinsic(c, None).h).max().unwrap_or(0);
+        }
         line.iter()
             .map(|&(i, w)| self.intrinsic(&node.children[i], Some(w)).h)
             .max()

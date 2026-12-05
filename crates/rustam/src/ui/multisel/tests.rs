@@ -95,6 +95,13 @@ fn esc_and_another_project_let_the_set_go_and_a_plain_click_keeps_it() {
     // Esc
     run(&mut r, "ctrl-click-session 0;ctrl-click-session 1");
     assert_eq!(ticked(&r), vec![1, 4]);
+    // a terminal with the keyboard keeps its Esc (Claude Code's interrupt): the set stays
+    r.ui.keys = super::super::keyboard::Holder::Terminal;
+    let esc = crate::wl::input::InputEvent::Key { raw: 1, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false };
+    assert!(!r.ui.marks_escape(&esc, &mut r.cx));
+    assert_eq!(ticked(&r), vec![1, 4], "the terminal's Esc is its own");
+    // the window's own nodes with the keyboard: Esc ends the mode
+    r.ui.keys = super::super::keyboard::Holder::Window;
     run(&mut r, "key esc");
     assert!(ticked(&r).is_empty(), "Esc let it go");
     // a question on the screen takes Esc for itself
@@ -108,6 +115,7 @@ fn esc_and_another_project_let_the_set_go_and_a_plain_click_keeps_it() {
     assert_eq!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Marked));
     run(&mut r, "key esc");
     assert!(r.ui.menu.is_none() && ticked(&r) == vec![1, 4], "Esc closed the menu, the set stays");
+    r.ui.keys = super::super::keyboard::Holder::Window;
     run(&mut r, "key esc");
     assert!(ticked(&r).is_empty());
     // another project
@@ -185,7 +193,7 @@ fn the_menu_of_the_set_counts_what_is_ticked_and_a_row_outside_keeps_it() {
     assert_eq!(ticked(&r), vec![7, 8], "the mode ends only by its own ways");
     assert!(shown_items(&r).iter().any(|i| i == "Close") && shown_items(&r).iter().any(|i| i == "Delete…"), "the single menu, as before");
     // a set of one row: the menu of the set, in the singular
-    run(&mut r, "menu-close;key esc;ctrl-click-session 3;menu session 3");
+    run(&mut r, "menu-close;selection-exit;ctrl-click-session 3;menu session 3");
     assert_eq!((r.ui.menu.as_ref().unwrap().target, ticked(&r)), (Target::Marked, vec![6]));
     assert_eq!(shown_items(&r), ["Close 1 session", "Clear selection", "Delete 1…"]);
     run(&mut r, "menu-item 0");

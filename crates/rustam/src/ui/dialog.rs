@@ -565,7 +565,7 @@ const BUTTONS_H: f32 = 34.0;
 /// line, and a button wider than the line is narrowed to it.
 pub(super) fn flow(key: Key, children: Vec<Node>) -> Node {
     let mut n = Node::new(key, Kind::Row);
-    n.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }) };
+    n.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true, whole: false }) };
     n.children = children;
     n
 }

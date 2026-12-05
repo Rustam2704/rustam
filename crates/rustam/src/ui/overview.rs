@@ -265,7 +265,7 @@ fn row(key: &str, gap: f32) -> Node {
 /// its label ends in "…". Never cut at the edge.
 fn flow(key: &str, gap: f32) -> Node {
     let mut n = row(key, gap);
-    n.flex.wrap = Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true });
+    n.flex.wrap = Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true, whole: false });
     n
 }
 /// A box that holds text: the title field and the summary field.

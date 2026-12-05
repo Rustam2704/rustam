@@ -576,7 +576,7 @@ fn bar(c: &Controls) -> Node {
     // in a narrow page they give way from the last (the beginning, Tool output, previous, refresh), and Resume, the search,
     // its counter and the session actions stay in the bar while they fit.
     let mut lead = Node::new(Key::from_text("reader-bar-lead"), Kind::Row);
-    lead.flex = Flex { gap: 8.0, align: Align::Start, wrap: Some(rustam_tree::Wrap { cell_w: 0.0, columns: 0, own_widths: true }), ..Flex::default() };
+    lead.flex = Flex { gap: 8.0, align: Align::Start, wrap: Some(rustam_tree::Wrap { cell_w: 0.0, columns: 0, own_widths: true, whole: true }), ..Flex::default() };
     lead.children = n.children.split_off(1);
     let mut lead_clip = Node::new(Key::from_text("reader-bar-lead-clip"), Kind::Clip);
     lead_clip.size.h = fixed(32.0);

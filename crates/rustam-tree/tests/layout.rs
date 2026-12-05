@@ -281,7 +281,7 @@ fn a_fill_in_a_narrow_row_keeps_its_contents_least_width_and_the_rest_is_clipped
 fn a_clip_in_a_row_short_of_room_narrows_and_the_child_after_it_stays_inside() {
     let bar = |w: i32| {
         let mut flow = node(3, Kind::Row);
-        flow.flex = Flex { gap: 0.0, align: Align::Start, justify: Justify::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }) };
+        flow.flex = Flex { gap: 0.0, align: Align::Start, justify: Justify::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true, whole: false }) };
         flow.children = (0..4).map(|i| fixed(node(10 + i, Kind::Stack), 20.0, 20.0)).collect();
         let mut clip = node(2, Kind::Clip);
         clip.size.h = AxisRule::new(SizeRule::Fixed(20.0));
@@ -329,6 +329,7 @@ fn wrap_eight_columns() {
         cell_w: 10.0,
         columns: 8,
         own_widths: false,
+        whole: false,
     });
     row.flex.gap = 2.0;
     row.children = (1..=17)
@@ -347,7 +348,7 @@ fn wrap_eight_columns() {
 fn a_flow_keeps_the_childrens_widths_wraps_them_and_narrows_the_widest() {
     let mut row = node(1, Kind::Row);
     row.size.w = AxisRule::new(SizeRule::Fill(1));
-    row.flex.wrap = Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true });
+    row.flex.wrap = Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true, whole: false });
     row.flex.gap = 8.0;
     row.children = vec![fixed(node(2, Kind::Stack), 60.0, 30.0), fixed(node(3, Kind::Stack), 30.0, 30.0), fixed(node(4, Kind::Stack), 150.0, 30.0)];
     let mut col = node(0, Kind::Col);
@@ -369,6 +370,26 @@ fn a_flow_keeps_the_childrens_widths_wraps_them_and_narrows_the_widest() {
     assert_eq!((rect(&laid, 1).x, rect(&laid, 1).w), (40, 80), "the flow takes what the fixed child leaves");
     assert_eq!((rect(&laid, 3).y, rect(&laid, 4).y), (38, 76), "in 80 px each child has a line of its own");
     assert_eq!((rect(&laid, 6).h, rect(&laid, 5).y), (106, 106), "the row grows by the flow's lines");
+}
+
+/// A flow of whole children (`Wrap::whole`, a bar's buttons in a clip one line high): none is narrowed; one wider than
+/// the room left starts the next line at its width, and on a first line too narrow for the first child that line stays
+/// empty, so the clip shows no sliver of it.
+#[test]
+fn a_flow_of_whole_children_never_narrows_one_and_leaves_a_too_narrow_first_line_empty() {
+    let mut row = node(1, Kind::Row);
+    row.size.w = AxisRule::new(SizeRule::Fill(1));
+    row.flex.wrap = Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true, whole: true });
+    row.flex.gap = 8.0;
+    row.children = vec![fixed(node(2, Kind::Stack), 32.0, 30.0), fixed(node(3, Kind::Stack), 112.0, 30.0)];
+    let mut col = node(0, Kind::Col);
+    col.children = vec![row];
+    let laid = layout_at(&col, 100, 200);
+    assert_eq!((rect(&laid, 2).y, rect(&laid, 2).w), (0, 32), "the first fits the first line");
+    assert_eq!((rect(&laid, 3).x, rect(&laid, 3).y, rect(&laid, 3).w), (0, 38, 112), "the wide one starts the next line at its whole width");
+    let narrow = layout_at(&col, 20, 200);
+    assert_eq!((rect(&narrow, 2).y, rect(&narrow, 2).w), (38, 32), "too wide for the first line: that line stays empty and a line tall, the child whole under it");
+    assert!(rect(&narrow, 3).y > rect(&narrow, 2).y, "and the next follows");
 }
 
 #[test]
