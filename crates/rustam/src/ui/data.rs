@@ -1305,6 +1305,14 @@ mod registry_tests {
     fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
+    /// The transcript of a live session the list does not have appeared (`Watch::await_transcripts`): the list is read.
+    #[test]
+    fn a_transcript_waited_for_starts_a_load() {
+        let (mut data, _receiver, _root) = data();
+        data.inbox.borrow_mut().push_back(Inbound::Watch(Event::Transcript));
+        data.pump();
+        assert_eq!((loads(&data), data.running), (1, true));
+    }
     #[test]
     fn a_change_of_the_transcripts_made_by_the_window_starts_a_load() {
         let (mut data, _receiver, _root) = data();
