@@ -109,9 +109,9 @@ impl WindowState {
     pub fn set_draft(&mut self, session: &str, text: &str) {
         if text.is_empty() { self.drafts.remove(session); } else { self.drafts.insert(session.to_owned(), text.to_owned()); }
     }
-    /// The session `to` continues `from` (a resumed tab in its place): the draft goes over to it, unless `to` has one.
+    /// The session `to` continues `from` (a resumed tab in its place): the draft of `from` is the draft of `to` now.
     pub fn carry_draft(&mut self, from: &str, to: &str) {
-        if let Some(text) = self.drafts.remove(from) { self.drafts.entry(to.to_owned()).or_insert(text); }
+        if let Some(text) = self.drafts.remove(from) { self.drafts.insert(to.to_owned(), text); }
     }
     /// Tabs by position (tabs from an old file have no position: all are 0, and the file order stays).
     pub fn tabs_in_order(&self) -> Vec<&Tab> {

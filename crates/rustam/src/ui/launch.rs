@@ -594,17 +594,21 @@ impl Ui {
         let line = [n.open.as_deref(), n.write.as_deref(), n.launch.as_deref(), n.command.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
         self.state.note = (!line.is_empty()).then_some(line);
     }
-    /// A change of the state: into the memory at once, into the file at the save time (`SAVE_DELAY` after the last
-    /// change). True when the state changed.
     /// The draft of `session` as the state file keeps it (`draft.rs`).
     pub(super) fn saved_draft(&self, session: &str) -> Option<String> { self.link.store.as_ref()?.state().drafts.get(session).cloned() }
-    /// Of the tabs a start replaces, the one whose draft the new session takes: the first by place that has a draft, else
-    /// the first by place (the tab the reader row of their conversation stands for, `row_tab`). `None`: it replaces no
-    /// tab of the file.
+    /// The tabs a start replaces, the tab whose draft the new session takes first: the tab the owner resumed (`named`:
+    /// a card's, a held screen's), else the first by place — the tab the reader row of their conversation stands for
+    /// (`row_tab`), where the draft panel wrote for that row. The drafts of the others go with their tabs.
+    fn replaced_in_order(&self, named: Option<String>, mut others: Vec<String>) -> Vec<String> {
+        let tabs = self.link.store.as_ref().map(|s| s.state().tabs.as_slice()).unwrap_or_default();
+        others.sort_by_key(|session| tabs.iter().position(|t| t.session == *session).map_or((u32::MAX, usize::MAX), |i| (tabs[i].position, i)));
+        named.into_iter().chain(others).collect()
+    }
+    /// Of the tabs a start replaces (`replaced_in_order`), the one whose draft the new session takes. `None`: it
+    /// replaces no tab of the file.
     fn draft_tab_of(&self, replaces: &[String]) -> Option<String> {
-        let state = self.link.store.as_ref()?.state();
-        let place = |session: &str| state.tabs.iter().position(|t| t.session == session).map(|i| (!state.drafts.contains_key(session), state.tabs[i].position, i));
-        replaces.iter().filter_map(|s| place(s).map(|at| (at, s))).min().map(|(_, s)| s.clone())
+        let tabs = &self.link.store.as_ref()?.state().tabs;
+        replaces.iter().find(|session| tabs.iter().any(|t| t.session == **session)).cloned()
     }
     /// `session` is the session of the start on its way and that start resumes a tab: the tab whose draft it takes
     /// (`draft_tab_of`). Until the session is up the draft is that tab's, and the draft panel writes for it.
@@ -612,6 +616,8 @@ impl Ui {
         let waiting = self.link.waiting.as_ref().filter(|w| w.shown() == session)?;
         self.draft_tab_of(&waiting.replaces)
     }
+    /// A change of the state: into the memory at once, into the file at the save time (`SAVE_DELAY` after the last
+    /// change). True when the state changed.
     pub(super) fn write(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
         let Some(store) = self.link.store.as_mut() else { return false };
         let before: Vec<String> = store.state().tabs.iter().map(|t| t.session.clone()).collect();
@@ -1115,7 +1121,8 @@ impl Ui {
     /// time: a toast says where it runs (`refuse_running`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, fork: bool, prompt: Option<String>, cx: &mut Cx) -> bool {
-        let mut replaces: Vec<String> = replaces.into_iter().collect();
+        let named = replaces;
+        let mut replaces: Vec<String> = Vec::new();
         // The reader's Send is the one start with a first message (`prompt`): its reader stays in view (`show_starting`).
         let select = prompt.is_none();
         if let Some(conversation) = resume.as_deref().filter(|_| !fork) {
@@ -1142,6 +1149,8 @@ impl Ui {
             }
         }
         if self.link.waiting.is_some() || self.link.store.is_none() { return false; }
+        replaces.retain(|session| named.as_ref() != Some(session));
+        let replaces = self.replaced_in_order(named, replaces);
         crate::timing::mark(format_args!("launch: begin {program:?}"));
         let ids = match rustam_client::launch::start_ids() {
             Ok(ids) => ids,
@@ -1827,6 +1836,28 @@ mod tests {
         assert_eq!((target.session.as_str(), target.read_only), ("n1", false));
         assert_eq!((ui.draft_text("n1").as_str(), ui.saved_draft("n1").as_deref(), ui.saved_draft("t-read")), ("later on", Some("later on"), None));
         assert!(ui.draft_editing("n1") && !ui.draft_editing("t-read"), "the editor went over with its text");
+    }
+    /// Critic 5.12: several dead tabs of one conversation, each with a draft. The session takes the draft of the tab the
+    /// draft panel wrote for: the one the reader row stands for (the first by place), or the tab the owner resumed by name.
+    #[test]
+    fn of_several_dead_tabs_the_session_takes_the_draft_of_the_tab_the_panel_wrote_for() {
+        let two = |w: &mut WindowState| {
+            w.tabs.push(tab("t-read2", "c-a", TabKind::Resume, 5));
+            w.set_draft("t-read2", "second");
+            w.set_draft("t-read", "first");
+        };
+        let (mut ui, mut cx, _starts, _path) = window("draft-two-row", two);
+        ui.state.selected_session = Some(stable_id("c-a"));
+        assert_eq!(ui.draft_target().map(|t| t.session), Some("t-read".to_owned()));
+        assert!(ui.begin(P.into(), stable_id(P), None, Some("c-a".into()), None, &mut cx));
+        assert_eq!(ui.link.waiting.as_ref().map(|w| w.replaces.clone()), Some(vec!["t-read".to_string(), "t-read2".to_string()]), "by place");
+        ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
+        assert_eq!((ui.saved_draft("n1").as_deref(), ui.saved_draft("t-read"), ui.saved_draft("t-read2")), (Some("first"), None, None));
+        let (mut ui, mut cx, _starts, _path) = window("draft-two-named", two);
+        assert!(ui.begin(P.into(), stable_id(P), None, Some("c-a".into()), Some("t-read2".into()), &mut cx));
+        assert_eq!(ui.starting_draft_tab("n1").as_deref(), Some("t-read2"), "the tab resumed by name");
+        ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
+        assert_eq!(ui.saved_draft("n1").as_deref(), Some("second"));
     }
     /// A start that fails leaves the draft with the tab it was to resume.
     #[test]

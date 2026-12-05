@@ -188,13 +188,14 @@ impl Ui {
         if let Some(field) = self.drafts.fields.get(session) { return field.text(); }
         self.saved_draft(session).unwrap_or_default()
     }
-    /// The session `to` is up in the place of the tab `from`: the draft goes over to it whole — the text in the state
-    /// file, its editor (caret, selection, undo) and a dictation that speaks into it — unless `to` has a draft of its own.
-    /// An editor `to` got before its draft came (an empty one, made for a row shown early) goes: it is made from the
-    /// text that came. The tab `from` leaves the file right after (`WindowState::remove_tab`).
+    /// The session `to` is up in the place of the tab `from`: the draft of `from` is its draft now, whole — the text in
+    /// the state file, its editor (caret, selection, undo) and a dictation that speaks into it. A tab without a draft
+    /// carries nothing. The tab `from` leaves the file right after (`WindowState::remove_tab`).
     pub(super) fn draft_carry(&mut self, from: &str, to: &str) {
-        if self.saved_draft(to).is_some() { return; }
-        match self.drafts.fields.remove(from) {
+        let editor = self.drafts.fields.remove(from);
+        if editor.is_none() && self.saved_draft(from).is_none() { return; }
+        // The editor of `to` is the one that wrote the text, or is made from the text when the draft is next shown.
+        match editor {
             Some(field) => { self.drafts.fields.insert(to.to_owned(), field); }
             None => { self.drafts.fields.remove(to); }
         }
