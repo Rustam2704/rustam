@@ -86,14 +86,10 @@ impl Ui {
     pub(super) fn marked_rows(&self) -> Vec<&SessionRow> { self.model.sessions.iter().filter(|s| self.state.marks.contains(s.id)).collect() }
     /// The ticked rows that are tabs now (a running session, a dead tab's card, a reader tab), in the order of the model.
     pub(super) fn marked_open(&self) -> Vec<u64> { self.marked_rows().into_iter().filter(|s| is_open(s)).map(|s| s.id).collect() }
-    /// The right button on the row `id` is about to open a menu. True: it is a ticked row of a set of two or more, and the
-    /// menu of the set opens. Otherwise a row outside the set lets the set go (its own menu opens), and a set of one row keeps
-    /// it (the row's own menu opens).
-    pub(super) fn marks_before_menu(&mut self, id: u64) -> bool {
-        if self.state.marks.contains(id) { return self.state.marks.len() >= 2; }
-        self.marks_clear();
-        false
-    }
+    /// The right button or a finger's hold on the row `id` is about to open a menu. True: it is a ticked row (a set of one
+    /// too), and the menu of the set opens. A row outside the set opens its own menu and the set stays: the mode of
+    /// selection ends only by its own ways (its last row let go, "✕", Esc, another project).
+    pub(super) fn marks_before_menu(&self, id: u64) -> bool { self.state.marks.contains(id) }
     /// The menu of the set at the point `at`, standing by the row `key` the button was pressed on.
     pub(super) fn open_marked_menu(&mut self, key: Key, at: Point) -> bool {
         let items = self.marked_items();
@@ -104,10 +100,10 @@ impl Ui {
     }
     /// The items of the menu of the set: "Close N sessions" (N: the ticked rows that are open tabs; none without one),
     /// "Clear selection", which lets the set go (a finger has no Esc), and, last, the red "Delete N…" (dimmed with its
-    /// reason without the right to delete, as the single one). Empty under two ticked rows.
+    /// reason without the right to delete, as the single one). Empty without a ticked row.
     pub(super) fn marked_items(&self) -> Vec<Item> {
         let rows = self.marked_rows();
-        if rows.len() < 2 { return Vec::new(); }
+        if rows.is_empty() { return Vec::new(); }
         let open = rows.iter().filter(|s| is_open(s)).count();
         let mut items = Vec::new();
         if open > 0 {
@@ -126,7 +122,7 @@ impl Ui {
         let lines = named_lines(&names);
         let trash = rustam_data::store::sessions_fs::trash_root(&self.places).display().to_string();
         let body = format!("{}\n\n{}", lines.join("\n"), trf("Each is moved to {0} and disappears from /resume. A running session is closed first.", &[&trash]));
-        let title = trf("Delete {0} sessions?", &[&names.len()]);
+        let title = if names.len() == 1 { tr("Delete 1 session?").into_owned() } else { trf("Delete {0} sessions?", &[&names.len()]) };
         let buttons = vec![
             Button { label: tr("Cancel").into_owned(), act: DialogAct::Close, danger: false },
             Button { label: tr("Delete").into_owned(), act: DialogAct::DeleteMarked, danger: true },

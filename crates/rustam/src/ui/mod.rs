@@ -45,6 +45,7 @@ mod paste;
 mod icon_picker;
 mod move_picker;
 mod multisel;
+mod selbar;
 mod header_menu;
 mod quick_ref;
 mod reader;
@@ -155,7 +156,7 @@ type ClickOwner = fn(&mut Ui, Key, &mut Cx) -> Option<Clicked>;
 /// window's: the dialog over everything, then the toast's button, the toast and the open menu (their keys are parsed as
 /// in `--attach`, `node_host::Overlays::click`), the popups, the account and usage chrome above the overview, the
 /// search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
-const CLICK_OWNERS: [ClickOwner; 24] = [
+const CLICK_OWNERS: [ClickOwner; 25] = [
     |ui, key, cx| dialog::button_index(key).or_else(|| settings_dialog::question_button(key)).map(|k| Clicked::changed(ui.dialog_button(k, cx))),
     |ui, key, cx| ui.style_clicked(key, cx).map(Clicked::changed),
     |ui, key, _| dialog::field_index(key).map(|k| Clicked::changed(ui.dialog_field_clicked(k))),
@@ -173,6 +174,7 @@ const CLICK_OWNERS: [ClickOwner; 24] = [
     |ui, key, cx| ui.notices_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.search_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.click_project(key, cx),
+    |ui, key, cx| ui.selbar_click(key, cx).map(Clicked::changed),
     Ui::click_session,
     |ui, key, cx| ui.click_background(key, cx),
     |ui, key, cx| ui.reader_click(key, cx).map(Clicked::changed),
@@ -210,7 +212,8 @@ impl Ui {
     }
     fn click_session(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let (id, has_terminal) = self.model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| (s.id, s.terminal.is_some()))?;
-        // Ctrl and Shift tick rows and show nothing; no modifier shows the row and lets the set go (`selection.rs`).
+        // Ctrl and Shift tick rows and show nothing, as a plain click does while a set is there (the mode of selection);
+        // a plain click without a set shows the row (`selection.rs`).
         let pick = self.pick_by_mods();
         let ticked = self.marks_pick(id, pick);
         if pick != selection::Pick::Show { return Some(Clicked::changed(ticked)); }
@@ -678,7 +681,7 @@ impl Ui {
         let head = self.reader_head().map(|mut head| { if self.shown_reader().is_some() { head.buttons = std::mem::take(&mut ask_button); if icons { head.buttons = head.buttons.into_iter().map(bar::iconified).collect(); } } head });
         // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
         let projects_folded = self.state.shown_columns().0.folded;
-        let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded, self.update.dot())), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button, draft: Some(self.draft_strip()), draft_panel: self.draft_branch(), lane: self.lane_strip() };
+        let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded, self.update.dot())), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button, draft: Some(self.draft_strip()), draft_panel: self.draft_branch(), lane: self.lane_strip(), selbar: self.selbar() };
         let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref(), self.reader_focus()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
@@ -1050,8 +1053,6 @@ impl Ui {
         // A press elsewhere takes the Reports panel's selection away, before any part takes the press (`report.rs`).
         self.report_select_elsewhere(&ev, cx);
         self.chat_select_elsewhere(&ev, cx);
-        // A finger's press off the session rows lets the ticked set go (`selection.rs`).
-        self.marks_finger_elsewhere(&ev, cx);
         // A press on the chat panel or its button: the terminal keeps its keyboard (`chat.rs`).
         self.chat_press(&ev);
         // Any other input ends the glide of the finger on the lists.

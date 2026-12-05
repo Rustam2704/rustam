@@ -151,14 +151,18 @@ Cut	Вырезать
 Dec {0}	{0} дек.
 Delegate runs ({0})	Запуски делегатов ({0})
 Delete	Удалить
+Delete 1 session	Удалить 1 сессию
+Delete 1 session?	Удалить 1 сессию?
 Delete project {0}?	Удалить проект {0}?
 Delete session “{0}”?	Удалить сессию «{0}»?
 Deleted and moved sessions	Удалённые и перемещённые сессии
 Delete…	Удалить…
+Delete {0} sessions	Удалить сессии: {0}
 Delete {0} sessions?	Удалить сессии: {0}?
 Delete {0}…	Удалить: {0}…
 Deleted {0}.	Удалено: {0}.
 Each is moved to {0} and disappears from /resume. A running session is closed first.	Каждая перемещается в {0} и исчезает из /resume. Работающая сессия сначала закрывается.
+Exit selection (Esc)	Выйти из выделения (Esc)
 Deleting is off: this window may not change the project list	Удаление отключено: это окно не может менять список проектов
 Details	Подробности
 Discard	Отбросить
@@ -234,6 +238,7 @@ Installing rustam {0}…	Установка rustam {0}…
 Installing…	Установка…
 It is closed (the running claude stops), moved to {0} and disappears from /resume.	Она будет закрыта (работающий claude остановится), перемещена в {0} и пропадёт из /resume.
 It is moved to {0} and disappears from /resume.	Она будет перемещена в {0} и пропадёт из /resume.
+It runs. Its program stops; the conversation stays and can be resumed.	Она работает. Её программа остановится; разговор останется, его можно продолжить.
 Its output: journalctl --user -u {0}	Его вывод: journalctl --user -u {0}
 Jan {0}	{0} янв.
 Jul {0}	{0} июл.
@@ -648,6 +653,7 @@ your messages	ваши сообщения
 {0} running sessions were started by an older rustam and will not be shown by {1} until they are ended and resumed. They keep running.	Работающих сессий, запущенных более старым rustam: {0}. {1} не покажет их, пока их не завершат и не возобновят. Они продолжают работать.
 {0} runs on to the fence ({1} GB): there the kernel stops it	{0} работает до предела ({1} ГБ): там ядро его остановит
 {0} runs on to the fence: there the kernel stops it	{0} работает до предела: там ядро его остановит
+{0} selected	Выбрано: {0}
 {0} sessions run in it. Their programs stop; the conversations stay and can be resumed.	В нём работает сессий: {0}. Их программы остановятся; разговоры останутся, их можно продолжить.
 {0} unreadable copies	нечитаемых копий: {0}
 {0} {1}% of its limit ({2}% of the week)	{0} {1}% своего лимита ({2}% недели)

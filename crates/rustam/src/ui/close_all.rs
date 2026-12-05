@@ -74,7 +74,8 @@ impl Ui {
         let names: Vec<&str> = rows.iter().map(|s| s.name.as_str()).collect();
         let mut body = super::multisel::named_lines(&names).join("\n");
         if running > 0 {
-            let runs = if running == 1 { tr("1 of them runs. Its program stops; the conversation stays and can be resumed.").into_owned() }
+            let runs = if rows.len() == 1 { tr("It runs. Its program stops; the conversation stays and can be resumed.").into_owned() }
+                else if running == 1 { tr("1 of them runs. Its program stops; the conversation stays and can be resumed.").into_owned() }
                 else { trf("{0} of them run. Their programs stop; the conversations stay and can be resumed.", &[&running]) };
             body = format!("{body}\n\n{runs}");
         }

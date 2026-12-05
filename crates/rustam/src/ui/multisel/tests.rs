@@ -83,15 +83,15 @@ fn shift_click_ticks_the_range_from_the_anchor_over_the_rows_as_shown() {
     assert!(r.ui.laid.get(session_key(7)).is_none());
 }
 
-/// A plain click shows the row and lets the set go; so does Esc (not while a dialog or a menu is open), and so does another
-/// project.
+/// A plain click in the mode ticks the row and keeps the set; Esc lets it go (not while a dialog or a menu is open), and so
+/// does another project.
 #[test]
-fn a_plain_click_esc_and_another_project_let_the_set_go() {
+fn esc_and_another_project_let_the_set_go_and_a_plain_click_keeps_it() {
     let mut r = window("ms-clear");
     run(&mut r, "ctrl-click-session 2;ctrl-click-session 3");
     assert_eq!(ticked(&r), vec![5, 6]);
-    run(&mut r, "click-session 3");
-    assert_eq!((ticked(&r), shown(&r)), (vec![], Some(6)), "a plain click: the row is shown and the set is gone");
+    run(&mut r, "click-session 3;click-session 2");
+    assert!(ticked(&r).is_empty() && shown(&r) == Some(4), "a plain click lets its row go and shows nothing");
     // Esc
     run(&mut r, "ctrl-click-session 0;ctrl-click-session 1");
     assert_eq!(ticked(&r), vec![1, 4]);
@@ -155,11 +155,11 @@ fn folding_a_section_takes_its_rows_out_of_the_set() {
     assert_eq!(ticked(&r), vec![4]);
 }
 
-/// The right button on a ticked row of a set of two or more opens the menu of the set: "Close N sessions" with N the open tabs
-/// among them (no item without one), and the red "Delete N…". A row outside the set lets it go and opens its own menu; a set
-/// of one row keeps its row's own menu.
+/// The right button on a ticked row opens the menu of the set: "Close N sessions" with N the open tabs among them (no item
+/// without one), and the red "Delete N…"; a set of one row too, in the singular. A row outside the set opens its own menu and
+/// the set stays.
 #[test]
-fn the_menu_of_the_set_counts_what_is_ticked_and_a_row_outside_lets_it_go() {
+fn the_menu_of_the_set_counts_what_is_ticked_and_a_row_outside_keeps_it() {
     let mut r = window("ms-menu");
     run(&mut r, "ctrl-click-session 1;ctrl-click-session 2;ctrl-click-session 4");
     run(&mut r, "menu session 2");
@@ -179,14 +179,18 @@ fn the_menu_of_the_set_counts_what_is_ticked_and_a_row_outside_lets_it_go() {
     run(&mut r, "ctrl-click-session 5");
     run(&mut r, "menu session 4");
     assert_eq!(shown_items(&r), ["Clear selection", "Delete 2…"], "no open tab ticked: no close item");
-    // a row outside the set: the set goes, the row's own menu opens
+    // a row outside the set: the row's own menu opens, the set stays
     run(&mut r, "menu-close;menu session 2");
     assert_eq!(r.ui.menu.as_ref().unwrap().target, Target::Session(5));
-    assert!(ticked(&r).is_empty());
+    assert_eq!(ticked(&r), vec![7, 8], "the mode ends only by its own ways");
     assert!(shown_items(&r).iter().any(|i| i == "Close") && shown_items(&r).iter().any(|i| i == "Delete…"), "the single menu, as before");
-    // a set of one row: the row's own menu, the set stays
-    run(&mut r, "menu-close;ctrl-click-session 3;menu session 3");
-    assert_eq!((r.ui.menu.as_ref().unwrap().target, ticked(&r)), (Target::Session(6), vec![6]));
+    // a set of one row: the menu of the set, in the singular
+    run(&mut r, "menu-close;key esc;ctrl-click-session 3;menu session 3");
+    assert_eq!((r.ui.menu.as_ref().unwrap().target, ticked(&r)), (Target::Marked, vec![6]));
+    assert_eq!(shown_items(&r), ["Close 1 session", "Clear selection", "Delete 1…"]);
+    run(&mut r, "menu-item 0");
+    let (title, body) = alert(&r);
+    assert_eq!((title.as_str(), body.as_str()), ("Close 1 session?", "• s6\n\nIt runs. Its program stops; the conversation stays and can be resumed."));
 }
 
 /// "Close N sessions" asks once when a ticked tab runs, then asks each running tab who is alive — the ticked ones and no other,

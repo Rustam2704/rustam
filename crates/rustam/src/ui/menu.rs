@@ -536,8 +536,8 @@ impl Ui {
     /// True when something changed on screen.
     pub(super) fn open_menu(&mut self, key: Key, at: Point) -> bool {
         let Some(target) = target_of(&self.model, key) else { return false };
-        // On a ticked row of a set of two or more, the menu of the set; on any other row of the session column the set is
-        // let go and that row's own menu opens (`multisel.rs`).
+        // On a ticked row, the menu of the set; on any other row of the session column that row's own menu opens and the
+        // set stays (`multisel.rs`).
         if let Target::Session(id) = target && self.marks_before_menu(id) { return self.open_marked_menu(key, at); }
         let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
         let items = super::multisel::with_marks(items, target, &self.state.marks);

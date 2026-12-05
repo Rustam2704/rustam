@@ -525,7 +525,10 @@ fn with_time((h, mut n): (f32, Node), time: &str) -> (f32, Node) {
 }
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    out.push(session_shape(row_item(Key::from_text("overview"), &tr("Overview"), "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H));
+    let (h, mut overview) = session_shape(row_item(Key::from_text("overview"), &tr("Overview"), "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H);
+    // In the mode of selection (rows ticked) the overview takes no click: a stray tap does not lead away from the set.
+    if !state.marks.is_empty() { overview.behave.click = false; overview.behave.hover = false; overview.behave.tab_stop = false; }
+    out.push((h, overview));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
         // The row keeps the English words of the rows the window makes itself (`launch.rs`); they are said in the window's language here.
@@ -761,6 +764,8 @@ pub struct Chrome {
     pub lane: Option<Node>,
     /// The open draft panel (made by `draft.rs`), standing on the strip: the columns end above it.
     pub draft_panel: Option<Node>,
+    /// The bar of the mode of selection (made by `selbar.rs`) in place of the session column's head, while rows are ticked.
+    pub selbar: Option<Node>,
 }
 /// The tooltip of the session column's "+": the old hub's header button "New session" (`window.rs:117`), which this
 /// "+" stands in for (its own column "+" said only "New session", `workspace.rs:89`).
@@ -914,7 +919,8 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     // is drawn past it.
     let mut session_head = Node::new(Key::from_text("session-top-clip"), Kind::Clip);
     session_head.size.w = fill(); session_head.size.h = fixed(TOP_H);
-    session_head.children.push(session_top);
+    // While rows are ticked the bar of the mode of selection takes the head's place (`selbar.rs`).
+    session_head.children.push(chrome.selbar.take().unwrap_or(session_top));
     let mut session_list = vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale);
     // The old hub's session rail scrolls without a bar too (`workspace.rs:130`, `PolicyType::External`): a bar would lie
     // over its section pictures and its status dots.

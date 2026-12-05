@@ -3,9 +3,11 @@
 //! change itself — the field of the project's page loses the keyboard and is saved (`Ui::overview_leave`) — not by a later
 //! look at what the screen shows, and never by a rebuild.
 //!
-//! Beside the chosen row stands the set of rows ticked for an act on all of them (Ctrl+click, Shift+click; the acts are
-//! `multisel.rs`): `ViewState::marks`, written only by the `marks_*` functions below. It lives within the shown project: another
-//! project empties it (`reselect`), and a model that has no more of a ticked row, or a fold that hides it, drops it from the
+//! Beside the chosen row stands the set of rows ticked for an act on all of them (Ctrl+click, Shift+click, "Select" of a
+//! row's menu; the acts are `multisel.rs`): `ViewState::marks`, written only by the `marks_*` functions below. A set that
+//! is not empty is the window's mode of selection (no flag of its own): its bar stands over the session column
+//! (`selbar.rs`), a plain click on a row ticks it, and the mode ends when the set is empty — its last row let go, the
+//! bar's "✕", Esc. It lives within the shown project: another project empties it (`reselect`), and a model that has no more of a ticked row, or a fold that hides it, drops it from the
 //! set as the model is shown or the section folds (`apply_model`, `click_toggle` → `marks_follow_model`), not by a later look.
 use std::collections::BTreeSet;
 use super::Ui;
@@ -66,26 +68,16 @@ impl Ui {
         self.overview_leave(cx);
         to != from
     }
-    /// The modifiers held now say what a click on a row does to the set (the window's one copy of them, `FieldMouse`). A
-    /// finger has no Ctrl: while a set is there (begun by the row menu's "Select"), its click ticks the row or lets it go,
-    /// as Ctrl+click; the pointer's plain click shows the row as before.
+    /// The modifiers held now say what a click on a row does to the set (the window's one copy of them, `FieldMouse`).
+    /// The set not empty is the mode of selection, as on a phone: there a plain click or a finger's tap ticks the row or
+    /// lets it go, as Ctrl+click, and shows nothing (Shift still ticks a range). Without a set a plain click shows the row.
     pub(super) fn pick_by_mods(&self) -> Pick {
-        let finger_ticks = self.by_finger() && !self.state.marks.is_empty();
-        if self.fields.ctrl() || finger_ticks { Pick::Toggle } else if self.fields.shift() { Pick::Range } else { Pick::Show }
+        let (ctrl, shift) = (self.fields.ctrl(), self.fields.shift());
+        if ctrl || (!shift && !self.state.marks.is_empty()) { Pick::Toggle } else if shift { Pick::Range } else { Pick::Show }
     }
     /// "Select" of the menu of the row `id`: it joins the set as by Ctrl+click (a row in it already stays). True when the
     /// set changed.
     pub(super) fn marks_select(&mut self, id: u64) -> bool { !self.state.marks.contains(id) && self.marks_pick(id, Pick::Toggle) }
-    /// A finger's press somewhere that is no row of the session column, while a set is there and no menu or dialog is open
-    /// (their own presses are theirs: an item of the set's menu acts on the set): the set goes, as Esc lets it go. Seen
-    /// before any part of the window takes the press (`Ui::event_inner`); takes nothing. The pointer's presses leave it.
-    pub(super) fn marks_finger_elsewhere(&mut self, ev: &InputEvent, cx: &mut Cx) {
-        let InputEvent::PointerButton { x, y, button: 0x110, pressed: true } = *ev else { return };
-        if !self.by_finger() || self.state.marks.is_empty() || self.menu.is_some() || self.dialog.is_some() { return; }
-        let hit = rustam_tree::hit(&self.laid, self.point(x, y));
-        let on_row = self.model.sessions.iter().any(|s| hit.contains(&super::view::session_key(s.id)));
-        if !on_row && self.marks_clear() { self.rebuild(cx); }
-    }
     /// A click on the row `id` of the shown project, as `pick` says. True when the set changed.
     pub(super) fn marks_pick(&mut self, id: u64, pick: Pick) -> bool {
         let before = self.state.marks.clone();
