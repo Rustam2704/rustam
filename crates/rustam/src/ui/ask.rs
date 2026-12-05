@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use calloop::LoopHandle;
-use rustam_data::ask::{self as store, Answer, AskChange, AskSet, AskWatch, Draft};
+use rustam_data::ask::{self as store, Answer, AskChange, AskSet, AskWatch, Draft, End, Fate};
 use rustam_tree::{Align, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Stroke};
 use super::{Holder, Ui};
 use super::lines::LinesField;
@@ -33,8 +33,10 @@ use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
 use crate::wl::input::InputEvent;
 
+mod kept;
 mod picture;
 mod voice;
+pub(in crate::ui) use kept::reader_conversation;
 pub(in crate::ui) use voice::Target as VoiceTarget;
 
 /// The panel's width when the owner has not set one (logical points), and the least it is made.
@@ -110,7 +112,11 @@ impl Own {
 
 /// One question as the owner answers it: the marks of its options, the field, whether its details are shown, and whether
 /// it is done (sent or dismissed by itself; it stays in the set's file, so the others keep their numbers).
-struct Card { chosen: Vec<bool>, field: LinesField, details: bool, done: bool }
+struct Card { chosen: Vec<bool>, field: LinesField, details: bool, end: Option<End> }
+impl Card {
+    /// Done by itself: its end is known (sent or dismissed).
+    fn done(&self) -> bool { self.end.is_some() }
+}
 /// What a paste of a set carries: the answers to all the questions left, or to question `q` alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part { All, One(usize) }
@@ -125,21 +131,23 @@ impl Shown {
             for i in answer.chosen { if let Some(on) = chosen.get_mut(i) { *on = true; } }
             // One choice: the first mark of the file holds.
             if !q.multi && let Some(first) = chosen.iter().position(|on| *on) { for (i, on) in chosen.iter_mut().enumerate() { *on = i == first; } }
-            Card { chosen, field: LinesField::new(&answer.text), details: false, done: draft.done.contains(&k) }
+            let end = draft.done.contains(&k).then(|| draft.ends.get(&k).copied().unwrap_or(End { fate: Fate::Sent, at: None }));
+            Card { chosen, field: LinesField::new(&answer.text), details: false, end }
         }).collect();
         Self { set, cards, dirty: false, sending: None }
     }
     fn draft(&self) -> Draft {
         Draft {
             answers: self.cards.iter().map(|c| Answer { chosen: c.chosen.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect(), text: c.field.text() }).collect(),
-            done: self.cards.iter().enumerate().filter(|(_, c)| c.done).map(|(q, _)| q).collect(),
+            done: self.cards.iter().enumerate().filter(|(_, c)| c.done()).map(|(q, _)| q).collect(),
+            ends: self.cards.iter().enumerate().filter_map(|(q, c)| Some((q, c.end?))).collect(),
         }
     }
     /// The places of the questions not done yet.
-    fn left(&self) -> impl Iterator<Item = usize> + '_ { self.cards.iter().enumerate().filter(|(_, c)| !c.done).map(|(q, _)| q) }
-    fn left_count(&self) -> usize { self.cards.iter().filter(|c| !c.done).count() }
+    fn left(&self) -> impl Iterator<Item = usize> + '_ { self.cards.iter().enumerate().filter(|(_, c)| !c.done()).map(|(q, _)| q) }
+    fn left_count(&self) -> usize { self.cards.iter().filter(|c| !c.done()).count() }
     /// Question `q` is open: in the set and not done.
-    fn is_left(&self, q: usize) -> bool { self.cards.get(q).is_some_and(|c| !c.done) }
+    fn is_left(&self, q: usize) -> bool { self.cards.get(q).is_some_and(|c| !c.done()) }
     /// A mark of option `o` of question `q`: several may be marked in a `multi` question, else one (a second press takes it off).
     fn choose(&mut self, q: usize, o: usize) {
         let multi = self.set.questions.get(q).is_some_and(|q| q.multi);
@@ -197,6 +205,12 @@ pub struct Questions {
     pictures: picture::Pictures,
     /// The panel stands right of the terminal at this layout (`Ui::ask_prepare`); else the reports may stand there.
     pub(super) showing: bool,
+    /// The history of the sets that are over (`store::history_root` beside `root`), and the window's copy of it: read once
+    /// when the window joins its loop, then changed by the window alone, file and copy together (`keep`, `kept.rs`).
+    history: Option<PathBuf>,
+    kept: Vec<store::KeptSet>,
+    /// The readers whose «History» is unfolded (their keys, `kept::reader_key`).
+    kept_open: BTreeSet<String>,
 }
 impl Questions {
     /// A dictation is running into one of the panel's fields.
@@ -207,7 +221,14 @@ impl Questions {
     pub(super) fn voice_meter(&self, session: &str, target: &VoiceTarget, field: Node) -> Node { self.voice.with_meter(session, target, field) }
     /// The dictation button of a field, and «×» while a hold speaks into it (`Voice::buttons`).
     pub(super) fn voice_buttons(&self, session: &str, target: &VoiceTarget) -> Vec<Node> { self.voice.buttons(session, target) }
-    pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
+    /// The ask root; the history beside it is read here, once (the window is its only writer after this).
+    pub fn set_root(&mut self, root: Option<PathBuf>) {
+        self.history = root.as_deref().map(store::history_root);
+        let (kept, bad) = self.history.as_deref().map(store::read_kept).unwrap_or_default();
+        for line in bad { eprintln!("rustam: questions: history: skipped {line}"); }
+        self.kept = kept;
+        self.root = root;
+    }
     /// The session whose terminal the work area showed at the last layout: the one the right panel is for.
     pub(super) fn shown_session(&self) -> Option<&str> { self.shown.as_deref() }
     /// Read the session's sets again: the ones already shown keep the owner's answers, new ones come with their drafts,
@@ -227,6 +248,8 @@ impl Questions {
                     let shown = Shown::new(set, draft);
                     // Every question done one by one, the set is over (a window that left before it removed the files).
                     if shown.left_count() == 0 {
+                        let (set, draft) = (shown.set.clone(), shown.draft());
+                        self.keep(&set, &draft, End { fate: Fate::Sent, at: None });
                         if let Err(e) = store::remove_set(&root, session, &shown.set.id) { eprintln!("rustam: questions: remove {session}/{}: {e}", shown.set.id); }
                         continue;
                     }
@@ -310,26 +333,49 @@ impl Questions {
         let names: BTreeSet<String> = self.sets.keys().chain(self.own.keys()).cloned().collect();
         for s in names { self.save(&s); }
     }
-    /// The set is over (sent and taken, or dismissed): both its files go.
-    fn finish(&mut self, session: &str, id: &str) {
+    /// The set is over (sent and taken, or dismissed; `left`: what became of the questions not done by themselves): it is
+    /// kept in the history with the owner's answers (`keep`), then both its files go.
+    fn finish(&mut self, session: &str, id: &str, left: End) {
+        if let Some(shown) = self.list(session).iter().find(|s| s.set.id == id) { let (set, draft) = (shown.set.clone(), shown.draft()); self.keep(&set, &draft, left); }
         if let Some(root) = &self.root && let Err(e) = store::remove_set(root, session, id) { eprintln!("rustam: questions: remove {session}/{id}: {e}"); }
         if let Some(list) = self.sets.get_mut(session) { list.retain(|s| s.set.id != id); if list.is_empty() { self.sets.remove(session); } }
         self.closed.remove(&(session.to_owned(), id.to_owned()));
         if self.confirm.as_ref().is_some_and(|(s, c)| s == session && c == id) { self.confirm = None; }
     }
-    /// Question `q` of the set is done by itself (sent and taken, or dismissed): the draft says so and is written. The
-    /// last question of the set done, the set is over (`finish`). True when the set is over.
-    fn close_question(&mut self, session: &str, id: &str, q: usize) -> bool {
+    /// A set that is over goes into the history (`ask/kept.rs`): on disk, and in the window's copy of it, which is the
+    /// history's only writer.
+    fn keep(&mut self, set: &AskSet, draft: &Draft, left: End) {
+        let Some(history) = self.history.clone() else { return };
+        let kept = store::Kept::of(set, draft, left);
+        match store::write_kept(&history, &set.session, &set.id, &kept, store::HISTORY_KEEP) {
+            Ok(gone) => {
+                self.kept.retain(|k| !(k.session == set.session && k.id == set.id) && !gone.iter().any(|(s, i)| *s == k.session && *i == k.id));
+                if !gone.iter().any(|(s, i)| *s == set.session && *i == set.id) { self.kept.push(store::KeptSet { session: set.session.clone(), id: set.id.clone(), kept }); }
+            }
+            Err(e) => eprintln!("rustam: questions: keep {}/{}: {e}", set.session, set.id),
+        }
+    }
+    /// Question `q` of the set is done by itself (`end`: sent and taken, or dismissed): the draft says so and is written.
+    /// The last question of the set done, the set is over (`finish`). True when the set is over.
+    fn close_question(&mut self, session: &str, id: &str, q: usize, end: End) -> bool {
         let Some(shown) = self.sets.get_mut(session).and_then(|l| l.iter_mut().find(|s| s.set.id == id)) else { return false };
         let Some(card) = shown.cards.get_mut(q) else { return false };
-        card.done = true;
+        card.end = Some(end);
         shown.dirty = true;
-        if shown.left_count() == 0 { self.finish(session, id); return true; }
+        if shown.left_count() == 0 { self.finish(session, id, end); return true; }
         self.save(session);
         false
     }
-    /// The session's unit is gone: its folder goes with what is in it.
+    /// The session's unit is gone: the sets it left unanswered go into the history as such (with the owner's answers so
+    /// far, which the reader of their conversation shows), then its folder goes with what is in it.
     fn forget(&mut self, session: &str) {
+        self.save(session);
+        if let Some(root) = self.root.clone() {
+            for set in store::read_sets(&root, session).0 {
+                let draft = store::read_draft(&root, session, &set.id);
+                self.keep(&set, &draft, End { fate: Fate::Open, at: None });
+            }
+        }
         if let Some(root) = &self.root && let Err(e) = store::remove_session(root, session) { eprintln!("rustam: questions: remove {session}: {e}"); }
         self.sets.remove(session);
         self.own.remove(session);
@@ -552,7 +598,7 @@ impl Questions {
                 // a question done by itself is not shown, and the others keep their numbers.
                 let number = q + 1;
                 let card = &shown.cards[q];
-                if card.done { continue; }
+                if card.done() { continue; }
                 let mut node = Node::new(question_key(id, q), Kind::Col);
                 node.size.w = fill(); node.flex.gap = 6.0;
                 node.style.padding = Edges { left: CARD_PAD, top: CARD_PAD, right: CARD_PAD, bottom: CARD_PAD };
@@ -759,6 +805,8 @@ pub enum Step {
     OwnMicDiscard(usize),
     /// `ask-show PATH`: the set of the JSON file comes for the shown session, as `rustam-ctl ask` gives it.
     Show(PathBuf),
+    /// `ask-history`: «History» of the reader's panel of questions folds or unfolds.
+    History,
 }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
@@ -770,6 +818,7 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     };
     Some(match word {
         "ask-toggle" => Ok(Step::Toggle),
+        "ask-history" => Ok(Step::History),
         "ask-details" => numbers(2).map(|n| Step::Details(n[0], n[1])),
         "ask-choose" => numbers(3).map(|n| Step::Choose(n[0], n[1], n[2])),
         "ask-send" => numbers(1).map(|n| Step::Send(n[0])),
@@ -813,10 +862,11 @@ impl Ui {
     /// The session whose terminal the work area shows live: the one the panel is for.
     /// The rustam session shown: a live tab's, or the one whose program ended and whose last screen the tab holds (its
     /// reports stay; `report.rs`).
-    /// In the reader of a saved conversation: the session that ran it, while that session has reports (`report.rs`).
-    fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).or_else(|| self.ended_session()).or_else(|| self.reader_session()).map(str::to_owned) }
+    /// In the reader of a saved conversation: the reader's own key (`kept::reader_key`), whatever session ran it.
+    fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).or_else(|| self.ended_session()).map(str::to_owned).or_else(|| self.reader_panel_key()) }
     /// The pictures of the questions the open panel shows (thumbnails under each `short`), for the gallery's prepare.
     pub(super) fn ask_images(&self) -> Vec<PathBuf> {
+        if self.shown_reader().is_some() { return if self.state.ask_open && self.questions.showing { self.kept_images() } else { Vec::new() }; }
         let Some(session) = self.questions.shown.as_deref().filter(|_| self.state.ask_open) else { return Vec::new() };
         self.questions.list(session).iter().flat_map(|s| s.left().map(|q| &s.set.questions[q])).flat_map(|q| q.images.iter().map(PathBuf::from)).collect()
     }
@@ -870,6 +920,7 @@ impl Ui {
         self.write(|w| w.ask_closed = closed);
         self.state.asks = self.questions.sets.keys().map(|s| (s.clone(), self.questions.count(s))).collect();
         self.report_links();
+        self.kept_origins();
         let session = self.ask_session();
         if session != self.questions.shown {
             // The place with the keyboard was the old session's: the keyboard goes to the window's nodes.
@@ -901,10 +952,11 @@ impl Ui {
         // loses the focus), so no key goes to a place that is not on screen.
         if !self.questions.showing && self.ask_spot().is_some() { self.rest_keys(); }
         self.reports.showing &= stands;
-        if let Some(s) = session.as_deref().filter(|_| self.reports.showing) { self.reports.mark_read(s); }
+        if let Some(s) = self.report_session().filter(|_| self.reports.showing).map(str::to_owned) { self.reports.mark_read(&s); }
         self.chat.showing &= stands;
         self.chat_frame(cx);
-        let Some(session) = session.filter(|_| open && stands) else { return };
+        // The reader's panel has no field to measure (`kept.rs`).
+        let Some(session) = session.filter(|s| open && stands && reader_conversation(s).is_none()) else { return };
         self.questions.own_mut(&session);
         let scale = self.state.scale120;
         let inner = self.state.shown_ask() - 2.0 * PAD - 2.0 * CARD_PAD - 2.0 * super::lines::PAD_X;
@@ -912,7 +964,7 @@ impl Ui {
         let measure = |s: &str, st: &crate::panel_render::text::TextStyle| cx.measure_text(s, st);
         let scroll = &mut self.state.tree.scroll;
         for shown in self.questions.sets.get_mut(&session).into_iter().flatten() {
-            for (q, card) in shown.cards.iter_mut().enumerate().filter(|(_, c)| !c.done) { card.field.fit(field_key(&shown.set.id, q), width, scale, SIZE, scroll, measure); }
+            for (q, card) in shown.cards.iter_mut().enumerate().filter(|(_, c)| !c.done()) { card.field.fit(field_key(&shown.set.id, q), width, scale, SIZE, scroll, measure); }
         }
         for card in self.questions.own.get_mut(&session).into_iter().flat_map(|o| o.cards.iter_mut()) {
             card.field.fit(own_field_key(card.n), width, scale, SIZE, scroll, measure);
@@ -921,6 +973,10 @@ impl Ui {
     /// The panel and the button over the terminal, for the view: the button stands for every live session shown.
     pub(super) fn ask_parts(&self) -> (Option<Node>, Option<Node>) {
         let Some(session) = self.questions.shown.as_deref() else { return (None, None) };
+        // The reader's questions: read only, and its button only while its conversation has a set (`kept.rs`).
+        if reader_conversation(session).is_some() {
+            return (self.questions.showing.then(|| self.kept_panel(self.state.shown_ask())).flatten(), self.kept_button());
+        }
         let count = self.questions.count(session);
         let open = self.questions.showing;
         let focus = self.ask_spot().filter(|_| self.ask_keys());
@@ -967,7 +1023,8 @@ impl Ui {
         self.report_close(&session);
         self.chat_close(&session);
         self.ask_insist(&session);
-        if self.questions.count(&session) == 0 && self.questions.own_mut(&session).cards.is_empty() { self.own_add(cx); }
+        // The reader's panel is read only: no card of the owner's own.
+        if reader_conversation(&session).is_none() && self.questions.count(&session) == 0 && self.questions.own_mut(&session).cards.is_empty() { self.own_add(cx); }
         true
     }
     /// The owner asked for the session's right panel himself: it stands in any window (`ViewState::room`).
@@ -1093,7 +1150,7 @@ impl Ui {
             Spot::SendOne(k, q) => return self.ask_send(k, Part::One(q), cx),
             Spot::DismissOne(k, q) => {
                 let Some(id) = self.questions.list(&session).get(k).filter(|s| s.is_left(q)).map(|s| s.set.id.clone()) else { return false };
-                self.ask_part_done(&session, &id, Part::One(q));
+                self.ask_part_done(&session, &id, Part::One(q), Fate::Dismissed);
             }
             // «Dismiss all» of two questions or more asks first, in the line that takes its place; the keyboard on it goes
             // to «Cancel», so a second press of Space or Enter drops nothing.
@@ -1105,12 +1162,12 @@ impl Ui {
                     if self.ask_spot() == Some(Spot::Dismiss(k)) { self.give_keys(Holder::Questions(Spot::DismissNo(k))); }
                     return true;
                 }
-                self.ask_part_done(&session, &id, Part::All);
+                self.ask_part_done(&session, &id, Part::All, Fate::Dismissed);
             }
             Spot::DismissYes(k) => {
                 if !self.questions.confirming(&session, k) { return false; }
                 let Some(id) = self.questions.list(&session).get(k).map(|s| s.set.id.clone()) else { return false };
-                self.ask_part_done(&session, &id, Part::All);
+                self.ask_part_done(&session, &id, Part::All, Fate::Dismissed);
             }
             Spot::DismissNo(k) => {
                 self.questions.confirm = None;
@@ -1119,12 +1176,13 @@ impl Ui {
         }
         true
     }
-    /// What a paste or a dismiss took is done: the set (`All`), or one question of it. The places of the panel that went
-    /// give the keyboard up; the last question of the session gone, it is the terminal's again.
-    fn ask_part_done(&mut self, session: &str, id: &str, part: Part) {
+    /// What a paste (`fate` sent) or a dismiss took is done: the set (`All`), or one question of it, ending now. The places
+    /// of the panel that went give the keyboard up; the last question of the session gone, it is the terminal's again.
+    fn ask_part_done(&mut self, session: &str, id: &str, part: Part, fate: Fate) {
+        let end = End::at(fate, std::time::SystemTime::now());
         let over = match part {
-            Part::All => { self.questions.finish(session, id); true }
-            Part::One(q) => self.questions.close_question(session, id, q),
+            Part::All => { self.questions.finish(session, id, end); true }
+            Part::One(q) => self.questions.close_question(session, id, q, end),
         };
         // A set gone renumbers the places of the panel; a question gone takes only its own.
         if over { self.ask_places_gone(session); }
@@ -1160,7 +1218,7 @@ impl Ui {
         let pasted = self.pane.as_ref().is_some_and(|o| o.session == session)
             && self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx)).is_some();
         if !pasted { self.toast_error(trf("Not sent: the terminal of {0} is not shown", &[&name]), cx); return true; }
-        self.ask_part_done(&session, &id, part);
+        self.ask_part_done(&session, &id, part, Fate::Sent);
         true
     }
     /// The session's answer to a paste: the set it carried is done when it went in (Enter sends it in Claude Code's box),
@@ -1184,7 +1242,7 @@ impl Ui {
         }
         if self.pane.as_ref().is_some_and(|o| o.session == session) { self.with_pane(cx, |pane, cx| pane.press_enter(cx)); }
         let id = self.questions.list(session)[k].set.id.clone();
-        self.ask_part_done(session, &id, part);
+        self.ask_part_done(session, &id, part, Fate::Sent);
         self.rebuild(cx);
     }
     /// The session's unit went: its sets go with its folder.
@@ -1211,6 +1269,7 @@ impl Ui {
         if let Some(done) = self.report_click(key, cx) { return Some(done); }
         if let Some(done) = self.chat_click(key, cx) { return Some(done); }
         if key == button_key() || key == close_key() { return Some(self.ask_toggle(cx)); }
+        if let Some(done) = self.kept_click(key, cx) { return Some(done); }
         let session = self.questions.shown.clone()?;
         if let Some(done) = self.mic_click(&session, key, cx) { return Some(done); }
         if let Some((paths, at)) = self.questions.image_at(&session, key) { self.gallery_open(paths, at, cx); return Some(true); }
@@ -1362,6 +1421,7 @@ impl Ui {
             Step::DismissOne(k, q) => self.ask_activate(Spot::DismissOne(k, q), cx),
             Step::DismissYes(k) => self.ask_activate(Spot::DismissYes(k), cx),
             Step::DismissNo(k) => self.ask_activate(Spot::DismissNo(k), cx),
+            Step::History => self.kept_click(kept::band_key(), cx).unwrap_or(false),
             Step::Show(path) => {
                 let (Some(root), Some(session)) = (self.questions.root.clone(), self.questions.shown.clone()) else { return (0, 0) };
                 match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| store::parse_input(&b)).and_then(|input| store::write_set(&root, &session, &input, std::time::SystemTime::now()).map_err(|e| e.to_string())) {
@@ -1898,7 +1958,7 @@ mod tests {
         assert_eq!((r.ui.questions.count("s1"), files(&root, "s1")), (0, 0), "one question: no asking, the set goes");
         // A set whose every question was done one by one, its files left behind, is over when it is read.
         let left = store::write_set(&root, "s1", &input(), SystemTime::now()).unwrap();
-        store::write_draft(&root, "s1", &left, &Draft { answers: Vec::new(), done: vec![0, 1, 2] }).unwrap();
+        store::write_draft(&root, "s1", &left, &Draft { answers: Vec::new(), done: vec![0, 1, 2], ..Draft::default() }).unwrap();
         let mut again = Questions::default();
         again.set_root(Some(root.clone()));
         again.reread_all();
@@ -2666,5 +2726,193 @@ mod tests {
         let want = format!("see {} ", files[0].display());
         assert_eq!(r.ui.draft_field(&session).text(), want, "its path stands at the caret, parted by spaces");
         assert_eq!(r.ui.saved_draft(&session).as_deref(), Some(want.as_str()), "the draft is written");
+    }
+
+    // ---- the reader's panels (`kept.rs`) ----
+
+    fn origin(session: &str, conversation: &str) -> store::Origin { store::Origin { session: session.into(), conversation: Some(conversation.into()), project: None, checked: false, rule: 0 } }
+    /// `rustam-ctl ask` of the conversation `conversation` wrote a set for `session`, and the watch said so.
+    fn ask_in(r: &mut Rig, root: &std::path::Path, session: &str, conversation: &str, input: &Input) -> String {
+        let id = store::write_asked(root, session, input, Some(&origin(session, conversation)), SystemTime::now()).unwrap();
+        r.ui.questions_changed(session, &mut r.cx);
+        id
+    }
+    /// A conversation file of `pairs` turns, each the owner's line and Claude's answer.
+    fn conversation_file(r: &Rig, name: &str, pairs: usize) -> PathBuf {
+        let line = |v: serde_json::Value| format!("{v}\n");
+        let text: String = (0..pairs).map(|i| line(serde_json::json!({"type": "user", "message": {"content": format!("question {i} of {name}")}}))
+            + &line(serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("answer {i} of {name}, a line long enough to wrap in the reader's column")}]}}))).collect();
+        let path = r.scratch.join(format!("{name}.jsonl"));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+    /// `window`, with the saved conversations "c-read" (row 7) and "c-other" (row 8), no tab running them, and the reports
+    /// beside the questions; the journal knows no session.
+    fn reader_window(name: &str) -> (Rig, PathBuf, Sent) {
+        let (mut r, root, sent) = window(name);
+        r.ui.link.hooks.journal = Box::new(|_| Ok(None));
+        let reports = r.scratch.join("report");
+        std::fs::create_dir_all(&reports).unwrap();
+        r.ui.reports.set_root(Some(reports));
+        let (read, other) = (conversation_file(&r, "c-read", 60), conversation_file(&r, "c-other", 2));
+        let mut model = r.ui.model.clone();
+        let saved = |id: u64, conversation: &str, file: PathBuf| SessionRow { id, name: format!("saved {id}"), terminal: None, live: false, card: None, own: None,
+            claude: Some(conversation.into()), transcript: Some(file), ..model.sessions[0].clone() };
+        let rows = [saved(7, "c-read", read), saved(8, "c-other", other)];
+        model.sessions.extend(rows);
+        r.ui.apply_model(model, &mut r.cx);
+        (r, root, sent)
+    }
+    /// The reader of row `id` shows its conversation, read whole.
+    fn open_reader(r: &mut Rig, id: u64) {
+        r.ui.choose_session(id, &mut r.cx);
+        let file = r.ui.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.transcript.clone()).unwrap();
+        assert!(r.ui.reader.finish(id, Ok(rustam_data::store::transcript::read(&file, super::super::reader::LIMIT).unwrap())));
+        r.ui.rebuild(&mut r.cx);
+        assert!(laid(r, Key::from_text("reader")), "the reader shows the conversation");
+    }
+    fn x_of(r: &Rig, key: Key) -> i32 { r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect.x }
+    fn shows_text(r: &Rig, wanted: &str) -> bool {
+        fn has(n: &Node, wanted: &str) -> bool { matches!(&n.kind, Kind::Leaf(Leaf::Text(spec)) if spec.spans.iter().any(|s| s.text.contains(wanted))) || n.children.iter().any(|c| has(c, wanted)) }
+        has(&r.ui.root, wanted)
+    }
+    fn history(r: &Rig) -> Vec<store::KeptSet> { store::read_kept(r.ui.questions.history.as_deref().unwrap()).0 }
+
+    /// The reader's bar has the right panel's buttons of a live tab, in its order: «Chat» for its file, «Questions» while
+    /// its conversation has a set, «Reports» while the session that ran it has reports; a reader of another conversation
+    /// has only «Chat». Its measure follows the same buttons.
+    #[test]
+    fn the_readers_bar_has_questions_reports_and_chat_in_a_live_tabs_order_each_with_something_to_show() {
+        let (mut r, root, _) = reader_window("kept-bar");
+        open_reader(&mut r, 7);
+        assert!(laid(&r, super::super::chat::button_key()) && !laid(&r, button_key()) && !laid(&r, super::super::report::button_key()), "a conversation with nothing else: «Chat» alone");
+        let chat_only = r.ui.state.bar_least;
+        // A set of this conversation, over: kept in the history.
+        let set = AskSet { session: "gone-1".into(), id: "0000000000001-000".into(), title: Some("Plan".into()), questions: input().questions, origin: Some(origin("gone-1", "c-read")) };
+        store::write_kept(&store::history_root(&root), "gone-1", &set.id, &store::Kept::of(&set, &Draft::default(), End { fate: Fate::Sent, at: Some(1) }), store::HISTORY_KEEP).unwrap();
+        r.ui.questions.set_root(Some(root.clone()));
+        // A report of the session that ran it.
+        let report = rustam_data::report::Input { title: "Done".into(), summary: None, sections: Vec::new(),
+            origin: Some(rustam_data::report::Origin { checked: true, rule: rustam_data::report::ORIGIN_RULE, ..origin("gone-1", "c-read") }) };
+        rustam_data::report::write_report(&r.scratch.join("report"), "gone-1", &report, SystemTime::now()).unwrap();
+        r.ui.reports.job(rustam_data::report::Job::Session("gone-1".into()));
+        r.ui.take_reports(&mut r.cx);
+        r.ui.rebuild(&mut r.cx);
+        let (questions, reports, chat) = (x_of(&r, button_key()), x_of(&r, super::super::report::button_key()), x_of(&r, super::super::chat::button_key()));
+        assert!(questions < reports && reports < chat, "Questions, Reports, Chat: {questions} {reports} {chat}");
+        assert!(r.ui.state.bar_least > chat_only, "the bar's measure takes the buttons: {} > {chat_only}", r.ui.state.bar_least);
+        r.ui.choose_session(8, &mut r.cx);
+        assert!(laid(&r, super::super::chat::button_key()) && !laid(&r, button_key()) && !laid(&r, super::super::report::button_key()), "another conversation: «Chat» alone");
+    }
+
+    /// A set sent from a live tab goes into the history with the owner's marks, his text and the time; it outlives its
+    /// session's folder, and the reader of its conversation shows it under the folded «History».
+    #[test]
+    fn an_answered_set_is_kept_with_its_answers_outlives_its_session_and_the_reader_shows_it() {
+        let (mut r, root, _) = reader_window("kept-sent");
+        let id = ask_in(&mut r, &root, "s1", "c-read", &input());
+        click(&mut r, option_key(&id, 0, 1));
+        r.ui.run_script(super::super::ScriptAction::Ask(Step::Type(0, 2, "see the log".into())), &mut r.cx);
+        click(&mut r, send_key(&id));
+        accept(&mut r, "s1");
+        assert_eq!(files(&root, "s1"), 0, "the set's files went");
+        let kept = history(&r);
+        assert_eq!(kept.len(), 1, "kept in the history");
+        assert_eq!((kept[0].session.as_str(), kept[0].id.as_str(), kept[0].kept.conversation()), ("s1", id.as_str(), Some("c-read")));
+        assert_eq!(kept[0].kept.answers[0].chosen, [1]);
+        assert_eq!(kept[0].kept.answers[2].text, "see the log");
+        assert!(kept[0].kept.ends.iter().all(|e| e.fate == Fate::Sent && e.at.is_some()), "{:?}", kept[0].kept.ends);
+        r.ui.ask_session_gone("s1");
+        assert_eq!(history(&r).len(), 1, "the session's folder went, the history stays");
+        open_reader(&mut r, 7);
+        click(&mut r, button_key());
+        assert!(laid(&r, panel_key()) && laid(&r, kept::band_key()), "the panel with «History»");
+        assert!(!shows_text(&r, "see the log"), "folded");
+        assert_eq!(parse_step("ask-history"), Some(Ok(Step::History)));
+        r.ui.run_script(super::super::ScriptAction::Ask(Step::History), &mut r.cx);
+        assert!(shows_text(&r, "see the log") && shows_text(&r, "Which way?") && shows_text(&r, "Sent "), "unfolded: the questions, the answer, its time");
+        assert!(r.ui.questions.own_cards(&kept::reader_key("c-read")).is_empty() && !shows_text(&r, "Your points"), "no card of the owner's own in a reader");
+    }
+
+    /// The sets a session left unanswered when it went are kept as such: the reader of their conversation shows them whole,
+    /// with what the owner had marked, and their buttons dimmed with the reason; nothing can be sent.
+    #[test]
+    fn an_unanswered_set_of_a_session_that_went_is_shown_whole_and_is_not_sent() {
+        let (mut r, root, sent) = reader_window("kept-open");
+        let id = ask_in(&mut r, &root, "s1", "c-read", &input());
+        click(&mut r, option_key(&id, 0, 0));
+        r.ui.ask_flush();
+        r.ui.ask_session_gone("s1");
+        let kept = history(&r);
+        assert!(kept.len() == 1 && kept[0].kept.open() && kept[0].kept.answers[0].chosen == [0], "kept open with the mark: {kept:?}");
+        open_reader(&mut r, 7);
+        click(&mut r, button_key());
+        assert!(shows_text(&r, "Which way?") && shows_text(&r, "The session has ended") && shows_text(&r, "Not answered"), "shown whole, the reason said");
+        let send = kept_send_key(&r, "s1", &id);
+        assert!(node(&r, send).is_some_and(|n| n.behave.disabled), "«Send all» is dimmed");
+        let before = sent.borrow().len();
+        click(&mut r, send);
+        assert_eq!(sent.borrow().len(), before, "nothing is sent");
+    }
+    fn kept_send_key(_: &Rig, session: &str, id: &str) -> Key { Key::from_text("ask-kept").child_text(session).child_text(id).child_text("send") }
+
+    /// A set written by an older `rustam-ctl` (no origin) is kept with its session alone; the journal of that session
+    /// completes it once (the conversation it ran at the set's time), written into the kept file.
+    #[test]
+    fn a_kept_set_without_its_conversation_gets_it_from_the_journal() {
+        let (mut r, root, _) = reader_window("kept-journal");
+        let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let log = asked.clone();
+        r.ui.link.hooks.journal = Box::new(move |session| {
+            log.borrow_mut().push(session.to_owned());
+            Ok(Some(rustam_client::journal::SessionRecord { id: session.into(), started: None, program: None, cwd: Some("/p".into()), launch_name: None, pid: None,
+                claude_session_id: Some("c-read".to_owned()), claude_sessions: vec![(std::time::UNIX_EPOCH, "c-read".to_owned())], state: None, alive: None, ended: None, last_screen: None }))
+        });
+        ask(&mut r, &root, "s1", &input());
+        r.ui.ask_session_gone("s1");
+        r.ui.rebuild(&mut r.cx);
+        r.ui.rebuild(&mut r.cx);
+        let kept = history(&r);
+        assert_eq!(kept[0].kept.origin.as_ref().map(|o| (o.conversation.as_deref(), o.project.as_deref(), o.done())), Some((Some("c-read"), Some("/p"), true)), "completed and written");
+        assert_eq!(asked.borrow().iter().filter(|s| *s == "s1").count(), 1, "the journal is asked once");
+        open_reader(&mut r, 7);
+        assert!(laid(&r, button_key()), "the reader of that conversation has «Questions»");
+    }
+
+    /// The conversation deleted, its questions go: the kept ones and the live ones asked in it; another conversation's stay.
+    #[test]
+    fn deleting_a_conversation_takes_its_questions_with_it() {
+        let (mut r, root, _) = reader_window("kept-delete");
+        let id = ask_in(&mut r, &root, "s1", "c-read", &input());
+        click(&mut r, send_key(&id));
+        accept(&mut r, "s1");
+        ask_in(&mut r, &root, "s1", "c-read", &input());
+        ask_in(&mut r, &root, "s1", "c-other", &input());
+        ask_in(&mut r, &root, "s4", "c-other", &input());
+        r.ui.ask_session_gone("s4");
+        assert_eq!(history(&r).len(), 2);
+        r.ui.ask_conversation_gone("c-read", None);
+        assert!(history(&r).iter().all(|k| k.kept.conversation() == Some("c-other")) && history(&r).len() == 1, "the other conversation's stays");
+        assert_eq!(r.ui.questions.list("s1").len(), 1, "the live set of the other conversation stays");
+        r.ui.ask_session_gone("s1");
+        assert!(history(&r).iter().all(|k| k.kept.conversation() == Some("c-other")), "nothing of the deleted conversation is kept later");
+    }
+
+    /// In the reader the Chat panel shows the reader's conversation; a click on a message scrolls the reader to its
+    /// paragraph and marks it, and touches no terminal.
+    #[test]
+    fn a_click_on_a_chat_message_in_the_reader_scrolls_the_reader_to_it_and_marks_it() {
+        let (mut r, _, _) = reader_window("kept-chat");
+        open_reader(&mut r, 7);
+        assert_ne!(r.ui.reader.top_block(), Some(0), "the reader opens at the end");
+        click(&mut r, super::super::chat::button_key());
+        assert!(laid(&r, super::super::chat::panel_key()), "the chat stands beside the reader");
+        r.ui.run_script(super::super::ScriptAction::Chat(super::super::chat::Step::Click(0)), &mut r.cx);
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!((r.ui.reader.top_block(), r.ui.reader.marked_block()), (Some(0), Some(0)), "the first message at the top, marked");
+        r.ui.run_script(super::super::ScriptAction::Chat(super::super::chat::Step::Click(81)), &mut r.cx);
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!((r.ui.reader.top_block(), r.ui.reader.marked_block()), (Some(81), Some(81)));
+        assert!(laid(&r, Key::from_text("reader")), "the reader stays");
     }
 }

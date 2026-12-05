@@ -755,7 +755,12 @@ impl Ui {
     /// from its start, before Claude Code wrote its first record (no file yet: «No messages yet»), so its «Chat» button
     /// stands from the start and does not push the buttons beside it when the first message comes. None for a session
     /// that has no conversation (a shell, a program the reader does not know): it has no button.
+    /// In the reader of a saved conversation: its own key (`ask/kept.rs`) and the file the reader shows, so the panel shows
+    /// the conversation the reader does, whatever session ran it (none at all for one that never ran in this window).
     fn chat_source(&self) -> Option<(String, Option<PathBuf>)> {
+        if let Some(key) = self.questions.shown_session().filter(|k| super::ask::reader_conversation(k).is_some()) {
+            return self.reader.shown_file().map(|file| (key.to_owned(), Some(file.to_path_buf())));
+        }
         let session = super::view::selected_terminal(&self.model, &self.state)?;
         let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session))?;
         (row.transcript.is_some() || self.runs_claude(session)).then(|| (session.to_owned(), row.transcript.clone()))
@@ -937,6 +942,16 @@ impl Ui {
     fn chat_jump(&mut self, id: u64, cx: &mut Cx) {
         let Some(i) = id.checked_sub(self.chat.first).and_then(|i| usize::try_from(i).ok()).filter(|&i| i < self.chat.blocks.len()) else { return };
         self.chat.marked = Some(id);
+        // In the reader: the reader scrolls to the paragraph of the message and marks it as a hit of its search.
+        if self.shown_reader().is_some() {
+            let block = &self.chat.blocks[i];
+            self.chat.note = match self.reader.show_message(id, block.role, &block.text) {
+                Ok(()) => None,
+                Err(super::reader::NotShown::Thinking) => Some(tr("The reader does not show Claude's thinking.").into_owned()),
+                Err(super::reader::NotShown::NotRead) => Some(tr("This message is not in the reader's text yet: Refresh reads the file again.").into_owned()),
+            };
+            return;
+        }
         let shown = self.chat_source().map(|(s, _)| s);
         let Some(lines) = self.pane.as_ref().filter(|open| Some(&open.session) == shown.as_ref()).map(|open| open.pane.all_lines()) else {
             self.chat.note = Some(tr("The terminal of this session is not shown.").into_owned());

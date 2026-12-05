@@ -204,6 +204,9 @@ pub(super) struct Ready {
     pub(super) pending: HashMap<u64, u64>,
     /// The layouts the last `prepare` asked for, for the host to give to the worker.
     pub(super) asks: Vec<Ask>,
+    /// The block the chat panel's click went to (`show_block`): its paragraph is marked as the current hit of a search is,
+    /// until a search or another click takes its place.
+    pub(super) marked: Option<u64>,
 }
 /// A conversation read, with the text the search finds in each of its blocks (`Ready::searched`): made on the thread that
 /// read the file (the reader's worker), not on the window's loop.
@@ -221,7 +224,7 @@ impl Read {
 impl Ready {
     pub(super) fn new(read: impl Into<Read>, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
         let Read { t, searched } = read.into();
-        let mut ready = Self { blocks: t.blocks, searched, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0, texts: 1, specs_made: 0, pending: HashMap::new(), asks: Vec::new() };
+        let mut ready = Self { blocks: t.blocks, searched, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0, texts: 1, specs_made: 0, pending: HashMap::new(), asks: Vec::new(), marked: None };
         ready.reshow();
         ready
     }
@@ -279,6 +282,7 @@ impl Ready {
         let line = query_of(&self.find);
         if line == self.query { return; }
         self.query = line;
+        self.marked = None;
         if self.query.is_empty() { self.pager.search("", false); } else { self.research(m, scale); }
     }
     /// The paragraphs for the switch as it is now; the anchor stays, the search runs again.
@@ -302,6 +306,13 @@ impl Ready {
         let (blocks, size, family) = (&self.blocks, self.size(), self.family.as_ref());
         let mut measure = |item: &Item, w: i32| m.text(&spec_of(&blocks[item.id as usize], size, family).0, Some(w), scale).h;
         self.pager.reveal_hit(hit, self.viewport, &mut measure);
+    }
+    /// The chat panel's click on the message of `block`: its paragraph comes to the top of the view and is marked. A
+    /// tool's output hidden by the switch is shown (the switch turns on).
+    pub(super) fn show_block(&mut self, block: usize) {
+        if !self.shown_block(block) && self.blocks.get(block).is_some_and(|b| b.role == Role::ToolResult) { self.tools = true; self.reshow(); }
+        self.marked = Some(block as u64);
+        self.place = Place::At { id: block as u64, screen: 0, scale: self.scale.max(1) };
     }
     pub(super) fn counter(&self) -> String { trf("{0} of {1}", &[&self.pager.current_hit().map_or(0, |c| c + 1), &self.pager.hits().len()]) }
     /// The place of the view now: the end when it stands at the end (a conversation that grew meanwhile is seen at its new end),
@@ -418,7 +429,12 @@ impl Ready {
             }
             let hits = self.pager.hits_in(p.index);
             let first = self.pager.hits().partition_point(|h| h.item < p.index);
-            let boxes = if hits.is_empty() { Vec::new() } else { hit_boxes(&spec, body_at, (width, scale), cx, hits, (first, current)) };
+            let mut boxes = if hits.is_empty() { Vec::new() } else { hit_boxes(&spec, body_at, (width, scale), cx, hits, (first, current)) };
+            // The paragraph the chat's click went to: its whole text, as the current hit is.
+            if self.marked == Some(item.id) {
+                let len = spec.spans.iter().map(|s| s.text.len()).sum::<usize>();
+                boxes.extend(range_boxes(&spec, (width, scale), cx, &[(body_at.min(len), len)]).into_iter().map(|(_, x, y, w, h)| (x, y, w, h, true)));
+            }
             // The part of this paragraph the selection covers: only a paragraph it touches gets boxes (and is drawn again).
             let range = chosen.filter(|(a, b)| (a.block..=b.block).contains(&block)).map(|(a, b)| {
                 let len = spec.spans.iter().map(|s| s.text.len()).sum::<usize>();

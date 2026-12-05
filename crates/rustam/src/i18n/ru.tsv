@@ -702,3 +702,17 @@ The text and the marks over a strong coloured fill	Текст и значки н
 The text over an accent fill	Текст на заливке акцентом
 The thin edges of fields, popups and buttons	Тонкие рамки полей, всплывающих окон и кнопок
 The yellow of a thing at work	Жёлтый цвет того, что в работе
+The session runs in its own tab: answer there	Сессия идёт в своей вкладке: отвечайте там
+The session has ended	Сессия закончилась
+Show the questions of this conversation	Показать вопросы этого разговора
+No questions in this conversation.	В этом разговоре нет вопросов.
+Fold the questions answered	Свернуть отвеченные вопросы
+Show the questions answered and dismissed, with your answers	Показать отвеченные и отклонённые вопросы с вашими ответами
+{0} History ({1})	{0} История ({1})
+Sent	Отправлено
+Sent {0}	Отправлено {0}
+Dismissed	Отклонено
+Dismissed {0}	Отклонено {0}
+Not answered	Без ответа
+The reader does not show Claude's thinking.	Читалка не показывает размышления Claude.
+This message is not in the reader's text yet: Refresh reads the file again.	Этого сообщения ещё нет в тексте читалки: «Обновить» перечитает файл.

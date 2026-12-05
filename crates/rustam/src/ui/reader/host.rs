@@ -407,6 +407,25 @@ impl Host {
     pub fn is_ready(&self) -> bool { self.ready().is_some() }
     /// The row of the open reader.
     pub fn row(&self) -> Option<u64> { self.open.as_ref().map(|r| r.row) }
+    /// The block marked by the chat's click, and the block at the top of the view (for the tests).
+    #[cfg(test)]
+    pub fn marked_block(&self) -> Option<u64> { self.ready()?.marked }
+    #[cfg(test)]
+    pub fn top_block(&self) -> Option<u64> { let r = self.ready()?; r.pager.first_visible().map(|(i, _)| r.pager.item(i).id) }
+    /// The file the open reader shows (while it reads, the one it will show): the chat panel beside it shows the same.
+    pub fn shown_file(&self) -> Option<&Path> { self.open.as_ref().map(|r| r.shown.as_path()) }
+    /// The chat panel's click on its message `id` (its block's place in the file, when the chat read it whole), of `role`
+    /// with `text`: the reader goes to that block when it is the same message, else to the last block that is; its
+    /// paragraph is marked (`Ready::show_block`).
+    pub fn show_message(&mut self, id: u64, role: Role, text: &str) -> Result<(), NotShown> {
+        if role == Role::Thinking { return Err(NotShown::Thinking); }
+        let ready = self.ready_mut().ok_or(NotShown::NotRead)?;
+        let same = |b: &Block| b.role == role && b.text == text;
+        let block = usize::try_from(id).ok().filter(|&i| ready.blocks.get(i).is_some_and(same))
+            .or_else(|| ready.blocks.iter().rposition(same)).ok_or(NotShown::NotRead)?;
+        ready.show_block(block);
+        Ok(())
+    }
     /// Before every layout: the paragraphs of the view and the scroll offset of the tree. `look`: the config's font (its size and
     /// family; the old hub's text view takes only these two of the font description, not its weight or style).
     pub fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, look: &Look) {

@@ -675,7 +675,7 @@ impl Ui {
         // The reader of a conversation whose session has reports: «Reports» stands in the reader's own bar, as an icon
         // where the terminal's bar would show its icons (`fold.rs`).
         let icons = self.state.room().bar >= fold::BarFit::Icons;
-        let head = self.reader_head().map(|mut head| { if self.reader_session().is_some() { head.buttons = std::mem::take(&mut ask_button); if icons { head.buttons = head.buttons.into_iter().map(bar::iconified).collect(); } } head });
+        let head = self.reader_head().map(|mut head| { if self.shown_reader().is_some() { head.buttons = std::mem::take(&mut ask_button); if icons { head.buttons = head.buttons.into_iter().map(bar::iconified).collect(); } } head });
         // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
         let projects_folded = self.state.shown_columns().0.folded;
         let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded, self.update.dot())), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button, draft: Some(self.draft_strip()), draft_panel: self.draft_branch(), lane: self.lane_strip() };

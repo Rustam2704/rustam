@@ -150,6 +150,11 @@ const HINT_RUNNING: &str = tr_key("Message — goes to the running session's inp
 const TEXT_SIZE: f32 = 13.0;
 pub(in crate::ui) const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
 
+/// Why the reader cannot go to a message of the chat panel: it shows no thinking, or its text has no such message (the
+/// chat follows the file, the reader read it before the message came).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotShown { Thinking, NotRead }
+
 /// The result of one reading: the number of its request (`Reading::ask`), and the conversation or the error text.
 pub type Done = (u64, Result<Read, String>);
 
