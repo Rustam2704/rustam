@@ -167,6 +167,8 @@ pub struct World {
     /// The (canonical folder, name) pairs of the saved conversations of the last load, made by the load itself
     /// (`Loaded::saved_names`): the window reads them, it never asks the file system for the folders.
     saved_names: Vec<(PathBuf, String)>,
+    /// The live sessions whose transcript the last load read (`Loaded::read`).
+    read: HashSet<String>,
     /// The rustam sessions that wait for the owner to allow a tool (`permission_ask`), kept from one state of a session to
     /// the next, so an ask keeps its place (`PermissionAsk::order`) while it lasts; `ask_count` gives the places.
     asking: BTreeMap<String, PermissionAsk>,
@@ -343,6 +345,7 @@ impl World {
         }
         self.session_counters = l.session_counters;
         self.saved_names = l.saved_names;
+        self.read = l.read;
         self.generation += 1;
         self.loaded = true;
     }
@@ -426,6 +429,13 @@ impl World {
     pub fn live(&self) -> &[LiveSession] { &self.live }
     /// The folder a conversation (Claude Code's id) was held in, as the store's list says (`SessionMeta::cwd`).
     pub fn conversation_cwd(&self, id: &str) -> Option<std::path::PathBuf> { self.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(|s| s.cwd.clone()) }
+    /// The live sessions whose transcript the list does not have and the last load did not read: a session writes its
+    /// file with its first message, after its record said `busy`, so the load that record started may find none. Their
+    /// files are waited for (`sync_watch`), and the list is read again when one appears.
+    pub fn awaited(&self) -> Vec<&LiveSession> {
+        let known = self.known_ids();
+        self.live.iter().filter(|l| !known.contains(l.session_id.as_str()) && !self.read.contains(&l.session_id)).collect()
+    }
     fn known_ids(&self) -> HashSet<&str> { self.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect() }
     /// New records of live sessions. `unknown`: a live session the loaded transcripts do not have appeared or changed.
     pub fn records(&mut self, fresh: Vec<LiveSession>) -> RecordsOutcome {
@@ -774,7 +784,7 @@ impl Data {
         });
     }
     fn sync_watch(&mut self) {
-        if let Some(watch) = &mut self.watch { watch.sync(self.world.live()); }
+        if let Some(watch) = &mut self.watch { watch.sync(self.world.live()); watch.await_transcripts(&self.world.awaited()); }
     }
     /// Take everything that arrived; the new model when the data changed.
     pub fn pump(&mut self) -> Option<Model> {
@@ -814,6 +824,9 @@ impl Data {
                 }
                 // The registry changed (here or in the old hub): a full load; one running load keeps one more waiting.
                 Inbound::Watch(Event::Registry) => self.start_load(),
+                // The transcript of a live session the list does not have appeared or was written: the list is read
+                // with it (until a load has read it, `World::awaited`).
+                Inbound::Watch(Event::Transcript) => self.start_load(),
                 Inbound::Watch(Event::Gone(pid)) => {
                     self.stats.gone.fetch_add(1, Ordering::Relaxed);
                     // a live Claude Code ended: its transcript is read again, as when its record goes (`RecordsOutcome::ended`)
@@ -897,7 +910,7 @@ mod tests {
                 project("/w/plain", false, false, vec![meta("b1", "/w/plain", 6)]),
                 project("/w/old", false, true, vec![]),
             ],
-            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(),
+            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default(),
         }
     }
     pub(super) fn world(live: Vec<LiveSession>) -> World { let mut w = World::default(); w.replace(loaded(live, None)); w }
@@ -1062,6 +1075,25 @@ mod tests {
         assert!(!taken("/w/plain", "pinned-4"), "another folder's conversation does not take the name");
         let counters: BTreeMap<PathBuf, u64> = [(PathBuf::from("/w/pinned"), 3)].into();
         assert_eq!(rustam_data::store::next_session_name(Path::new("/w/pinned"), &counters, |cwd, name| taken(&cwd.display().to_string(), name)), "pinned-6");
+    }
+    /// A live session the list does not have is waited for (`World::awaited`) until a load has read its transcript:
+    /// taken into the list, or read and kept out of it.
+    #[test]
+    fn a_live_session_is_waited_for_until_a_load_has_read_its_transcript() {
+        let awaited = |w: &World| w.awaited().iter().map(|l| l.session_id.clone()).collect::<Vec<_>>();
+        let lives = || vec![live("a1", 5, "busy", "/w/pinned"), live("new", 9, "busy", "/w/pinned"), live("kept-out", 10, "busy", "/tmp/x")];
+        let mut l = loaded(lives(), None);
+        l.read = ["a1", "kept-out"].map(String::from).into();
+        let mut w = World::default(); w.replace(l);
+        assert_eq!(awaited(&w), ["new"], "the list has a1; kept-out was read and the list will not take it; new has no transcript yet");
+        let mut fresh = lives(); fresh.push(live("later", 11, "idle", "/w/plain"));
+        w.records(fresh.clone());
+        assert_eq!(awaited(&w), ["new", "later"], "a session that came after the load");
+        let mut l = loaded(fresh, None);
+        l.projects[0].sessions.push(meta("new", "/w/pinned", 5));
+        l.read = ["a1", "kept-out", "new"].map(String::from).into();
+        w.replace(l);
+        assert_eq!(awaited(&w), ["later"]);
     }
     /// The window only reads the names of the saved conversations the load made: a link as the folder of a conversation is
     /// not looked at again (its canonical folder came with the load), whatever the conversations and names now say.
@@ -1270,7 +1302,7 @@ mod registry_tests {
         data.sender = Some(sender);
         (data, receiver, root)
     }
-    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default() })))); }
+    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
     #[test]
@@ -1337,7 +1369,7 @@ mod registry_tests {
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents), "the read's tasks are the world's");
         assert_eq!((data.live_read.running, data.live_read.pending), (true, false), "the waiting read started");
         // A load reads the records only: the tasks stay the last read's until the next one.
-        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default() }))));
+        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default() }))));
         data.pump();
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents));
     }

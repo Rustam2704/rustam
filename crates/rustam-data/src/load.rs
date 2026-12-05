@@ -97,6 +97,10 @@ pub struct Loaded {
     /// The (canonical folder, name) pairs of the saved conversations (`store::saved_names`), made here, in the load's
     /// own thread, so that the window never asks the file system for the canonical folders of its conversations.
     pub saved_names: Vec<(PathBuf, String)>,
+    /// The live sessions whose transcript this load read with the folder it was held in (a record with `cwd`): the list
+    /// has them, or never will (a `-p` run, a folder the list keeps out). A live session not among them has no
+    /// transcript the list could take yet: its file is waited for (`watch::Watch::await_transcripts`).
+    pub read: std::collections::HashSet<String>,
 }
 
 /// The project list of `paths`. `write_cache`: the index cache `paths.cache/index.json` is brought up to date with
@@ -127,13 +131,14 @@ pub fn load_with(paths: &Paths, write_cache: bool, running: &[projects::LiveFold
     let transcripts: Vec<PathBuf> = fs::read_dir(paths.claude.join("projects")).into_iter().flatten().flatten()
         .map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
     let (mut sessions, _) = index::scan_project_dirs(&transcripts, &paths.cache.join("index.json"), write_cache);
-    sessions.retain(|s| !s.headless);
     let live = store::read_live(&paths.claude.join("sessions"));
+    let read = live.iter().filter(|l| sessions.iter().any(|s| s.id == l.session_id && !s.cwd.as_os_str().is_empty())).map(|l| l.session_id.clone()).collect();
+    sessions.retain(|s| !s.headless);
     let folders: Vec<projects::LiveFolder> = live.iter().map(|s| (s.cwd.clone(), s.started_at)).chain(running.iter().cloned()).collect();
     let projects = projects::discover_with_live(&config, sessions, &folders, &registry, &places);
     let session_counters = registry.projects.iter().map(|(path, record)| (path.clone(), record.session_counter)).collect();
     let saved_names = store::saved_names(&projects, &registry.session_names);
-    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_named_at: registry.session_named_at, registry_writes, session_counters, saved_names }
+    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_named_at: registry.session_named_at, registry_writes, session_counters, saved_names, read }
 }
 
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes
@@ -189,6 +194,24 @@ mod tests {
 "#).unwrap();
         fs::write(paths.config.join("projects.json"), br#"{"projects":{}}"#).unwrap();
         project
+    }
+
+    /// The live sessions whose transcript the load read with its folder are named (`Loaded::read`). One whose file
+    /// holds no record with a folder yet, and one with no file, are not: their files are still waited for.
+    #[test]
+    fn a_load_names_the_live_sessions_whose_transcript_it_read() {
+        let (paths, _dir) = sandbox();
+        let project = one_transcript(&paths);
+        fs::write(project.join("head.jsonl"), b"{\"type\":\"custom-title\",\"customTitle\":\"n\",\"sessionId\":\"head\"}\n").unwrap();
+        let sessions = paths.claude.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let pid = std::process::id();
+        for (n, id) in ["0b1c", "head", "none"].iter().enumerate() {
+            fs::write(sessions.join(format!("{n}.json")), format!(r#"{{"pid":{pid},"sessionId":"{id}","cwd":"/w/alpha","status":"busy"}}"#)).unwrap();
+        }
+        let loaded = load(&paths, false);
+        assert_eq!(loaded.live.len(), 3);
+        assert_eq!(loaded.read, std::collections::HashSet::from(["0b1c".to_string()]));
     }
 
     /// A transcript the index cache does not have: without the right to write it is listed, and the cache is not

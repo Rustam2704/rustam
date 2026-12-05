@@ -12,6 +12,8 @@ pub enum Event {
     Records, Gone(u32), BgChanged, Bg(Vec<BgSession>), Tasks(PathBuf),
     /// `projects.json` appeared or was replaced in the settings directory (by this app or by the old hub).
     Registry,
+    /// A transcript waited for (`Watch::await_transcripts`) appeared or was written.
+    Transcript,
 }
 
 const REGISTRY_FILE: &str = "projects.json";
@@ -23,7 +25,20 @@ type EventCallback<'l> = Rc<RefCell<Box<dyn FnMut(Event) + 'l>>>;
 const PARENT_MASK: u32 = libc::IN_CREATE | libc::IN_MOVED_TO;
 
 #[derive(Clone, PartialEq)]
-enum Kind { Root, Config, ConfigParent, Records, Daemon, Jobs, Transcript(PathBuf), TaskDir(PathBuf) }
+enum Kind {
+    Root, Config, ConfigParent, Records, Daemon, Jobs, Transcript(PathBuf), TaskDir(PathBuf),
+    /// Claude Code's `projects` folder, for the folder of a transcript waited for to appear.
+    Projects,
+    /// A folder of transcripts (its path), for the ones waited for in it.
+    Folder(PathBuf),
+}
+
+/// What a folder of transcripts is watched for: a file appearing and being written (Claude Code adds to it record by
+/// record; `follow.rs` reads the same two events of a write).
+const AWAITED_MASK: u32 = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_MODIFY | libc::IN_CLOSE_WRITE;
+
+/// The transcripts waited for (`Watch::await_transcripts`), by file.
+type Awaited = Rc<RefCell<std::collections::HashSet<PathBuf>>>;
 
 type Watches = Rc<RefCell<HashMap<i32, Vec<Kind>>>>;
 
@@ -69,6 +84,37 @@ fn add_watch_mask(fd: i32, path: &Path, kind: Kind, mask: u32, watches: &Watches
     Ok(Some(wd))
 }
 
+/// The kinds `gone` names are watched no more; a watch left with no kind is taken off.
+fn unwatch(fd: i32, watches: &Watches, gone: impl Fn(&Kind) -> bool) {
+    let mut watches = watches.borrow_mut();
+    let wds: Vec<i32> = watches.iter().filter(|(_, kinds)| kinds.iter().any(&gone)).map(|(wd, _)| *wd).collect();
+    for wd in wds {
+        let Some(kinds) = watches.get_mut(&wd) else { continue };
+        kinds.retain(|kind| !gone(kind));
+        if kinds.is_empty() {
+            watches.remove(&wd);
+            // SAFETY: `fd` is our inotify descriptor; `wd` is a watch of it.
+            unsafe { libc::inotify_rm_watch(fd, wd); }
+        }
+    }
+}
+
+/// The folder of a transcript waited for is watched for the file. While the folder is not there, `projects` is watched
+/// for it; while `projects` is not there, the root's watch tells it appearing. The folder is looked at again after the
+/// watch of `projects` is set, and the file after the folder's, so one made in between is not missed. True when the
+/// file is there.
+fn watch_awaited(fd: i32, claude: &Path, file: &Path, watches: &Watches) -> io::Result<bool> {
+    let Some(folder) = file.parent() else { return Ok(false) };
+    if !folder.is_dir() {
+        let projects = claude.join("projects");
+        if !projects.is_dir() { return Ok(false); }
+        add_watch_mask(fd, &projects, Kind::Projects, PARENT_MASK, watches)?;
+        if !folder.is_dir() { return Ok(false); }
+    }
+    add_watch_mask(fd, folder, Kind::Folder(folder.to_path_buf()), AWAITED_MASK, watches)?;
+    Ok(file.exists())
+}
+
 /// The settings folder is watched for the registry (it is replaced by rename, so the folder, not the file). While the
 /// folder does not exist, its parent is watched for the folder to appear; once it is there the parent is let go. Asked
 /// at the start, when the parent says the folder appeared, when the folder's own watch ends (it was removed) and after a
@@ -76,17 +122,7 @@ fn add_watch_mask(fd: i32, path: &Path, kind: Kind, mask: u32, watches: &Watches
 fn watch_config(fd: i32, config: &Path, watches: &Watches) -> io::Result<()> {
     if config.is_dir() {
         add_watch(fd, config, Kind::Config, watches)?;
-        let mut watches = watches.borrow_mut();
-        let parents: Vec<i32> = watches.iter().filter(|(_, kinds)| kinds.contains(&Kind::ConfigParent)).map(|(wd, _)| *wd).collect();
-        for wd in parents {
-            let Some(kinds) = watches.get_mut(&wd) else { continue };
-            kinds.retain(|kind| *kind != Kind::ConfigParent);
-            if kinds.is_empty() {
-                watches.remove(&wd);
-                // SAFETY: `fd` is our inotify descriptor; `wd` is a watch of it.
-                unsafe { libc::inotify_rm_watch(fd, wd); }
-            }
-        }
+        unwatch(fd, watches, |kind| *kind == Kind::ConfigParent);
         return Ok(());
     }
     let Some(parent) = config.parent().filter(|parent| parent.is_dir()) else { return Ok(()) };
@@ -112,6 +148,7 @@ pub struct Watch<'l, D> {
     watches: Rc<RefCell<HashMap<i32, Vec<Kind>>>>,
     processes: Rc<RefCell<HashMap<u32, RegistrationToken>>>,
     tasks: HashMap<String, Vec<i32>>,
+    awaited: Awaited,
     callback: EventCallback<'l>,
     bg: Rc<RefCell<BgState>>,
 }
@@ -155,6 +192,8 @@ impl<'l, D: 'l> Watch<'l, D> {
         let watches_event = watches.clone();
         let callback_event = callback.clone();
         let bg_event = bg.clone();
+        let awaited: Awaited = Rc::default();
+        let awaited_event = awaited.clone();
         let claude = paths.claude.clone();
         let config = paths.config.clone();
         let config_name = paths.config.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
@@ -166,6 +205,9 @@ impl<'l, D: 'l> Watch<'l, D> {
             let mut overflow = false;
             // The task files that changed in this pass, each told once after it (`note_task`).
             let mut tasks = Vec::new();
+            // A transcript waited for appeared or was written: told once per pass. `folders`: a folder one of them is to
+            // lie in may have appeared or gone, so each one's watch is set again (`watch_awaited`).
+            let (mut transcript, mut folders) = (false, false);
             loop {
                 // SAFETY: the buffer is writable and `raw` remains owned by the registered source.
                 let n = unsafe { libc::read(raw, bytes.as_mut_ptr().cast(), bytes.len()) };
@@ -200,8 +242,12 @@ impl<'l, D: 'l> Watch<'l, D> {
                                     let _ = add_dir(raw, &claude.join(name), kind, &watches_event);
                                     emit(&callback_event, Event::BgChanged);
                                     start_bg(&bg_event);
-                                }
+                                } else if name == "projects" { folders = true; }
                             }
+                            Kind::Projects if event.mask & PARENT_MASK != 0 && event.mask & libc::IN_ISDIR != 0 => folders = true,
+                            // The folder went (its watch ended): it is waited for in `projects` again.
+                            Kind::Folder(_) if event.mask & libc::IN_IGNORED != 0 => folders = true,
+                            Kind::Folder(folder) if event.mask & AWAITED_MASK != 0 => transcript |= awaited_event.borrow().contains(&folder.join(name)),
                             // The settings folder appeared (made or moved in, perhaps with the registry in it) or its
                             // watch ended (the folder was removed: its parent is watched again): the registry is read.
                             Kind::ConfigParent if name == config_name.as_os_str() && event.mask & PARENT_MASK != 0 && event.mask & libc::IN_ISDIR != 0 => {
@@ -237,16 +283,26 @@ impl<'l, D: 'l> Watch<'l, D> {
                     let _ = add_dir(raw, &claude.join(dir), kind, &watches_event);
                 }
                 registry = true;
+                folders = true;
                 emit(&callback_event, Event::Records);
                 emit(&callback_event, Event::BgChanged);
                 start_bg(&bg_event);
             }
+            if folders {
+                for file in awaited_event.borrow().iter() {
+                    match watch_awaited(raw, &claude, file, &watches_event) {
+                        Ok(there) => transcript |= there,
+                        Err(error) => eprintln!("watch {}: {error}", file.display()),
+                    }
+                }
+            }
+            if transcript { emit(&callback_event, Event::Transcript); }
             if registry { emit(&callback_event, Event::Registry); }
             for path in tasks { emit(&callback_event, Event::Tasks(path)); }
             Ok(PostAction::Continue)
         }).map_err(|error| io::Error::other(error.to_string()))?;
         start_bg(&bg);
-        Ok(Self { paths: paths.clone(), handle: handle.clone(), inotify, channel, fd: raw, watches, processes, tasks: HashMap::new(), callback, bg })
+        Ok(Self { paths: paths.clone(), handle: handle.clone(), inotify, channel, fd: raw, watches, processes, tasks: HashMap::new(), awaited, callback, bg })
     }
 
     pub fn sync(&mut self, live: &[LiveSession]) {
@@ -290,6 +346,30 @@ impl<'l, D: 'l> Watch<'l, D> {
             }
             self.tasks.insert(session.session_id.clone(), wds);
         }
+    }
+
+    /// The live sessions whose transcript the list has not read yet (a session just started writes its file with its
+    /// first message, after its record said `busy`): each one's file is waited for, and `Event::Transcript` tells it
+    /// appearing and every write to it, until the session is waited for no more. A file that is there when the wait
+    /// begins is told at once. Asking again for the same sessions changes nothing.
+    pub fn await_transcripts(&mut self, sessions: &[&LiveSession]) {
+        let wanted: std::collections::HashSet<PathBuf> = sessions.iter().map(|s| subagents::transcript_path(&self.paths.claude, &s.cwd, &s.session_id)).collect();
+        if *self.awaited.borrow() == wanted { return; }
+        let new: Vec<PathBuf> = wanted.difference(&self.awaited.borrow()).cloned().collect();
+        unwatch(self.fd, &self.watches, |kind| match kind {
+            Kind::Folder(folder) => !wanted.iter().any(|file| file.parent() == Some(folder)),
+            Kind::Projects => wanted.is_empty(),
+            _ => false,
+        });
+        *self.awaited.borrow_mut() = wanted;
+        let mut there = false;
+        for file in new {
+            match watch_awaited(self.fd, &self.paths.claude, &file, &self.watches) {
+                Ok(found) => there |= found,
+                Err(error) => eprintln!("watch {}: {error}", file.display()),
+            }
+        }
+        if there { emit(&self.callback, Event::Transcript); }
     }
 
     pub fn refresh_bg(&self) { start_bg(&self.bg); }
@@ -339,6 +419,60 @@ mod tests {
         fs::write(&tmp, b"{}").unwrap();
         fs::rename(&tmp, paths.claude.join(format!("sessions/marker-{before}.json"))).unwrap();
         assert!(until(loop_, || count(seen, |e| matches!(e, Event::Records)) > before), "the marker's event came");
+    }
+
+    /// The transcript of a live session the list has not read: its folder does not exist yet, then it does, another
+    /// conversation is written there (not told), the file appears (told) and is added to (told again); once the session
+    /// is waited for no more, a write to its file is not told.
+    #[test]
+    fn a_transcript_waited_for_is_told_when_it_appears_and_when_it_is_written() {
+        use std::io::Write;
+        let (paths, _dir) = paths();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let mut watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
+        let told = |seen: &Seen| count(seen, |e| matches!(e, Event::Transcript));
+        let session = LiveSession { session_id: "s1".into(), cwd: "/w/a".into(), ..LiveSession::default() };
+        let file = subagents::transcript_path(&paths.claude, &session.cwd, &session.session_id);
+        let folder = file.parent().unwrap();
+        watch.await_transcripts(&[&session]);
+        assert_eq!(told(&seen), 0, "no file yet");
+        fs::create_dir_all(folder).unwrap();
+        marker(&mut loop_, &paths, &seen);
+        fs::write(folder.join("other.jsonl"), b"{}\n").unwrap();
+        marker(&mut loop_, &paths, &seen);
+        assert_eq!(told(&seen), 0, "the folder and another conversation in it are not the file waited for");
+        fs::write(&file, b"").unwrap();
+        assert!(until(&mut loop_, || told(&seen) > 0), "the file appeared");
+        marker(&mut loop_, &paths, &seen);
+        let before = told(&seen);
+        fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{}\n").unwrap();
+        assert!(until(&mut loop_, || told(&seen) > before), "a record was added to it");
+        marker(&mut loop_, &paths, &seen);
+        watch.await_transcripts(&[]);
+        let before = told(&seen);
+        fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{}\n").unwrap();
+        marker(&mut loop_, &paths, &seen);
+        assert_eq!(told(&seen), before, "the session is waited for no more");
+    }
+
+    /// A file written between the load that did not find it and the start of the wait is told at once; asking again for
+    /// the same session tells nothing more.
+    #[test]
+    fn a_transcript_that_is_there_when_the_wait_begins_is_told_at_once() {
+        let (paths, _dir) = paths();
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let mut watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
+        let session = LiveSession { session_id: "s1".into(), cwd: "/w/a".into(), ..LiveSession::default() };
+        let file = subagents::transcript_path(&paths.claude, &session.cwd, &session.session_id);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"{}\n").unwrap();
+        watch.await_transcripts(&[&session]);
+        watch.await_transcripts(&[&session]);
+        assert_eq!(count(&seen, |e| matches!(e, Event::Transcript)), 1);
     }
 
     #[test]

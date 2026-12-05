@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     live = fresh;
                 }
                 Event::Registry => println!("{} Registry", stamp()),
+                Event::Transcript => println!("{} Transcript", stamp()),
                 Event::BgChanged => println!("{} BgChanged", stamp()),
                 Event::Bg(sessions) => {
                     println!("{} Bg count={}", stamp(), sessions.len());
