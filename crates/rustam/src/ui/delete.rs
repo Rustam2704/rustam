@@ -174,6 +174,8 @@ impl Ui {
                 let deleted = match self.registry.sink() { Ok(sink) => sink.delete_session(&conversation, false, &bg).map_err(|e| e.to_string()), Err(why) => Err(why) };
                 match deleted {
                     Ok(moved) => {
+                        // Its questions go with it (`ask/kept.rs`).
+                        self.ask_conversation_gone(&conversation, None);
                         self.close_nonlive(Some(&conversation), None, cx);
                         if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
                         Ok(Gone::Now(moved))
@@ -240,6 +242,8 @@ impl Ui {
     fn trash_closed(&mut self, session: &str, conversation: &str, cx: &mut Cx) -> Result<PathBuf, String> {
         let bg = self.running_bg();
         let deleted = match self.registry.sink() { Ok(sink) => sink.delete_session(conversation, true, &bg).map_err(|e| e.to_string()), Err(why) => Err(why) };
+        // Its questions go with it, those its session asked in it too (none is kept when the session goes, `ask/kept.rs`).
+        if deleted.is_ok() { self.ask_conversation_gone(conversation, Some(session)); }
         self.close_nonlive(deleted.is_ok().then_some(conversation), Some(session), cx);
         // Deleted or not, the lists say what is on disk now (the old hub reloads in both cases).
         if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }

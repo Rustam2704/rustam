@@ -109,7 +109,7 @@ pub struct Reports {
 impl Reports {
     pub fn set_root(&mut self, root: Option<PathBuf>) { self.local = root.clone().map(|r| RefCell::new(Scanner::new(r))); self.root = root; }
     /// A job for the store: to the worker, or done in place without one.
-    fn job(&self, job: Job) {
+    pub(super) fn job(&self, job: Job) {
         if let Some(worker) = &self.worker { worker.send(job); return; }
         if let Some(local) = &self.local { local.borrow_mut().run(job, &mut |read| self.inbox.borrow_mut().push(read)); }
     }
@@ -161,6 +161,11 @@ impl Reports {
         let times: Vec<_> = learned.iter().filter(|(_, c)| c == conversation).map(|(t, _)| *t).collect();
         !times.is_empty() && times.iter().all(|t| *t > at)
     }
+    /// What the journal said of `session`: `None` when it was not asked, `Some(None)` while its answer is awaited. The
+    /// question sets of the reader go by it too (`ask/kept.rs`): one table of the journal's answers for the window.
+    pub(super) fn journal_of(&self, session: &str) -> Option<&Option<Journaled>> { self.journal.get(session) }
+    /// The journal of `session` is asked for (`Ui::read_journal`): its answer is kept (`learn`).
+    pub(super) fn await_journal(&mut self, session: &str) { self.journal.entry(session.to_owned()).or_insert(None); }
     /// The session with reports that ran `conversation`; of several, the one with the newest report.
     fn of_conversation(&self, conversation: &str) -> Option<&str> {
         self.lists.iter().filter(|(_, list)| list.iter().any(|r| self.conversation_of(r) == Some(conversation)))
@@ -656,12 +661,18 @@ impl Ui {
     /// The panel and the buttons over the terminal (Questions and Reports side by side), for the view.
     pub(super) fn right_parts(&self) -> (Option<Node>, Vec<Node>) {
         let (questions, ask_button) = self.ask_parts();
-        let Some(session) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
+        let Some(key) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
+        // The reader of a saved conversation: its own panel (`ask/kept.rs`), the reports of the session that ran it.
+        if self.shown_reader().is_some() {
+            let reports = self.report_session().filter(|_| self.reports.showing).map(|s| self.reports.panel(s, &self.closed_reports(s), self.state.shown_ask(), &self.gallery));
+            return (questions.or(reports).or_else(|| self.chat_panel()), self.reader_buttons());
+        }
+        let session = key;
         let reports = self.reports.showing.then(|| self.reports.panel(session, &self.closed_reports(session), self.state.shown_ask(), &self.gallery));
         // A tab whose program ended (its held screen or its card) asks nothing any more: its bar has «Reports» alone, while
-        // it has reports; so has the reader of the conversation a session with reports ran. An open panel the window had no
-        // room for keeps its buttons as they are: a click on one is the owner's asking, and it stands.
-        if self.ended_session() == Some(session) || self.reader_session() == Some(session) { return (reports, self.held_buttons(session)); }
+        // it has reports. An open panel the window had no room for keeps its buttons as they are: a click on one is the
+        // owner's asking, and it stands.
+        if self.ended_session() == Some(session) { return (reports, self.held_buttons(session)); }
         (questions.or(reports).or_else(|| self.chat_panel()), self.right_buttons(session, ask_button))
     }
     /// The reports of the closed tabs of the shown session's project, newest first: written in a session that ran no
@@ -693,12 +704,21 @@ impl Ui {
         if let Some(held) = self.state.held.as_ref().filter(|_| super::view::holds(&self.state, row)) { return Some(held.session.as_str()); }
         row.card.as_ref().map(|card| card.session.as_str())
     }
-    /// The session whose reports the open reader shows: the one with reports that ran the reader's conversation (the
-    /// reports live under the rustam session's id, the reader knows the conversation's; the journal links the two).
-    pub(super) fn reader_session(&self) -> Option<&str> {
-        let row = self.reader.row()?;
-        let conversation = self.model.sessions.iter().find(|s| s.id == row)?.claude.as_deref()?;
-        self.reports.of_conversation(conversation)
+    /// The session whose reports the right panel shows: the shown session's own; for the reader of a conversation, the one
+    /// with reports that ran it (the reports live under the rustam session's id, the reader knows the conversation's; the
+    /// journal links the two).
+    pub(super) fn report_session(&self) -> Option<&str> {
+        let key = self.questions.shown_session()?;
+        match super::ask::reader_conversation(key) { Some(conversation) => self.reports.of_conversation(conversation), None => Some(key) }
+    }
+    /// The buttons of the reader's bar, in the order of a live tab's: «Questions» while its conversation has a set,
+    /// «Reports» while the session that ran it has reports, «Chat» while it has a file. The bar and its measure are made
+    /// of these same nodes (`right_parts`, `right_least`).
+    fn reader_buttons(&self) -> Vec<Node> {
+        let mut out: Vec<Node> = self.kept_button().into_iter().collect();
+        if let Some(session) = self.report_session() { out.push(button(self.reports.unread(session), self.reports.showing)); }
+        out.extend(self.chat_button());
+        out
     }
     /// Before each layout: the origin of each report not completed by the current rule (`Origin::done`) is completed
     /// once and written into its file by the worker (the report store is its own index). The conversation is the one the
@@ -770,7 +790,7 @@ impl Ui {
             let strip = super::view::ended(row).then_some(row.claude.is_some());
             Some(super::bar::ladder_row(row, Some((own, self.state.bars.get(session))), self.right_buttons(session, Some(ask)), strip))
         }).or_else(|| self.ended_least())
-            .or_else(|| self.reader.row().map(|_| super::reader::bar_least_row(self.reader_session().map(|s| self.held_buttons(s)).unwrap_or_default())));
+            .or_else(|| self.reader.row().map(|_| super::reader::bar_least_row(if self.shown_reader().is_some() { self.reader_buttons() } else { Vec::new() })));
         // No bar of a live session, an ended tab or a reader (none shown): the work area keeps its plain least, not
         // the bar measured for what was shown before; that one is measured afresh when it is shown again.
         let Some(node) = node else {
@@ -799,7 +819,7 @@ impl Ui {
     }
     /// The pictures the panel shows now (the unfolded sections of the shown reports), for the gallery's prepare.
     pub(super) fn report_images(&self) -> Vec<PathBuf> {
-        let Some(session) = self.questions.shown_session().filter(|_| self.reports.showing) else { return Vec::new() };
+        let Some(session) = self.report_session().filter(|_| self.reports.showing) else { return Vec::new() };
         let r = &self.reports;
         let archive = r.archive.contains(session);
         let closed = if r.closed_open.contains(session) { self.closed_reports(session) } else { Vec::new() };
@@ -919,7 +939,7 @@ impl Ui {
     pub(super) fn report_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         if key == button_key() || key == close_key() { return Some(self.report_toggle()); }
         if !self.reports.showing { return None; }
-        let session = self.questions.shown_session()?.to_owned();
+        let session = self.report_session()?.to_owned();
         if key == older_key() || key == older_key().child_text("text") {
             // The older reports unfold under their «Archive», laid out, and the band is brought to the panel's top.
             self.reports.archive.insert(session);
@@ -963,7 +983,7 @@ impl Ui {
     /// the closed tabs' while their band is unfolded (`gallery.rs` opens the viewer or the picture's menu on it).
     pub(super) fn report_image_at(&self, key: Key) -> Option<(Vec<PathBuf>, usize)> {
         if !self.reports.showing { return None; }
-        let session = self.questions.shown_session()?;
+        let session = self.report_session()?;
         let closed = if self.reports.closed_open.contains(session) { self.closed_reports(session) } else { Vec::new() };
         self.reports.list(session).iter().chain(closed).find_map(|r| r.input.sections.iter().enumerate().find_map(|(s, sec)| {
             let at = super::gallery::hit(images_key(&r.session, &r.id, s), key, sec.images.len())?;
@@ -982,7 +1002,9 @@ impl Ui {
     }
     /// A step of `--script`.
     pub(super) fn script_report(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
-        let Some(session) = self.questions.shown_session().map(str::to_owned) else { return (0, 0) };
+        // The toggle is the panel's (a reader's too); the rest is of the reports shown.
+        if step == Step::Toggle { let done = self.report_toggle(); return if done { self.rebuild(cx) } else { (0, 0) }; }
+        let Some(session) = self.report_session().map(str::to_owned) else { return (0, 0) };
         let id_at = |ui: &Ui, r: usize| ui.reports.nth(&session, r).map(|x| x.id.clone());
         let done = match step {
             Step::Toggle => self.report_toggle(),
@@ -1503,7 +1525,10 @@ mod tests {
         r.ui.state.bar_least = 500.0;
         r.ui.choose_session(7, &mut r.cx);
         assert!(laid(&r, Key::from_text("reader")), "the reader shows the conversation");
-        assert!(laid(&r, button_key()) && laid(&r, panel_key()) && laid(&r, title_key("gone-1", &id)), "its session's reports stand beside it");
+        // The reader's panel is its own (`ask/kept.rs`): the session's open panel does not open it; its «Reports» does.
+        assert!(laid(&r, button_key()) && !laid(&r, panel_key()), "«Reports» in the reader's bar");
+        click(&mut r, button_key());
+        assert!(laid(&r, panel_key()) && laid(&r, title_key("gone-1", &id)), "its session's reports stand beside it");
         // Beside a reader the work area keeps what the reader's own bar needs (Resume, «Reports», ⋯), measured from its
         // nodes, not the last terminal's bar nor the plain `MIN_WORK`.
         let with_reports = r.ui.state.bar_least;
@@ -1608,6 +1633,8 @@ mod tests {
             transcript: Some(PathBuf::from("/nowhere/c-read.jsonl")), ..model.sessions[0].clone() });
         r.ui.apply_model(model, &mut r.cx);
         r.ui.choose_session(7, &mut r.cx);
+        // The reader's panel is its own (`ask/kept.rs`): its «Reports» opens it.
+        click(&mut r, button_key());
         assert!(laid(&r, Key::from_text("reader")) && laid(&r, panel_key()), "the reader with the panel beside it");
         let centre = |r: &Rig, key: Key| { let i = r.ui.laid.get(key).unwrap().inner; (f64::from(i.x + i.w / 2), f64::from(i.y + i.h / 2)) };
         let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };

@@ -246,7 +246,9 @@ fn ask_command(source: &str, session: Option<String>, env: &impl Fn(&str) -> Opt
     let bytes = read_source("ask", source, input)?;
     let set = ask::parse_input(&bytes).map_err(|e| format!("ask: {e}"))?;
     let root = ask::ask_root(env).map_err(|e| format!("ask: {e}"))?;
-    let id = ask::write_set(&root, &session, &set, now).map_err(|e| format!("ask: {}: {e}", root.join(&session).display()))?;
+    // Where it came from, as a report's (`command_origin`): the window keeps the set in the history of its conversation.
+    let origin = command_origin(&session, env);
+    let id = ask::write_asked(&root, &session, &set, Some(&origin), now).map_err(|e| format!("ask: {}: {e}", root.join(&session).display()))?;
     print_id(&id, out)?;
     Ok(0)
 }
@@ -257,16 +259,20 @@ fn report_command(source: &str, session: Option<String>, env: &impl Fn(&str) -> 
     let session = match target_session("report", session, env) { Ok(session) => session, Err(text) => return session::say(exit::USAGE, &text) };
     let bytes = read_source("report", source, input)?;
     let mut parsed = report::parse_input(&bytes).map_err(|e| format!("report: {e}"))?;
-    // Where it came from is the command's word, not the input's: the session, and the Claude Code conversation of the
-    // caller when the report is for the caller's own session (Claude Code gives each command it runs
-    // `CLAUDE_CODE_SESSION_ID`). The window completes the project.
-    let own = env("RUSTAM_SESSION").is_some_and(|s| s.to_str() == Some(session.as_str()));
-    let conversation = env("CLAUDE_CODE_SESSION_ID").and_then(|c| c.into_string().ok()).filter(|c| own && !c.trim().is_empty());
-    parsed.origin = Some(report::Origin { session: session.clone(), conversation, project: None, checked: false, rule: 0 });
+    parsed.origin = Some(command_origin(&session, env));
     let root = report::report_root(env).map_err(|e| format!("report: {e}"))?;
     let id = report::write_report(&root, &session, &parsed, now).map_err(|e| format!("report: {}: {e}", root.join(&session).display()))?;
     print_id(&id, out)?;
     Ok(0)
+}
+
+/// Where a set or a report came from is the command's word, not the input's: the session, and the Claude Code
+/// conversation of the caller when it is for the caller's own session (Claude Code gives each command it runs
+/// `CLAUDE_CODE_SESSION_ID`). The window completes the project.
+fn command_origin(session: &str, env: &impl Fn(&str) -> Option<std::ffi::OsString>) -> report::Origin {
+    let own = env("RUSTAM_SESSION").is_some_and(|s| s.to_str() == Some(session));
+    let conversation = env("CLAUDE_CODE_SESSION_ID").and_then(|c| c.into_string().ok()).filter(|c| own && !c.trim().is_empty());
+    report::Origin { session: session.to_owned(), conversation, project: None, checked: false, rule: 0 }
 }
 
 /// The session of `ask` and `report`: the one given, else `RUSTAM_SESSION`; the error is the line to tell.
@@ -465,11 +471,13 @@ mod tests {
             move |key: &str| match key {
                 "XDG_STATE_HOME" => Some(state.clone().into_os_string()),
                 "RUSTAM_SESSION" => session.map(Into::into),
+                "CLAUDE_CODE_SESSION_ID" => Some("conv-1".into()),
                 _ => None,
             }
         };
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000);
-        let json = br#"{"title": "T", "questions": [{"short": "Which?", "options": ["a", "b"]}]}"#;
+        // An origin in the input is not taken: the command says where the set came from.
+        let json = br#"{"title": "T", "questions": [{"short": "Which?", "options": ["a", "b"]}], "origin": {"session": "forged", "conversation": "x"}}"#;
         let mut out = Vec::new();
         assert_eq!(ask_command("-", None, &env(Some("sess1")), &mut &json[..], &mut out, now), Ok(0));
         assert_eq!(out, b"1700000000000-000\n");
@@ -478,11 +486,15 @@ mod tests {
         assert!(log.is_empty(), "{log:?}");
         assert_eq!(sets.len(), 1);
         assert_eq!((sets[0].id.as_str(), sets[0].title.as_deref(), sets[0].questions[0].options.len()), ("1700000000000-000", Some("T"), 2));
+        assert_eq!(sets[0].origin, Some(report::Origin { session: "sess1".into(), conversation: Some("conv-1".into()), project: None, checked: false, rule: 0 }),
+            "the caller's own session and conversation");
         let file = dir.join("set.json");
         std::fs::write(&file, json).unwrap();
         let mut out = Vec::new();
         assert_eq!(ask_command(file.to_str().unwrap(), Some("other".into()), &env(Some("sess1")), &mut &b""[..], &mut out, now), Ok(0));
         assert_eq!(ask::read_sets(&root, "other").0.len(), 1, "--session wins over RUSTAM_SESSION");
+        assert_eq!(ask::read_sets(&root, "other").0[0].origin.as_ref().map(|o| (o.session.as_str(), o.conversation.clone())), Some(("other", None)),
+            "another session's set is not of the caller's conversation");
         assert_eq!(ask_command("-", None, &env(None), &mut &json[..], &mut Vec::new(), now), Ok(exit::USAGE), "no session is a usage error");
         assert_eq!(ask_command("-", None, &env(Some("sess1")), &mut &br#"{"questions": []}"#[..], &mut Vec::new(), now),
             Err("ask: no questions: \"questions\" must list at least one".into()));

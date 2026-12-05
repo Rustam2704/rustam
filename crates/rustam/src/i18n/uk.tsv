@@ -708,3 +708,17 @@ The text and the marks over a strong coloured fill	Текст і значки н
 The text over an accent fill	Текст на заливці акцентом
 The thin edges of fields, popups and buttons	Тонкі рамки полів, спливних вікон і кнопок
 The yellow of a thing at work	Жовтий колір того, що в роботі
+The session runs in its own tab: answer there	Сесія йде у своїй вкладці: відповідайте там
+The session has ended	Сесія закінчилася
+Show the questions of this conversation	Показати питання цієї розмови
+No questions in this conversation.	У цій розмові немає питань.
+Fold the questions answered	Згорнути питання з відповіддю
+Show the questions answered and dismissed, with your answers	Показати питання з відповіддю та відхилені, з вашими відповідями
+{0} History ({1})	{0} Історія ({1})
+Sent	Надіслано
+Sent {0}	Надіслано {0}
+Dismissed	Відхилено
+Dismissed {0}	Відхилено {0}
+Not answered	Без відповіді
+The reader does not show Claude's thinking.	Читалка не показує міркування Claude.
+This message is not in the reader's text yet: Refresh reads the file again.	Цього повідомлення ще немає в тексті читалки: «Оновити» перечитає файл.

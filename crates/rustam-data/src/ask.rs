@@ -5,15 +5,22 @@
 //! `<session>/<id>.answers.json` its draft, `<session>/own.cards.json` the owner's own cards for the session (his points
 //! to send in one message; never a set). Files are written to a dotfile in the same folder and renamed into place, so
 //! a reader sees a whole file or none, and dotfiles are never sets.
-use std::{ffi::OsString, fs, io, path::{Path, PathBuf}, time::SystemTime};
-#[cfg(test)]
-use std::time::UNIX_EPOCH;
+//!
+//! A set carries where it came from (`origin`, as a report's: the rustam session, the Claude Code conversation, the
+//! project), written by `rustam-ctl ask`; a set of an older `rustam-ctl` has none and an older window passes over it.
+//!
+//! The history (`history_root`, beside the ask root: `ask-history/<session>/<id>.json`, [`Kept`]): a set that is over —
+//! sent, dismissed, or left when its session went — is kept there with the owner's answers, what became of each question
+//! and when, and its origin. It outlives the session's folder (removed when the session goes), as the reports do; the
+//! newest [`HISTORY_KEEP`] of all sessions stay. Written by the window alone.
+use std::{collections::BTreeMap, ffi::OsString, fs, io, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
 use calloop::LoopHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{files::{ignore_missing, invalid, session_dir, state_root, write_new, write_synced}, item_watch::FolderWatch};
+pub use crate::report::{Origin, written};
 pub use crate::files::{remove_session, sessions, valid_session};
 /// What changed under the root: the sets of one session, or anything (the event queue overflowed, the root went).
 pub use crate::item_watch::Change as AskChange;
@@ -40,19 +47,80 @@ pub struct Input {
     pub questions: Vec<Question>,
 }
 
+/// A set as the window reads it; `origin` is the one its file carries (none from an older `rustam-ctl`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AskSet { pub session: String, pub id: String, pub title: Option<String>, pub questions: Vec<Question> }
+pub struct AskSet { pub session: String, pub id: String, pub title: Option<String>, pub questions: Vec<Question>, pub origin: Option<Origin> }
 
 /// The owner's draft for a set; `answers[i]` is question `i` (missing entries = empty answer). `done` lists the questions
 /// already sent or dismissed one by one (their places in the set, in rising order): the set's file is never changed, so
-/// each question keeps its number; a draft of a window before them has no `done` and means none.
+/// each question keeps its number; a draft of a window before them has no `done` and means none. `ends` says what became
+/// of each question of `done` and when; a draft of a window before them has none, and its questions done count as sent
+/// at a time not known.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
     #[serde(default)]
     pub answers: Vec<Answer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub done: Vec<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ends: BTreeMap<usize, End>,
 }
+
+/// What became of a question: its answer went to the session, the owner dropped it, or its session went before either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fate { Sent, Dismissed, Open }
+
+/// A question's fate and its time (milliseconds since the epoch; none when not known).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct End {
+    pub fate: Fate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+}
+impl End {
+    pub fn at(fate: Fate, now: SystemTime) -> Self {
+        Self { fate, at: now.duration_since(UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok()) }
+    }
+    pub fn time(&self) -> Option<SystemTime> { self.at.map(|ms| UNIX_EPOCH + std::time::Duration::from_millis(ms)) }
+}
+
+/// A set that is over, as the history keeps it: the set, where it came from, the owner's answers and what became of each
+/// question (one `End` per question).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub questions: Vec<Question>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    #[serde(default)]
+    pub answers: Vec<Answer>,
+    #[serde(default)]
+    pub ends: Vec<End>,
+}
+impl Kept {
+    /// The set with the owner's draft: the questions done end as the draft says, the others as `left`. The origin is the
+    /// set's, else its session alone (the window completes it).
+    pub fn of(set: &AskSet, draft: &Draft, left: End) -> Self {
+        let n = set.questions.len();
+        let ends = (0..n).map(|q| draft.ends.get(&q).copied().unwrap_or(if draft.done.contains(&q) { End { fate: Fate::Sent, at: None } } else { left })).collect();
+        let answers = (0..n).map(|q| draft.answers.get(q).cloned().unwrap_or_default()).collect();
+        let origin = set.origin.clone().unwrap_or_else(|| Origin { session: set.session.clone(), ..Origin::default() });
+        Self { title: set.title.clone(), questions: set.questions.clone(), origin: Some(origin), answers, ends }
+    }
+    /// A question of it was left unanswered when its session went.
+    pub fn open(&self) -> bool { self.ends.iter().any(|e| e.fate == Fate::Open) }
+    /// The conversation it was asked in, when known.
+    pub fn conversation(&self) -> Option<&str> { self.origin.as_ref().and_then(|o| o.conversation.as_deref()) }
+}
+
+/// A set of the history: its session and id (as it had under the ask root) and what is kept of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptSet { pub session: String, pub id: String, pub kept: Kept }
+
+/// How many sets the history keeps, of all sessions: the newest.
+pub const HISTORY_KEEP: usize = 200;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
@@ -125,9 +193,29 @@ fn set_id(name: &str) -> Option<&str> {
 /// Writes a new set and returns its id, `<milliseconds of now, 13 digits>-<nnn>`: ids sort by time as strings. A set of
 /// the same millisecond already there (or being written) takes the next `nnn`.
 pub fn write_set(root: &Path, session: &str, input: &Input, now: SystemTime) -> io::Result<String> {
-    let mut bytes = serde_json::to_vec_pretty(input).map_err(io::Error::other)?;
+    write_asked(root, session, input, None, now)
+}
+
+/// The set's file: what was asked and, when known, where it came from.
+#[derive(Serialize)]
+struct Stored<'a> {
+    #[serde(flatten)]
+    input: &'a Input,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<&'a Origin>,
+}
+
+/// `write_set` with the set's origin in its file (`rustam-ctl ask`).
+pub fn write_asked(root: &Path, session: &str, input: &Input, origin: Option<&Origin>, now: SystemTime) -> io::Result<String> {
+    let mut bytes = serde_json::to_vec_pretty(&Stored { input, origin }).map_err(io::Error::other)?;
     bytes.push(b'\n');
     write_new(root, session, &bytes, now)
+}
+
+/// The origin a set's file carries; none when it has none or it is not one.
+fn origin_of(bytes: &[u8]) -> Option<Origin> {
+    let Value::Object(mut map) = serde_json::from_slice::<Value>(bytes).ok()? else { return None };
+    serde_json::from_value(map.remove("origin")?).ok()
 }
 
 /// The sets of a session sorted by id, and a line `"<path>: <reason>"` for each file that is not a valid set.
@@ -143,8 +231,8 @@ pub fn read_sets(root: &Path, session: &str) -> (Vec<AskSet>, Vec<String>) {
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(set_id) else { continue };
         let path = entry.path();
-        match fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| parse_input(&bytes)) {
-            Ok(input) => sets.push(AskSet { session: session.into(), id: id.into(), title: input.title, questions: input.questions }),
+        match fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| parse_input(&bytes).map(|input| (input, origin_of(&bytes)))) {
+            Ok((input, origin)) => sets.push(AskSet { session: session.into(), id: id.into(), title: input.title, questions: input.questions, origin }),
             Err(reason) => log.push(format!("{}: {reason}", path.display())),
         }
     }
@@ -213,6 +301,65 @@ pub fn remove_set(root: &Path, session: &str, id: &str) -> io::Result<()> {
     let id = checked_id(id)?;
     ignore_missing(fs::remove_file(dir.join(format!("{id}{ANSWERS}"))))?;
     ignore_missing(fs::remove_file(dir.join(format!("{id}.json"))))
+}
+
+/// The history's root: `ask-history` beside the ask root (`$XDG_STATE_HOME/rustam/ask-history`).
+pub fn history_root(ask_root: &Path) -> PathBuf { ask_root.with_file_name("ask-history") }
+
+/// Writes (or replaces) the kept set `session`/`id`, then lets the oldest of the history go past `keep`. The sets that
+/// went, as (session, id).
+pub fn write_kept(history: &Path, session: &str, id: &str, kept: &Kept, keep: usize) -> io::Result<Vec<(String, String)>> {
+    let dir = session_dir(history, session)?;
+    let id = checked_id(id)?;
+    fs::create_dir_all(&dir)?;
+    let mut bytes = serde_json::to_vec_pretty(kept).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    let temp = dir.join(format!(".{id}.kept.tmp"));
+    if let Err(e) = write_synced(&temp, &bytes, false).and_then(|()| fs::rename(&temp, dir.join(format!("{id}.json")))) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    let mut all: Vec<(String, String)> = sessions(history).into_iter().flat_map(|s| kept_ids(history, &s).into_iter().map(move |id| (s.clone(), id))).collect();
+    // The ids are times: the oldest first, whatever their session.
+    all.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let over = all.len().saturating_sub(keep);
+    let gone: Vec<(String, String)> = all.into_iter().take(over).collect();
+    for (s, i) in &gone { remove_kept(history, s, i)?; }
+    Ok(gone)
+}
+
+fn kept_ids(history: &Path, session: &str) -> Vec<String> {
+    let Ok(dir) = session_dir(history, session) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries.flatten().filter_map(|e| e.file_name().to_str().and_then(set_id).map(str::to_owned)).collect()
+}
+
+/// Every kept set, sorted by id (time), and a line `"<path>: <reason>"` for each file that is not one.
+pub fn read_kept(history: &Path) -> (Vec<KeptSet>, Vec<String>) {
+    let (mut out, mut log) = (Vec::new(), Vec::new());
+    for session in sessions(history) {
+        let Ok(dir) = session_dir(history, &session) else { continue };
+        for id in kept_ids(history, &session) {
+            let path = dir.join(format!("{id}.json"));
+            match fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Kept>(&b).map_err(|e| e.to_string())) {
+                Ok(kept) => out.push(KeptSet { session: session.clone(), id, kept }),
+                Err(reason) => log.push(format!("{}: {reason}", path.display())),
+            }
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.session.cmp(&b.session)));
+    log.sort();
+    (out, log)
+}
+
+/// Removes a kept set; its session's folder goes with its last one. A missing file is not an error.
+pub fn remove_kept(history: &Path, session: &str, id: &str) -> io::Result<()> {
+    let dir = session_dir(history, session)?;
+    let id = checked_id(id)?;
+    ignore_missing(fs::remove_file(dir.join(format!("{id}.json"))))?;
+    // Not empty (another kept set, a temp file being written) or gone: it stays as it is.
+    let _ = fs::remove_dir(&dir);
+    Ok(())
 }
 
 fn indent(line: &str) -> String {
@@ -340,7 +487,7 @@ mod tests {
         let (sets, log) = read_sets(&root, "s1");
         assert!(log.is_empty(), "{log:?}");
         assert_eq!(sets.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [early.as_str(), &first, &second], "sorted by time");
-        assert_eq!(sets[0], AskSet { session: "s1".into(), id: early, title: Some("Plan".into()), questions: input().questions });
+        assert_eq!(sets[0], AskSet { session: "s1".into(), id: early, title: Some("Plan".into()), questions: input().questions, origin: None });
     }
 
     #[test]
@@ -369,7 +516,7 @@ mod tests {
         let root = TestDir::new("ask", "draft");
         let id = write_set(&root, "s1", &input(), at(1)).unwrap();
         assert_eq!(read_draft(&root, "s1", &id), Draft::default());
-        let draft = Draft { answers: vec![Answer { chosen: vec![1], text: "because".into() }, Answer::default()], done: Vec::new() };
+        let draft = Draft { answers: vec![Answer { chosen: vec![1], text: "because".into() }, Answer::default()], done: Vec::new(), ends: BTreeMap::new() };
         write_draft(&root, "s1", &id, &draft).unwrap();
         assert_eq!(read_draft(&root, "s1", &id), draft);
         assert_eq!(names(&root.join("s1")), [format!("{id}.answers.json"), format!("{id}.json")], "no temp file left");
@@ -431,7 +578,7 @@ mod tests {
     }
 
     fn set(title: Option<&str>, questions: Vec<Question>) -> AskSet {
-        AskSet { session: "s".into(), id: "1".into(), title: title.map(Into::into), questions }
+        AskSet { session: "s".into(), id: "1".into(), title: title.map(Into::into), questions, origin: None }
     }
 
     #[test]
@@ -440,13 +587,13 @@ mod tests {
         let mut draft = Draft { answers: vec![
             Answer { chosen: vec![2, 0, 9], text: "both\n\n  and more  \n\n".into() },
             Answer { chosen: vec![], text: "  ".into() },
-        ], done: Vec::new() };
+        ], done: Vec::new(), ends: BTreeMap::new() };
         let three = set(Some("Panel"), vec![pick, q("Why?\nReally?"), q("Third?")]);
         let text = answer_text(&three, &draft);
         assert_eq!(text, "Answers to your questions: Panel\n\n1. Side?\n   Chosen: Left; Top\n   both\n\n     and more\n\n2. Why?\n   Really?\n   (no answer)\n\n3. Third?\n   (no answer)");
-        let only = Draft { answers: vec![Answer { chosen: vec![5], text: String::new() }], done: Vec::new() };
+        let only = Draft { answers: vec![Answer { chosen: vec![5], text: String::new() }], done: Vec::new(), ends: BTreeMap::new() };
         assert_eq!(answer_text(&set(None, vec![q("One?")]), &only), "Answers to your questions:\n\n1. One?\n   (no answer)");
-        let typed = Draft { answers: vec![Answer { chosen: vec![], text: "yes".into() }], done: Vec::new() };
+        let typed = Draft { answers: vec![Answer { chosen: vec![], text: "yes".into() }], done: Vec::new(), ends: BTreeMap::new() };
         assert_eq!(answer_text(&set(None, vec![q("One?")]), &typed), "Answers to your questions:\n\n1. One?\n   yes");
         // One question alone: the set's heading and that question under its own number.
         assert_eq!(question_text(&three, &draft, 0), "Answers to your questions: Panel\n\n1. Side?\n   Chosen: Left; Top\n   both\n\n     and more");
@@ -462,12 +609,84 @@ mod tests {
     fn the_questions_done_are_kept_in_the_draft_and_an_old_draft_has_none() {
         let root = TestDir::new("ask", "done");
         let id = write_set(&root, "s1", &input(), at(1)).unwrap();
-        let draft = Draft { answers: vec![Answer::default(), Answer { chosen: vec![], text: "two".into() }], done: vec![0] };
+        let draft = Draft { answers: vec![Answer::default(), Answer { chosen: vec![], text: "two".into() }], done: vec![0], ends: BTreeMap::new() };
         write_draft(&root, "s1", &id, &draft).unwrap();
         assert_eq!(read_draft(&root, "s1", &id), draft);
         let old: Draft = serde_json::from_slice(br#"{"answers": [{"chosen": [1], "text": "x"}]}"#).unwrap();
         assert!(old.done.is_empty());
         assert!(!serde_json::to_string(&old).unwrap().contains("done"));
+    }
+
+    fn origin(conversation: Option<&str>) -> Origin { Origin { session: "s1".into(), conversation: conversation.map(Into::into), project: Some("/p".into()), checked: false, rule: 0 } }
+
+    /// A set written with its origin reads back with it; one without (an older `rustam-ctl`) has none; the origin is an
+    /// added field an older window's parse passes over; a broken one is none, the set still read.
+    #[test]
+    fn a_set_carries_its_origin_and_an_old_one_has_none() {
+        let root = TestDir::new("ask", "origin");
+        let with = write_asked(&root, "s1", &input(), Some(&origin(Some("conv-1"))), at(1)).unwrap();
+        let without = write_set(&root, "s1", &input(), at(2)).unwrap();
+        let (sets, log) = read_sets(&root, "s1");
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(sets.iter().map(|s| (s.id.clone(), s.origin.clone())).collect::<Vec<_>>(), [(with.clone(), Some(origin(Some("conv-1")))), (without, None)]);
+        let bytes = fs::read(root.join("s1").join(format!("{with}.json"))).unwrap();
+        assert_eq!(parse_input(&bytes).unwrap(), input(), "the set itself reads as before");
+        fs::write(root.join("s1").join("0000000000009-000.json"), br#"{"questions": [{"short": "a"}], "origin": 5}"#).unwrap();
+        let (sets, log) = read_sets(&root, "s1");
+        assert!(log.is_empty() && sets.last().is_some_and(|s| s.origin.is_none()), "{log:?}");
+    }
+
+    /// The ends of the questions done read back; a draft of an older window has none, and an empty map is no field.
+    #[test]
+    fn the_ends_of_the_questions_done_are_kept_in_the_draft() {
+        let root = TestDir::new("ask", "ends");
+        let id = write_set(&root, "s1", &input(), at(1)).unwrap();
+        let ends = BTreeMap::from([(0, End { fate: Fate::Dismissed, at: Some(5) })]);
+        let draft = Draft { answers: Vec::new(), done: vec![0], ends };
+        write_draft(&root, "s1", &id, &draft).unwrap();
+        assert_eq!(read_draft(&root, "s1", &id), draft);
+        assert!(!serde_json::to_string(&Draft::default()).unwrap().contains("ends"));
+    }
+
+    /// A set that is over keeps each question's end: the ones done as the draft says (an old draft's: sent, time not
+    /// known), the rest as given; its answers one per question; its origin, or its session alone.
+    #[test]
+    fn a_kept_set_has_an_end_and_an_answer_for_each_question() {
+        let mut asked = set(Some("Plan"), vec![q("One?"), q("Two?"), q("Three?")]);
+        let draft = Draft { answers: vec![Answer { chosen: vec![1], text: "x".into() }], done: vec![0, 1], ends: BTreeMap::from([(1, End { fate: Fate::Dismissed, at: Some(7) })]) };
+        let kept = Kept::of(&asked, &draft, End { fate: Fate::Open, at: None });
+        assert_eq!(kept.ends, [End { fate: Fate::Sent, at: None }, End { fate: Fate::Dismissed, at: Some(7) }, End { fate: Fate::Open, at: None }]);
+        assert_eq!(kept.answers, [Answer { chosen: vec![1], text: "x".into() }, Answer::default(), Answer::default()]);
+        assert!(kept.open());
+        assert_eq!(kept.origin, Some(Origin { session: "s".into(), ..Origin::default() }));
+        asked.origin = Some(origin(Some("conv-1")));
+        let sent = Kept::of(&asked, &Draft::default(), End::at(Fate::Sent, at(9)));
+        assert!(!sent.open());
+        assert_eq!((sent.conversation(), sent.ends[2].time()), (Some("conv-1"), Some(at(9))));
+    }
+
+    /// The history: written and read back by session and id, the newest `keep` of all sessions stay, a removed one goes
+    /// with its session's folder when it was the last.
+    #[test]
+    fn the_history_keeps_the_newest_sets_of_all_sessions() {
+        let root = TestDir::new("ask", "history");
+        let history = history_root(&root.join("ask"));
+        assert_eq!(history, root.join("ask-history"));
+        let kept = Kept::of(&set(None, vec![q("One?")]), &Draft::default(), End { fate: Fate::Sent, at: Some(1) });
+        assert!(write_kept(&history, "s1", "0000000000003-000", &kept, 2).unwrap().is_empty());
+        assert!(write_kept(&history, "s2", "0000000000001-000", &kept, 2).unwrap().is_empty());
+        assert_eq!(write_kept(&history, "s1", "0000000000002-000", &kept, 2).unwrap(), [("s2".to_owned(), "0000000000001-000".to_owned())], "the oldest of all goes");
+        assert!(!history.join("s2").exists(), "its folder with its last set");
+        let (all, log) = read_kept(&history);
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(all.iter().map(|k| (k.session.as_str(), k.id.as_str())).collect::<Vec<_>>(), [("s1", "0000000000002-000"), ("s1", "0000000000003-000")]);
+        assert_eq!(all[0].kept, kept);
+        fs::write(history.join("s1").join("0000000000004-000.json"), b"{broken").unwrap();
+        assert_eq!(read_kept(&history).1.len(), 1, "a broken file is named");
+        remove_kept(&history, "s1", "0000000000004-000").unwrap();
+        remove_kept(&history, "s1", "0000000000004-000").unwrap();
+        assert_eq!(remove_kept(&history, "../x", "1").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(names(&history.join("s1")), ["0000000000002-000.json", "0000000000003-000.json"], "no temp file left");
     }
 
     type Seen = Rc<RefCell<Vec<AskChange>>>;
@@ -497,7 +716,7 @@ mod tests {
         write_set(&root, "s1", &input(), at(2)).unwrap();
         assert!(until(&mut loop_, || has(&seen, &session("s1"))), "a set in a known session folder is announced");
         seen.borrow_mut().clear();
-        write_draft(&root, "s1", &id, &Draft { answers: vec![Answer::default()], done: Vec::new() }).unwrap();
+        write_draft(&root, "s1", &id, &Draft { answers: vec![Answer::default()], done: Vec::new(), ends: BTreeMap::new() }).unwrap();
         fs::write(root.join("s1/.note.json"), b"x").unwrap();
         write_cards(&root, "s1", &["mine".to_owned()]).unwrap();
         write_cards(&root, "s1", &[]).unwrap();

@@ -25,6 +25,10 @@ pub struct App {
     pub files: &'static [&'static str],
     /// The words of the errors that say what a package may hold: (when sealing, when opening).
     pub may_hold: (&'static str, &'static str),
+    /// Whether a developer build of the install checks and updates as a release does. It is offered a release that is
+    /// not older than itself (with equal versions the release is the newer, `Build::partial_cmp`). False: only a
+    /// release updates itself, and a developer build is replaced by building it again.
+    pub developer_builds_update: bool,
 }
 
 /// rustam itself.
@@ -43,6 +47,7 @@ pub const RUSTAM: App = App {
         "expected one of the four programs or a file under share/",
         "expected one of the four programs, share/applications/rustam.desktop or share/icons/hicolor/<N>x<N>/apps/rustam.png",
     ),
+    developer_builds_update: false,
 };
 
 impl App {
@@ -110,6 +115,7 @@ mod tests {
         name: "daemon", binaries: &["daemon"], window: "daemon", desktop: false, icons: false,
         answers: "daemon", feed: "https://example.test/update.json", feed_variable: "DAEMON_UPDATE_FEED", keys: "",
         files: &["share/systemd/user/daemon.service"], may_hold: ("package file", "package file"),
+        developer_builds_update: false,
     };
 
     #[test]

@@ -125,7 +125,8 @@ pub struct Release {
 /// The answer to "is there a newer build".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
-    UpToDate,
+    /// Nothing newer: `published` is the version the list offers (`None` when the list is of another channel).
+    UpToDate { published: Option<String> },
     Available(Release),
     /// A newer version exists but has no artifact for the platform.
     NoBuildForThisPlatform { version: String },
@@ -233,7 +234,7 @@ fn judge(manifest: &str, address: &str, own: &Build, platform: &str) -> Check {
     match manifest.get("channel").and_then(Value::as_str) {
         Some(CHANNEL) => {}
         // a file of another channel offers nothing to this build
-        Some(_) => return Check::UpToDate,
+        Some(_) => return Check::UpToDate { published: None },
         None => return Check::Failed(bad("channel")),
     }
     let version = match text_of(&manifest, "version") {
@@ -251,10 +252,11 @@ fn judge(manifest: &str, address: &str, own: &Build, platform: &str) -> Check {
         (Err(why), _) | (_, Err(why)) => return Check::Failed(why),
     };
     let Some(artifacts) = manifest.get("artifacts").and_then(Value::as_object) else { return Check::Failed(bad("artifacts")) };
-    // only a higher version is offered: an older, validly signed file never moves the program back
+    // only a newer build is offered: an older, validly signed file never moves the program back. With equal versions
+    // a release is newer than a developer build (`Build::partial_cmp`), so a developer build is offered its release.
     match numbers(&own.version) {
-        Some(mine) if offered > mine => {}
-        _ => return Check::UpToDate,
+        Some(mine) if offered > mine || (offered == mine && !own.release) => {}
+        _ => return Check::UpToDate { published: Some(version.to_string()) },
     }
     let Some(found) = artifacts.get(platform) else {
         return Check::NoBuildForThisPlatform { version: version.to_string() };
@@ -272,7 +274,7 @@ fn judge(manifest: &str, address: &str, own: &Build, platform: &str) -> Check {
 }
 
 /// Fetch the feed at `address`, verify it against `keys`, and say whether it offers a build newer than `own` for
-/// `platform`. Equal or lower versions are `UpToDate`; so is a version of `own` that is not `a.b.c` (it cannot be
+/// `platform`. Equal or lower versions are `UpToDate` (except an equal release for a developer build); so is a version of `own` that is not `a.b.c` (it cannot be
 /// compared, and nothing is offered on a guess).
 pub fn check(transport: &dyn Transport, address: &str, keys: &[&str], own: &Build, platform: &str) -> Check {
     // A build with no key could trust no answer: it asks nothing (and tells nobody that it runs).
@@ -426,12 +428,23 @@ mod tests {
 
     #[test]
     fn only_a_higher_version_is_offered() {
-        assert_eq!(signed_check(&manifest("0.2.0"), HTTPS, "0.2.0"), Check::UpToDate);
-        assert_eq!(signed_check(&manifest("0.1.9"), HTTPS, "0.2.0"), Check::UpToDate);
+        let published = |v: &str| Check::UpToDate { published: Some(v.into()) };
+        assert_eq!(signed_check(&manifest("0.2.0"), HTTPS, "0.2.0"), published("0.2.0"));
+        assert_eq!(signed_check(&manifest("0.1.9"), HTTPS, "0.2.0"), published("0.1.9"));
         assert!(matches!(signed_check(&manifest("0.10.0"), HTTPS, "0.9.0"), Check::Available(_)));
-        assert_eq!(signed_check(&manifest("0.9.0"), HTTPS, "0.10.0"), Check::UpToDate);
+        assert_eq!(signed_check(&manifest("0.9.0"), HTTPS, "0.10.0"), published("0.9.0"));
         // a running build whose version is not a.b.c cannot be compared: nothing is offered
-        assert_eq!(signed_check(&manifest("0.3.0"), HTTPS, "0.2"), Check::UpToDate);
+        assert_eq!(signed_check(&manifest("0.3.0"), HTTPS, "0.2"), published("0.3.0"));
+    }
+
+    #[test]
+    fn a_developer_build_is_offered_its_release_and_newer_ones() {
+        let key = keys();
+        let developer = |v: &str| Build { release: false, ..own(v) };
+        let dev_check = |offered: &str, mine: &str| check(&Memory(Ok(feed_of(&key, &manifest(offered)))), HTTPS, &[&key.public], &developer(mine), "x86_64-v3-linux-gnu");
+        assert!(matches!(dev_check("0.2.0", "0.2.0"), Check::Available(r) if r.version == "0.2.0"));
+        assert!(matches!(dev_check("0.3.0", "0.2.0"), Check::Available(r) if r.version == "0.3.0"));
+        assert_eq!(dev_check("0.1.9", "0.2.0"), Check::UpToDate { published: Some("0.1.9".into()) });
     }
 
     #[test]
@@ -441,7 +454,7 @@ mod tests {
         assert_eq!(got, Check::NoBuildForThisPlatform { version: "0.3.0".into() });
         // not newer: nothing to say about platforms
         let got = check(&Memory(Ok(feed_of(&key, &manifest("0.2.0")))), HTTPS, &[&key.public], &own("0.2.0"), "riscv64-linux-gnu");
-        assert_eq!(got, Check::UpToDate);
+        assert_eq!(got, Check::UpToDate { published: Some("0.2.0".into()) });
     }
 
     #[test]
@@ -495,7 +508,7 @@ mod tests {
     fn another_channel_offers_nothing_and_extra_fields_are_ignored() {
         let mut preview = manifest("0.3.0");
         preview["channel"] = json!("preview");
-        assert_eq!(signed_check(&preview, HTTPS, "0.2.0"), Check::UpToDate);
+        assert_eq!(signed_check(&preview, HTTPS, "0.2.0"), Check::UpToDate { published: None });
         let mut extra = manifest("0.3.0");
         extra["future"] = json!({ "a": [1] });
         extra["artifacts"]["x86_64-v3-linux-gnu"]["signature_of_archive"] = json!("later");
