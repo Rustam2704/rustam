@@ -64,7 +64,7 @@ fn say_check(setup: &Setup<'_>, check: &Check, platform: &str, out: &mut impl Wr
     let label = setup.own.label();
     match check {
         Check::Available(_) => None,
-        Check::UpToDate => { let _ = writeln!(out, "rustam {label} is up to date"); Some(0) }
+        Check::UpToDate { .. } => { let _ = writeln!(out, "rustam {label} is up to date"); Some(0) }
         Check::NoBuildForThisPlatform { version } => { let _ = writeln!(out, "rustam {version} has no build for this system ({platform})"); Some(0) }
         Check::Failed(why) => { tell(err, setup, &format!("cannot check for updates: {}", why.text(&rustam_update::app::RUSTAM))); Some(FAILED) }
     }
@@ -170,7 +170,7 @@ pub fn update(
         }
         Newer::Busy => { tell(err, setup, "another update is running"); FAILED }
         Newer::NoLock(why) => { tell(err, setup, &why); FAILED }
-        Newer::UpToDate => say_check(setup, &Check::UpToDate, platform, out, err).unwrap_or(0),
+        Newer::UpToDate => say_check(setup, &Check::UpToDate { published: None }, platform, out, err).unwrap_or(0),
         Newer::NoBuildForThisPlatform { version } => say_check(setup, &Check::NoBuildForThisPlatform { version }, platform, out, err).unwrap_or(0),
         Newer::CheckFailed(why) => say_check(setup, &Check::Failed(why), platform, out, err).unwrap_or(FAILED),
         Newer::FetchFailed(why) => { tell(err, setup, &why.text()); FAILED }
@@ -431,7 +431,7 @@ mod tests {
         let release = release_of(&package(&s.td, "2.0.0", true, GOOD_CTL)).0;
         let run = |check: Check| { let (mut out, mut err) = (Vec::new(), Vec::new()); let code = check_only(&setup, &check, "test-linux", &mut out, &mut err); said(code, out, err) };
         assert_eq!(run(Check::Available(release)), (0, vec!["rustam 2.0.0 is available (this is 1.0.0): https://example.test/notes".into()], String::new()));
-        assert_eq!(run(Check::UpToDate), (0, vec!["rustam 1.0.0 is up to date".into()], String::new()));
+        assert_eq!(run(Check::UpToDate { published: None }), (0, vec!["rustam 1.0.0 is up to date".into()], String::new()));
         assert_eq!(run(Check::NoBuildForThisPlatform { version: "2.0.0".into() }), (0, vec!["rustam 2.0.0 has no build for this system (test-linux)".into()], String::new()));
         assert_eq!(run(Check::Failed(Why::Transport(Trouble::Refused(404)))), (1, vec![], format!("{exe}: update: cannot check for updates: GitHub answered 404\n")));
         // the real check of a build with no key
@@ -459,7 +459,7 @@ mod tests {
     fn nothing_is_fetched_unless_a_newer_build_is_offered() {
         let s = stand("quiet");
         let origin = s.managed(true);
-        let (a, calls) = run_update(&s, &origin, &|| Check::UpToDate, &Nothing, Ok(Sent::NoWindow));
+        let (a, calls) = run_update(&s, &origin, &|| Check::UpToDate { published: None }, &Nothing, Ok(Sent::NoWindow));
         assert_eq!((a.0, a.1), (0, vec!["rustam 1.0.0 is up to date".to_string()]));
         assert!(calls.is_empty());
         let (b, _) = run_update(&s, &origin, &|| Check::Failed(Why::NoKeys), &Nothing, Ok(Sent::NoWindow));
@@ -539,7 +539,7 @@ mod tests {
         let (back, _) = run_back(&s, Ok(Sent::NoWindow));
         assert_eq!((back.0, back.2.contains("another update is running")), (1, true));
         drop(other);
-        let (said, _) = run_update(&s, &s.managed(true), &|| Check::UpToDate, &Nothing, Ok(Sent::NoWindow));
+        let (said, _) = run_update(&s, &s.managed(true), &|| Check::UpToDate { published: None }, &Nothing, Ok(Sent::NoWindow));
         assert_eq!(said.0, 0);
     }
 

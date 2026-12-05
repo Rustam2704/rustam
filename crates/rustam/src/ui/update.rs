@@ -510,7 +510,7 @@ impl Ui {
                         if manual { self.toast_error(format!("Can't check for updates: {text}"), cx); }
                         return true;
                     }
-                    Check::UpToDate => {
+                    Check::UpToDate { .. } => {
                         if manual { self.toast(format!("rustam {} is up to date", name(&self.update.own)), cx); }
                         State::Idle
                     }
@@ -682,7 +682,7 @@ mod tests {
     fn the_row_says_the_state_and_takes_the_click_only_when_it_can_act() {
         let mut r = rig(Mode::Updating, "a");
         assert_eq!(r.labels(), [("Checking for updates…".to_owned(), false)], "the check of the start runs");
-        r.answer(Check::UpToDate);
+        r.answer(Check::UpToDate { published: None });
         assert_eq!(r.labels(), [("Check for updates".to_owned(), true)]);
         r.ui.update.state = State::Available(release("0.2.0"));
         assert_eq!(r.labels(), [("Update to 0.2.0".to_owned(), true), ("What's new in 0.2.0".to_owned(), true)]);
@@ -716,7 +716,7 @@ mod tests {
     fn the_menu_keeps_its_height_and_its_indices_with_one_two_and_three_rows_above_settings() {
         for (count, state, current) in [(1, State::Idle, None), (2, State::Available(release("0.2.0")), None), (3, State::Available(release("0.2.0")), Some("b"))] {
             let mut r = rig(Mode::Updating, "a");
-            r.answer(Check::UpToDate);
+            r.answer(Check::UpToDate { published: None });
             r.world.lock().unwrap().current = current.map(str::to_owned);
             r.ui.update.state = state;
             r.open(START);
@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(row.tip.as_deref(), Some("The last check failed: No connection (no route)"));
         r.open(START);
         let k = 0;
-        r.world.lock().unwrap().check = Some(Check::UpToDate);
+        r.world.lock().unwrap().check = Some(Check::UpToDate { published: None });
         r.item(k);
         assert_eq!(r.labels()[0], ("Checking for updates…".to_owned(), false));
         r.item(k);
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn a_check_is_begun_by_the_start_the_menu_after_an_hour_and_the_front_after_a_day() {
         let mut r = rig(Mode::Updating, "a");
-        r.answer(Check::UpToDate);
+        r.answer(Check::UpToDate { published: None });
         assert_eq!(r.checks(), 1, "once at the start");
         r.open(MENU_AGE);
         assert_eq!(r.checks(), 1, "an hour is not over an hour");
@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn restart_to_update_appears_when_the_install_names_another_build_and_asks_the_hand_over() {
         let mut r = rig(Mode::Updating, "a");
-        r.answer(Check::UpToDate);
+        r.answer(Check::UpToDate { published: None });
         r.world.lock().unwrap().current = Some("a".into());
         r.open(START);
         assert_eq!(r.labels(), [("Check for updates".to_owned(), true)], "the build is the current one");
@@ -1090,7 +1090,7 @@ mod tests {
         assert_eq!((about.back, about.stale_back), (Some(("bbb".to_owned(), "0.0.9".to_owned())), None));
         // The row "Restart on …" and the dot are not for it either.
         let mut r = rig(Mode::Updating, "a");
-        r.answer(Check::UpToDate);
+        r.answer(Check::UpToDate { published: None });
         r.world.lock().unwrap().current = Some("old".into());
         known(&r, "old", "0.0.9", false);
         r.open(START);
@@ -1168,7 +1168,7 @@ mod tests {
         assert!(r.toast().is_some_and(|(text, error)| error && text.starts_with("Can't check for updates: ")));
         r.ui.toasts.dismiss(r.at(START));
         r.open(START);
-        r.world.lock().unwrap().check = Some(Check::UpToDate);
+        r.world.lock().unwrap().check = Some(Check::UpToDate { published: None });
         r.item(0);
         r.settle();
         assert_eq!(r.labels()[0].0, "Check for updates");
@@ -1189,9 +1189,9 @@ mod tests {
         let mut r = rig(Mode::Updating, "a");
         r.ui.update.own = released;
         assert_eq!(r.ui.update.about().own, "rustam 0.2.1");
-        r.answer(Check::UpToDate);
+        r.answer(Check::UpToDate { published: None });
         r.open(START);
-        r.world.lock().unwrap().check = Some(Check::UpToDate);
+        r.world.lock().unwrap().check = Some(Check::UpToDate { published: None });
         r.item(0);
         r.settle();
         assert_eq!(r.toast(), Some(("rustam 0.2.1 is up to date".to_owned(), false)));
