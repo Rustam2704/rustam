@@ -167,7 +167,7 @@ pub struct World {
     /// The (canonical folder, name) pairs of the saved conversations of the last load, made by the load itself
     /// (`Loaded::saved_names`): the window reads them, it never asks the file system for the folders.
     saved_names: Vec<(PathBuf, String)>,
-    /// The live sessions whose transcript the last load read (`Loaded::read`).
+    /// The conversations whose transcript the last load read (`Loaded::read`).
     read: HashSet<String>,
     /// The rustam sessions that wait for the owner to allow a tool (`permission_ask`), kept from one state of a session to
     /// the next, so an ask keeps its place (`PermissionAsk::order`) while it lasts; `ask_count` gives the places.
@@ -756,7 +756,8 @@ impl Data {
     }
     /// The window itself changed the set of transcripts (a conversation went to the trash or to another project's
     /// folder): the lists are read again, as the old hub's `reload()` after its delete and its move. No watch tells
-    /// this: the folders of transcripts are not watched.
+    /// this: a folder of transcripts is watched only for the file of a live session the list has not read yet
+    /// (`World::awaited`).
     pub fn transcripts_changed(&mut self) { self.start_load(); }
     /// One load runs, at most one more waits.
     fn start_load(&mut self) {

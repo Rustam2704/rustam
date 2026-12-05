@@ -36,6 +36,8 @@ enum Kind {
 /// What a folder of transcripts is watched for: a file appearing and being written (Claude Code adds to it record by
 /// record; `follow.rs` reads the same two events of a write).
 const AWAITED_MASK: u32 = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_MODIFY | libc::IN_CLOSE_WRITE;
+/// And the folder itself moved away: its watch would follow it, while the transcript is waited for under the old name.
+const FOLDER_MASK: u32 = AWAITED_MASK | libc::IN_MOVE_SELF;
 
 /// The transcripts waited for (`Watch::await_transcripts`), by file.
 type Awaited = Rc<RefCell<std::collections::HashSet<PathBuf>>>;
@@ -101,19 +103,25 @@ fn unwatch(fd: i32, watches: &Watches, gone: impl Fn(&Kind) -> bool) {
 
 /// The folder of a transcript waited for is watched for the file. While the folder is not there, `projects` is watched
 /// for it; while `projects` is not there, the root's watch tells it appearing. The folder is looked at again after the
-/// watch of `projects` is set, and the file after the folder's, so one made in between is not missed. True when the
-/// file is there.
-fn watch_awaited(fd: i32, claude: &Path, file: &Path, watches: &Watches) -> io::Result<bool> {
-    let Some(folder) = file.parent() else { return Ok(false) };
+/// watch of `projects` is set, and the file after the folder's, so one made in between is not missed. `Fresh` when the
+/// folder's watch was set by this call, with whether the file is there: a file in a folder watched before is told by the
+/// folder's own events.
+fn watch_awaited(fd: i32, claude: &Path, file: &Path, watches: &Watches) -> io::Result<Awaiting> {
+    let Some(folder) = file.parent() else { return Ok(Awaiting::NoFolder) };
     if !folder.is_dir() {
         let projects = claude.join("projects");
-        if !projects.is_dir() { return Ok(false); }
+        if !projects.is_dir() { return Ok(Awaiting::NoFolder); }
         add_watch_mask(fd, &projects, Kind::Projects, PARENT_MASK, watches)?;
-        if !folder.is_dir() { return Ok(false); }
+        if !folder.is_dir() { return Ok(Awaiting::NoFolder); }
     }
-    add_watch_mask(fd, folder, Kind::Folder(folder.to_path_buf()), AWAITED_MASK, watches)?;
-    Ok(file.exists())
+    let kind = Kind::Folder(folder.to_path_buf());
+    if watches.borrow().values().any(|kinds| kinds.contains(&kind)) { return Ok(Awaiting::Watched); }
+    add_watch_mask(fd, folder, kind, FOLDER_MASK, watches)?;
+    Ok(Awaiting::Fresh { there: file.exists() })
 }
+
+/// What `watch_awaited` found: no folder for the file yet; its folder under watch since before; or the watch set now.
+enum Awaiting { NoFolder, Watched, Fresh { there: bool } }
 
 /// The settings folder is watched for the registry (it is replaced by rename, so the folder, not the file). While the
 /// folder does not exist, its parent is watched for the folder to appear; once it is there the parent is let go. Asked
@@ -208,6 +216,8 @@ impl<'l, D: 'l> Watch<'l, D> {
             // A transcript waited for appeared or was written: told once per pass. `folders`: a folder one of them is to
             // lie in may have appeared or gone, so each one's watch is set again (`watch_awaited`).
             let (mut transcript, mut folders) = (false, false);
+            // The folders of transcripts that were moved away in this pass: their watches go (`FOLDER_MASK`).
+            let mut moved: Vec<PathBuf> = Vec::new();
             loop {
                 // SAFETY: the buffer is writable and `raw` remains owned by the registered source.
                 let n = unsafe { libc::read(raw, bytes.as_mut_ptr().cast(), bytes.len()) };
@@ -247,6 +257,7 @@ impl<'l, D: 'l> Watch<'l, D> {
                             Kind::Projects if event.mask & PARENT_MASK != 0 && event.mask & libc::IN_ISDIR != 0 => folders = true,
                             // The folder went (its watch ended): it is waited for in `projects` again.
                             Kind::Folder(_) if event.mask & libc::IN_IGNORED != 0 => folders = true,
+                            Kind::Folder(folder) if event.mask & libc::IN_MOVE_SELF != 0 => moved.push(folder),
                             Kind::Folder(folder) if event.mask & AWAITED_MASK != 0 => transcript |= awaited_event.borrow().contains(&folder.join(name)),
                             // The settings folder appeared (made or moved in, perhaps with the registry in it) or its
                             // watch ended (the folder was removed: its parent is watched again): the registry is read.
@@ -288,10 +299,15 @@ impl<'l, D: 'l> Watch<'l, D> {
                 emit(&callback_event, Event::BgChanged);
                 start_bg(&bg_event);
             }
+            if !moved.is_empty() {
+                unwatch(raw, &watches_event, |kind| matches!(kind, Kind::Folder(folder) if moved.contains(folder)));
+                folders = true;
+            }
             if folders {
                 for file in awaited_event.borrow().iter() {
                     match watch_awaited(raw, &claude, file, &watches_event) {
-                        Ok(there) => transcript |= there,
+                        Ok(Awaiting::Fresh { there }) => transcript |= there,
+                        Ok(Awaiting::NoFolder | Awaiting::Watched) => {}
                         Err(error) => eprintln!("watch {}: {error}", file.display()),
                     }
                 }
@@ -351,7 +367,8 @@ impl<'l, D: 'l> Watch<'l, D> {
     /// The live sessions whose transcript the list has not read yet (a session just started writes its file with its
     /// first message, after its record said `busy`): each one's file is waited for, and `Event::Transcript` tells it
     /// appearing and every write to it, until the session is waited for no more. A file that is there when the wait
-    /// begins is told at once. Asking again for the same sessions changes nothing.
+    /// begins is told at once (it may have been written before its name was waited for). Asking again for the same
+    /// sessions changes nothing; a session whose watch could not be set is not waited for, so the next asking sets it.
     pub fn await_transcripts(&mut self, sessions: &[&LiveSession]) {
         let wanted: std::collections::HashSet<PathBuf> = sessions.iter().map(|s| subagents::transcript_path(&self.paths.claude, &s.cwd, &s.session_id)).collect();
         if *self.awaited.borrow() == wanted { return; }
@@ -365,8 +382,11 @@ impl<'l, D: 'l> Watch<'l, D> {
         let mut there = false;
         for file in new {
             match watch_awaited(self.fd, &self.paths.claude, &file, &self.watches) {
-                Ok(found) => there |= found,
-                Err(error) => eprintln!("watch {}: {error}", file.display()),
+                Ok(_) => there |= file.exists(),
+                Err(error) => {
+                    eprintln!("watch {}: {error}", file.display());
+                    self.awaited.borrow_mut().remove(&file);
+                }
             }
         }
         if there { emit(&self.callback, Event::Transcript); }
@@ -449,6 +469,22 @@ mod tests {
         let before = told(&seen);
         fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{}\n").unwrap();
         assert!(until(&mut loop_, || told(&seen) > before), "a record was added to it");
+        marker(&mut loop_, &paths, &seen);
+        // Another project's folder appears in `projects`: the file here is not told again.
+        let before = told(&seen);
+        fs::create_dir(paths.claude.join("projects/-w-other")).unwrap();
+        marker(&mut loop_, &paths, &seen);
+        assert_eq!(told(&seen), before, "a new folder beside it tells nothing of this file");
+        // The folder is moved away and made again with the file in it: the wait is for the name, not for the old folder.
+        fs::rename(folder, paths.claude.join("projects/-w-moved")).unwrap();
+        marker(&mut loop_, &paths, &seen);
+        let before = told(&seen);
+        fs::write(paths.claude.join("projects/-w-moved/s1.jsonl"), b"{}\n{}\n").unwrap();
+        marker(&mut loop_, &paths, &seen);
+        assert_eq!(told(&seen), before, "a write in the folder that was moved away is not this session's");
+        fs::create_dir(folder).unwrap();
+        fs::write(&file, b"{}\n").unwrap();
+        assert!(until(&mut loop_, || told(&seen) > before), "the file under the folder made again");
         marker(&mut loop_, &paths, &seen);
         watch.await_transcripts(&[]);
         let before = told(&seen);
