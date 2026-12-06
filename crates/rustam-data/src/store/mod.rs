@@ -13,6 +13,7 @@ pub mod trust;
 pub mod usage;
 
 pub use projects::Config;
+pub use registry::Folder;
 pub use types::{BgSession, LiveSession, Naming, Project, SessionMeta, Source};
 
 use chrono::Utc;
@@ -247,6 +248,65 @@ impl Store {
         registry::save(&self.registry_path, &self.registry)?;
         self.export_catalog()
     }
+    /// The owner's folders of projects, in the order of their tabs.
+    pub fn folders(&self) -> &[Folder] { &self.registry.folders }
+    /// The canonical folders of `projects`, each listed by the store (a project the store does not list is refused), once.
+    fn listed_projects(&self, projects: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for path in projects {
+            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            if !self.projects.iter().any(|p| p.path == canonical) { return Err(io::Error::new(io::ErrorKind::NotFound, "project not found")); }
+            if !out.contains(&canonical) { out.push(canonical); }
+        }
+        Ok(out)
+    }
+    fn folder_mut(&mut self, id: u64) -> io::Result<&mut Folder> {
+        self.registry.folders.iter_mut().find(|f| f.id == id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "folder not found"))
+    }
+    /// A new folder at the end of the tabs, holding `projects`; its id. The name is trimmed and may not be empty.
+    pub fn create_folder(&mut self, name: &str, projects: &[PathBuf]) -> io::Result<u64> {
+        self.writable()?;
+        let name = name.trim();
+        if name.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "a folder needs a name")); }
+        let members = self.listed_projects(projects)?;
+        let id = self.registry.folders.iter().map(|f| f.id).max().unwrap_or(0).max(self.registry.last_folder_id) + 1;
+        self.registry.last_folder_id = id;
+        self.registry.folders.push(Folder { id, name: name.to_owned(), projects: members });
+        registry::save(&self.registry_path, &self.registry)?;
+        Ok(id)
+    }
+    pub fn rename_folder(&mut self, id: u64, name: &str) -> io::Result<()> {
+        self.writable()?;
+        let name = name.trim();
+        if name.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "a folder needs a name")); }
+        self.folder_mut(id)?.name = name.to_owned();
+        registry::save(&self.registry_path, &self.registry)
+    }
+    /// The folder goes; the projects in it are not touched.
+    pub fn delete_folder(&mut self, id: u64) -> io::Result<()> {
+        self.writable()?;
+        let at = self.registry.folders.iter().position(|f| f.id == id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "folder not found"))?;
+        self.registry.folders.remove(at);
+        registry::save(&self.registry_path, &self.registry)
+    }
+    /// The folder's tab goes to `to_index` among the tabs (past the end: the last place).
+    pub fn move_folder(&mut self, id: u64, to_index: usize) -> io::Result<()> {
+        self.writable()?;
+        let at = self.registry.folders.iter().position(|f| f.id == id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "folder not found"))?;
+        let folder = self.registry.folders.remove(at);
+        let to = to_index.min(self.registry.folders.len());
+        self.registry.folders.insert(to, folder);
+        registry::save(&self.registry_path, &self.registry)
+    }
+    /// Put `projects` into the folder (`value`) or take them out of it; a project already in (or out) stays so.
+    pub fn set_in_folder(&mut self, id: u64, projects: &[PathBuf], value: bool) -> io::Result<()> {
+        self.writable()?;
+        let members = self.listed_projects(projects)?;
+        let folder = self.folder_mut(id)?;
+        if value { for path in members { if !folder.projects.contains(&path) { folder.projects.push(path); } } }
+        else { folder.projects.retain(|p| !members.contains(p)); }
+        registry::save(&self.registry_path, &self.registry)
+    }
     pub fn set_archived(&mut self, path: &Path, value: bool) -> io::Result<()> { self.mutate(path, |r,p| { r.archived=value; p.archived=value; }) }
     pub fn set_project_icon(&mut self, path: &Path, icon: Option<String>) -> io::Result<()> {
         self.mutate(path, |r,p| { r.icon=icon.clone(); p.icon=icon; })
@@ -403,6 +463,8 @@ impl Store {
     fn forget_project(&mut self, path: &Path) -> io::Result<()> {
         self.registry.projects.retain(|k, _| fs::canonicalize(k).unwrap_or_else(|_| k.clone()) != path);
         self.registry.deleted_projects.insert(path.to_path_buf());
+        // a project that is gone is in no folder
+        for folder in &mut self.registry.folders { folder.projects.retain(|p| p != path); }
         self.projects.retain(|p| p.path != path);
         registry::save(&self.registry_path, &self.registry)?;
         self.export_catalog()
@@ -945,6 +1007,72 @@ pub(crate) mod tests {
         let pid = std::process::id();
         fs::write(dir.join(format!("{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"bad-since","cwd":"/w","name":"x","nameSince":"soon","status":"idle","startedAt":1}}"#)).unwrap();
         assert_eq!(read_live(&dir).iter().map(|s| s.session_id.as_str()).collect::<Vec<_>>(), ["bad-since"]);
+    }
+
+    /// A store with three registered projects (`a`, `b`, `c` under the test folder), for the folders.
+    fn store_of_three(name: &str) -> (crate::test_dir::TestDir, Store, [PathBuf; 3]) {
+        let dir = crate::test_dir::TestDir::new("store", name);
+        for p in ["a", "b", "c"] { fs::create_dir_all(dir.join(p)).unwrap(); }
+        let paths = ["a", "b", "c"].map(|p| fs::canonicalize(dir.join(p)).unwrap());
+        let mut store = Store { places: places(&dir), config: Config { roots: vec![], exclude: vec![], ..Config::default() }, registry: registry::Registry::default(), projects: vec![],
+            live: vec![], bg: vec![], registry_path: dir.join("projects.json"), catalog_path: dir.join("PROJECTS.md") };
+        for p in &paths { store.register_project(p).unwrap(); }
+        (dir, store, paths)
+    }
+
+    #[test]
+    fn a_folder_is_made_renamed_moved_and_deleted_and_the_file_has_it() {
+        let (dir, mut store, [a, b, c]) = store_of_three("folders-life");
+        let work = store.create_folder("  Work ", &[a.clone()]).unwrap();
+        let play = store.create_folder("Play", &[]).unwrap();
+        assert_eq!(store.folders().iter().map(|f| (f.name.as_str(), f.projects.len())).collect::<Vec<_>>(), [("Work", 1), ("Play", 0)], "trimmed, in the order made");
+        assert!(store.create_folder("  ", &[]).is_err() && store.rename_folder(play, "").is_err(), "a name is needed");
+        assert!(store.create_folder("X", &[dir.join("nowhere")]).is_err(), "a project the store does not list is refused");
+        store.rename_folder(play, "Fun").unwrap();
+        store.move_folder(play, 0).unwrap();
+        let on_disk = registry::load(&dir.join("projects.json"));
+        assert_eq!(on_disk.folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Fun", "Work"]);
+        assert_eq!(on_disk.folders[1].projects, vec![a.clone()]);
+        store.move_folder(play, 99).unwrap();
+        assert_eq!(store.folders().iter().map(|f| f.id).collect::<Vec<_>>(), [work, play], "past the end is the last place");
+        store.set_in_folder(work, &[b.clone(), a.clone(), c.clone()], true).unwrap();
+        assert_eq!(store.folders()[0].projects, vec![a.clone(), b.clone(), c.clone()], "a project already in stays once");
+        store.set_in_folder(work, &[b.clone()], false).unwrap();
+        assert_eq!(store.folders()[0].projects, vec![a.clone(), c.clone()]);
+        assert!(store.set_in_folder(99, &[a.clone()], true).is_err() && store.rename_folder(99, "x").is_err() && store.delete_folder(99).is_err());
+        store.delete_folder(work).unwrap();
+        assert_eq!(store.projects().len(), 3, "the projects of a deleted folder stay");
+        assert_eq!(registry::load(&dir.join("projects.json")).folders.iter().map(|f| f.id).collect::<Vec<_>>(), [play]);
+        let again = store.create_folder("New", &[]).unwrap();
+        assert!(again > play && again > work, "the id of a deleted folder is not given again");
+    }
+
+    #[test]
+    fn a_project_that_is_deleted_leaves_its_folders() {
+        let (dir, mut store, [a, b, _]) = store_of_three("folders-project-deleted");
+        let id = store.create_folder("Work", &[a.clone(), b.clone()]).unwrap();
+        store.delete_project(&a, |_| Ok(())).unwrap();
+        assert_eq!(store.folders()[0].projects, vec![b.clone()]);
+        assert_eq!(registry::load(&dir.join("projects.json")).folders[0].projects, vec![b]);
+        assert_eq!(store.folders()[0].id, id);
+    }
+
+    #[test]
+    fn a_registry_written_before_folders_is_read_and_an_empty_list_is_not_written() {
+        let dir = crate::test_dir::TestDir::new("store", "folders-old-file");
+        fs::create_dir_all(&*dir).unwrap();
+        let path = dir.join("projects.json");
+        fs::write(&path, r#"{"projects":{"/tmp/example":{"title":null,"last_opened":null}},"session_names":{}}"#).unwrap();
+        let registry = registry::load(&path);
+        assert!(registry.load_error.is_none() && registry.folders.is_empty() && registry.last_folder_id == 0);
+        registry::save(&path, &registry).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("folders") && !text.contains("last_folder_id"), "{text}");
+        let mut with = registry;
+        with.folders.push(Folder { id: 4, name: "Work".into(), projects: vec!["/tmp/example".into()] });
+        with.last_folder_id = 4;
+        registry::save(&path, &with).unwrap();
+        assert_eq!(registry::load(&path).folders, with.folders);
     }
 }
 

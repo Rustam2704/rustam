@@ -22,15 +22,31 @@ pub struct Record {
     #[serde(default)] pub session_counter: u64,
 }
 fn seed_source() -> String { "seed".into() }
+fn is_zero(n: &u64) -> bool { *n == 0 }
 impl Default for Record {
     fn default() -> Self {
         Self { title: None, icon: None, summary: String::new(), tags: Vec::new(), pinned: false, pin_order: None, archived: false,
             last_opened: None, summary_source: seed_source(), session_counter: 0 }
     }
 }
+/// A folder of projects the owner made (the tabs over the project list, as the folders of chats in a messenger). A project
+/// may lie in several folders; `projects` are the canonical folders of the projects, as `Project::path` has them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    /// Stable: never the place in the list, and never given again after the folder is deleted (`Registry::last_folder_id`).
+    pub id: u64,
+    pub name: String,
+    #[serde(default)] pub projects: Vec<PathBuf>,
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Registry {
     pub projects: BTreeMap<PathBuf, Record>,
+    /// The owner's folders of projects, in the order of their tabs. Absent in files written before folders existed (a
+    /// window of that time rewrites the file without them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub folders: Vec<Folder>,
+    /// The highest id a folder ever had: a deleted folder's id is not given to a new one, so a window that remembers the
+    /// folder it showed never lands on another.
+    #[serde(default, skip_serializing_if = "is_zero")] pub last_folder_id: u64,
     #[serde(default)] pub session_names: BTreeMap<String, String>,
     /// When the owner gave each name of `session_names` in the hub ("Rename…"), in milliseconds since the epoch, by
     /// Claude Code's id: a running Claude Code's own name goes before the hub's only when the program took it later

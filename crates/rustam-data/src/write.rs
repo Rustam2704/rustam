@@ -467,6 +467,28 @@ impl Registry {
     pub fn set_archived(&mut self, project: &Path, value: bool) -> io::Result<()> {
         self.write_project(project, |store| store.set_archived(project, value))
     }
+    /// A new folder of projects holding `projects`; its id.
+    pub fn create_folder(&mut self, name: &str, projects: &[PathBuf]) -> io::Result<u64> {
+        match projects.first() {
+            Some(first) => self.write_project(first, |store| store.create_folder(name, projects)),
+            None => self.write(|store| store.create_folder(name, projects)),
+        }
+    }
+    pub fn rename_folder(&mut self, id: u64, name: &str) -> io::Result<()> {
+        self.write(|store| store.rename_folder(id, name))
+    }
+    pub fn delete_folder(&mut self, id: u64) -> io::Result<()> {
+        self.write(|store| store.delete_folder(id))
+    }
+    pub fn move_folder(&mut self, id: u64, to_index: usize) -> io::Result<()> {
+        self.write(|store| store.move_folder(id, to_index))
+    }
+    pub fn set_in_folder(&mut self, id: u64, projects: &[PathBuf], value: bool) -> io::Result<()> {
+        match projects.first() {
+            Some(first) => self.write_project(first, |store| store.set_in_folder(id, projects, value)),
+            None => Ok(()),
+        }
+    }
     pub fn set_title(&mut self, project: &Path, value: Option<String>) -> io::Result<()> {
         self.write_project(project, |store| store.set_title(project, value))
     }
