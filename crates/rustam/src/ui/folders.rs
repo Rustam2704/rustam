@@ -1,7 +1,8 @@
 //! The owner's folders of projects, as the folders of chats in a messenger: a strip of tabs under the head of the project
 //! column ("All" first, then the folders in the owner's order), the project list of the chosen tab, the sessions of a
-//! tab's projects now (per status its dot and how many), the menus that put a project into a folder and manage a tab, and the steps
-//! of `--script` for each of them.
+//! tab's projects now (per status its dot and how many), the menus that put a project into a folder and manage a tab, the
+//! sideways swipe over the project list that steps to the next tab (two fingers on a touchpad, a tilted wheel, one finger
+//! on the screen: `Swipe`, `touch.rs`), and the steps of `--script` for each of them.
 //!
 //! Who owns what: the folders and their projects are the registry's (`projects.json`, `Registry::folders`); the window
 //! writes them only through the registry gate (`registry_write`) and shows what the model says after the watch brought
@@ -15,6 +16,7 @@ use super::Ui;
 use super::dialog::{Dialog, DialogAct};
 use super::menu::{Act, Item, Menu, Target, WIDTH};
 use super::model::{Model, Status, split_sections, split_sections_in};
+use super::touch::SWIPE;
 use super::view::{PROJECT_SCROLL, ViewState, in_view};
 use super::widgets::{fill, fixed, text};
 use crate::app::Cx;
@@ -25,6 +27,54 @@ pub const STRIP_H: f32 = 36.0;
 /// The most letters of a folder's name a tab shows (the whole name is its tooltip when it is cut).
 const NAME_SHOWN: usize = 20;
 const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
+
+/// A touchpad's scroll that went this far (points) has decided its way, once per touch: sideways or up and down.
+const SWIPE_SLOP: f64 = 8.0;
+
+/// The way a touchpad's scroll over the project list went, decided once per touch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Way {
+    #[default]
+    Undecided,
+    /// Sideways and not yet as far as a step.
+    Sideways,
+    /// Up and down: it scrolls the list and steps nothing, whatever it does after.
+    UpDown,
+    /// It stepped the tab: one step a touch, until the fingers lift.
+    Stepped,
+}
+/// The sideways swipe over the project list, the window's own (`Ui::folder_swipe`): two fingers on a touchpad step the
+/// tab once per touch, from their first move to their lift (`InputEvent::WheelStop`, `wl_pointer.axis_stop`); the
+/// detents of a tilted wheel, which has no lift, step it one by one. The list's up and down go on as the wheel's.
+#[derive(Debug, Default)]
+pub(super) struct Swipe {
+    /// The touch's path so far (points), sideways and up and down.
+    moved: (f64, f64),
+    way: Way,
+    /// The part of a wheel's detents that has not made a whole one (a high-resolution wheel gives parts of one).
+    detents: f64,
+}
+impl Swipe {
+    /// The tabs a wheel's event steps (to the right when positive, the way the strip scrolls for it): the event's sideways
+    /// steps and pixels, and its up and down pixels (they decide a touchpad's way).
+    fn step(&mut self, (steps, pixels): (f64, f64), updown_pixels: f64) -> isize {
+        if pixels == 0.0 && updown_pixels == 0.0 {
+            // a wheel's detents: every whole one is a step
+            self.detents += steps;
+            let whole = self.detents.trunc();
+            self.detents -= whole;
+            return whole as isize;
+        }
+        self.moved.0 += pixels;
+        self.moved.1 += updown_pixels;
+        if self.way == Way::Undecided && self.moved.0.hypot(self.moved.1) > SWIPE_SLOP {
+            self.way = if self.moved.0.abs() > self.moved.1.abs() { Way::Sideways } else { Way::UpDown };
+        }
+        if self.way != Way::Sideways || self.moved.0.abs() < SWIPE { return 0; }
+        self.way = Way::Stepped;
+        if self.moved.0 > 0.0 { 1 } else { -1 }
+    }
+}
 
 /// The strip's scroll node: the tabs sideways, and the place the menu of "New folder…" opens from.
 pub fn strip_key() -> Key { Key::from_text("folder-strip") }
@@ -257,6 +307,31 @@ impl Ui {
         self.persist_columns();
         true
     }
+    /// The tab `by` places right of the chosen one (left when negative), stopping at the ends: the swipe over the project
+    /// list. True when the choice changed.
+    pub(super) fn folder_step(&mut self, by: isize) -> bool {
+        let order = tab_order(&self.model.folders, self.model.all_at);
+        let chosen = active(&self.model, &self.state).map(|f| f.id);
+        let Some(at) = order.iter().position(|t| *t == chosen) else { return false };
+        let to = at.saturating_add_signed(by).min(order.len() - 1);
+        to != at && self.select_folder(order[to])
+    }
+    /// The point (points of the window) is on the project list while it shows a folder's choice: the strip of tabs or the
+    /// rail's place of it stands above it (not over the search's results, which are of all projects).
+    pub(super) fn on_folder_list(&self, (x, y): (f64, f64)) -> bool {
+        let head = self.laid.get(strip_key()).or_else(|| self.laid.get(strip_key().child_text("space"))).is_some();
+        let p = self.point(x, y);
+        head && self.laid.get(PROJECT_SCROLL).is_some_and(|i| p.x >= i.rect.x && p.x < i.rect.x + i.rect.w && p.y >= i.rect.y && p.y < i.rect.y + i.rect.h)
+    }
+    /// A wheel's or a touchpad's event at the point: over the project list its sideways part steps the tab (`Swipe`);
+    /// elsewhere the swipe is let go. The event goes on to the list after it, as before.
+    pub(super) fn folder_wheel(&mut self, at: (f64, f64), sideways: (f64, f64), updown_pixels: f64, cx: &mut Cx) {
+        if !self.on_folder_list(at) { self.folder_swipe = Swipe::default(); return; }
+        let by = self.folder_swipe.step(sideways, updown_pixels);
+        if by != 0 && self.folder_step(by) { self.rebuild(cx); }
+    }
+    /// The touchpad's fingers lifted (or the pointer left the window): the next touch is a swipe of its own.
+    pub(super) fn folder_swipe_end(&mut self) { self.folder_swipe = Swipe::default(); }
     /// A click on a tab (`None` when the key is not one).
     pub(super) fn folder_click(&mut self, key: Key) -> Option<bool> {
         let tab = tab_of_key(&self.model, key)?;
@@ -695,5 +770,76 @@ mod tests {
         assert!(inside(&r, 100) || r.ui.laid.get(all_key()).is_some());
         let all = r.ui.laid.get(all_key()).unwrap().rect;
         assert!(all.x >= strip.x, "\"All\" is in view again");
+    }
+    /// The owner 6.12: a sideways scroll of two fingers over the project list (on a touchpad) steps the folder, one tab a
+    /// touch until the fingers lift, to the right when it scrolls right; an up and down one with a little drift steps
+    /// nothing and still scrolls the list; the detents of a tilted wheel step one by one; the ends stop it.
+    #[test]
+    fn a_sideways_scroll_over_the_list_steps_the_folder_once_a_touch() {
+        let mut r = rig(three());
+        let list = r.ui.laid.get(PROJECT_SCROLL).unwrap().rect;
+        let (x, y) = (f64::from(list.x + 40), f64::from(list.y + 200));
+        let pad = |r: &mut Rig, h: f64, v: f64| r.ui.event(InputEvent::Wheel { x, y, horizontal_steps: h / 15.0, vertical_steps: v / 15.0, horizontal_pixels: h, vertical_pixels: v }, &mut r.cx);
+        let swipe = |r: &mut Rig, h: f64| { for _ in 0..30 { pad(r, h, 0.0); } r.ui.event(InputEvent::WheelStop, &mut r.cx); };
+        assert_eq!(r.ui.state.folder, None);
+        swipe(&mut r, 6.0);
+        assert_eq!(r.ui.state.folder, Some(7), "one touch, one tab: \"All\" → Work, though the fingers went 180 points");
+        assert!(r.ui.laid.get(project_key(15)).is_none(), "the list shows Work's projects");
+        swipe(&mut r, 6.0);
+        swipe(&mut r, 6.0);
+        assert_eq!(r.ui.state.folder, Some(12), "a touch each: Home, Empty");
+        swipe(&mut r, 6.0);
+        assert_eq!(r.ui.state.folder, Some(12), "the last tab stays");
+        swipe(&mut r, -6.0);
+        assert_eq!(r.ui.state.folder, Some(9), "to the left: the tab before");
+        // a short one steps nothing
+        for _ in 0..5 { pad(&mut r, 6.0, 0.0); }
+        r.ui.event(InputEvent::WheelStop, &mut r.cx);
+        assert_eq!(r.ui.state.folder, Some(9), "30 points is not a swipe");
+        // up and down with a drift sideways: the list scrolls, the tab stays
+        run(&mut r, "folder all");
+        for _ in 0..30 { pad(&mut r, 2.0, 6.0); }
+        r.ui.event(InputEvent::WheelStop, &mut r.cx);
+        assert_eq!(r.ui.state.folder, None, "an up and down scroll steps no tab");
+        assert!(r.ui.state.tree.scroll.get(&PROJECT_SCROLL).is_some_and(|o| o.y > 0), "and it scrolled the list");
+        // a tilted wheel: a detent a tab
+        let tilt = |r: &mut Rig, steps: f64| r.ui.event(InputEvent::Wheel { x, y, horizontal_steps: steps, vertical_steps: 0.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut r.cx);
+        tilt(&mut r, 1.0);
+        tilt(&mut r, 1.0);
+        assert_eq!(r.ui.state.folder, Some(9), "two detents, two tabs");
+        tilt(&mut r, -1.0);
+        assert_eq!(r.ui.state.folder, Some(7));
+        // over the strip the sideways scroll stays the strip's: no tab is stepped
+        let strip = r.ui.laid.get(strip_key()).unwrap().rect;
+        let on_strip = (f64::from(strip.x + 40), f64::from(strip.y + strip.h / 2));
+        for _ in 0..30 { r.ui.event(InputEvent::Wheel { x: on_strip.0, y: on_strip.1, horizontal_steps: 0.4, vertical_steps: 0.0, horizontal_pixels: 6.0, vertical_pixels: 0.0 }, &mut r.cx); }
+        assert_eq!(r.ui.state.folder, Some(7), "the strip is no swipe's place");
+    }
+    /// The owner 6.12: on the touch screen one finger going sideways over the project list steps the folder at its lift
+    /// (to the left: the next tab, as the picture viewer's); up and down it scrolls the list as before.
+    #[test]
+    fn a_finger_swiping_sideways_over_the_list_steps_the_folder() {
+        use crate::ui::touch::Sample;
+        use crate::wl::input::TouchPhase;
+        let mut r = rig(three());
+        let now = std::time::Instant::now();
+        let list = r.ui.laid.get(PROJECT_SCROLL).unwrap().rect;
+        let (x, y) = (f64::from(list.x + 120), f64::from(list.y + 200));
+        let swipe = |r: &mut Rig, dx: f64, dy: f64, ms: u32| {
+            r.ui.finger_event(Sample { id: 1, phase: TouchPhase::Down, x, y, time_ms: ms }, now, &mut r.cx);
+            for k in 1..=3 { let f = f64::from(k) / 3.0; r.ui.finger_event(Sample { id: 1, phase: TouchPhase::Move, x: x + dx * f, y: y + dy * f, time_ms: ms + 20 * k }, now, &mut r.cx); }
+            r.ui.finger_event(Sample { id: 1, phase: TouchPhase::Up, x: x + dx, y: y + dy, time_ms: ms + 300 }, now, &mut r.cx);
+        };
+        swipe(&mut r, -70.0, 8.0, 0);
+        assert_eq!(r.ui.state.folder, Some(7), "to the left: the next tab");
+        swipe(&mut r, -70.0, 0.0, 1000);
+        assert_eq!(r.ui.state.folder, Some(9));
+        swipe(&mut r, 70.0, -5.0, 2000);
+        assert_eq!(r.ui.state.folder, Some(7), "to the right: the tab before");
+        swipe(&mut r, -30.0, 0.0, 3000);
+        assert_eq!(r.ui.state.folder, Some(7), "too short");
+        swipe(&mut r, 10.0, -150.0, 4000);
+        assert_eq!(r.ui.state.folder, Some(7), "up and down steps no tab");
+        assert!(r.ui.state.tree.scroll.get(&PROJECT_SCROLL).is_some_and(|o| o.y > 0), "it scrolls the list");
     }
 }

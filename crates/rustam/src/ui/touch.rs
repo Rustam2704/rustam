@@ -3,7 +3,8 @@
 //! - A finger that leaves the slop decides its way once: up or down it scrolls what is under it (the lists, the reader,
 //!   the overview page, the window of limits — whatever the wheel would scroll there; one finger at a time, the first),
 //!   and its lift starts a glide on the frame clock (`Ui::tick`); sideways it is the window's only horizontal gesture: it
-//!   takes a handle across it (a divider of the columns), or its lift steps the picture viewer (`gallery_swipe`).
+//!   takes a handle across it (a divider of the columns), or its lift steps the picture viewer (`gallery_swipe`) or, on
+//!   the project list under the strip of folder tabs, the folder's tab (`folder_step`); on the strip the tabs follow it.
 //! - A short touch is a click of the left button at its lift; a finger that stands still for the tap's time shows the
 //!   pressed look of what it stands on (only the look, `TreeState::show_pressed`: nothing is pressed, nothing closes).
 //! - A finger held for half a second decides its target once (`touch_timer`): text under it (`touch_text_hold`), else
@@ -42,8 +43,8 @@ const HANDLE_REACH: f32 = 12.0;
 /// After the menu of a hold, a finger that goes this far (logical points) without lifting takes the row in the hand: more
 /// than the slop, since a finger lifting from a long touch slides a little.
 const DRAG_AFTER_MENU: f64 = 16.0;
-/// A sideways swipe longer than this (logical points) steps the picture viewer.
-const SWIPE: f64 = 40.0;
+/// A sideways swipe longer than this (logical points) steps the picture viewer, the folder's tab (a touchpad's too).
+pub(super) const SWIPE: f64 = 40.0;
 const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 
@@ -202,6 +203,8 @@ impl Ui {
         let viewer = self.gallery_is_open();
         // A finger that came down on the strip of folder tabs may go sideways: the strip follows it (`folders.rs`).
         let on_strip = self.on_folder_strip(self.touch.fingers[i].down);
+        // A finger on the project list under the strip may go sideways: its lift steps the tab (`folders.rs`).
+        let on_list = self.on_folder_list(self.touch.fingers[i].down);
         let finger = &mut self.touch.fingers[i];
         finger.at = (x, y);
         let gone = (x - finger.down.0).hypot(y - finger.down.1);
@@ -223,7 +226,7 @@ impl Ui {
             let (dx, dy) = (x - finger.down.0, y - finger.down.1);
             // Sideways means something only where a sideways gesture is: a handle within reach, the picture viewer.
             // Anywhere else a finger that starts a little aslant still scrolls (the window scrolls only up and down).
-            let sideways_here = finger.handle.is_some() || viewer || on_strip;
+            let sideways_here = finger.handle.is_some() || viewer || on_strip || on_list;
             let axis = if sideways_here && dx.abs() > dy.abs() { Axis::Sideways } else { Axis::UpDown };
             finger.axis = Some(axis);
             finger.press_due = None;
@@ -281,8 +284,9 @@ impl Ui {
             }
             Some(Axis::Sideways) => {
                 let dx = at.0 - finger.down.0;
-                // a swipe to the left brings the next picture, as Right does
-                if dx.abs() > SWIPE { self.gallery_swipe(if dx < 0.0 { 1 } else { -1 }, cx); }
+                // a swipe to the left brings the next picture, as Right does; on the project list, the next tab
+                let by = if dx < 0.0 { 1 } else { -1 };
+                if dx.abs() > SWIPE && !self.gallery_swipe(by, cx) && self.on_folder_list(finger.down) && self.folder_step(by) { self.rebuild(cx); }
             }
             Some(Axis::UpDown) => {}
             None => if tap && !finger.stopper && !self.touch.pointer_held(id) { self.pointer_click(finger.down, LEFT, cx); },

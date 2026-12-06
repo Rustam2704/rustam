@@ -53,6 +53,9 @@ pub enum InputEvent {
         horizontal_pixels: f64,
         vertical_pixels: f64,
     },
+    /// A touchpad's fingers lifted (`wl_pointer.axis_stop`): the scroll they made ends here. One sideways swipe of them
+    /// steps the folder of projects once (`ui::folders::Swipe`).
+    WheelStop,
     /// The answer to `Cx::paste`.
     Pasted {
         board: crate::app::Board,

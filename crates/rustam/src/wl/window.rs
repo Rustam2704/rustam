@@ -1940,7 +1940,9 @@ impl PointerHandler for Win {
                         horizontal_pixels: pixels(&horizontal),
                         vertical_pixels: pixels(&vertical),
                     });
-                    // The fingers' lift (`axis_stop`) ends the scroll there, as in the terminal: nothing glides on.
+                    // The fingers' lift (`axis_stop`) ends the scroll there, as in the terminal: nothing glides on. The window
+                    // is told, so a gesture of the fingers (a sideways swipe over the projects) is one per touch.
+                    if horizontal.stop || vertical.stop { self.events.push(InputEvent::WheelStop); }
                 }
             }
         }

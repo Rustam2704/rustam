@@ -1222,7 +1222,8 @@ impl Content for Pane {
             }
             // A list of files dropped on the node goes in as a pasted list of files.
             InputEvent::Dropped { content: content @ crate::app::Pasted::Files(_), .. } => self.pasted(content.clone(), false, cx),
-            InputEvent::Dropped { .. } | InputEvent::ImageCopied => {}
+            // The touchpad's lift: the terminal's scroll already stops with its last move.
+            InputEvent::Dropped { .. } | InputEvent::ImageCopied | InputEvent::WheelStop => {}
             // A node standing alone is the only asker of its window: an answer with a ticket is its own paste too.
             InputEvent::PasteAnswer { board, content, .. } => self.pasted(content.clone(), *board == crate::app::Board::Clipboard, cx),
             InputEvent::Touch { id, phase, x, y, time_ms } => self.touch_event(*id, *phase, *x, *y, *time_ms, cx),
