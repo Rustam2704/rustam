@@ -734,3 +734,7 @@ Move right	Сдвинуть вправо
 Delete folder	Удалить папку
 Empty: “Add to folder” on a project	Пусто: «В папку» в меню проекта
 Folder “{0}”: the list shows its projects	Папка «{0}»: в списке её проекты
+Waiting for you: {0}	Ждут ответа: {0}
+At work: {0}	В работе: {0}
+Finished: {0}	Закончили: {0}
+Idle: {0}	Простаивают: {0}

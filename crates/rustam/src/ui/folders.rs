@@ -1,6 +1,6 @@
 //! The owner's folders of projects, as the folders of chats in a messenger: a strip of tabs under the head of the project
-//! column ("All" first, then the folders in the owner's order), the project list of the chosen tab, a count of the
-//! projects of a tab that wait for the owner, the menus that put a project into a folder and manage a tab, and the steps
+//! column ("All" first, then the folders in the owner's order), the project list of the chosen tab, the sessions of a
+//! tab's projects now (per status its dot and how many), the menus that put a project into a folder and manage a tab, and the steps
 //! of `--script` for each of them.
 //!
 //! Who owns what: the folders and their projects are the registry's (`projects.json`, `Registry::folders`); the window
@@ -10,7 +10,7 @@
 //! (`Ui::folder_follows_model`). The sections of the list are the same with a folder chosen, of its projects only
 //! (`shown_sections`); the search looks through all projects, as it did.
 use rustam_data::store::Folder;
-use rustam_tree::{Align, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Node, Offset, Point, ScrollAxis, ScrollSpec, Stroke};
+use rustam_tree::{Align, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Node, Offset, Point, ScrollAxis, ScrollSpec, Stroke};
 use super::Ui;
 use super::dialog::{Dialog, DialogAct};
 use super::menu::{Act, Item, Menu, Target, WIDTH};
@@ -51,13 +51,25 @@ pub fn shown_sections(model: &Model, state: &ViewState) -> [Vec<usize>; 4] {
         None => split_sections(&model.projects),
     }
 }
-/// How many projects of `folder` (`None`: all of them) have a session that waits for the owner: the status the project's
-/// dot shows.
-fn waiting(model: &Model, folder: Option<&Folder>) -> usize {
-    model.projects.iter().filter(|p| p.status == Status::Blocked && folder.is_none_or(|f| f.projects.contains(&p.dir))).count()
+/// The statuses a tab counts, most urgent first, with the words of its tooltip: the projects' dots of the list, all but
+/// "no session" (`Status::Gone`, a row without a dot).
+const COUNTED: [(Status, &str, &str); 4] = [
+    (Status::Blocked, "blocked", tr_key("Waiting for you: {0}")),
+    (Status::Working, "working", tr_key("At work: {0}")),
+    (Status::Done, "done", tr_key("Finished: {0}")),
+    (Status::Idle, "idle", tr_key("Idle: {0}")),
+];
+/// How many projects of `folder` (`None`: all of them) have each counted status now, in the order of `COUNTED`: the
+/// status each project's dot shows in the list.
+fn statuses(model: &Model, folder: Option<&Folder>) -> [usize; 4] {
+    let mut counts = [0; 4];
+    for p in model.projects.iter().filter(|p| folder.is_none_or(|f| f.projects.contains(&p.dir))) {
+        if let Some(at) = COUNTED.iter().position(|(s, ..)| *s == p.status) { counts[at] += 1; }
+    }
+    counts
 }
 
-fn tab(key: Key, name: &str, count: usize, chosen: bool) -> Node {
+fn tab(key: Key, name: &str, counts: [usize; 4], chosen: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
     n.size.h = fill();
     n.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
@@ -67,22 +79,24 @@ fn tab(key: Key, name: &str, count: usize, chosen: bool) -> Node {
     // The chosen tab is underlined, as the tab of a messenger's folder.
     if chosen { n.style.underline = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 2.0 }); }
     let shown = if name.chars().count() > NAME_SHOWN { format!("{}…", name.chars().take(NAME_SHOWN - 1).collect::<String>()) } else { name.to_owned() };
-    if shown != name { n.behave.tooltip = Some(name.to_owned()); }
     let color = if chosen { rustam_style::Role::Text.color() } else { rustam_style::Role::TextMuted.color() };
-    n.children.push(text(key.child_text("label"), shown, color, 13.0, false));
-    if count > 0 {
-        // The count of the tab, in the colour of the dot that says a session waits.
-        let mut pill = Node::new(key.child_text("count"), Kind::Row);
-        pill.size.h = fixed(16.0);
-        pill.flex = Flex { align: Align::Center, justify: rustam_tree::Justify::Center, ..Flex::default() };
-        pill.style.padding = Edges { left: 5.0, top: 0.0, right: 5.0, bottom: 0.0 };
-        pill.style.radius = 8.0;
-        pill.style.fill = Some(Fills { normal: rustam_style::Role::StatusBlocked.color(), hover: None, pressed: None, disabled: None, selected: None });
-        let mut number = text(key.child_text("number"), if count > 99 { "99+".to_owned() } else { count.to_string() }, rustam_style::Role::TextOnAccent.color(), 10.0, false);
-        if let Kind::Leaf(Leaf::Text(spec)) = &mut number.kind { for span in &mut spec.spans { span.weight = 700; } }
-        pill.children.push(number);
-        n.children.push(pill);
+    n.children.push(text(key.child_text("label"), shown.clone(), color, 13.0, false));
+    // The sessions of the tab's projects now: per status the dot its rows show (a working one blinks) and how many projects
+    // have it; a status no project has is not drawn. The tooltip says them in words, after the name when the tab cuts it.
+    let mut said: Vec<String> = Vec::new();
+    if shown != name { said.push(name.to_owned()); }
+    for ((status, slug, words), count) in COUNTED.iter().zip(counts) {
+        if count == 0 { continue; }
+        let at = key.child_text("status").child_text(slug);
+        let mut group = Node::new(at, Kind::Row);
+        group.size.h = fill();
+        group.flex = Flex { gap: 3.0, align: Align::Center, ..Flex::default() };
+        group.children.push(super::widgets::status_dot(at.child_text("dot"), *status));
+        group.children.push(text(at.child_text("count"), if count > 99 { "99+".to_owned() } else { count.to_string() }, color, 11.0, false));
+        n.children.push(group);
+        said.push(crate::i18n::trf(words, &[&count]));
     }
+    if !said.is_empty() { n.behave.tooltip = Some(said.join(" · ")); }
     n
 }
 /// The strip of tabs: one row, scrolled sideways when the tabs are more than the column holds.
@@ -92,8 +106,8 @@ fn strip(model: &Model, state: &ViewState) -> Node {
     tabs.size.h = fill();
     tabs.flex = Flex { gap: 2.0, align: Align::Center, ..Flex::default() };
     tabs.style.padding = Edges { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 };
-    tabs.children.push(tab(all_key(), &tr("All"), waiting(model, None), chosen.is_none()));
-    for f in &model.folders { tabs.children.push(tab(tab_key(f.id), &f.name, waiting(model, Some(f)), chosen == Some(f.id))); }
+    tabs.children.push(tab(all_key(), &tr("All"), statuses(model, None), chosen.is_none()));
+    for f in &model.folders { tabs.children.push(tab(tab_key(f.id), &f.name, statuses(model, Some(f)), chosen == Some(f.id))); }
     let mut scroll = Node::new(strip_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Horizontal, external: false, bar: false }));
     scroll.size.w = fill(); scroll.size.h = fixed(STRIP_H);
     // A click on the strip beside the tabs is nothing; its right button opens "New folder…".
@@ -332,6 +346,7 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustam_tree::Leaf;
     use std::cell::RefCell;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -466,13 +481,25 @@ mod tests {
         assert!(r.ui.laid.get(strip_key()).is_none(), "no strip over the results of the search");
     }
     #[test]
-    fn a_tab_counts_the_projects_of_its_folder_that_wait_and_a_count_of_nothing_is_not_drawn() {
+    fn a_tab_shows_the_sessions_of_its_projects_per_status_and_a_status_no_project_has_is_not_drawn() {
         let m = model(three());
         let s = state_with(None);
         let n = strip(&m, &s);
-        let count = |id: u64| find(&n, tab_key(id).child_text("count")).map(words);
-        assert_eq!((count(7), count(9), count(12)), (Some("2".to_owned()), Some("2".to_owned()), None), "Work: 1 and 8; Home: 8 and 15; Empty: none");
-        assert_eq!(find(&n, all_key().child_text("count")).map(words), Some("6".to_owned()), "All: 1, 8, 15, 22, 29, 36");
+        // The sample's projects: i % 7 = 0 at work, 1 waits, 2 finished, 3 no session, else idle.
+        let count = |tab: Key, slug: &str| find(&n, tab.child_text("status").child_text(slug).child_text("count")).map(words);
+        let seen = |tab: Key| ["blocked", "working", "done", "idle"].map(|slug| count(tab, slug));
+        let some = |v: &str| Some(v.to_owned());
+        assert_eq!(seen(tab_key(7)), [some("2"), some("2"), some("2"), some("6")], "Work 1..=14: waits 1, 8; works 7, 14; done 2, 9; idle 4-6, 11-13");
+        assert_eq!(seen(tab_key(9)), [some("2"), None, None, some("1")], "Home: 8 and 15 wait, 20 idle; nothing at work or done is drawn");
+        assert_eq!(seen(tab_key(12)), [None, None, None, None], "Empty: no dots");
+        assert_eq!(count(all_key(), "blocked"), some("6"), "All: 1, 8, 15, 22, 29, 36 wait");
+        // The dot is the one of the rows: a working session's blinks, a waiting one's is the colour of waiting.
+        let dot = |slug: &str| find(&n, tab_key(7).child_text("status").child_text(slug).child_text("dot")).expect("the dot");
+        assert!(matches!(dot("working").kind, Kind::Leaf(Leaf::Anim(_))), "at work blinks");
+        assert_eq!(dot("blocked").style.fill.as_ref().map(|f| f.normal), Some(rustam_style::Role::StatusBlocked.color()));
+        let tip = |tab: Key| find(&n, tab).and_then(|t| t.behave.tooltip.clone());
+        assert_eq!(tip(tab_key(9)).as_deref(), Some("Waiting for you: 2 · Idle: 1"));
+        assert_eq!(tip(tab_key(12)), None, "a short name and no sessions: no tooltip");
         assert!(find(&n, key_of(Some(9))).is_some() && tab_of_key(&m, tab_key(9)) == Some(Some(9)) && tab_of_key(&m, all_key()) == Some(None) && tab_of_key(&m, tab_key(5)).is_none());
     }
     #[test]

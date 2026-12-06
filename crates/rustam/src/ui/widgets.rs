@@ -141,7 +141,7 @@ pub fn project_row(key: Key, p: &super::model::ProjectRow, selected: bool) -> No
     row
 }
 /// The status dot of a row: the film of the blinking dot for a working session or project, else the still disc.
-fn status_dot(key: Key, status: Status) -> Node { dot(key, if status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) }) }
+pub fn status_dot(key: Key, status: Status) -> Node { dot(key, if status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) }) }
 /// A project in the rail: the badge with the status dot over its bottom right corner, no text (the old hub's rail: the
 /// dot on the avatar's overlay, aligned to its end both ways, 2 px past its edges, `sidebar.rs:396-402`, `.rail-dot`). A
 /// working project's dot blinks, as in the list.
