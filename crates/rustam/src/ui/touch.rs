@@ -1082,9 +1082,9 @@ mod tests {
         assert_eq!(offset(&ui), 0, "no page of scroll");
     }
     /// F3, F4: the draft's edge is a node only for dragging: a finger 8 points above it takes it at once and the panel
-    /// grows with it; a tap 8 points below it is the head's (it hides the panel).
+    /// grows with it.
     #[test]
-    fn the_drafts_edge_is_taken_by_a_finger_near_it_and_a_tap_there_is_the_heads() {
+    fn the_drafts_edge_is_taken_by_a_finger_near_it() {
         let (mut ui, mut cx) = fresh();
         ui.draft_toggle();
         ui.rebuild(&mut cx);
@@ -1098,11 +1098,6 @@ mod tests {
         finger(&mut ui, &mut cx, TouchPhase::Up, (at.0, at.1 - 100.0), 60, t0);
         assert_eq!(ui.laid.get(panel()).unwrap().rect.h, before + 100, "the panel follows the finger");
         assert_eq!(offset(&ui), 0);
-        let edge = ui.laid.get(crate::ui::draft::edge_key()).unwrap().rect;
-        let on_head = (f64::from(edge.x + 300), f64::from(edge.bottom()) + 8.0);
-        finger(&mut ui, &mut cx, TouchPhase::Down, on_head, 1000, t0);
-        finger(&mut ui, &mut cx, TouchPhase::Up, on_head, 1050, t0);
-        assert!(!ui.drafts.is_open(), "the tap went to the head under the finger");
     }
     /// P3: each finger is its own gesture. A finger standing still (the thumb that holds the tablet) takes nothing from the
     /// others: another's tap clicks, another's swipe scrolls; while one scrolls, a second one does not scroll too.

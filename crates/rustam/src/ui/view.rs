@@ -1178,8 +1178,6 @@ pub(super) mod delegate_tests {
     #[test]
     fn no_text_of_the_window_is_a_font_triangle() {
         fn glyphs(node: &Node, out: &mut Vec<String>) {
-            // draft.rs: its own task
-            if node.key == crate::ui::draft::strip_key() { return; }
             if let Kind::Leaf(Leaf::Text(spec)) = &node.kind { for s in &spec.spans { if s.text.contains(['▸', '▾', '▴', '◂', '▼', '▶', '▲', '◀']) { out.push(s.text.clone()); } } }
             for child in &node.children { glyphs(child, out); }
         }

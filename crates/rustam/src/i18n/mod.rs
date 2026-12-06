@@ -140,9 +140,9 @@ mod tests {
         assert_eq!(fill("{0} {1}", &[&"{1}", &"y"]), "{1} y");
         assert_eq!(fill("{2} {", &[&"a"]), "{2} {");
         assert_eq!(unescape("a\\nb\\tc\\\\d"), "a\nb\tc\\d");
-        assert_eq!(trf_in(Lang::Ru, "Draft for «{0}»", &[&"alpha"]), "Черновик для «alpha»");
-        assert_eq!(trf_in(Lang::Uk, "Draft for «{0}»", &[&"alpha"]), "Чернетка для «alpha»");
-        assert_eq!(trf_in(Lang::En, "Draft for «{0}»", &[&"alpha"]), "Draft for «alpha»");
+        assert_eq!(trf_in(Lang::Ru, "Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert", &[&"alpha"]), "Уйдёт в «alpha» · Ctrl+Enter — отправить · Ctrl+Shift+Enter — вставить");
+        assert_eq!(trf_in(Lang::Uk, "Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert", &[&"alpha"]), "Піде до «alpha» · Ctrl+Enter — надіслати · Ctrl+Shift+Enter — вставити");
+        assert_eq!(trf_in(Lang::En, "Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert", &[&"alpha"]), "Goes to «alpha» · Ctrl+Enter send · Ctrl+Shift+Enter insert");
     }
 
     /// The text of every literal in `source` that is an argument of `tr(`, `trf(` or `tr_key(` (a call, not a method or a

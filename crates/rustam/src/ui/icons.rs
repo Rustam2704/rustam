@@ -130,7 +130,8 @@ impl Chevron {
         let ImageSource::Raster(id) = source else { return None };
         [Self::Fold, Self::Unfold, Self::Down, Self::Up].into_iter().find(|c| CHEVRON_ASSET + *c as u64 == *id)
     }
-    /// The old hub's drawing as an SVG: from the tail at (tail, 3.5) to the tip at (tip, 10) and back to (tail, 16.5).
+    /// The old hub's drawing as an SVG: from the tail at (tail, 3.5) to the tip at (tip, 10) and back to (tail, 16.5);
+    /// `Down` and `Up` are the same turned a quarter: the tail and tip on the vertical.
     fn svg(self) -> String {
         let (tip, tail) = match self { Self::Unfold | Self::Down => (13.25, 6.75), Self::Fold | Self::Up => (6.75, 13.25) };
         // the horizontal chevrons run from (tail, 3.5) through (tip, 10); the vertical ones are the same stroke with x and y swapped

@@ -145,7 +145,6 @@ Could not write the state file: {0}	Не вдалося записати фай�
 Counting…	Підрахунок…
 Create	Створити
 Create folder and start	Створити теку й почати
-Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide	Ctrl+Enter: надіслати в «{0}» · Ctrl+Shift+Enter: вставити · Esc: сховати
 Cut	Вирізати
 Dec {0}	{0} груд.
 Delegate runs ({0})	Запуски делегатів ({0})
@@ -179,7 +178,6 @@ Downloading rustam {0}… 0 %	Завантаження rustam {0}… 0 %
 Downloading rustam {0}… {1} %	Завантаження rustam {0}… {1} %
 Downloading {0}… {1} %	Завантаження {0}… {1} %
 Draft	Чернетка
-Draft for «{0}»	Чернетка для «{0}»
 Drag to change the height of the draft editor	Потягніть, щоб змінити висоту редактора чернетки
 Drop all {0} questions of this set without an answer	Відкинути всі питання набору ({0}) без відповіді
 Drop this question only, without an answer	Відкинути лише це питання, без відповіді
@@ -220,11 +218,9 @@ Go to the session that waits longest	Перейти до сесії, що чек
 Hide projects and sessions	Сховати проєкти та сесії
 Hide the chat	Сховати чат
 Hide the draft editor (Ctrl+Shift+D)	Сховати редактор чернетки (Ctrl+Shift+D)
-Hide the draft editor (Esc, Ctrl+Shift+D); the text stays	Сховати редактор чернетки (Esc, Ctrl+Shift+D); текст залишається
 Hide the questions	Сховати питання
 Hide the reports	Сховати звіти
 Hide {0} ({1} in this conversation)	Сховати: {0} ({1} у цій розмові)
-Hide ▾	Сховати ▾
 Hold Shift and drag to select its text.	Утримуйте Shift і тягніть, щоб позначити його текст.
 Icons	Значки
 Icon…	Значок…
@@ -318,8 +314,6 @@ Parent folder	Батьківська тека
 Parent folder does not exist	Батьківської теки не існує
 Paste	Вставити
 Paste an emoji and press Enter	Вставте емодзі й натисніть Enter
-Paste the draft into «{0}» and press Enter (Ctrl+Enter)	Вставити чернетку в «{0}» і натиснути Enter (Ctrl+Enter)
-Paste the draft into «{0}»'s input without sending it (Ctrl+Shift+Enter)	Вставити чернетку в поле введення «{0}» без надсилання (Ctrl+Shift+Enter)
 Path copied!	Шлях скопійовано!
 Pause	Призупинити
 Pin	Закріпити
@@ -392,13 +386,11 @@ Select a live session first	Спершу виберіть працюючу се�
 Select all	Виділити все
 Send	Надіслати
 Send all	Надіслати всі
-Send pastes the draft into «{0}» and presses Enter; Insert only pastes it	«Надіслати» вставить чернетку в «{0}» і натисне Enter; «Вставити» лише вставить її
 Send reference to current session	Надіслати посилання до поточної сесії
 Send the answer to the session (Ctrl+Enter)	Надіслати відповідь у сесію (Ctrl+Enter)
 Send the answer to this question only	Надіслати відповідь лише на це питання
 Send the answers to all {0} questions of this set (Ctrl+Enter)	Надіслати відповіді на всі питання набору, усього {0} (Ctrl+Enter)
 Send your cards to the session as one message (Ctrl+Enter)	Надіслати картки в сесію одним повідомленням (Ctrl+Enter)
-Sending to «{0}»…	Надсилання в «{0}»…
 Sending…	Надсилання…
 Sent to {0}	Надіслано до {0}
 Sep {0}	{0} вер.
@@ -510,8 +502,6 @@ Went back to rustam {0}	Повернення до rustam {0}
 What uses it	Що використовує
 What's new in {0}	Що нового в {0}
 Will create {0}	Буде створено: {0}
-Write a reply to «{0}» here	Напишіть відповідь для «{0}» тут
-Write your reply to «{0}» here. Enter makes a new line; Ctrl+Enter sends it; hold Space to dictate.	Напишіть відповідь для «{0}» тут. Enter — новий рядок; Ctrl+Enter — надіслати; утримуйте пробіл, щоб диктувати.
 You	Ви
 Your answer or comment	Ваша відповідь або коментар
 Your point or question	Ваш пункт або питання
@@ -660,12 +650,8 @@ your messages	ваші повідомлення
 {0}m {1}s	{0} хв {1} с
 {0}s	{0} с
 {0}{1} · pid {2}{3}	{0}{1} · pid {2}{3}
-«{0}» has ended: the draft stays here	«{0}» завершена: чернетка залишається тут
 «{0}» in {1}	«{0}» у {1}
-«{0}» is read-only: Resume it to send; the draft goes with it	«{0}» лише для читання: відновіть, щоб надіслати; чернетка перейде разом із нею
-«{0}» is starting: the draft goes with it; send when it is up	«{0}» запускається: чернетка перейде до неї; надіслати можна, коли вона запуститься
 «{0}» paused: rustam memory almost full · {1}	«{0}» призупинено: пам’ять rustam майже заповнена · {1}
-«{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	У полі введення «{0}» уже є текст: очистіть його для надсилання або вставте біля курсора (Ctrl+Shift+Enter)
 …{0} more	…ще {0}
 ↓ 1 new message	↓ 1 нове повідомлення
 ↓ {0} new messages	↓ Нових повідомлень: {0}
@@ -731,3 +717,12 @@ Show all ({0} more characters)	Показати все (ще символів: {
 Archive ({0})	Архів ({0})
 From closed tabs ({0})	Із закритих вкладок ({0})
 History ({0})	Історія ({0})
+Your draft goes here…	Тут буде ваша чернетка…
+Enter new line · Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate	Enter — новий рядок · Ctrl+Enter — надіслати · Ctrl+Shift+Enter — вставити · утримуйте пробіл для диктування
+Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert	Піде до «{0}» · Ctrl+Enter — надіслати · Ctrl+Shift+Enter — вставити
+Read-only: Resume it to send; the draft goes with it	Лише для читання: відновіть, щоб надіслати; чернетка перейде разом із нею
+Starting: the draft goes with it; send when it is up	Запускається: чернетка перейде до неї; надіслати можна, коли вона запуститься
+Ended: the draft stays here	Завершена: чернетка залишається тут
+The input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	У полі введення вже є текст: очистіть його для надсилання або вставте біля курсора (Ctrl+Shift+Enter)
+Paste the draft into the session and press Enter (Ctrl+Enter)	Вставити чернетку в сесію й натиснути Enter (Ctrl+Enter)
+Paste the draft into the session's input without Enter (Ctrl+Shift+Enter)	Вставити чернетку в поле введення сесії без Enter (Ctrl+Shift+Enter)
