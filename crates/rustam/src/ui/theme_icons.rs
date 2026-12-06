@@ -224,16 +224,14 @@ pub(super) fn recolour(pixmap: &mut Pixmap, color: [u8; 3]) {
 }
 
 /// The icons the old hub drew from its own files, not from the theme (`project_page.rs:129-133, 307`): Dolphin's folder
-/// (Breeze `places/22/folder.svg`, tinted with the text), the chain link of "Copy reference" (tinted), the nail of
+/// (Breeze `places/22/folder.svg`, tinted with the text), the nail of
 /// "Pin" (its own colours). Drawn from the window's bytes, never looked up; a `-symbolic` name takes the text colour.
 pub const FOLDER: &str = "rustam-folder-symbolic";
-pub const LINK: &str = "rustam-link-symbolic";
 pub const PIN: &str = "rustam-section-pinned";
-/// The microphone of the dictation button of a text field (`ask/voice.rs`), drawn as the chain link is.
+/// The microphone of the dictation button of a text field (`ask/voice.rs`), drawn as the folder is.
 pub const MIC: &str = "rustam-mic-symbolic";
-const OWN: [(&str, &[u8]); 4] = [
+const OWN: [(&str, &[u8]); 3] = [
     (FOLDER, include_bytes!("../../assets/icons/folder.svg")),
-    (LINK, include_bytes!("../../assets/icons/link.svg")),
     (MIC, include_bytes!("../../assets/icons/mic.svg")),
     (PIN, include_bytes!("../../assets/icons/section-pinned.png")),
 ];
@@ -264,7 +262,6 @@ fn style_picture_of(name: &str) -> Option<rustam_style::Picture> {
     use rustam_style::Picture;
     match name {
         FOLDER => Some(Picture::Folder),
-        LINK => Some(Picture::Link),
         PIN => Some(Picture::Pin),
         SECTION_OPEN => Some(Picture::SectionOpen),
         SECTION_CLOSED => Some(Picture::SectionClosed),
@@ -441,12 +438,10 @@ mod tests {
     fn the_old_hubs_own_icons_are_drawn_from_the_windows_bytes_and_never_looked_up() {
         let (roots, _, _dir) = roots("own");
         let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
-        for name in [FOLDER, LINK] {
-            let p = cache.picture(name, 20, 120, [10, 200, 30]).unwrap_or_else(|| panic!("{name} draws"));
-            // (Premultiplied: the colour of a pixel is exact only where it is nearly opaque.)
-            let solid: Vec<_> = p.pixels().iter().filter(|px| px.alpha() > 200).map(|px| px.demultiply()).collect();
-            assert!(!solid.is_empty() && solid.iter().all(|px| px.green().abs_diff(200) <= 3 && px.red().abs_diff(10) <= 3), "{name} takes the text colour");
-        }
+        let p = cache.picture(FOLDER, 20, 120, [10, 200, 30]).unwrap_or_else(|| panic!("{FOLDER} draws"));
+        // (Premultiplied: the colour of a pixel is exact only where it is nearly opaque.)
+        let solid: Vec<_> = p.pixels().iter().filter(|px| px.alpha() > 200).map(|px| px.demultiply()).collect();
+        assert!(!solid.is_empty() && solid.iter().all(|px| px.green().abs_diff(200) <= 3 && px.red().abs_diff(10) <= 3), "{FOLDER} takes the text colour");
         let pin = cache.picture(PIN, 31, 120, [10, 200, 30]).expect("the nail draws").clone();
         assert!(pin.pixels().iter().any(|px| px.alpha() > 0 && px.demultiply().green() != 200), "the nail keeps its own colours");
         assert_eq!(cache.reads(), 0, "no file is read and no theme is asked");

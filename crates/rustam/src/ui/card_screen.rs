@@ -95,12 +95,6 @@ mod tests {
         if node.key == rustam_tree::Key::from_text(name) { return Some(node); }
         node.children.iter().find_map(|c| find(c, name))
     }
-    fn row_with(card: Card) -> super::super::model::SessionRow {
-        let mut model = super::super::model::Model::sample();
-        let mut row = model.sessions.remove(model.sessions.len() - 1);
-        row.card = Some(card);
-        row
-    }
     fn state(width: i32) -> super::super::view::ViewState {
         super::super::view::ViewState { viewport: rustam_tree::SizePx { w: width, h: 900 }, scale120: 120, ..Default::default() }
     }
@@ -109,23 +103,22 @@ mod tests {
     fn dead_screen_card_has_caption_and_picture_of_its_size_and_without_a_screen_neither() {
         use super::super::{view::dead_card, widgets::fixed};
         let with = card(b"hi");
-        let row = row_with(with.clone());
         let shown = Shown { w: 640, h: 384, source: ImageSource::Raster(SCREEN_ASSET) };
-        let node = dead_card(&with, &row, Some(&shown), &state(1400));
+        let node = dead_card(&with, Some(&shown), &state(1400));
         assert!(find(&node, "dead-screen-caption").is_some());
         let picture = find(&node, "dead-screen").expect("the picture node");
         assert!(picture.size.w == fixed(640.0) && picture.size.h == fixed(384.0), "natural size");
         assert!(find(&node, "dead-scroll").is_some(), "the card scrolls");
         // Narrow room: scaled down to the width the card has, aspect kept.
-        let narrow = dead_card(&with, &row, Some(&shown), &state(700));
+        let narrow = dead_card(&with, Some(&shown), &state(700));
         let picture = find(&narrow, "dead-screen").unwrap();
         let room = state(700).work_width_px() as f32 - 52.0 - 18.0;
         assert!(picture.size.w == fixed(room) && picture.size.h == fixed((384.0 * room / 640.0).round()), "scaled to the room");
         // No screen on the card, or no picture made: as before.
         let bare = Card { screen: None, ..with.clone() };
-        for node in [dead_card(&bare, &row, Some(&shown), &state(1400)), dead_card(&with, &row, None, &state(1400))] {
+        for node in [dead_card(&bare, Some(&shown), &state(1400)), dead_card(&with, None, &state(1400))] {
             assert!(find(&node, "dead-screen-caption").is_none() && find(&node, "dead-screen").is_none() && find(&node, "dead-scroll").is_none());
-            assert!(find(&node, "resume-tab").is_some());
+            assert!(find(&node, "dead-title").is_some(), "the card keeps its words");
         }
     }
 
@@ -144,9 +137,8 @@ mod tests {
         }
         let (look, mut held) = (Look::default(), CardScreen::default());
         let (first, second) = (card(b"hi"), card(b"other"));
-        let row = row_with(first.clone());
         let laid_with = |shown: &Shown| {
-            let node = dead_card(&first, &row, Some(shown), &state(1400));
+            let node = dead_card(&first, Some(shown), &state(1400));
             let laid = rustam_tree::layout(&node, rustam_tree::SizePx { w: 1400, h: 900 }, 120, &Letters, &rustam_tree::ScrollOffsets::new());
             (node, laid)
         };

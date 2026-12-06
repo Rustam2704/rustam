@@ -622,7 +622,9 @@ impl Questions {
                 if !question.images.is_empty() { node.children.push(super::gallery::strip(images_key(id, q), &question.images.iter().map(PathBuf::from).collect::<Vec<_>>(), gallery)); }
                 if let Some(details) = question.details.as_deref().filter(|d| !d.trim().is_empty()) {
                     let mut toggle = click_row(details_key(id, q));
-                    toggle.children.push(text(details_key(id, q).child_text("label"), if card.details { tr("▾ Details") } else { tr("▸ Details") }, rustam_style::Role::Accent.color(), 12.0, false));
+                    toggle.flex.align = Align::Center;
+                    toggle.children.push(super::widgets::fold_chevron(details_key(id, q).child_text("chevron"), card.details, 12.0, rustam_style::Role::Accent.color()));
+                    toggle.children.push(text(details_key(id, q).child_text("label"), tr("Details"), rustam_style::Role::Accent.color(), 12.0, false));
                     ring(&mut toggle, focus == Some(Spot::Details(k, q)));
                     node.children.push(toggle);
                     if card.details { node.children.push(wrapped(details_key(id, q).child_text("text"), details, rustam_style::Role::TextMuted.color(), 12.0)); }
@@ -1889,6 +1891,19 @@ mod tests {
         }
     }
     fn laid(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some() }
+    /// The drawn chevron under `key` (an image leaf with the chevron's source, under the control's own key) and every
+    /// text leaf under the control, which must carry no triangle glyph.
+    fn chevron_and_texts(r: &Rig, control: Key, chevron_key: Key) -> (Option<super::super::icons::Chevron>, Vec<String>) {
+        fn texts(n: &Node, out: &mut Vec<String>) {
+            if let Kind::Leaf(Leaf::Text(spec)) = &n.kind { out.push(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+            for c in &n.children { texts(c, out); }
+        }
+        let kind = match node(r, chevron_key).map(|n| &n.kind) { Some(Kind::Leaf(Leaf::Image(spec))) => super::super::icons::Chevron::of(&spec.source), _ => None };
+        let mut out = Vec::new();
+        texts(node(r, control).expect("the control is in the tree"), &mut out);
+        assert!(out.iter().all(|t| !t.contains(['▸', '▾', '▴', '◂', '▼', '▶', '▲', '◀'])), "a triangle glyph in {out:?}");
+        (kind, out)
+    }
     fn accept(r: &mut Rig, session: &str) {
         let id = r.ui.questions.list(session)[0].sending.map(|(id, _)| id).expect("waits for the session's answer");
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted(session.into(), rustam_proto::Pasted { id, refused: None }), &mut r.cx);
@@ -2997,6 +3012,41 @@ mod tests {
         let before = sent.borrow().len();
         click(&mut r, send);
         assert_eq!(sent.borrow().len(), before, "nothing is sent");
+    }
+    /// «Details» of a question marks its fold with a drawn chevron beside a text that is only the word: folded `>`, open `v`.
+    #[test]
+    fn the_details_of_a_question_show_a_drawn_chevron_and_no_glyph() {
+        use super::super::icons::Chevron;
+        let (mut r, root, _) = window("ask-details-chevron");
+        let id = ask(&mut r, &root, "s1", &input());
+        let (toggle, chevron) = (details_key(&id, 0), details_key(&id, 0).child_text("chevron"));
+        let (kind, texts) = chevron_and_texts(&r, toggle, chevron);
+        assert_eq!(kind, Some(Chevron::Unfold), "folded: the chevron to the end");
+        assert_eq!(texts, ["Details"], "the text is the word alone");
+        click(&mut r, toggle);
+        let (kind, texts) = chevron_and_texts(&r, toggle, chevron);
+        assert_eq!(kind, Some(Chevron::Down), "open: the chevron down");
+        assert_eq!(texts, ["Details"]);
+    }
+
+    /// «History» of the reader's panel: the same two states.
+    #[test]
+    fn the_history_band_shows_a_drawn_chevron_and_no_glyph() {
+        use super::super::icons::Chevron;
+        let (mut r, root, _) = reader_window("kept-chevron");
+        let id = ask_in(&mut r, &root, "s1", "c-read", &input());
+        click(&mut r, send_key(&id));
+        accept(&mut r, "s1");
+        open_reader(&mut r, 7);
+        click(&mut r, button_key());
+        let (band, chevron) = (kept::band_key(), kept::band_key().child_text("chevron"));
+        let (kind, texts) = chevron_and_texts(&r, band, chevron);
+        assert_eq!(kind, Some(Chevron::Unfold), "folded: the chevron to the end");
+        assert_eq!(texts, ["History (1)"]);
+        click(&mut r, band);
+        let (kind, texts) = chevron_and_texts(&r, band, chevron);
+        assert_eq!(kind, Some(Chevron::Down), "open: the chevron down");
+        assert_eq!(texts, ["History (1)"]);
     }
     fn kept_send_key(_: &Rig, session: &str, id: &str) -> Key { Key::from_text("ask-kept").child_text(session).child_text(id).child_text("send") }
 

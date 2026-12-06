@@ -99,7 +99,7 @@ use self::columns::Column;
 use self::painter::{CanvasPainter, app_rect, tree_rect};
 use self::text::{LaidTexts, MeasureCache, TextMeasure};
 use self::reader::READER_TOOLS;
-use self::view::{DROP_TAB, FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, READER_SCROLL, RESUME_TAB, ViewState, background_key, TERM_VIEW, selected_reader, session_key, view_with};
+use self::view::{FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, READER_SCROLL, ViewState, background_key, TERM_VIEW, selected_reader, session_key, view_with};
 
 #[derive(Default)]
 pub struct UiStats {
@@ -188,14 +188,14 @@ const CLICK_OWNERS: [ClickOwner; 26] = [
 ];
 /// The window's own buttons with a fixed key (as `bar::Act::from_key`); what each does is `Ui::click_fixed`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Fixed { ReaderTools, Overview, FoldProjects, FoldSessions, NewSession, NewProject, ForeignShow, ForeignMonitor, ForeignRead, ResumeTab, DropTab, ReadTab, RegistryAside }
+enum Fixed { ReaderTools, Overview, FoldProjects, FoldSessions, NewSession, NewProject, ForeignShow, ForeignMonitor, ForeignRead, RegistryAside }
 impl Fixed {
-    const ALL: [Fixed; 13] = [Fixed::ReaderTools, Fixed::Overview, Fixed::FoldProjects, Fixed::FoldSessions, Fixed::NewSession, Fixed::NewProject, Fixed::ForeignShow, Fixed::ForeignMonitor, Fixed::ForeignRead, Fixed::ResumeTab, Fixed::DropTab, Fixed::ReadTab, Fixed::RegistryAside];
+    const ALL: [Fixed; 10] = [Fixed::ReaderTools, Fixed::Overview, Fixed::FoldProjects, Fixed::FoldSessions, Fixed::NewSession, Fixed::NewProject, Fixed::ForeignShow, Fixed::ForeignMonitor, Fixed::ForeignRead, Fixed::RegistryAside];
     fn name(self) -> &'static str {
         match self {
             Fixed::ReaderTools => READER_TOOLS, Fixed::Overview => "overview", Fixed::FoldProjects => "fold-projects", Fixed::FoldSessions => "fold-sessions",
             Fixed::NewSession => "new-session", Fixed::NewProject => "new-project", Fixed::ForeignShow => FOREIGN_SHOW, Fixed::ForeignMonitor => FOREIGN_MONITOR,
-            Fixed::ForeignRead => FOREIGN_READ, Fixed::ResumeTab => RESUME_TAB, Fixed::DropTab => DROP_TAB, Fixed::ReadTab => view::READ_TAB,
+            Fixed::ForeignRead => FOREIGN_READ,
             Fixed::RegistryAside => view::REGISTRY_ASIDE,
         }
     }
@@ -256,9 +256,6 @@ impl Ui {
             Fixed::ForeignShow => self.foreign_show(),
             Fixed::ForeignMonitor => self.foreign_monitor(),
             Fixed::ForeignRead => self.foreign_read(cx),
-            Fixed::ResumeTab => self.resume_tab(cx),
-            Fixed::DropTab => self.drop_tab(cx),
-            Fixed::ReadTab => self.read_tab(cx),
             Fixed::RegistryAside => self.ask_set_aside(cx),
         }
     }
@@ -415,6 +412,9 @@ pub struct Ui {
     /// This window gives the work slice its memory budget: it is the main window on the real folders (the one that
     /// holds the hub's name on the bus), never `--sample`, a test window or a copy. Given once, by `live_data`.
     limits_live: bool,
+    /// The settings page while the question of "New style…" stands in its place: it comes back with what was pending
+    /// (`Ui::reopen_settings`); a page opened from the menu drops it.
+    settings_parked: Option<Box<settings_dialog::Page>>,
     /// What the budget the main window gives waits for: the first load of `config.toml` and the sessions' bus.
     budget_inputs: settings_dialog::BudgetInputs,
     /// What the window asked of the work slice (the budget it gave, or `None`: only watched), for the tests.
@@ -476,7 +476,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), folder_swipe: folders::Swipe::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), notices: notices::Notices::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, budget_inputs: Default::default(), #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), close_all: close_all::CloseAll::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default(), style_owner: style_owner::Owner::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), folder_swipe: folders::Swipe::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, keys_left: None, layer_open: false, layer_back: Holder::Window, layer_touched: false, layer_key: None, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), env: commands::process_env(), attaching: Default::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), notices: notices::Notices::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), chat: chat::Chat::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, alerts: permission::Alerts::default(), alerts_wanted: false, alert_shows: permission::Shows::default(), tray: None, account: account::Strip::sample(), update: update::Update::default(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, settings_parked: None, budget_inputs: Default::default(), #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), close_all: close_all::CloseAll::default(), pastes: paste::Askers::default(), drafts: draft::Drafts::default(), style_owner: style_owner::Owner::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -638,7 +638,7 @@ impl Ui {
                 pane.set_open_at_line(self.settings.open_at_line.clone());
                 // The tab of a start on its way: the node waits for its session (`Pane::hold`, released on `Added`).
                 if self.link.starting() == Some(session.as_str()) { pane.hold(); }
-                // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
+                // The window's bar says that the program exited ("name · exited with code N", `bar::live_bar`).
                 pane.set_end_shown_outside(true);
                 if let Some(handle) = &self.handle { pane.give_loop(handle); }
                 self.selected_live(&session);
@@ -667,11 +667,11 @@ impl Ui {
         let (Some(_), Some(item)) = (&self.pane, self.laid.get(TERM_VIEW)) else { return false };
         let (r, p) = (item.rect, self.point(x, y));
         let inside = |r: RectPx| p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom();
-        // What is painted over the terminal takes the pointer for its buttons: the strip "Session ended" over its bottom,
-        // and the toast, which stands over the bottom of the work area — the terminal's own place when a tab is shown.
+        // What is painted over the terminal takes the pointer for its buttons: the toast, which stands over the bottom of
+        // the work area — the terminal's own place when a tab is shown.
         // In a narrow window the fold lays more over it (`fold.rs`): the list of the bar's «⋯», the right panel, the
         // columns the handle opened.
-        let over = [bar::ended_key(), toast::toast_key(), draft::panel_key(), bar::more_branch_key(), ask::panel_key(), report::panel_key(), chat::panel_key(), fold::columns_over_key()];
+        let over = [toast::toast_key(), draft::panel_key(), bar::more_branch_key(), ask::panel_key(), report::panel_key(), chat::panel_key(), fold::columns_over_key()];
         inside(r) && !over.into_iter().any(|key| self.laid.get(key).is_some_and(|item| inside(item.rect)))
     }
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
@@ -717,20 +717,17 @@ impl Ui {
         tree
     }
     /// The work area of the last layout: the node of the page shown there — an overview's "work-panel", a conversation's
-    /// "reader", a tab's "work-column" (its bar over its terminal, or the strip "Session ended" under it), a bare terminal,
+    /// "reader", a tab's "work-column" (its bar over its terminal), a bare terminal,
     /// a dormant tab's or a foreign conversation's card; the whole window before there is one.
     fn work_rect(&self, laid: &Laid) -> RectPx {
         ["work-panel", "reader", "work-column", "dead-card", "foreign-card"].into_iter().map(Key::from_text).chain([TERM_VIEW]).find_map(|page| laid.get(page))
             .map_or(RectPx { x: 0, y: 0, w: self.state.viewport.w, h: self.state.viewport.h }, |i| i.rect)
     }
     /// The composer is part of the work panel; its laid top edge is the toast's lower boundary on reader pages. On a tab
-    /// whose program ended, the strip "Session ended" over the terminal's bottom is that boundary: the toast stands above
-    /// it and leaves its Resume and Close free.
+    /// whose program ended there is no such boundary: the last screen has the work area to its bottom.
     fn toast_work_rect(&self, laid: &Laid) -> RectPx {
         let mut work = self.work_rect(laid);
-        for below in [Key::from_text("reader-composer"), bar::ended_key()] {
-            if let Some(item) = laid.get(below) { work.h = work.h.min((item.rect.y - work.y).max(0)); }
-        }
+        if let Some(item) = laid.get(Key::from_text("reader-composer")) { work.h = work.h.min((item.rect.y - work.y).max(0)); }
         work
     }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
@@ -1768,13 +1765,14 @@ mod tests {
         for message in [Message::Welcome(welcome), Message::SnapshotEnd, Message::ProgramState(exited.clone()), Message::Closing] {
             ui.pane.as_mut().unwrap().pane.test_receive(message, &mut cx);
         }
-        assert!(ui.laid.get(bar::ended_key()).is_none());
+        assert!(ui.laid.get(bar::Tool::Resume.key()).is_none());
         crate::app::Content::wake(&mut ui, &mut cx);
         assert_eq!(row(&ui).own.unwrap().state, Some(exited));
         assert_eq!(row(&ui).subtitle, data::ENDED);
-        assert!(ui.laid.get(bar::ended_key()).is_some(), "the strip stands over the last screen");
+        let (resume, name) = (ui.laid.get(bar::Tool::Resume.key()).expect("Resume stands in the bar").rect, ui.laid.get(Key::from_text("bar-name")).unwrap().rect);
+        assert!(resume.right() <= name.x, "Resume is the bar's first node, before the name");
     }
-    /// The tab of the sample's session after its program ended: the strip "Session ended" over its last screen.
+    /// The tab of the sample's session after its program ended: its last screen under the bar with Resume and Remove.
     fn ended_tab() -> (Ui, Cx) {
         use rustam_proto::{ProgramState, frame::Message};
         let (mut ui, _, mut cx) = fresh();
@@ -1786,22 +1784,21 @@ mod tests {
             ui.pane.as_mut().unwrap().pane.test_receive(message, &mut cx);
         }
         crate::app::Content::wake(&mut ui, &mut cx);
-        assert!(ui.laid.get(bar::ended_key()).is_some());
+        assert!(ui.laid.get(bar::Tool::Resume.key()).is_some());
         (ui, cx)
     }
     fn toast_with_button(ui: &mut Ui, cx: &mut Cx) {
         ui.toast_button_with("Moved to Archive", false, Some(toast::ToastButton { label: "Undo".into(), action: Box::new(|_, _| {}) }), cx);
     }
-    /// A toast on a tab whose program ended stands above the strip "Session ended": its Resume and Close stay free.
+    /// A toast on a tab whose program ended stands over the bottom of the last screen, which has the work area to its bottom.
     #[test]
-    fn a_toast_stands_above_the_strip_session_ended() {
+    fn a_toast_stands_over_the_last_screen_of_an_ended_program() {
         let (mut ui, mut cx) = ended_tab();
         toast_with_button(&mut ui, &mut cx);
-        let strip = ui.laid.get(bar::ended_key()).unwrap().rect;
         let shown = ui.laid.get(toast::toast_key()).unwrap().rect;
-        assert!(shown.bottom() <= strip.y, "{shown:?} covers the strip {strip:?}");
-        let term = ui.laid.get(TERM_VIEW).unwrap().rect;
-        assert!(shown.y >= term.y, "and stays over the terminal {term:?}: {shown:?}");
+        let (term, work) = (ui.laid.get(TERM_VIEW).unwrap().rect, ui.laid.get(Key::from_text("work-column")).unwrap().rect);
+        assert_eq!(term.bottom(), work.bottom(), "no room kept under the last screen");
+        assert!(shown.y >= term.y && shown.bottom() <= term.bottom(), "the toast stays over the terminal {term:?}: {shown:?}");
     }
     /// The pointer stands still over the terminal and a toast comes up under it: its button is lit at once, before any
     /// move (the layout that brought it lights what lies under the pointer's last place).

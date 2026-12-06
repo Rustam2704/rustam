@@ -4,7 +4,7 @@ use super::model::{Card, Model, SessionRow, Status};
 use super::data::stable_id;
 use crate::i18n::{tr, trf};
 use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
-use super::widgets::{ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, rail_badge, rail_letters, row_item, section_band, text, text_button, vscroll, with_badge, with_mark};
+use super::widgets::{ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, rail_badge, rail_letters, row_item, section_band, fold_chevron, text, text_button, vscroll, with_badge, with_mark};
 
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
@@ -392,9 +392,10 @@ fn archived_header(key: Key, count: usize, open: bool) -> Node {
     n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::ProjectHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, tooltip: Some(tr("Archived").into_owned()), ..Behave::default() };
     n.children.push(super::theme_icons::symbol(key.child_text("icon"), "package-x-generic-symbolic", "", rustam_style::Role::TextMuted.color()));
-    let mut label = text(key.child_text("label"), format!("{count} {}", if open { "▾" } else { "▸" }), rustam_style::Role::TextMuted.color(), 13.0, false);
+    let mut label = text(key.child_text("label"), count.to_string(), rustam_style::Role::TextMuted.color(), 13.0, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for span in &mut spec.spans { span.weight = 700; } }
     n.children.push(label);
+    n.children.push(fold_chevron(key.child_text("chevron"), open, 13.0, rustam_style::Role::TextMuted.color()));
     n
 }
 /// The rail of the session column: the list's own entries in the same order and heights (the old hub's rail is the
@@ -589,8 +590,10 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     out.push((HEAD_H,sessions_band()));
     if state.sessions_open { out.extend(saved.into_iter().map(|s| ticked(row(s), s.id))); }
     if state.sessions_open && !delegates.is_empty() {
-        let label = trf("{0} Delegate runs ({1})", &[&if state.delegates_open { "▾" } else { "▸" }, &delegates.len()]);
+        let label = trf("Delegate runs ({0})", &[&delegates.len()]);
         let mut fold = plain_row(delegates_key(), &label, None);
+        fold.flex.gap = 6.0;
+        fold.children.insert(0, fold_chevron(delegates_key().child_text("chevron"), state.delegates_open, 13.0, rustam_style::Role::Text.color()));
         fold.size.h = fixed(SESSION_ROW_H);
         out.push((SESSION_ROW_H, fold));
         if state.delegates_open { out.extend(delegates.into_iter().map(|s| ticked(row(s), s.id))); }
@@ -707,18 +710,14 @@ pub fn selected_card<'a>(model: &'a Model, state: &ViewState) -> Option<&'a Card
     let id = state.selected_session?;
     model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)?.card.as_ref()
 }
-pub const RESUME_TAB: &str = "resume-tab";
-pub const READ_TAB: &str = "read-tab";
-pub const DROP_TAB: &str = "drop-tab";
-/// The card of a tab without a session (the old hub's dormant card): its title, what is known of it, and "Resume session",
-/// "Read transcript" (the reader of the row's transcript, when there is one) and "Discard".
-/// Under the buttons, the last screen of the program (`screen`: the picture's size in device pixels, when the card has one and
+/// The card of a tab without a session (the old hub's dormant card): its title and what is known of it. Its buttons are the
+/// bar's (`bar::card_column`): "Resume", the icon that reads the transcript, "Remove".
+/// Under the words, the last screen of the program (`screen`: the picture's size in device pixels, when the card has one and
 /// it was made): its caption and the picture at its size, scaled down to the card's width when wider; the card then scrolls.
-pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<&super::card_screen::Shown>, state: &ViewState) -> Node {
+pub(super) fn dead_card(card: &Card, screen: Option<&super::card_screen::Shown>, state: &ViewState) -> Node {
     let mut work_panel = panel(Key::from_text("dead-card"), None, Vec::new());
     work_panel.style.fill.as_mut().unwrap().normal = rustam_style::Role::WorkGround.color();
     work_panel.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
-    // The buttons keep their width (the column would stretch them across the work area).
     work_panel.flex.gap = 6.0; work_panel.flex.align = Align::Start;
     let screen = screen.filter(|_| card.screen.is_some());
     let mut body = Node::new(Key::from_text("dead-body"), Kind::Col);
@@ -728,13 +727,6 @@ pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<&super::ca
     for (i, line) in card.lines.iter().enumerate() {
         work.children.push(text(Key::from_text("dead-line").child_number(i as u64), line.as_str(), rustam_style::Role::TextMuted.color(), 13.0, true));
     }
-    let mut resume = text_button(Key::from_text(RESUME_TAB), &tr("Resume session"));
-    if card.no_id { resume.behave.tooltip = Some(tr("No conversation id was recorded for this tab").into_owned()); }
-    work.children.push(if card.can_resume { resume } else { dimmed(resume) });
-    let mut read = text_button(Key::from_text(READ_TAB), &tr("Read transcript"));
-    if row.transcript.is_none() { read.behave.tooltip = Some(tr("No transcript was found for this tab").into_owned()); }
-    work.children.push(if row.transcript.is_some() { read } else { dimmed(read) });
-    work.children.push(text_button(Key::from_text(DROP_TAB), &tr("Discard")));
     let Some(super::card_screen::Shown { w, h, source }) = screen.cloned() else { work_panel.children = body.children; return work_panel };
     body.children.push(text(Key::from_text("dead-screen-caption"), tr("Last screen"), rustam_style::Role::TextMuted.color(), 13.0, true));
     // The room the picture has: the work area less the card's padding and the frame's (device pixels).
@@ -970,9 +962,9 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
         // The terminal takes the whole work area, with no panel padding.
         let mut term = Node::new(TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: stable_id(id) })));
         term.size.w = fill(); term.size.h = fill();
-        // A live rustam session has its bar over the terminal; a held last screen has the strip "Session ended" over it.
+        // A live rustam session has its bar over the terminal, so has a held last screen (its bar is a dead tab's).
         let work = match (selected_row(model, state), &state.held) {
-            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume, std::mem::take(&mut chrome.ask_button), fit),
+            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, &bar::Resume::held(held.can_resume), std::mem::take(&mut chrome.ask_button), fit),
             (Some(row), _) => super::memory::with_strip(bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button), fit),
                 row.terminal.as_ref().and_then(|_| state.memory.panel(|id| model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).map(|s| s.name.clone())))),
             (None, _) => term,
@@ -991,7 +983,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     }
     if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) {
         // The card's bar is an ended tab's: «Reports» while its session has reports, with their panel right of it.
-        let card = bar::card_column(row, dead_card(card, row, chrome.card_screen.as_ref(), state), std::mem::take(&mut chrome.ask_button), fit);
+        let card = bar::card_column(row, dead_card(card, chrome.card_screen.as_ref(), state), &bar::Resume::card(card), std::mem::take(&mut chrome.ask_button), fit);
         root.children.push(columns_over(over(card, &mut chrome.ask)));
         beside(&mut root, &mut chrome.ask);
         return root;
@@ -1170,6 +1162,21 @@ pub(super) mod delegate_tests {
         assert!(ink(&left, 7, 10) > 128 && ink(&left, 13, 10) == 0, "<");
         assert!(ink(&right, 13, 10) > 128 && ink(&right, 7, 10) == 0, ">");
     }
+    /// No text of the window's tree on the sample model is a triangle or arrow-head of the font: the folds are drawn
+    /// chevrons. The draft panel's strip is left out: draft.rs is another task's.
+    #[test]
+    fn no_text_of_the_window_is_a_font_triangle() {
+        fn glyphs(node: &Node, out: &mut Vec<String>) {
+            if let Kind::Leaf(Leaf::Text(spec)) = &node.kind { for s in &spec.spans { if s.text.contains(['▸', '▾', '▴', '◂', '▼', '▶', '▲', '◀']) { out.push(s.text.clone()); } } }
+            for child in &node.children { glyphs(child, out); }
+        }
+        let model = Model::sample();
+        for state in [ViewState::default(), ViewState { collapsed: [false; 4], sessions_open: true, delegates_open: true, ..ViewState::default() }] {
+            let mut found = Vec::new();
+            glyphs(&view(&model, &state), &mut found);
+            assert!(found.is_empty(), "font triangles left: {found:?}");
+        }
+    }
     /// The rail of the projects scrolls without a bar (the old hub's `External` policy); the full list keeps its bar.
     #[test]
     fn the_project_rail_has_no_scroll_bar() {
@@ -1248,9 +1255,17 @@ pub(super) mod delegate_tests {
         let (height, head) = full.iter().find(|(_, n)| n.key == key).unwrap();
         assert_eq!((*height, head.behave.tooltip.as_deref()), (ARCHIVED_H, Some("Archived")));
         let words = head.children.iter().find_map(|c| match &c.kind { Kind::Leaf(Leaf::Text(spec)) => Some(spec.spans[0].text.clone()), _ => None });
-        assert_eq!(words.as_deref(), Some("2 ▾"));
+        assert_eq!(words.as_deref(), Some("2"), "the count alone: the fold's sign is drawn, not a letter");
+        assert_eq!(chevron_in(head), Some(crate::ui::icons::Chevron::Down), "open: the chevron down, after the count");
+        assert!(matches!(head.children.last().map(|c| &c.kind), Some(Kind::Leaf(Leaf::Image(_)))), "at the end of the row");
+        let folded = section_entries(&model, &ViewState { collapsed: [false, false, false, true], ..ViewState::default() }, &crate::ui::reorder::Lane::default());
+        assert_eq!(chevron_in(&folded.iter().find(|(_, n)| n.key == key).unwrap().1), Some(crate::ui::icons::Chevron::Unfold), "folded: the chevron to the end");
         let rail = project_rail_entries(&model, &state);
         assert!(!rail.iter().any(|(_, n)| n.key == key || n.key == project_key(model.projects[3].id)), "no archived band or row in the rail");
+    }
+    /// The kind of the drawn chevron among the children of `node`.
+    fn chevron_in(node: &Node) -> Option<crate::ui::icons::Chevron> {
+        node.children.iter().find_map(|c| match &c.kind { Kind::Leaf(Leaf::Image(spec)) => crate::ui::icons::Chevron::of(&spec.source), _ => None })
     }
     /// The picture of the band `key` in `entries`, by its theme name.
     fn band_picture(entries: &[(f32, Node)], key: Key) -> Option<String> {
@@ -1435,11 +1450,14 @@ pub(super) mod delegate_tests {
         assert!(at(session_key(100)).is_none() && at(session_key(101)).is_none(), "folded: the saved runs are not listed");
         assert!(at(session_key(102)).unwrap() < at(Key::from_text("sessions-header")).unwrap(), "the open run stands with the open rows");
         assert!(at(session_key(12)).unwrap() < at(delegates_key()).unwrap(), "the fold comes after the saved conversations");
-        assert_eq!(label(&entries, delegates_key()).as_deref(), Some("▸ Delegate runs (2)"), "N counts the saved runs");
+        assert_eq!(label(&entries, delegates_key()).as_deref(), Some("Delegate runs (2)"), "N counts the saved runs");
+        let sign = |entries: &[(f32, Node)]| entries.iter().map(|(_, n)| n).find(|n| n.key == delegates_key()).and_then(chevron_in);
+        assert_eq!(sign(&entries), Some(crate::ui::icons::Chevron::Unfold), "folded: the chevron to the end, before the words");
         let open = ViewState { delegates_open: true, sessions_open: true, ..ViewState::default() };
         let entries = session_entries(&model, &open, &lane);
         let ks = keys(&entries);
-        assert_eq!(label(&entries, delegates_key()).as_deref(), Some("▾ Delegate runs (2)"));
+        assert_eq!(label(&entries, delegates_key()).as_deref(), Some("Delegate runs (2)"));
+        assert_eq!(sign(&entries), Some(crate::ui::icons::Chevron::Down), "open: the chevron down");
         let fold = ks.iter().position(|k| *k == delegates_key()).unwrap();
         assert_eq!(&ks[fold + 1..fold + 3], &[session_key(100), session_key(101)], "open: the runs follow the fold");
         // No saved run: no fold. The sample (no delegates) and another project.

@@ -24,7 +24,7 @@ use super::fold::{BarFit, BarLadder};
 use super::data::{own_words, program_words};
 use crate::i18n::{tr, tr_key, trf};
 use super::menu::{self, Target};
-use super::model::{OwnState, SessionRow};
+use super::model::{Card, OwnState, SessionRow};
 use super::view::{dimmed, selected_terminal};
 use super::widgets::{fill, fixed, icon_button, text, text_button};
 use crate::app::Cx;
@@ -48,40 +48,40 @@ impl Act {
 /// The "Stop" button of one process of the list.
 pub fn stop_key(pid: u32) -> Key { Key::from_text("bar-stop").child_number(u64::from(pid)) }
 
-/// The icon buttons of the bar (the old hub's `sessions.rs:840-853`) and the two buttons of the strip "Session ended"
-/// (`terminal.rs:244-259`). The icon buttons run the acts of the row's menu (`menu::Act`), not copies of them.
+/// The icon buttons of the bar (the old hub's `sessions.rs:840-853`) and its "Resume" (the first button of the bar of a
+/// session that does not run). The icon buttons run the acts of the row's menu (`menu::Act`), not copies of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool { CopyReference, Read, ShowLocation, Rename, EndedResume, EndedClose }
+pub enum Tool { CopyReference, Read, ShowLocation, Rename, Resume }
 impl Tool {
-    const ALL: [Tool; 6] = [Tool::CopyReference, Tool::Read, Tool::ShowLocation, Tool::Rename, Tool::EndedResume, Tool::EndedClose];
+    const ALL: [Tool; 5] = [Tool::CopyReference, Tool::Read, Tool::ShowLocation, Tool::Rename, Tool::Resume];
     pub const ICONS: [Tool; 4] = [Tool::CopyReference, Tool::Read, Tool::ShowLocation, Tool::Rename];
     /// The name of the key and of the script step `bar <name>`.
     pub fn name(self) -> &'static str {
-        match self { Tool::CopyReference => "copy-reference", Tool::Read => "read", Tool::ShowLocation => "show-location", Tool::Rename => "rename", Tool::EndedResume => "ended-resume", Tool::EndedClose => "ended-close" }
+        match self { Tool::CopyReference => "copy-reference", Tool::Read => "read", Tool::ShowLocation => "show-location", Tool::Rename => "rename", Tool::Resume => "resume" }
     }
     pub fn from_name(name: &str) -> Option<Tool> { Tool::ALL.into_iter().find(|t| t.name() == name) }
     pub fn key(self) -> Key { Key::from_text("bar-tool").child_text(self.name()) }
     fn from_key(key: Key) -> Option<Tool> { Tool::ALL.into_iter().find(|t| t.key() == key) }
-    /// The tooltip of an icon button, the label of a strip button.
+    /// The tooltip of an icon button, the label of "Resume".
     fn text(self) -> &'static str {
-        match self { Tool::CopyReference => tr_key("Copy reference"), Tool::Read => tr_key("Read transcript"), Tool::ShowLocation => tr_key("Show location"), Tool::Rename => tr_key("Rename…"), Tool::EndedResume => tr_key("Resume"), Tool::EndedClose => tr_key("Close") }
+        match self { Tool::CopyReference => tr_key("Copy reference"), Tool::Read => tr_key("Read transcript"), Tool::ShowLocation => tr_key("Show location"), Tool::Rename => tr_key("Rename…"), Tool::Resume => tr_key("Resume") }
     }
     /// What stands in for the old hub's symbolic icon where no icon theme has it: a glyph of the bar's font.
     fn glyph(self) -> &'static str {
-        match self { Tool::CopyReference => "❐", Tool::Read => "☰", Tool::ShowLocation => "⌂", Tool::Rename => "✎", Tool::EndedResume | Tool::EndedClose => "" }
+        match self { Tool::CopyReference => "❐", Tool::Read => "☰", Tool::ShowLocation => "⌂", Tool::Rename => "✎", Tool::Resume => "" }
     }
     /// The old hub's icon of the button (`sessions.rs:840-843`), drawn from the icon theme (`theme_icons.rs`); the glyph
     /// stands in where no theme has it.
     fn icon(self) -> &'static str {
-        match self { Tool::CopyReference => "edit-copy-symbolic", Tool::Read => "text-x-generic-symbolic", Tool::ShowLocation => "folder-open-symbolic", Tool::Rename => "document-edit-symbolic", Tool::EndedResume | Tool::EndedClose => "" }
+        match self { Tool::CopyReference => "edit-copy-symbolic", Tool::Read => "text-x-generic-symbolic", Tool::ShowLocation => "folder-open-symbolic", Tool::Rename => "document-edit-symbolic", Tool::Resume => "" }
     }
     /// The menu act an icon button runs.
     fn act(self) -> Option<menu::Act> {
-        match self { Tool::CopyReference => Some(menu::Act::CopyReference), Tool::Read => Some(menu::Act::Read), Tool::ShowLocation => Some(menu::Act::ShowLocation), Tool::Rename => Some(menu::Act::Rename), Tool::EndedResume | Tool::EndedClose => None }
+        match self { Tool::CopyReference => Some(menu::Act::CopyReference), Tool::Read => Some(menu::Act::Read), Tool::ShowLocation => Some(menu::Act::ShowLocation), Tool::Rename => Some(menu::Act::Rename), Tool::Resume => None }
     }
     /// The icon button works for this row by the rules of the same items of the session menu.
     fn works(self, row: &SessionRow) -> bool {
-        match self { Tool::CopyReference => row.claude.is_some(), Tool::Read | Tool::ShowLocation => row.transcript.is_some(), Tool::Rename => true, Tool::EndedResume | Tool::EndedClose => false }
+        match self { Tool::CopyReference => row.claude.is_some(), Tool::Read | Tool::ShowLocation => row.transcript.is_some(), Tool::Rename => true, Tool::Resume => false }
     }
 }
 fn tool_button(tool: Tool, row: &SessionRow) -> Node {
@@ -99,64 +99,43 @@ fn off_reason(tool: Tool) -> Option<&'static str> {
     match tool {
         Tool::Read | Tool::ShowLocation => Some(tr_key("Transcript is not available yet")),
         Tool::CopyReference => Some(tr_key("the session has no conversation yet")),
-        Tool::Rename | Tool::EndedResume | Tool::EndedClose => None,
+        Tool::Rename | Tool::Resume => None,
     }
 }
-/// The width of the terminal's scrollbar at the right of its rectangle (`term/scrollbar.rs`, `WIDTH`, private there).
-const SCROLLBAR: f32 = 15.0;
-/// The key of the strip "Session ended" (the terminal does not take the pointer over it).
-pub fn ended_key() -> Key { Key::from_text("session-ended") }
-/// The terminal with the strip "Session ended — Resume Close" over its bottom (the old hub's overlay: 12 px from the edges,
-/// over the last screen). It stands above the node's own status line (24 px) and leaves the scrollbar free.
-pub fn with_ended_strip(term: Node, can_resume: bool) -> Node {
-    let strip = ended_strip(can_resume);
-    let mut room = Node::new(ended_key().child_text("room"), Kind::Col);
-    room.size.w = fill(); room.size.h = fill();
-    room.style.padding = ENDED_ROOM;
-    let mut space = Node::new(ended_key().child_text("space"), Kind::Col);
-    space.size.w = fill(); space.size.h = fill();
-    // Cut at the edge of a work area narrower than its least (`ended_least`) rather than widening it (and the terminal
-    // under it) to the strip's buttons.
-    let mut strip_clip = Node::new(ended_key().child_text("clip"), Kind::Clip);
-    strip_clip.size.w = fill(); strip_clip.size.h = fixed(34.0);
-    strip_clip.children.push(strip);
-    room.children = vec![space, strip_clip];
-    let mut stack = Node::new(ended_key().child_text("stack"), Kind::Stack);
-    stack.size.w = fill(); stack.size.h = fill();
-    stack.children = vec![term, room];
-    stack
+/// The "Resume" of the bar of a session that does not run (a program that ended in a session that keeps its screen, a held
+/// last screen, a dead tab's card): whether the session can be resumed, and the reason it cannot where the owner is told one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resume { can: bool, tip: Option<String> }
+impl Resume {
+    /// A session whose program ended: it resumes when its conversation is known.
+    pub fn live(row: &SessionRow) -> Self { Self { can: row.claude.is_some(), tip: None } }
+    /// A held last screen: `can`, the dead tab's own rule (`Held::can_resume`).
+    pub fn held(can: bool) -> Self { Self { can, tip: None } }
+    /// A dead tab's card: its own rule, with the reason when no conversation id was recorded.
+    pub fn card(card: &Card) -> Self { Self { can: card.can_resume, tip: card.no_id.then(|| tr("No conversation id was recorded for this tab").into_owned()) } }
 }
-/// The room of the strip "Session ended" over the last screen: clear of the terminal's scroll bar and of its last row.
-const ENDED_ROOM: Edges = Edges { left: 12.0, top: 0.0, right: 12.0 + SCROLLBAR, bottom: 12.0 + 24.0 };
-/// The strip "Session ended — Resume | Close".
-fn ended_strip(can_resume: bool) -> Node {
-    let mut strip = Node::new(ended_key(), Kind::Row);
-    strip.size.w = fill(); strip.size.h = fixed(34.0);
-    strip.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
-    strip.style.fill = Some(Fills { normal: rustam_style::Role::BarStrip.color(), hover: None, pressed: None, disabled: None, selected: None });
-    strip.style.radius = 6.0;
-    strip.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 };
-    let mut label = text(ended_key().child_text("label"), tr("Session ended —"), rustam_style::Role::Text.color(), 13.0, false);
-    label.size.w = fixed(112.0);
-    strip.children.push(label);
-    for tool in [Tool::EndedResume, Tool::EndedClose] {
-        let mut b = text_button(tool.key(), &tr(tool.text()));
-        b.size.w = fixed(80.0); b.size.h = fixed(26.0);
-        strip.children.push(if tool == Tool::EndedResume && !can_resume { dimmed(b) } else { b });
-    }
-    strip
+/// A text button of the bar: the words with the same padding each side (the chip fits its words), 6 px apart.
+/// A worded button of the bar: the bar's one chip (`widgets::bar_chip`), 6 px apart in the bar.
+fn chip(key: Key, label: &str, dim: bool) -> Node {
+    let n = super::widgets::bar_chip(key, label);
+    if dim { dimmed(n) } else { n }
 }
-/// What the strip "Session ended" needs whole, with its room (`ENDED_ROOM`), as one row of its own content width.
-fn ended_least(can_resume: bool) -> Node {
-    let mut strip = ended_strip(can_resume);
-    strip.key = Key::from_text("ended-least-strip");
-    strip.size.w = AxisRule::new(SizeRule::Content);
-    let mut room = Node::new(Key::from_text("ended-least"), Kind::Row);
-    room.size.w = AxisRule::new(SizeRule::Content);
-    room.style.padding = Edges { top: 0.0, bottom: 0.0, ..ENDED_ROOM };
-    room.children.push(strip);
-    room
+/// "Resume", the first node of the bar of a session that does not run (as the reader's bar starts with its Resume).
+/// It is the reader's Resume in the bar's height: the same fill, corners and least width (`reader/page.rs` `button`), so
+/// the two read as one button whichever view of a session that does not run is shown.
+fn resume_button(resume: &Resume) -> Node {
+    let mut n = chip(Tool::Resume.key(), &tr(Tool::Resume.text()), false);
+    n.size.w = AxisRule { rule: SizeRule::Content, min: Some(RESUME_W), max: None };
+    n.flex.justify = rustam_tree::Justify::Center;
+    n.style.radius = 6.0;
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+    n.behave.tooltip = resume.tip.clone();
+    if resume.can { n } else { dimmed(n) }
 }
+/// The least width of "Resume": the reader's.
+const RESUME_W: f32 = 72.0;
+/// The bar's own text buttons of a session that does not run and has no live session: "Remove" alone.
+fn ended_acts() -> Vec<Node> { vec![button(Act::Remove, false)] }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Then { #[default] Show, Close }
@@ -257,8 +236,10 @@ fn bar_buttons(own: &OwnState, entry: Option<&Entry>) -> Vec<(Act, bool)> {
     let cut = entry.is_some_and(|e| e.lost.is_some());
     let stopping = entry.is_some_and(|e| e.stopping);
     match &own.state {
-        Some(ProgramState::Exited { .. }) => vec![(Act::Remove, cut)],
-        Some(ProgramState::Leftover) => vec![(Act::EndAll, cut), (Act::StopUnit, stopping)],
+        // "Remove" takes the tab out of the window's file whether the session hears it or not (`remove_ended`), as the
+        // strip's Close did: it is not dimmed by a lost connection.
+        Some(ProgramState::Exited { .. }) => vec![(Act::Remove, false)],
+        Some(ProgramState::Leftover) => vec![(Act::EndAll, cut), (Act::StopUnit, stopping), (Act::Remove, cut)],
         Some(ProgramState::CloseRequested) => vec![(Act::EndAll, cut)],
         Some(ProgramState::Running) | None => vec![(Act::Close, inflight || cut)],
     }
@@ -274,11 +255,7 @@ fn available(own: &OwnState, entry: Option<&Entry>) -> Vec<Act> {
     acts
 }
 
-fn button(act: Act, dim: bool) -> Node {
-    // The bar's worded buttons are one chip (`bar_chip`), 6 px apart in the bar.
-    let n = super::widgets::bar_chip(act.key(), &tr(act.label()));
-    if dim { dimmed(n) } else { n }
-}
+fn button(act: Act, dim: bool) -> Node { chip(act.key(), &tr(act.label()), dim) }
 const LINE: f32 = 18.0;
 /// A line of a process: its words and its "Stop" button.
 const PROCESS_LINE: f32 = 24.0;
@@ -355,18 +332,20 @@ fn bar_words(own: &OwnState, lost: Option<&str>) -> String {
 /// the four icon buttons.
 /// The bar's height.
 pub const BAR_H: f32 = 28.0;
-/// `acts`: the bar's own text buttons (Close…), which stand after the icons. The bar's shrink (`BarFit`): the row cuts the
+/// `lead`: "Resume", before the name, of the bar of a session that does not run. `acts`: the bar's own text buttons (Close,
+/// Remove…), which stand after the icons. Both stay in the bar at every step but `More`. The bar's shrink (`BarFit`): the row cuts the
 /// name to its kept letters (`NAME_KEPT`), then the secondary buttons go from the last into the list «⋯» (`Out`, the
 /// panel buttons keeping their words), then the panel buttons become icons (`Icons`) and the row cuts the name on; at
 /// `More` the bar is the name and «⋯» alone.
-fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>, fit: BarFit, acts: Vec<Node>) -> Node {
+fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>, fit: BarFit, lead: Option<Node>, acts: Vec<Node>) -> Node {
     let mut bar = Node::new(Key::from_text("bar"), Kind::Row);
     bar.size.w = fill(); bar.size.h = fixed(BAR_H);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     bar.style.fill = Some(Fills { normal: rustam_style::Role::Panel.color(), hover: None, pressed: None, disabled: None, selected: None });
     bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
+    // The narrowest work area: the name and «⋯», which lists every button (`more_branch`), "Resume" first.
+    if fit != BarFit::More { bar.children.extend(lead); }
     bar.children.push(text(Key::from_text("bar-name"), format!("{} · {words}", row.name), rustam_style::Role::TextMuted.color(), 12.0, true));
-    // The narrowest work area: the name and «⋯», which lists every button (`more_branch`).
     if fit == BarFit::More { bar.children.push(more_button()); return bar; }
     let ask = if fit >= BarFit::Icons { ask.into_iter().map(iconified).collect() } else { ask };
     // The icons are a flow one line high in a clip: in a narrow bar, once the name is down to its first letters and "…",
@@ -397,68 +376,64 @@ fn clipped(bar: Node) -> Node {
     clip
 }
 /// The work area of a tab whose session ended while its last screen was shown (the screen is held, `ViewState::held`): the
-/// bar with the name of the row that stands for the tab now and the four icon buttons (the old hub keeps the bar), the last
-/// screen with the strip "Session ended" under it. The buttons follow the rules of that row.
-pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node>, fit: BarFit) -> Node {
+/// bar of a session that does not run (`Resume` first, then the name of the row that stands for the tab now, the right
+/// panels' buttons, the four icon buttons, "Remove") over the last screen, which has the work area to its bottom.
+pub fn held_column(row: &SessionRow, term: Node, resume: &Resume, ask: Vec<Node>, fit: BarFit) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit, Vec::new())), with_ended_strip(term, can_resume)];
+    column.children = vec![clipped(ended_bar(row, ask, fit, resume)), term];
     column
 }
-/// The work area of a dead tab's card: the bar of a tab whose program ended over it (the name and the four icon buttons,
-/// as over a held last screen), so that its acts — "Rename…" among them — are reached as on any tab. `ask`: the buttons of
-/// the right panels an ended tab has (`Ui::right_parts`).
-pub fn card_column(row: &SessionRow, card: Node, ask: Vec<Node>, fit: BarFit) -> Node {
+/// The work area of a dead tab's card: the bar of a session that does not run over it (as over a held last screen), so that
+/// its acts — "Rename…" among them — are reached as on any tab. `ask`: the buttons of the right panels an ended tab has
+/// (`Ui::right_parts`).
+pub fn card_column(row: &SessionRow, card: Node, resume: &Resume, ask: Vec<Node>, fit: BarFit) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit, Vec::new())), card];
+    column.children = vec![clipped(ended_bar(row, ask, fit, resume)), card];
     column
 }
 /// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
-/// content width: the bar's padding, the name down to its first three letters and "…", every button of it — those of the
-/// right panels (`ask`), the four icons and the bar's own text buttons — and, over an ended program's screen, the strip
-/// "Session ended" whole. The window lays it out to keep the work area at least this wide beside the right panel
-/// (`ViewState::bar_least`): the columns give way for it (`ViewState::room`), not the bar's buttons (p-crit3 B2).
+/// content width: the bar's padding, the name down to its first three letters and "…", every button of it — "Resume" of an
+/// ended program, those of the right panels (`ask`), the four icons and the bar's own text buttons. The window lays it out
+/// to keep the work area at least this wide beside the right panel (`ViewState::bar_least`): the columns give way for it
+/// (`ViewState::room`), not the bar's buttons (p-crit3 B2).
 pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>) -> Option<Node> {
     let own = row.own.as_ref()?;
-    let bar = least_bar(live_bar(row, own, entry, ask, BarFit::Labels));
-    Some(if super::view::ended(row) { with_least_strip(bar, row.claude.is_some()) } else { bar })
+    Some(least_bar(live_bar(row, own, entry, ask, BarFit::Labels)))
 }
-/// What the work area of an ended tab needs (`held_column`, `card_column`): its bar (the name, the right panels'
-/// buttons, the four icons) and, over a held last screen (`strip`: whether it can resume), the strip "Session ended"
-/// whole (p-crit3 B3).
-pub fn ended_least_row(row: &SessionRow, ask: Vec<Node>, strip: Option<bool>) -> Node {
-    let bar = least_bar(ended_bar(row, ask, BarFit::Labels));
-    match strip { Some(can_resume) => with_least_strip(bar, can_resume), None => bar }
+/// What the work area of a tab that does not run needs (`held_column`, `card_column`): its bar whole.
+pub fn ended_least_row(row: &SessionRow, ask: Vec<Node>, resume: &Resume) -> Node {
+    least_bar(ended_bar(row, ask, BarFit::Labels, resume))
 }
-/// The bar of an ended tab: the name and the right panels' buttons, the four icons.
-fn ended_bar(row: &SessionRow, ask: Vec<Node>, fit: BarFit) -> Node {
-    name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit, Vec::new())
+/// The bar of a session that does not run and has no live session: "Resume", the name and the right panels' buttons, the
+/// four icons, "Remove".
+fn ended_bar(row: &SessionRow, ask: Vec<Node>, fit: BarFit, resume: &Resume) -> Node {
+    name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask, fit, Some(resume_button(resume)), ended_acts())
 }
 /// The key of the node of the steps of a live or ended bar (`ladder_row`).
 pub fn ladder_key() -> Key { Key::from_text("bar-ladder") }
-/// What the bar needs at each step of its shrink (`fold::BarLadder`), as one node whose children are measured one by one:
-/// first the bar's least (`least_row`, or `ended_least_row` with `strip`), then the same bar with its name cut to its kept
-/// letters (`NAME_KEPT`) and its buttons with their words, with one to four of the secondary buttons in «⋯» and the words
-/// kept, and last the bar with the panel buttons as icons, all four in «⋯» and its name cut to its first letters. `live`:
-/// the bar of a live session, with its own buttons and the list's state.
-pub fn ladder_row(row: &SessionRow, live: Option<(&OwnState, Option<&Entry>)>, ask: Vec<Node>, strip: Option<bool>) -> Node {
-    let bar = |fit: BarFit| match live {
-        Some((own, entry)) => live_bar(row, own, entry, ask.clone(), fit),
-        None => ended_bar(row, ask.clone(), fit),
-    };
-    let kept = |bar: Node| name_kept(natural_bar(bar));
+/// What the bar of a live session needs at each step of its shrink (`ladder`).
+pub fn ladder_row(row: &SessionRow, own: &OwnState, entry: Option<&Entry>, ask: Vec<Node>) -> Node {
+    ladder(least_row(row, entry, ask.clone()), |fit| live_bar(row, own, entry, ask.clone(), fit))
+}
+/// What the bar of a session that does not run needs at each step of its shrink (`ladder`).
+pub fn ended_ladder_row(row: &SessionRow, ask: Vec<Node>, resume: &Resume) -> Node {
+    ladder(Some(ended_least_row(row, ask.clone(), resume)), |fit| ended_bar(row, ask.clone(), fit, resume))
+}
+/// What a bar needs at each step of its shrink (`fold::BarLadder`), as one node whose children are measured one by one:
+/// first the bar's least (`first`), then the same bar with its name cut to its kept letters (`NAME_KEPT`) and its buttons
+/// with their words, with one to four of the secondary buttons in «⋯» and the words kept, and last the bar with the panel
+/// buttons as icons, all four in «⋯» and its name cut to its first letters. `bar`: the bar at a step.
+fn ladder(first: Option<Node>, bar: impl Fn(BarFit) -> Node) -> Node {
+    let kept = |fit: BarFit| name_kept(natural_bar(bar(fit)));
     let rows = [
-        kept(bar(BarFit::Labels)),
-        kept(bar(BarFit::Out(1))), kept(bar(BarFit::Out(2))), kept(bar(BarFit::Out(3))), kept(bar(BarFit::Out(4))),
+        kept(BarFit::Labels),
+        kept(BarFit::Out(1)), kept(BarFit::Out(2)), kept(BarFit::Out(3)), kept(BarFit::Out(4)),
         least_bar(bar(BarFit::Icons)),
     ];
-    let first = match live {
-        Some((_, entry)) => least_row(row, entry, ask.clone()),
-        None => Some(ended_least_row(row, ask.clone(), strip)),
-    };
     let mut ladder = Node::new(ladder_key(), Kind::Col);
-    ladder.children = first.into_iter().chain(rows.into_iter().map(|bar| match strip { Some(can_resume) => with_least_strip(bar, can_resume), None => bar })).collect();
+    ladder.children = first.into_iter().chain(rows).collect();
     ladder
 }
 /// What a bar needs (`node`: `ladder_row`'s, or a bar's one least row such as the reader's), in logical px at `scale120`:
@@ -508,14 +483,6 @@ fn name_kept(mut bar: Node) -> Node {
     }
     bar
 }
-/// The widest of the bar's least and the ended strip's.
-fn with_least_strip(bar: Node, can_resume: bool) -> Node {
-    let mut both = Node::new(Key::from_text("work-least"), Kind::Col);
-    both.size.w = AxisRule::new(SizeRule::Content);
-    both.flex.align = Align::Start;
-    both.children = vec![bar, ended_least(can_resume)];
-    both
-}
 /// The bar's least row, made from the bar itself (its nodes, padding and gaps): the icons' flow, which a narrow bar wraps
 /// to the line its clip does not show (so the flow and its clip need no width), is put in the row as one line of its
 /// items, and the row's least width (`rustam_tree::least_width`, the layout's own rule) counts every icon. The name stays
@@ -530,19 +497,20 @@ fn least_bar(mut bar: Node) -> Node {
         .collect();
     bar
 }
-/// The bar of a live session as its work area shows it: the name bar and the bar's own text buttons after it.
+/// The bar of a live session as its work area shows it: the name bar, "Resume" before it when its program ended, and the
+/// bar's own text buttons after it.
 fn live_bar(row: &SessionRow, own: &OwnState, entry: Option<&Entry>, ask: Vec<Node>, fit: BarFit) -> Node {
-    let acts = if fit == BarFit::More { Vec::new() } else { bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)).collect() };
-    name_bar(row, &bar_words(own, entry.and_then(|e| e.lost.as_deref())), ask, fit, acts)
+    let acts = bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)).collect();
+    let lead = super::view::ended(row).then(|| resume_button(&Resume::live(row)));
+    name_bar(row, &bar_words(own, entry.and_then(|e| e.lost.as_deref())), ask, fit, lead, acts)
 }
-/// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest. `ask`: the
+/// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest (a program that
+/// ended leaves its last screen the whole of it). `ask`: the
 /// button of the session's questions (`ask.rs`), right after the name, which gives way to it. `fit`: what the bar shows
 /// of its buttons in the work area's width (`fold.rs`).
 pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Vec<Node>, fit: BarFit) -> Node {
     let Some(own) = &row.own else { return term };
     let bar = live_bar(row, own, entry, ask, fit);
-    // The program ended and the session keeps its screen: the strip "Session ended" over the last screen.
-    let term = if super::view::ended(row) { with_ended_strip(term, row.claude.is_some()) } else { term };
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
     column.children.push(clipped(bar));
@@ -589,20 +557,27 @@ pub fn iconified(mut node: Node) -> Node {
 }
 /// The list «⋯» opens under itself: the buttons the bar gave up at `fit`, each with its words and the same key as in the
 /// bar, so a click on it is the button's click — the last of the four tools while the bar is at `Out`; at `More` all of
-/// them: the right panels' buttons, the four tools and the bar's own (`acts`: a live session's).
-pub fn more_branch(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>, acts: bool, fit: BarFit) -> Node {
+/// them: "Resume" first (`resume`: a session that does not run), the right panels' buttons, the four tools and the bar's
+/// own (a live session's, or "Remove" of one that does not run).
+pub fn more_branch(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>, resume: Option<&Resume>, fit: BarFit) -> Node {
     const ROW: f32 = 26.0;
     const GAP: f32 = 4.0;
     const PAD: f32 = 6.0;
     // Exactly what the bar gave up (`name_bar`): the last secondary buttons while `Out`, every button at `More`.
     let all = fit == BarFit::More;
-    let mut items: Vec<Node> = if all { ask } else { Vec::new() };
+    let mut items: Vec<Node> = if all { resume.map(resume_button).into_iter().chain(ask).collect() } else { Vec::new() };
     let shown = fit.tools_shown(Tool::ICONS.len());
     items.extend(Tool::ICONS.into_iter().skip(shown).map(|tool| {
         let b = text_button(tool.key(), &tr(tool.text()));
         if tool.works(row) { b } else { let mut b = dimmed(b); b.behave.tooltip = off_reason(tool).map(|why| tr(why).into_owned()); b }
     }));
-    if all && acts && let Some(own) = &row.own { items.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim))); }
+    if all {
+        match (&row.own, resume) {
+            (Some(own), _) => items.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim))),
+            (None, Some(_)) => items.extend(ended_acts()),
+            (None, None) => {}
+        }
+    }
     for item in &mut items {
         item.size.w = fill(); item.size.h = fixed(ROW); item.flex.justify = rustam_tree::Justify::Start;
         item.style.padding.left = 10.0; item.style.padding.right = 10.0;
@@ -627,6 +602,15 @@ pub fn more_branch(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>, acts
 const MORE_W: f32 = 180.0;
 
 impl Ui {
+    /// The "Resume" of the bar the work area shows now: the selected tab's when it is a session that does not run (a
+    /// program that ended, a held last screen, a dead tab's card with no reader over it); `None` for any other page.
+    pub(super) fn resume_shown(&self) -> Option<Resume> {
+        let row = super::view::selected_row(&self.model, &self.state)?;
+        if selected_terminal(&self.model, &self.state).is_some() { return super::view::ended(row).then(|| Resume::live(row)); }
+        if let Some(held) = self.state.held.as_ref().filter(|_| super::view::holds(&self.state, row)) { return Some(Resume::held(held.can_resume)); }
+        if self.reader.row().is_some() { return None; }
+        row.card.as_ref().map(Resume::card)
+    }
     /// The selected row's session and its state, when the work area shows a live rustam session.
     pub(super) fn bar_target(&self) -> Option<(String, OwnState)> {
         let id = selected_terminal(&self.model, &self.state)?.to_string();
@@ -658,14 +642,13 @@ impl Ui {
         let Some(pid) = self.state.bars.get(&id).and_then(|e| e.last.as_ref()).and_then(|a| a.processes.get(n.checked_sub(1)?)).map(|p| p.pid) else { return false };
         self.bar_stop(pid, cx)
     }
-    /// A click on an icon button of the bar or a button of the strip "Session ended": `None` when it is neither.
+    /// A click on an icon button of the bar or on its "Resume": `None` when it is neither.
     pub(super) fn bar_tool_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> { Tool::from_key(key).map(|tool| self.bar_tool(tool, cx)) }
     /// Run one tool on the selected row, when it is offered now (the same check as the button's dimming). True when
     /// something changed on screen.
     pub(super) fn bar_tool(&mut self, tool: Tool, cx: &mut Cx) -> bool {
         match tool {
-            Tool::EndedResume => self.ended_resume(cx),
-            Tool::EndedClose => self.ended_close(cx),
+            Tool::Resume => self.resume_selected(cx),
             _ => {
                 // The row of the bar: the live session's, the one that stands for a held last screen, or a dead tab's card.
                 let live = self.bar_target().and_then(|(id, _)| self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id.as_str())).map(|s| s.id));
@@ -681,6 +664,10 @@ impl Ui {
     }
     /// Run one act on the selected session, when it is offered now. True when something changed on screen.
     pub(super) fn bar_do(&mut self, act: Act, cx: &mut Cx) -> bool {
+        // "Remove" of a tab that has no live session: its held last screen or its card goes.
+        if act == Act::Remove && let Some(session) = self.held_selected().or_else(|| super::view::selected_card(&self.model, &self.state).map(|c| c.session.clone())) {
+            return self.drop_dead(&session, cx);
+        }
         let Some((id, _)) = self.bar_target() else { return false };
         self.bar_do_on(&id, act, cx)
     }
@@ -714,7 +701,7 @@ impl Ui {
             // The close is refused: a deletion waiting for this session's end waits no more.
             Act::Cancel => { self.after_close_dropped(&id); self.state.bars.hide(&id) }
             Act::StopUnit => { self.set_command_note(None); self.stop_unit(&id); true }
-            Act::Remove => { self.bar_send(&id, Message::Remove, cx); true }
+            Act::Remove => { self.remove_ended(&id, cx); true }
         }
     }
     /// Enter while the bar of the selected tab says "Disconnected": one try to attach this window to the session again
@@ -823,6 +810,21 @@ impl Ui {
     pub(super) fn bar_state(&mut self, id: &str, state: Option<&ProgramState>) -> (bool, Option<String>) {
         if self.state.bars.entered_leftover(id, state) { self.bar_ask_quiet(id, Then::Show) } else { (false, None) }
     }
+}
+
+/// Test helper: the laid bar of a session that is not running (`what`) has "Resume" as its first node, before the name, and
+/// "Remove" as its last text button, after the icons and inside the bar; none of the old strip's nodes or the card's own
+/// buttons is there.
+#[cfg(test)]
+pub(super) fn assert_ended_bar(ui: &Ui, what: &str) {
+    fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+    let rect = |key: Key| ui.laid.get(key).unwrap_or_else(|| panic!("{what}: no {key:?}")).rect;
+    let bar = rect(Key::from_text("bar"));
+    let (resume, name, remove) = (rect(Tool::Resume.key()), rect(Key::from_text("bar-name")), rect(Act::Remove.key()));
+    assert_eq!(find(&ui.root, Key::from_text("bar")).and_then(|b| b.children.first()).map(|c| c.key), Some(Tool::Resume.key()), "{what}: Resume is the bar's first child");
+    assert!(bar.x <= resume.x && resume.right() <= name.x, "{what}: Resume {resume:?} before the name {name:?}");
+    assert!(Tool::ICONS.iter().all(|t| rect(t.key()).right() <= remove.x) && remove.right() <= bar.right(), "{what}: Remove {remove:?} last in the bar {bar:?}");
+    for gone in ["session-ended", "resume-tab", "read-tab", "drop-tab"] { assert!(ui.laid.get(Key::from_text(gone)).is_none(), "{what}: {gone} is gone"); }
 }
 
 #[cfg(test)]
@@ -1078,7 +1080,7 @@ mod tests {
     /// p-crit4 B1: a work area as wide as the bar's least (`least_row`, measured as the window does,
     /// `rustam_tree::least_width`) shows the bar with its name at three characters and "…" and every icon on its line —
     /// for a live `sh` («sh · running», cut to «sh » and "…") as for a longer name, with and without the panels' buttons,
-    /// and the bar of an ended tab (`ended_least_row`) the same. The least made from the name alone («sh…») was a space
+    /// and the bar of an ended tab (`ended_least_row`, with its Resume and Remove) the same. The least made from the name alone («sh…») was a space
     /// narrower, and Rename went to the line the clip hides.
     #[test]
     fn a_work_area_as_wide_as_the_bar_s_least_shows_every_icon() {
@@ -1112,7 +1114,10 @@ mod tests {
             let row = SessionRow { name: name.into(), ..own_row(ProgramState::Running) };
             for ask in [panels(), Vec::new()] {
                 check(work_column(&row, None, term(), ask.clone(), BarFit::Labels), least_row(&row, None, ask.clone()).unwrap(), &format!("live «{name}»"));
-                check(card_column(&row, term(), ask.clone(), BarFit::Labels), ended_least_row(&row, ask, None), &format!("ended «{name}»"));
+                for can in [true, false] {
+                    let resume = Resume::held(can);
+                    check(card_column(&row, term(), &resume, ask.clone(), BarFit::Labels), ended_least_row(&row, ask.clone(), &resume), &format!("ended «{name}»"));
+                }
             }
         }
     }
@@ -1140,7 +1145,7 @@ mod tests {
         };
         let row = SessionRow { name: "A long session name".into(), ..own_row(ProgramState::Running) };
         let own = row.own.clone().unwrap();
-        let ladder_node = ladder_row(&row, Some((&own, None)), panels(), None);
+        let ladder_node = ladder_row(&row, &own, None, panels());
         let (least, icons, ladder) = measure_steps(&ladder_node, 120, &Letters);
         // (The first secondary button out frees nothing: «⋯» takes its place, so that step is the words' own width and the
         // bar goes from four buttons to two and «⋯» in one step.)
@@ -1174,7 +1179,7 @@ mod tests {
             }
             assert_eq!(laid.get(more_key()).is_some(), fit.has_more(), "{work} px, {fit:?}");
             // What left the bar is in the list «⋯» opens.
-            let list = more_branch(&row, None, panels(), true, fit);
+            let list = more_branch(&row, None, panels(), None, fit);
             for tool in Tool::ICONS.into_iter().skip(fit.tools_shown(Tool::ICONS.len())) { assert!(find(&list, tool.key()).is_some(), "{work} px, {fit:?}: {tool:?} is in the list"); }
             if fit == BarFit::More { for key in [Act::Close.key(), Key::from_text("ask-button"), crate::ui::report::button_key()] { assert!(find(&list, key).is_some(), "{work} px: {key:?} is in the list"); } }
             else { assert!(find(&list, Act::Close.key()).is_none(), "{work} px, {fit:?}: Close is still in the bar"); }
@@ -1199,7 +1204,7 @@ mod tests {
         let fits = |len: usize| {
             let row = SessionRow { name: "n".repeat(len), ..own_row(ProgramState::Running) };
             let own = row.own.clone().unwrap();
-            let (_, _, ladder) = measure_steps(&ladder_row(&row, Some((&own, None)), panels(), None), 120, &Letters);
+            let (_, _, ladder) = measure_steps(&ladder_row(&row, &own, None, panels()), 120, &Letters);
             [1500.0, 1000.0, 700.0, 500.0].map(|work| ladder.fit(work))
         };
         use BarFit::{Labels, Out, Icons};
@@ -1209,7 +1214,7 @@ mod tests {
         // Narrower, the words go only once every secondary button is in «⋯» and the name is at its kept letters.
         let row = SessionRow { name: "n".repeat(45), ..own_row(ProgramState::Running) };
         let own = row.own.clone().unwrap();
-        let (_, _, ladder) = measure_steps(&ladder_row(&row, Some((&own, None)), panels(), None), 120, &Letters);
+        let (_, _, ladder) = measure_steps(&ladder_row(&row, &own, None, panels()), 120, &Letters);
         assert_eq!((ladder.fit(ladder.out[3]), ladder.fit(ladder.out[3] - 1.0)), (Out(4), Icons));
     }
     #[test]
@@ -1450,57 +1455,124 @@ mod tests {
         let (ui, _, _, _) = window(vec![stored], 6);
         assert!(Tool::ICONS.iter().all(|t| ui.laid.get(t.key()).is_none()));
         use crate::ui::ScriptAction;
-        let parsed = parse_script("bar copy-reference;bar read;bar show-location;bar rename;bar ended-resume;bar ended-close").unwrap();
-        assert!(matches!(parsed.as_slice(), [ScriptAction::BarTool(Tool::CopyReference), ScriptAction::BarTool(Tool::Read), ScriptAction::BarTool(Tool::ShowLocation), ScriptAction::BarTool(Tool::Rename), ScriptAction::BarTool(Tool::EndedResume), ScriptAction::BarTool(Tool::EndedClose)]));
+        let parsed = parse_script("bar copy-reference;bar read;bar show-location;bar rename;bar resume").unwrap();
+        assert!(matches!(parsed.as_slice(), [ScriptAction::BarTool(Tool::CopyReference), ScriptAction::BarTool(Tool::Read), ScriptAction::BarTool(Tool::ShowLocation), ScriptAction::BarTool(Tool::Rename), ScriptAction::BarTool(Tool::Resume)]));
         assert!(parse_script("bar nothing").is_err());
     }
     #[test]
-    fn an_ended_program_keeps_the_terminal_with_the_strip_and_the_row_its_stop_mark() {
+    fn an_ended_program_keeps_the_whole_terminal_under_a_bar_with_resume_first_and_remove_last() {
         let mut row = own_row(ProgramState::Exited { code: Some(0), signal: None });
         row.claude = Some("c1".into());
         let (mut ui, mut cx, log, _) = window(vec![row], 5);
-        let (term, strip) = (ui.laid.get(crate::ui::view::TERM_VIEW).unwrap().rect, ui.laid.get(ended_key()).unwrap().rect);
-        assert!(strip.x >= term.x + 12 && strip.right() <= term.right() - 15 - 12, "inside, the scrollbar left free");
-        assert!(strip.bottom() <= term.bottom() - 24 - 12 && strip.y > term.y + term.h / 2, "over the bottom, above the node's status line");
-        assert!(!disabled(&ui, Tool::EndedResume.key()) && !disabled(&ui, Tool::EndedClose.key()));
+        assert_ended_bar(&ui, "an ended program");
+        let (term, work) = (ui.laid.get(crate::ui::view::TERM_VIEW).unwrap().rect, ui.laid.get(Key::from_text("work-column")).unwrap().rect);
+        assert_eq!(term.bottom(), work.bottom(), "the last screen has the work area to its bottom: no room kept for a strip");
+        assert!(!disabled(&ui, Tool::Resume.key()) && !disabled(&ui, Act::Remove.key()));
         let mark = find(&ui.root, session_key(5)).unwrap();
         assert!(find(mark, session_key(5).child_text("stop")).is_some() && mark.behave.tooltip.as_deref() == Some("/p\nc1"), "{:?}", mark.behave.tooltip);
-        // Close: the session is told to go, the selection leaves the row.
-        click(&mut ui, &mut cx, Tool::EndedClose.key());
+        // Remove: the session is told to go, the selection leaves the row.
+        click(&mut ui, &mut cx, Act::Remove.key());
         assert_eq!(what(&log), ["remove"]);
         assert_eq!(ui.state.selected_session, None);
-        // Without a conversation Resume is dimmed.
+        // Without a conversation Resume is dimmed (and it is still the first node of the bar).
         let (ui, _, _, _) = live(ProgramState::Exited { code: Some(0), signal: None });
-        assert!(disabled(&ui, Tool::EndedResume.key()));
+        assert_ended_bar(&ui, "an ended program without a conversation");
+        assert!(disabled(&ui, Tool::Resume.key()));
+        // A program that left processes behind: the same two ends, Remove after Kill all and Stop unit.
+        let (ui, _, _, _) = live(ProgramState::Leftover);
+        assert_ended_bar(&ui, "a program that left processes behind");
+        let (stop, kill, remove) = (ui.laid.get(Act::StopUnit.key()).unwrap().rect, ui.laid.get(Act::EndAll.key()).unwrap().rect, ui.laid.get(Act::Remove.key()).unwrap().rect);
+        assert!(kill.right() <= stop.x && stop.right() <= remove.x, "Remove is the last text button");
+        // A running session's bar has neither.
+        let (ui, _, _, _) = live(ProgramState::Running);
+        assert!(ui.laid.get(Tool::Resume.key()).is_none() && !shown(&ui, Act::Remove) && ui.laid.get(Key::from_text("bar")).unwrap().rect.h == 28);
     }
     #[test]
-    fn a_dormant_card_has_the_three_buttons_read_opens_the_transcript_and_the_row_a_ring() {
+    fn a_dormant_card_has_no_buttons_of_its_own_its_bar_has_resume_and_remove_and_the_row_a_ring() {
         let file = crate::ui::test_dir::TestDir::new("bar", "dormant").file("t.jsonl");
         std::fs::write(&file, "{}\n").unwrap();
         let card = Card { session: "s9".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: "/p".into(), screen: None };
         let row = |transcript: Option<std::path::PathBuf>| SessionRow { id: 9, terminal: None, own: None, card: Some(card.clone()), transcript, ..own_row(ProgramState::Running) };
         let (mut ui, mut cx, _, _) = window(vec![row(None)], 9);
-        let labels: Vec<String> = ["resume-tab", "read-tab", "drop-tab"].iter().map(|k| {
-            let n = find(&ui.root, Key::from_text(k)).unwrap();
-            match &n.children[0].kind { Kind::Leaf(rustam_tree::Leaf::Text(t)) => t.spans[0].text.clone(), _ => String::new() }
-        }).collect();
-        assert_eq!(labels, ["Resume session", "Read transcript", "Discard"]);
-        assert!(disabled(&ui, Key::from_text("resume-tab")) && disabled(&ui, Key::from_text("read-tab")) && !disabled(&ui, Key::from_text("drop-tab")));
-        assert_eq!(find(&ui.root, Key::from_text("resume-tab")).unwrap().behave.tooltip.as_deref(), Some("No conversation id was recorded for this tab"));
+        assert_ended_bar(&ui, "a dead tab's card");
+        assert_eq!(find(&ui.root, Key::from_text("bar-name")).map(|n| matches!(&n.kind, Kind::Leaf(rustam_tree::Leaf::Text(_)))), Some(true));
+        let words = |key: Key| match &find(&ui.root, key).unwrap().children[0].kind { Kind::Leaf(rustam_tree::Leaf::Text(t)) => t.spans[0].text.clone(), _ => String::new() };
+        assert_eq!((words(Tool::Resume.key()), words(Act::Remove.key())), ("Resume".to_string(), "Remove".to_string()));
+        assert!(disabled(&ui, Tool::Resume.key()) && disabled(&ui, Tool::Read.key()) && !disabled(&ui, Act::Remove.key()));
+        assert_eq!(find(&ui.root, Tool::Resume.key()).unwrap().behave.tooltip.as_deref(), Some("No conversation id was recorded for this tab"));
         assert!(!ui.read_tab(&mut cx), "no transcript: nothing to read");
         let mark = find(&ui.root, session_key(9)).unwrap();
         assert!(find(mark, session_key(9).child_text("ring")).is_some() && find(mark, session_key(9).child_text("stop")).is_none());
-        // With a transcript file "Read transcript" opens the reader of the row.
+        // With a conversation id the card's Resume is on, without a reason to give.
+        let resumable = SessionRow { card: Some(Card { can_resume: true, no_id: false, ..card.clone() }), ..row(None) };
+        let (ui, _, _, _) = window(vec![resumable], 9);
+        assert!(!disabled(&ui, Tool::Resume.key()) && find(&ui.root, Tool::Resume.key()).unwrap().behave.tooltip.is_none());
+        // With a transcript file the words' step "read-tab" opens the reader of the row (the bar's icon is the same act).
         let (mut ui, _, _, _) = window(vec![row(Some(file.to_path_buf()))], 9);
-        assert!(!disabled(&ui, Key::from_text("read-tab")));
+        assert!(!disabled(&ui, Tool::Read.key()));
         ui.run_script(crate::ui::ScriptAction::ReadTab, &mut cx);
         assert_eq!(ui.state.reading, Some(9));
         assert!(crate::ui::view::selected_reader(&ui.model, &ui.state).is_some_and(|(id, p)| id == 9 && p == file.as_path()));
         assert_eq!(ui.reader.row(), Some(9), "the reader follows the row");
+        // Remove drops the dead tab: the card goes.
+        let (mut ui, mut cx, _, _) = window(vec![row(None)], 9);
+        click(&mut ui, &mut cx, Act::Remove.key());
+        assert_eq!(ui.state.selected_session, None, "the card went");
         // An ended tab's card has the stop mark.
         let ended = SessionRow { card: Some(Card { ended: true, ..card.clone() }), ..row(None) };
         let (ui, _, _, _) = window(vec![ended], 9);
         assert!(find(&ui.root, session_key(9)).and_then(|m| find(m, session_key(9).child_text("stop"))).is_some());
+    }
+    /// The bar of a session that is not running keeps "Resume" before the name and "Remove" after the icons at every step of
+    /// its shrink down to `Icons`, inside the work area, in a live session whose program ended as in a dead tab's bar; at
+    /// `More` the list «⋯» opens has both, Resume first; the bar fits the least it measures at `Labels`.
+    #[test]
+    fn the_ended_bar_keeps_resume_and_remove_at_every_step_and_the_list_has_them_at_more() {
+        use rustam_tree::{Leaf, Measure, ScrollOffsets, SizePx, TermSpec, TextSpec, ImageSpec};
+        struct Letters;
+        impl Measure for Letters {
+            fn text(&self, spec: &TextSpec, width: Option<i32>, _: u32) -> SizePx {
+                let w = spec.spans.iter().map(|s| s.text.chars().count() as i32 * 7).sum();
+                SizePx { w: width.map_or(w, |limit| w.min(limit)), h: 16 }
+            }
+            fn image(&self, _: &ImageSpec, _: u32) -> SizePx { SizePx { w: 16, h: 16 } }
+        }
+        let panels = || vec![text_button(Key::from_text("ask-button"), "Questions"), crate::ui::report::button(true, false)];
+        let term = || {
+            let mut term = Node::new(crate::ui::view::TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: 1 })));
+            term.size.w = fill(); term.size.h = fill();
+            term
+        };
+        let exited = SessionRow { name: "A long session name".into(), claude: Some("c1".into()), ..own_row(ProgramState::Exited { code: Some(1), signal: None }) };
+        let dead = SessionRow { name: "A long session name".into(), own: None, terminal: None, ..own_row(ProgramState::Running) };
+        let resume = Resume::held(true);
+        let own = exited.own.clone().unwrap();
+        for (what, row, ladder_node, column) in [
+            ("an ended program", &exited, ladder_row(&exited, &own, None, panels()), Box::new(|fit| work_column(&exited, None, term(), panels(), fit)) as Box<dyn Fn(BarFit) -> Node>),
+            ("a held screen", &dead, ended_ladder_row(&dead, panels(), &resume), Box::new(|fit| held_column(&dead, term(), &resume, panels(), fit))),
+            ("a card", &dead, ended_ladder_row(&dead, panels(), &resume), Box::new(|fit| card_column(&dead, term(), &resume, panels(), fit))),
+        ] {
+            let (least, _, ladder) = measure_steps(&ladder_node, 120, &Letters);
+            // The least the window keeps the bar: every button whole in it.
+            let laid = rustam_tree::layout(&column(BarFit::Labels), SizePx { w: least as i32, h: 300 }, 120, &Letters, &ScrollOffsets::new());
+            for key in [Tool::Resume.key(), Act::Remove.key()] { assert!(laid.get(key).is_some_and(|i| !i.culled && i.rect.right() <= least as i32), "{what} at its least {least}: {key:?}"); }
+            for work in (ladder.cut as i32 - 30..=ladder.labels as i32 + 30).rev() {
+                let fit = ladder.fit(work as f32);
+                let laid = rustam_tree::layout(&column(fit), SizePx { w: work, h: 300 }, 120, &Letters, &ScrollOffsets::new());
+                let list = more_branch(row, None, panels(), Some(&resume), fit);
+                if fit == BarFit::More {
+                    assert!(laid.get(Tool::Resume.key()).is_none() && laid.get(Act::Remove.key()).is_none(), "{what} at {work}: the name and «⋯» alone");
+                    let keys: Vec<Key> = find(&list, more_branch_key().child_text("list")).unwrap().children.iter().map(|c| c.key).collect();
+                    assert_eq!(keys.first(), Some(&Tool::Resume.key()), "{what} at {work}: Resume leads the list");
+                    assert!(keys.contains(&Act::Remove.key()), "{what} at {work}: Remove is in the list");
+                    continue;
+                }
+                if work < ladder.cut as i32 { continue; }
+                let (resume_at, remove_at, name) = (laid.get(Tool::Resume.key()).unwrap().rect, laid.get(Act::Remove.key()).unwrap().rect, laid.get(Key::from_text("bar-name")).unwrap().rect);
+                assert!(resume_at.x >= 0 && resume_at.right() <= name.x + 1 && remove_at.right() <= work, "{what} at {work}, {fit:?}: Resume {resume_at:?} before the name {name:?}, Remove {remove_at:?} inside");
+                assert!(find(&list, Tool::Resume.key()).is_none() && find(&list, Act::Remove.key()).is_none(), "{what} at {work}, {fit:?}: both still in the bar");
+            }
+        }
     }
     /// p-crit4 B2: the bar above a shell's terminal says what the row says, from the one source (`data::own_words`):
     /// "at the prompt", "running cat", not "running" beside a row's "at the prompt".

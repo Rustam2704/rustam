@@ -35,7 +35,8 @@ use super::markdown::{self, Doc};
 use super::read_select::{CopyOf, Join, ReadSelect};
 use super::report::Right;
 use super::text::{MeasureCache, TextMeasure};
-use super::widgets::{fill, fixed, icon_button, panel, text};
+use super::icons::Chevron;
+use super::widgets::{fill, fixed, chevron, icon_button, panel, text};
 use crate::app::Cx;
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
@@ -656,7 +657,9 @@ impl Chat {
             more.style.padding = Edges { left: 4.0, top: 0.0, right: 6.0, bottom: 0.0 };
             more.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             more.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
-            let label = if unfolded { tr("▴ Show less").into_owned() } else { trf("▾ Show all ({0} more characters)", &[&hidden]) };
+            let label = if unfolded { tr("Show less").into_owned() } else { trf("Show all ({0} more characters)", &[&hidden]) };
+            more.flex.gap = 4.0;
+            more.children.push(chevron(more_key(card.id).child_text("chevron"), if unfolded { Chevron::Up } else { Chevron::Down }, 12.0, rustam_style::Role::Accent.color()));
             more.children.push(text(more_key(card.id).child_text("label"), label, rustam_style::Role::Accent.color(), 12.0, false));
             n.children.push(more);
         }
@@ -1048,6 +1051,19 @@ mod tests {
         r.ui.chat.frame.cards.iter().filter(|c| r.ui.laid.get(message_key(c.id)).is_some()).map(|c| r.ui.chat.block(c.id).unwrap().text.clone()).collect()
     }
     fn open(r: &mut Rig) { click(r, button_key()); }
+    /// The drawn chevron under `chevron_key` and every text leaf under `control`, which must carry no triangle glyph.
+    fn chevron_and_texts(r: &Rig, control: Key, chevron_key: Key) -> (Option<Chevron>, Vec<String>) {
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        fn texts(n: &Node, out: &mut Vec<String>) {
+            if let Kind::Leaf(Leaf::Text(spec)) = &n.kind { out.push(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+            for c in &n.children { texts(c, out); }
+        }
+        let kind = match find(&r.ui.root, chevron_key).map(|n| &n.kind) { Some(Kind::Leaf(Leaf::Image(spec))) => Chevron::of(&spec.source), _ => None };
+        let mut out = Vec::new();
+        texts(find(&r.ui.root, control).expect("the control is in the tree"), &mut out);
+        assert!(out.iter().all(|t| !t.contains(['▸', '▾', '▴', '◂', '▼', '▶', '▲', '◀'])), "a triangle glyph in {out:?}");
+        (kind, out)
+    }
     fn at_end(r: &Rig) -> bool { r.ui.chat.pager.at_end(r.ui.chat.viewport) }
 
     #[test]
@@ -1227,6 +1243,23 @@ mod tests {
         assert!(r.ui.laid.get(more_key(0)).is_some(), "«Show less» folds it back");
         r.ui.run_script(crate::ui::ScriptAction::Chat(Step::More(usize::MAX)), &mut r.cx);
         assert!(r.ui.chat.unfolded.is_empty(), "`chat-more last` is the newest long message laid out");
+    }
+
+    /// «Show all (N more characters)» ends in a drawn chevron down, «Show less» in one up; neither text has a glyph.
+    #[test]
+    fn show_all_and_show_less_carry_a_drawn_chevron_and_no_glyph() {
+        let long = (0..300).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let mut r = window("chat-fold-chevron", &(user(&long) + &answer("short")));
+        open(&mut r);
+        let hidden = shown_text(r.ui.chat.block(0).unwrap(), false).1;
+        let (more, chevron) = (more_key(0), more_key(0).child_text("chevron"));
+        let (kind, texts) = chevron_and_texts(&r, more, chevron);
+        assert_eq!(kind, Some(Chevron::Down), "folded: the chevron down");
+        assert_eq!(texts, [format!("Show all ({hidden} more characters)")]);
+        click(&mut r, more);
+        let (kind, texts) = chevron_and_texts(&r, more, chevron);
+        assert_eq!(kind, Some(Chevron::Up), "unfolded: the chevron up");
+        assert_eq!(texts, ["Show less"]);
     }
 
     /// The terminal holds what Claude Code drew; a click on a message scrolls the terminal to it and selects its lines,

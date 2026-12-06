@@ -21,12 +21,12 @@ A session with this name is already running in this folder	Сесія з так�
 About	Про програму
 Above the fence: it is taken as {0} GB.	Вище межі: буде прийнято {0} ГБ.
 Account	Обліковий запис
-Actions	Дії
 Add a card	Додати картку
 All projects	Усі проєкти
 An earlier session is still starting	Попередня сесія ще запускається
 Antigravity · main	Antigravity · основний
 Antigravity · second	Antigravity · другий
+Apply	Застосувати
 Apr {0}	{0} квіт.
 Archive	Архівувати
 Archived	В архіві
@@ -146,7 +146,6 @@ Could not write the state file: {0}	Не вдалося записати фай�
 Counting…	Підрахунок…
 Create	Створити
 Create folder and start	Створити теку й почати
-Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide	Ctrl+Enter: надіслати в «{0}» · Ctrl+Shift+Enter: вставити · Esc: сховати
 Cut	Вирізати
 Dec {0}	{0} груд.
 Delegate runs ({0})	Запуски делегатів ({0})
@@ -161,11 +160,11 @@ Delete {0} sessions	Видалити сесії: {0}
 Delete {0} sessions?	Видалити сесії: {0}?
 Delete {0}…	Видалити: {0}…
 Deleted {0}.	Видалено: {0}.
+Discard the changes?	Відкинути зміни?
 Each is moved to {0} and disappears from /resume. A running session is closed first.	Кожна переміщується до {0} і зникає з /resume. Працююча сесія спершу закривається.
 Exit selection (Esc)	Вийти з виділення (Esc)
 Deleting is off: this window may not change the project list	Видалення вимкнено: це вікно не може змінювати список проєктів
 Details	Подробиці
-Discard	Відкинути
 Discard dictation	Відкинути диктування
 Dictate (or hold Space)	Диктувати (або утримувати пробіл)
 Stop and insert	Зупинити і вставити
@@ -180,7 +179,6 @@ Downloading rustam {0}… 0 %	Завантаження rustam {0}… 0 %
 Downloading rustam {0}… {1} %	Завантаження rustam {0}… {1} %
 Downloading {0}… {1} %	Завантаження {0}… {1} %
 Draft	Чернетка
-Draft for «{0}»	Чернетка для «{0}»
 Drag to change the height of the draft editor	Потягніть, щоб змінити висоту редактора чернетки
 Drop all {0} questions of this set without an answer	Відкинути всі питання набору ({0}) без відповіді
 Drop this question only, without an answer	Відкинути лише це питання, без відповіді
@@ -221,11 +219,9 @@ Go to the session that waits longest	Перейти до сесії, що чек
 Hide projects and sessions	Сховати проєкти та сесії
 Hide the chat	Сховати чат
 Hide the draft editor (Ctrl+Shift+D)	Сховати редактор чернетки (Ctrl+Shift+D)
-Hide the draft editor (Esc, Ctrl+Shift+D); the text stays	Сховати редактор чернетки (Esc, Ctrl+Shift+D); текст залишається
 Hide the questions	Сховати питання
 Hide the reports	Сховати звіти
 Hide {0} ({1} in this conversation)	Сховати: {0} ({1} у цій розмові)
-Hide ▾	Сховати ▾
 Hold Shift and drag to select its text.	Утримуйте Shift і тягніть, щоб позначити його текст.
 Icons	Значки
 Icon…	Значок…
@@ -275,7 +271,6 @@ New session	Нова сесія
 Next	Далі
 No build of {0} for this system	Немає збірки {0} для цієї системи
 No conversation id was recorded for this tab	Для цієї вкладки не записано id розмови
-No live session tabs	Немає відкритих вкладок сесій
 No messages yet.	Повідомлень поки немає.
 No readable copies	Немає читабельних копій
 No reference: {0}	Немає посилання: {0}
@@ -285,7 +280,6 @@ No sessions	Немає сесій
 No summary yet	Підсумку ще немає
 No summary yet — Regenerate with Claude	Підсумку ще немає — створіть його знову через Claude
 No tab with id {0}	Немає вкладки з id {0}
-No transcript was found for this tab	Для цієї вкладки не знайдено запису розмови
 Not a number of GB: the last value stays.	Це не число ГБ: лишається попереднє значення.
 Not closed now: {0}	Зараз не закрито: {0}
 Not installed: it runs from {0}.	Не встановлено: запущено з {0}.
@@ -320,8 +314,6 @@ Parent folder	Батьківська тека
 Parent folder does not exist	Батьківської теки не існує
 Paste	Вставити
 Paste an emoji and press Enter	Вставте емодзі й натисніть Enter
-Paste the draft into «{0}» and press Enter (Ctrl+Enter)	Вставити чернетку в «{0}» і натиснути Enter (Ctrl+Enter)
-Paste the draft into «{0}»'s input without sending it (Ctrl+Shift+Enter)	Вставити чернетку в поле введення «{0}» без надсилання (Ctrl+Shift+Enter)
 Path copied!	Шлях скопійовано!
 Pause	Призупинити
 Pin	Закріпити
@@ -381,7 +373,6 @@ Resume	Відновити
 Resume lets it grow until the kernel kills it at {0} GB; Stop ends it	«Відновити» дасть їй рости, поки ядро не завершить її на {0} ГБ; «Зупинити» завершить її зараз
 Resume lets it grow until the kernel kills it; Stop ends it	«Відновити» дасть їй рости, поки ядро її не завершить; «Зупинити» завершить її зараз
 Resume or Stop under What uses it	«Відновити» і «Зупинити» — у списку «Що використовує»
-Resume session	Відновити сесію
 Running in another terminal · pid {0}	Працює в іншому терміналі · pid {0}
 Sat	Сб
 Scroll to the beginning	На початок
@@ -394,23 +385,19 @@ Select a live session first	Спершу виберіть працюючу се�
 Select all	Виділити все
 Send	Надіслати
 Send all	Надіслати всі
-Send pastes the draft into «{0}» and presses Enter; Insert only pastes it	«Надіслати» вставить чернетку в «{0}» і натисне Enter; «Вставити» лише вставить її
 Send reference to current session	Надіслати посилання до поточної сесії
 Send the answer and your cards to the session (Ctrl+Enter)	Надіслати відповідь і картки в сесію (Ctrl+Enter)
 Send the answer to the session (Ctrl+Enter)	Надіслати відповідь у сесію (Ctrl+Enter)
 Send the answer to this question only	Надіслати відповідь лише на це питання
 Send the answers to all {0} questions of this set (Ctrl+Enter)	Надіслати відповіді на всі питання набору, усього {0} (Ctrl+Enter)
 Send the answers to all {0} questions of this set and your cards (Ctrl+Enter)	Надіслати відповіді на всі питання набору, усього {0}, і картки (Ctrl+Enter)
-Send to session	Надіслати до сесії
 Send your cards to the session as one message (Ctrl+Enter)	Надіслати картки в сесію одним повідомленням (Ctrl+Enter)
-Sending to «{0}»…	Надсилання в «{0}»…
 Sending…	Надсилання…
 Sent to {0}	Надіслано до {0}
 Sep {0}	{0} вер.
 Session actions	Дії сесії
 Session closed, not deleted: {0}	Сесію закрито, але не видалено: {0}
 Session ended	Сесію завершено
-Session ended —	Сесію завершено —
 Session exited with code {0}	Сесія завершилася з кодом {0}
 Session killed by signal {0}	Сесію вбито сигналом {0}
 Sessions	Сесії
@@ -452,6 +439,7 @@ Summary worker stopped	Генератор підсумку зупинено
 Summary worker stopped: {0}	Генератор підсумку зупинено: {0}
 Sun	Нд
 System	Система
+The colours of this style can be edited after Apply.	Кольори цього стилю можна змінювати після «Застосувати».
 The conversation with Claude Code without the work between. Click a message to see it in the terminal.	Розмова з Claude Code без роботи між репліками. Натисніть на повідомлення, щоб побачити його в терміналі.
 The draft is in the session's input but was not sent: its tab is no longer shown	Чернетку вставлено в поле введення сесії, але не надіслано: її вкладку більше не показано
 The folder {0} is moved to the Trash and its Claude session history to {1}.	Теку {0} буде переміщено до Кошика, а історію сесій Claude — до {1}.
@@ -477,6 +465,7 @@ The session was asked to close	Сесію попросили закритися
 The session was started by a newer version	Сесію запустила новіша версія
 The session was taken by another window. Press Enter to take it back	Сесію забрало інше вікно. Натисніть Enter, щоб забрати її назад
 The session's buttons	Кнопки сесії
+The settings you changed were not applied.	Змінені налаштування не було застосовано.
 The tab {0} cannot be closed now: {1}	Вкладку {0} зараз не можна закрити: {1}
 The terminal changed before it could scroll there.	Термінал змінився, перш ніж вдалося прокрутити туди.
 The terminal of this session is not shown.	Термінал цієї сесії не показано.
@@ -515,8 +504,6 @@ Went back to rustam {0}	Повернення до rustam {0}
 What uses it	Що використовує
 What's new in {0}	Що нового в {0}
 Will create {0}	Буде створено: {0}
-Write a reply to «{0}» here	Напишіть відповідь для «{0}» тут
-Write your reply to «{0}» here. Enter makes a new line; Ctrl+Enter sends it; hold Space to dictate.	Напишіть відповідь для «{0}» тут. Enter — новий рядок; Ctrl+Enter — надіслати; утримуйте пробіл, щоб диктувати.
 You	Ви
 Your answer or comment	Ваша відповідь або коментар
 Your point or question	Ваш пункт або питання
@@ -634,9 +621,6 @@ worker panicked	робочий потік аварійно завершився
 your messages	ваші повідомлення
 {0}: no such key	{0}: немає такого ключа
 {0}: {1}	{0}: {1}
-{0} Archive ({1})	{0} Архів ({1})
-{0} Delegate runs ({1})	{0} Запуски делегатів ({1})
-{0} From closed tabs ({1})	{0} Із закритих вкладок ({1})
 {0} asks permission	{0} просить дозволу
 {0} asks permission: {1}	{0} просить дозволу: {1}
 {0} not deleted: {1}	Не видалено ({0}): {1}
@@ -668,19 +652,11 @@ your messages	ваші повідомлення
 {0}m {1}s	{0} хв {1} с
 {0}s	{0} с
 {0}{1} · pid {2}{3}	{0}{1} · pid {2}{3}
-«{0}» has ended: the draft stays here	«{0}» завершена: чернетка залишається тут
 «{0}» in {1}	«{0}» у {1}
-«{0}» is read-only: Resume it to send; the draft goes with it	«{0}» лише для читання: відновіть, щоб надіслати; чернетка перейде разом із нею
-«{0}» is starting: the draft goes with it; send when it is up	«{0}» запускається: чернетка перейде до неї; надіслати можна, коли вона запуститься
 «{0}» paused: rustam memory almost full · {1}	«{0}» призупинено: пам’ять rustam майже заповнена · {1}
-«{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	У полі введення «{0}» уже є текст: очистіть його для надсилання або вставте біля курсора (Ctrl+Shift+Enter)
 …{0} more	…ще {0}
 ↓ 1 new message	↓ 1 нове повідомлення
 ↓ {0} new messages	↓ Нових повідомлень: {0}
-▴ Show less	▴ Показати менше
-▸ Details	▸ Подробиці
-▾ Details	▾ Подробиці
-▾ Show all ({0} more characters)	▾ Показати все (ще символів: {0})
 Base colours	Основні кольори
 Could not create the style: {0}	Не вдалося створити стиль: {0}
 Could not write the style: {0}	Не вдалося записати стиль: {0}
@@ -717,7 +693,6 @@ Show the questions of this conversation	Показати питання цієї
 No questions in this conversation.	У цій розмові немає питань.
 Fold the questions answered	Згорнути питання з відповіддю
 Show the questions answered and dismissed, with your answers	Показати питання з відповіддю та відхилені, з вашими відповідями
-{0} History ({1})	{0} Історія ({1})
 Sent	Надіслано
 Sent {0}	Надіслано {0}
 Dismissed	Відхилено
@@ -739,3 +714,19 @@ Waiting for you: {0}	Чекають на відповідь: {0}
 At work: {0}	У роботі: {0}
 Finished: {0}	Закінчили: {0}
 Idle: {0}	Простоюють: {0}
+Show less	Показати менше
+Show all ({0} more characters)	Показати все (ще символів: {0})
+Archive ({0})	Архів ({0})
+From closed tabs ({0})	Із закритих вкладок ({0})
+History ({0})	Історія ({0})
+Your draft goes here…	Тут буде ваша чернетка…
+Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate	Ctrl+Enter — надіслати · Ctrl+Shift+Enter — вставити · утримуйте пробіл для диктування
+Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert	Піде до «{0}» · Ctrl+Enter — надіслати · Ctrl+Shift+Enter — вставити
+Read-only: Resume it to send; the draft goes with it	Лише для читання: відновіть, щоб надіслати; чернетка перейде разом із нею
+Starting: the draft goes with it; send when it is up	Запускається: чернетка перейде до неї; надіслати можна, коли вона запуститься
+Ended: the draft stays here	Завершена: чернетка залишається тут
+The input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	У полі введення вже є текст: очистіть його для надсилання або вставте біля курсора (Ctrl+Shift+Enter)
+Paste the draft into the session and press Enter (Ctrl+Enter)	Вставити чернетку в сесію й натиснути Enter (Ctrl+Enter)
+Paste the draft into the session's input without Enter (Ctrl+Shift+Enter)	Вставити чернетку в поле введення сесії без Enter (Ctrl+Shift+Enter)
+Discard	Відкинути
+Not applied yet	Ще не застосовано

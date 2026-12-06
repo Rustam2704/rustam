@@ -97,7 +97,7 @@ impl Ui {
         let opened = self.menu.as_ref().is_some_and(|menu| Some(menu.anchor) != before);
         // A field of lines (an answer of Questions, the draft, the composer, a summary) has no menu for the pointer: the
         // fields' menu, whose items are the keys of the field that has the keyboard (the hold gave it the keyboard).
-        let opened = opened || field.is_some_and(|(selected, any)| { self.open_text_field_menu((selected, any), self.point(down.0, down.1), cx); true });
+        let opened = opened || field.is_some_and(|(selected, any)| { self.open_text_field_menu((selected, any), true, self.point(down.0, down.1), cx); true });
         if !opened { return; }
         let Some(menu) = self.menu.as_mut() else { return };
         // The finger's menu, wherever it was made (the right button's route or the fields' menu here).

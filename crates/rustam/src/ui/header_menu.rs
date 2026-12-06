@@ -1,5 +1,6 @@
 //! The items of the old hub's header menu (its `MenuButton`, `window.rs:118-125`): "Generate missing summaries",
-//! "Cancel summary generation", "Quit"; and the batch the first item starts (`window.rs:14-45`, `:272-303`).
+//! "Cancel summary generation", "Quit"; and the batch the first item starts (`window.rs:14-45`, `:272-303`). The first
+//! two are one line here (the owner 6.12: one of them was always dimmed): it starts the batch, and cancels it while it runs.
 //!
 //! Who owns what:
 //! - the items: shown in the account menu at the bottom left, after a separator (the owner's decision 19.11: the
@@ -37,14 +38,17 @@ impl Batch {
 }
 
 impl Ui {
-    /// The items as the window stands now. "Generate missing summaries" is off without the right (it says why) and
-    /// while a batch runs (the old hub's action did nothing then); "Cancel" works only while one runs.
+    /// The items as the window stands now. The line of the summaries is "Generate missing summaries" (off without the
+    /// right: it says why) and, while a batch runs, "Cancel summary generation" in its place.
     pub(super) fn header_items(&self) -> Vec<Item> {
         let writable = self.registry_writable();
-        let running = self.batch.is_some();
+        let summaries = if self.batch.is_some() {
+            Item { label: CANCEL, act: Some(Act::CancelSummaries), danger: false, why: None, shown: None, sub: None, tick: None }
+        } else {
+            Item { label: GENERATE, act: writable.then_some(Act::GenerateSummaries), danger: false, why: (!writable).then_some(NO_SUMMARIES), shown: None, sub: None, tick: None }
+        };
         vec![
-            Item { label: GENERATE, act: (writable && !running).then_some(Act::GenerateSummaries), danger: false, why: (!writable).then_some(NO_SUMMARIES), shown: None, sub: None, tick: None },
-            Item { label: CANCEL, act: running.then_some(Act::CancelSummaries), danger: false, why: None, shown: None, sub: None, tick: None },
+            summaries,
             Item { label: tr_key("Quit"), act: Some(Act::Quit), danger: false, why: None, shown: None, sub: None, tick: None },
         ]
     }
@@ -186,17 +190,17 @@ mod tests {
     }
 
     #[test]
-    fn the_account_menu_has_the_three_items_after_a_separator_and_cancel_works_only_during_a_batch() {
+    fn the_account_menu_has_the_two_items_after_a_separator_and_the_first_is_generate_until_a_batch_runs() {
         let (mut r, _, _) = window("k2-menu", None);
         assert!(r.ui.laid.get(Key::from_text("header-menu")).is_none(), "no menu button in the header");
         click(&mut r, account::bar_key());
-        assert_eq!(labels(&r), [(GENERATE, true), (CANCEL, false), ("Quit", true)]);
-        assert_eq!(account::item_index(item_key(0), r.ui.account_rows().len() + 3), Some(0), "Settings… stays first");
+        assert_eq!(labels(&r), [(GENERATE, true), ("Quit", true)], "no dimmed Cancel beside it");
+        assert_eq!(account::item_index(item_key(0), r.ui.account_rows().len() + 2), Some(0), "Settings… stays first");
         let menu = r.ui.laid.get(account::menu_key()).unwrap().rect;
-        let (sep, quit) = (r.ui.laid.get(account::menu_key().child_text("separator")).unwrap().rect, r.ui.laid.get(item_key(3)).unwrap().rect);
+        let (sep, quit) = (r.ui.laid.get(account::menu_key().child_text("separator")).unwrap().rect, r.ui.laid.get(item_key(2)).unwrap().rect);
         assert!(sep.y >= r.ui.laid.get(item_key(0)).unwrap().rect.bottom() && sep.bottom() <= r.ui.laid.get(item_key(1)).unwrap().rect.y, "the separator between");
         assert!(menu.y >= 0 && quit.bottom() <= menu.bottom() && menu.bottom() <= r.ui.state.viewport.h, "every item inside the menu and the window: {menu:?} {quit:?}");
-        click(&mut r, item_key(3));
+        click(&mut r, item_key(2));
         assert!(!r.ui.account.open && r.cx.take_quit(), "Quit quits");
     }
     #[test]
@@ -207,8 +211,7 @@ mod tests {
         assert_eq!(*started.borrow(), [PathBuf::from("/a")], "one at a time");
         assert_eq!(toasts(&mut r), ["1/3 … /a"]);
         run(&mut r, "account-menu");
-        assert_eq!(labels(&r), [(GENERATE, false), (CANCEL, true), ("Quit", true)], "a second batch is not offered");
-        run(&mut r, "account-item 1");
+        assert_eq!(labels(&r), [(CANCEL, true), ("Quit", true)], "a second batch is not offered: the line cancels this one");
         assert!(!r.ui.generate_summaries(&mut r.cx), "nor started");
         assert_eq!(started.borrow().len(), 1);
         run(&mut r, "usage-close");
@@ -242,7 +245,7 @@ mod tests {
         let (mut r, log, started) = window("k2-cancel", None);
         run(&mut r, "account-menu;account-item 1");
         toasts(&mut r);
-        run(&mut r, "account-menu;account-item 2");
+        run(&mut r, "account-menu;account-item 1");
         assert!(r.ui.batch.is_some(), "the running generator is not stopped");
         r.ui.summary_done(Path::new("/a"), Ok("A".into()), &mut r.cx);
         assert_eq!(*log.borrow(), ["claude /a A"], "its result is still written");
@@ -250,7 +253,7 @@ mod tests {
         assert_eq!(toasts(&mut r), [CANCELLED]);
         assert!(r.ui.batch.is_none());
         run(&mut r, "account-menu");
-        assert_eq!(labels(&r), [(GENERATE, true), (CANCEL, false), ("Quit", true)]);
+        assert_eq!(labels(&r), [(GENERATE, true), ("Quit", true)], "the line starts a batch again");
     }
     #[test]
     fn without_the_right_the_item_is_dimmed_with_the_reason_and_nothing_runs() {

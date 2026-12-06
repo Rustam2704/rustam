@@ -103,9 +103,13 @@ pub fn lane_strip(key: Key, look: &LaneLook, sign: &str, line: String, more: Opt
     said.behave.tooltip = Some(if more.is_some() { format!("{line}\n{}", tr(LIST_TIP)) } else { line });
     n.children.push(said);
     if let Some(more) = more {
-        // "▾": the count opens a list (the strip is its button).
-        let mut count = text(key.child_text("more"), format!("{more} ▾"), rustam_style::Role::TextOnStrong.color(), 12.0, false);
+        // the chevron after the count says it opens a list (the strip is its button): the row is the count's place
+        // (the list is anchored to it), its words and its chevron are its children
+        let mut count = Node::new(key.child_text("more"), Kind::Row);
         count.size.w = AxisRule::new(SizeRule::Content);
+        count.flex = Flex { gap: 4.0, align: Align::Center, ..Flex::default() };
+        count.children.push(text(key.child_text("more").child_text("count"), more, rustam_style::Role::TextOnStrong.color(), 12.0, false));
+        count.children.push(super::widgets::chevron(key.child_text("more").child_text("chevron"), super::icons::Chevron::Down, 12.0, rustam_style::Role::TextOnStrong.color()));
         // While the list is open under it the count is lit (`menu::light` takes the hover fill): the strip's darker
         // shade, not the window's hover colour.
         count.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(look.hover), pressed: None, disabled: None, selected: None });
@@ -339,7 +343,7 @@ impl Ui {
         if items.len() < 2 { return false; }
         let grey = super::notices::strip_key();
         let from = [strip_key().child_text("more"), strip_key(), grey.child_text("more"), grey].into_iter().find_map(|key| self.laid.get(key).map(|item| (key, item.rect)));
-        self.show_menu(super::menu::Menu { anchor: rustam_tree::Point { x: 0, y: 0 }, around: from, target: super::menu::Target::Notices, items, actions: false, sends: false, width: super::menu::WIDTH, finger: false, sub: None });
+        self.show_menu(super::menu::Menu { anchor: rustam_tree::Point { x: 0, y: 0 }, around: from, target: super::menu::Target::Notices, items, actions: false, width: super::menu::WIDTH, finger: false, sub: None });
         true
     }
     /// A line of the list chosen: the session of the ask of that place, when it still waits.
@@ -506,12 +510,14 @@ mod tests {
         let more_text = |r: &Rig| -> Option<String> {
             let strip = strip(&r.ui.model, 0)?;
             let node = strip.children.iter().find(|c| c.key == strip_key().child_text("more"))?;
-            match &node.kind { Kind::Leaf(rustam_tree::Leaf::Text(spec)) => Some(spec.spans.iter().map(|s| s.text.as_str()).collect()), _ => None }
+            let words = node.children.iter().find(|c| c.key == strip_key().child_text("more").child_text("count"))?;
+            assert!(node.children.iter().any(|c| matches!(&c.kind, Kind::Leaf(rustam_tree::Leaf::Image(spec)) if super::super::icons::Chevron::of(&spec.source) == Some(super::super::icons::Chevron::Down))), "the chevron of a list");
+            match &words.kind { Kind::Leaf(rustam_tree::Leaf::Text(spec)) => Some(spec.spans.iter().map(|s| s.text.as_str()).collect()), _ => None }
         };
         step(&mut r, "perm-ask s4 approve Bash: a");
         assert_eq!(more_text(&r), None, "one ask: no list, no sign");
         step(&mut r, "perm-ask s1 approve Bash: b");
-        assert_eq!(more_text(&r).as_deref(), Some("+1 more waiting ▾"), "two asks: the count with the sign of a list");
+        assert_eq!(more_text(&r).as_deref(), Some("+1 more waiting"), "two asks: the count, with the chevron of a list beside it");
     }
 
     /// RU-130 (5): while the strip opens the list it looks like a thing to click: the hand over it, a darker red under

@@ -884,10 +884,11 @@ impl Ui {
         self.sync_pane(true);
         true
     }
-    /// "Resume" of the strip "Session ended". Over a session that keeps its screen after its program ended: its conversation
-    /// in a new tab that replaces it. Over a held last screen: the dead tab's resume.
-    pub fn ended_resume(&mut self, cx: &mut Cx) -> bool {
+    /// "Resume" of the bar of a session that does not run. Over a session that keeps its screen after its program ended: its
+    /// conversation in a new tab that replaces it. Over a held last screen and over a dead tab's card: the dead tab's resume.
+    pub fn resume_selected(&mut self, cx: &mut Cx) -> bool {
         if let Some(session) = self.held_selected() { return self.resume_dead(&session, cx); }
+        if selected_card(&self.model, &self.state).is_some() { return self.resume_tab(cx); }
         let Some(row) = self.ended_row() else { return false };
         let (session, project_id, conversation) = (row.terminal.clone().unwrap_or_default(), row.project_id, row.claude.clone());
         let Some(conversation) = conversation else { return false };
@@ -900,17 +901,15 @@ impl Ui {
         if !waiting && self.link.waiting.is_some() { self.let_go(&session, cx); }
         changed
     }
-    /// "Close" of the strip "Session ended": the tab leaves the file (so the session going away leaves no card) and the
-    /// session that keeps the screen is told to go (`Remove`); over a held last screen, the dead tab is dropped.
-    pub fn ended_close(&mut self, cx: &mut Cx) -> bool {
-        if let Some(session) = self.held_selected() { return self.drop_dead(&session, cx); }
-        let Some(session) = self.ended_row().and_then(|r| r.terminal.clone()) else { return false };
-        self.write(|w| w.remove_tab(&session));
-        self.let_go(&session, cx);
-        self.reselect(cx, |s| s.session = None);
+    /// "Remove" of a session whose program ended: the tab leaves the file (so the session going away leaves no card) and the
+    /// session that keeps the screen is told to go (`let_go`); the selection leaves the row when it stood on it.
+    pub(super) fn remove_ended(&mut self, session: &str, cx: &mut Cx) {
+        let shown = self.selected_tab_session().as_deref() == Some(session);
+        self.write(|w| w.remove_tab(session));
+        self.let_go(session, cx);
+        if shown { self.reselect(cx, |s| s.session = None); }
         self.persist_tab();
         self.sync_pane(false);
-        true
     }
     /// The window is done with `session`, whose program ended. An exited one is told to go (`Remove`); one whose program
     /// left processes behind ends them and goes (`End` all: the session closes itself when the last one is gone). Those
@@ -1011,7 +1010,7 @@ impl Ui {
     pub(super) fn reader_send_live(&mut self, reader: u64, conversation: &str, text: String, cx: &mut Cx) -> Option<bool> {
         let session = self.live_tab_of(conversation)?;
         if self.link.reader_sent.is_some() { return Some(false); }
-        // Its acceptance is told like the overview's "Send to session": "Sent to {name — folder}", by `paste_answered`.
+        // Its acceptance is told as "Sent to {name — folder}", by `paste_answered`.
         let label = self.live_targets().into_iter().find(|(_, t, _)| *t == session).map(|(.., label)| label).unwrap_or_else(|| session.clone());
         match self.paste_to(&session, &label, text, true) {
             Ok(ask) => { self.reader.compose_sent(); self.link.reader_sent = Some((session, ask, reader)); }
@@ -1985,10 +1984,10 @@ mod tests {
         (ui, cx, starts, path, sent)
     }
     #[test]
-    fn the_strip_of_an_ended_program_resumes_its_conversation_in_a_new_tab_and_closes_the_tab() {
+    fn resume_and_remove_of_an_ended_program_s_bar_resume_its_conversation_in_a_new_tab_and_remove_the_tab() {
         let (mut ui, mut cx, starts, path, sent) = ended_window("ended-resume");
-        assert!(ui.laid.get(super::super::bar::ended_key()).is_some() && ui.laid.get(super::super::view::TERM_VIEW).is_some());
-        ui.run_script(super::super::ScriptAction::BarTool(super::super::bar::Tool::EndedResume), &mut cx);
+        assert!(ui.laid.get(super::super::bar::Tool::Resume.key()).is_some() && ui.laid.get(super::super::view::TERM_VIEW).is_some());
+        ui.run_script(super::super::ScriptAction::BarTool(super::super::bar::Tool::Resume), &mut cx);
         assert_eq!(starts.borrow().iter().map(|r| (r.resume.clone(), r.launch_name.clone())).collect::<Vec<_>>(), [(Some("c-live".to_string()), "t-live-name".to_string())],
             "the conversation of the ended tab, its name (the ended tab is not taken for a running one)");
         assert_eq!(sent.borrow().as_slice(), [("t-live".to_string(), Message::Remove)], "the session that keeps the old screen is told to go");
@@ -1996,9 +1995,9 @@ mod tests {
         ui.flush_state();
         let file = saved(&path);
         assert!(file.tabs.iter().all(|t| t.session != "t-live") && file.tabs.iter().any(|t| t.session == "n1" && t.claude_session_id.as_deref() == Some("c-live")), "replaced");
-        // Close: the tab leaves the file and the session is told to go; its going leaves no card.
+        // Remove: the tab leaves the file and the session is told to go; its going leaves no card.
         let (mut ui, mut cx, starts, path, sent) = ended_window("ended-close");
-        ui.run_script(super::super::ScriptAction::BarTool(super::super::bar::Tool::EndedClose), &mut cx);
+        ui.run_script(super::super::ScriptAction::Bar(super::super::bar::Act::Remove), &mut cx);
         assert!(starts.borrow().is_empty());
         assert_eq!(sent.borrow().as_slice(), [("t-live".to_string(), Message::Remove)]);
         ui.flush_state();
@@ -2257,7 +2256,7 @@ mod tests {
         ui.session_news(None, vec![SessionEvent::Pasted("t-live".into(), rustam_proto::Pasted { id: ask, refused: None })], &mut cx);
         assert_eq!(ui.state.selected_session, Some(stable_id("t-live")));
         assert!(ui.model.sessions.iter().all(|s| s.id != reader) && starts.borrow().is_empty());
-        // One message tells it, as the overview's "Send to session" does: "Sent to {name — folder}".
+        // One message tells it: "Sent to {name — folder}".
         let label = ui.live_targets().into_iter().find(|(_, t, _)| t == "t-live").map(|(.., label)| label).unwrap();
         assert!(label.contains(" — "), "{label}");
         assert_eq!(ui.toasts.current(), Some((format!("Sent to {label}").as_str(), false)));
@@ -2294,7 +2293,7 @@ mod tests {
         model.sessions.retain(|s| s.terminal.as_deref() != Some("x-run"));
         ui.session_news(Some(model), vec![SessionEvent::Removed("x-run".into(), Some(last))], &mut cx);
         assert!(ui.state.held.as_ref().is_some_and(|h| h.session == "x-run" && !h.can_resume), "{:?}", ui.state.held.as_ref().map(|h| &h.session));
-        assert!(ui.laid.get(super::super::bar::ended_key()).is_some() && ui.laid.get(super::super::view::TERM_VIEW).is_some(), "the last screen stays under the strip");
+        assert!(ui.laid.get(super::super::bar::Tool::Resume.key()).is_some() && ui.laid.get(super::super::view::TERM_VIEW).is_some(), "the last screen stays under the bar");
         assert!(ui.model.sessions.iter().find(|s| s.id == stable_id("x-run")).and_then(|s| s.card.clone()).is_some_and(|c| c.ended));
         ui.flush_state();
         assert!(saved(&path).tabs.iter().any(|t| t.session == "x-run" && t.program == "sh" && t.project == Path::new(P)), "it is a tab of the file now");
@@ -2328,13 +2327,13 @@ mod tests {
     /// that stands for the tab now); its "Read transcript" shows the reader in the screen's place.
     #[test]
     fn a_held_last_screen_has_the_bar_with_the_four_buttons() {
-        use super::super::bar::{Tool, ended_key};
+        use super::super::bar::{Act, Tool};
         let (mut ui, mut cx, _, _state) = window("u-t4-held", |_| {});
         ui.state.selected_session = Some(stable_id("c-a"));
         ui.state.held = Some(Held { session: "t-read".into(), conversation: Some("c-a".into()), can_resume: true });
         ui.rebuild(&mut cx);
         let (bar, term) = (ui.laid.get(rustam_tree::Key::from_text("bar")).unwrap().rect, ui.laid.get(super::super::view::TERM_VIEW).unwrap().rect);
-        assert!(bar.h == 28 && term.y == bar.bottom() && ui.laid.get(ended_key()).is_some(), "the bar over the held screen, the strip on it");
+        assert!(bar.h == 28 && term.y == bar.bottom() && ui.laid.get(Tool::Resume.key()).is_some() && ui.laid.get(Act::Remove.key()).is_some(), "the bar over the held screen, Resume and Remove in it");
         for tool in Tool::ICONS { assert!(!node(&ui.root, tool.key()).unwrap().behave.disabled, "{tool:?}: the saved conversation has an id and a transcript"); }
         assert!(ui.bar_tool(Tool::Read, &mut cx));
         assert!(ui.state.held.is_none());

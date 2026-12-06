@@ -21,12 +21,12 @@ A session with this name is already running in this folder	Сессия с та�
 About	О программе
 Above the fence: it is taken as {0} GB.	Выше предела: будет принято {0} ГБ.
 Account	Аккаунт
-Actions	Действия
 Add a card	Добавить карточку
 All projects	Все проекты
 An earlier session is still starting	Предыдущая сессия ещё запускается
 Antigravity · main	Antigravity · основной
 Antigravity · second	Antigravity · второй
+Apply	Применить
 Apr {0}	{0} апр.
 Archive	Архивировать
 Archived	В архиве
@@ -146,7 +146,6 @@ Could not write the state file: {0}	Не удалось записать фай�
 Counting…	Подсчёт…
 Create	Создать
 Create folder and start	Создать папку и начать
-Ctrl+Enter: Send to «{0}» · Ctrl+Shift+Enter: Insert · Esc: hide	Ctrl+Enter: отправить в «{0}» · Ctrl+Shift+Enter: вставить · Esc: скрыть
 Cut	Вырезать
 Dec {0}	{0} дек.
 Delegate runs ({0})	Запуски делегатов ({0})
@@ -161,11 +160,11 @@ Delete {0} sessions	Удалить сессии: {0}
 Delete {0} sessions?	Удалить сессии: {0}?
 Delete {0}…	Удалить: {0}…
 Deleted {0}.	Удалено: {0}.
+Discard the changes?	Отбросить изменения?
 Each is moved to {0} and disappears from /resume. A running session is closed first.	Каждая перемещается в {0} и исчезает из /resume. Работающая сессия сначала закрывается.
 Exit selection (Esc)	Выйти из выделения (Esc)
 Deleting is off: this window may not change the project list	Удаление отключено: это окно не может менять список проектов
 Details	Подробности
-Discard	Отбросить
 Discard dictation	Отбросить диктовку
 Dictate (or hold Space)	Диктовать (или удерживать пробел)
 Stop and insert	Остановить и вставить
@@ -180,7 +179,6 @@ Downloading rustam {0}… 0 %	Загрузка rustam {0}… 0 %
 Downloading rustam {0}… {1} %	Загрузка rustam {0}… {1} %
 Downloading {0}… {1} %	Загрузка {0}… {1} %
 Draft	Черновик
-Draft for «{0}»	Черновик для «{0}»
 Drag to change the height of the draft editor	Потяните, чтобы изменить высоту редактора черновика
 Drop all {0} questions of this set without an answer	Отбросить все вопросы набора ({0}) без ответа
 Drop this question only, without an answer	Отбросить только этот вопрос, без ответа
@@ -221,11 +219,9 @@ Go to the session that waits longest	Перейти к сессии, котор�
 Hide projects and sessions	Скрыть проекты и сессии
 Hide the chat	Скрыть чат
 Hide the draft editor (Ctrl+Shift+D)	Скрыть редактор черновика (Ctrl+Shift+D)
-Hide the draft editor (Esc, Ctrl+Shift+D); the text stays	Скрыть редактор черновика (Esc, Ctrl+Shift+D); текст остаётся
 Hide the questions	Скрыть вопросы
 Hide the reports	Скрыть отчёты
 Hide {0} ({1} in this conversation)	Скрыть: {0} ({1} в этом разговоре)
-Hide ▾	Скрыть ▾
 Hold Shift and drag to select its text.	Удерживайте Shift и тяните, чтобы выделить его текст.
 Icons	Значки
 Icon…	Значок…
@@ -275,7 +271,6 @@ New session	Новая сессия
 Next	Далее
 No build of {0} for this system	Нет сборки {0} для этой системы
 No conversation id was recorded for this tab	Для этой вкладки не записан id разговора
-No live session tabs	Нет открытых вкладок сессий
 No messages yet.	Сообщений пока нет.
 No readable copies	Нет читаемых копий
 No reference: {0}	Нет ссылки: {0}
@@ -285,7 +280,6 @@ No sessions	Нет сессий
 No summary yet	Сводки пока нет
 No summary yet — Regenerate with Claude	Сводки пока нет — создайте её заново через Claude
 No tab with id {0}	Нет вкладки с id {0}
-No transcript was found for this tab	Для этой вкладки не найдена запись разговора
 Not a number of GB: the last value stays.	Это не число ГБ: остаётся прежнее значение.
 Not closed now: {0}	Сейчас не закрыты: {0}
 Not installed: it runs from {0}.	Не установлен: запущен из {0}.
@@ -320,8 +314,6 @@ Parent folder	Родительская папка
 Parent folder does not exist	Родительской папки не существует
 Paste	Вставить
 Paste an emoji and press Enter	Вставьте эмодзи и нажмите Enter
-Paste the draft into «{0}» and press Enter (Ctrl+Enter)	Вставить черновик в «{0}» и нажать Enter (Ctrl+Enter)
-Paste the draft into «{0}»'s input without sending it (Ctrl+Shift+Enter)	Вставить черновик в поле ввода «{0}» без отправки (Ctrl+Shift+Enter)
 Path copied!	Путь скопирован!
 Pause	Приостановить
 Pin	Закрепить
@@ -381,7 +373,6 @@ Resume	Возобновить
 Resume lets it grow until the kernel kills it at {0} GB; Stop ends it	«Возобновить» даст ей расти, пока ядро не завершит её на {0} ГБ; «Остановить» завершит её сейчас
 Resume lets it grow until the kernel kills it; Stop ends it	«Возобновить» даст ей расти, пока ядро её не завершит; «Остановить» завершит её сейчас
 Resume or Stop under What uses it	«Возобновить» и «Остановить» — в списке «Что использует»
-Resume session	Возобновить сессию
 Running in another terminal · pid {0}	Работает в другом терминале · pid {0}
 Sat	Сб
 Scroll to the beginning	К началу
@@ -394,23 +385,19 @@ Select a live session first	Сначала выберите работающую
 Select all	Выделить всё
 Send	Отправить
 Send all	Отправить все
-Send pastes the draft into «{0}» and presses Enter; Insert only pastes it	«Отправить» вставит черновик в «{0}» и нажмёт Enter; «Вставить» только вставит его
 Send reference to current session	Отправить ссылку в текущую сессию
 Send the answer and your cards to the session (Ctrl+Enter)	Отправить ответ и карточки в сессию (Ctrl+Enter)
 Send the answer to the session (Ctrl+Enter)	Отправить ответ в сессию (Ctrl+Enter)
 Send the answer to this question only	Отправить ответ только на этот вопрос
 Send the answers to all {0} questions of this set (Ctrl+Enter)	Отправить ответы на все вопросы набора, всего {0} (Ctrl+Enter)
 Send the answers to all {0} questions of this set and your cards (Ctrl+Enter)	Отправить ответы на все вопросы набора, всего {0}, и карточки (Ctrl+Enter)
-Send to session	Отправить в сессию
 Send your cards to the session as one message (Ctrl+Enter)	Отправить карточки в сессию одним сообщением (Ctrl+Enter)
-Sending to «{0}»…	Отправка в «{0}»…
 Sending…	Отправка…
 Sent to {0}	Отправлено в {0}
 Sep {0}	{0} сент.
 Session actions	Действия сессии
 Session closed, not deleted: {0}	Сессия закрыта, но не удалена: {0}
 Session ended	Сессия завершена
-Session ended —	Сессия завершена —
 Session exited with code {0}	Сессия завершилась с кодом {0}
 Session killed by signal {0}	Сессия убита сигналом {0}
 Sessions	Сессии
@@ -452,6 +439,7 @@ Summary worker stopped	Генератор сводки остановлен
 Summary worker stopped: {0}	Генератор сводки остановлен: {0}
 Sun	Вс
 System	Система
+The colours of this style can be edited after Apply.	Цвета этого стиля можно менять после «Применить».
 The conversation with Claude Code without the work between. Click a message to see it in the terminal.	Разговор с Claude Code без работы между репликами. Нажмите на сообщение, чтобы увидеть его в терминале.
 The draft is in the session's input but was not sent: its tab is no longer shown	Черновик вставлен в поле ввода сессии, но не отправлен: её вкладка больше не показана
 The folder {0} is moved to the Trash and its Claude session history to {1}.	Папка {0} будет перемещена в Корзину, а история сессий Claude — в {1}.
@@ -477,6 +465,7 @@ The session was asked to close	Сессию попросили закрытьс�
 The session was started by a newer version	Сессию запустила более новая версия
 The session was taken by another window. Press Enter to take it back	Сессию забрало другое окно. Нажмите Enter, чтобы забрать её обратно
 The session's buttons	Кнопки сессии
+The settings you changed were not applied.	Изменённые настройки не были применены.
 The tab {0} cannot be closed now: {1}	Вкладку {0} сейчас нельзя закрыть: {1}
 The terminal changed before it could scroll there.	Терминал изменился раньше, чем удалось прокрутить туда.
 The terminal of this session is not shown.	Терминал этой сессии не показан.
@@ -515,8 +504,6 @@ Went back to rustam {0}	Возврат к rustam {0}
 What uses it	Что использует
 What's new in {0}	Что нового в {0}
 Will create {0}	Будет создано: {0}
-Write a reply to «{0}» here	Напишите ответ для «{0}» здесь
-Write your reply to «{0}» here. Enter makes a new line; Ctrl+Enter sends it; hold Space to dictate.	Напишите ответ для «{0}» здесь. Enter — новая строка; Ctrl+Enter — отправить; удерживайте пробел, чтобы диктовать.
 You	Вы
 Your answer or comment	Ваш ответ или комментарий
 Your point or question	Ваш пункт или вопрос
@@ -634,9 +621,6 @@ worker panicked	рабочий поток аварийно завершился
 your messages	ваши сообщения
 {0}: no such key	{0}: нет такого ключа
 {0}: {1}	{0}: {1}
-{0} Archive ({1})	{0} Архив ({1})
-{0} Delegate runs ({1})	{0} Запуски делегатов ({1})
-{0} From closed tabs ({1})	{0} Из закрытых вкладок ({1})
 {0} asks permission	{0} просит разрешения
 {0} asks permission: {1}	{0} просит разрешения: {1}
 {0} not deleted: {1}	Не удалено ({0}): {1}
@@ -668,19 +652,11 @@ your messages	ваши сообщения
 {0}m {1}s	{0} мин {1} с
 {0}s	{0} с
 {0}{1} · pid {2}{3}	{0}{1} · pid {2}{3}
-«{0}» has ended: the draft stays here	«{0}» завершена: черновик остаётся здесь
 «{0}» in {1}	«{0}» в {1}
-«{0}» is read-only: Resume it to send; the draft goes with it	«{0}» только для чтения: возобновите, чтобы отправить; черновик перейдёт вместе с ней
-«{0}» is starting: the draft goes with it; send when it is up	«{0}» запускается: черновик перейдёт к ней; отправить можно, когда она запустится
 «{0}» paused: rustam memory almost full · {1}	«{0}» приостановлена: память rustam почти заполнена · {1}
-«{0}»'s input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	В поле ввода «{0}» уже есть текст: очистите его для отправки или вставьте у курсора (Ctrl+Shift+Enter)
 …{0} more	…ещё {0}
 ↓ 1 new message	↓ 1 новое сообщение
 ↓ {0} new messages	↓ Новых сообщений: {0}
-▴ Show less	▴ Показать меньше
-▸ Details	▸ Подробности
-▾ Details	▾ Подробности
-▾ Show all ({0} more characters)	▾ Показать всё (ещё символов: {0})
 Base colours	Основные цвета
 Could not create the style: {0}	Не удалось создать стиль: {0}
 Could not write the style: {0}	Не удалось записать стиль: {0}
@@ -717,7 +693,6 @@ Show the questions of this conversation	Показать вопросы этог
 No questions in this conversation.	В этом разговоре нет вопросов.
 Fold the questions answered	Свернуть отвеченные вопросы
 Show the questions answered and dismissed, with your answers	Показать отвеченные и отклонённые вопросы с вашими ответами
-{0} History ({1})	{0} История ({1})
 Sent	Отправлено
 Sent {0}	Отправлено {0}
 Dismissed	Отклонено
@@ -739,3 +714,19 @@ Waiting for you: {0}	Ждут ответа: {0}
 At work: {0}	В работе: {0}
 Finished: {0}	Закончили: {0}
 Idle: {0}	Простаивают: {0}
+Show less	Показать меньше
+Show all ({0} more characters)	Показать всё (ещё символов: {0})
+Archive ({0})	Архив ({0})
+From closed tabs ({0})	Из закрытых вкладок ({0})
+History ({0})	История ({0})
+Your draft goes here…	Здесь будет ваш черновик…
+Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate	Ctrl+Enter — отправить · Ctrl+Shift+Enter — вставить · удерживайте пробел для диктовки
+Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert	Уйдёт в «{0}» · Ctrl+Enter — отправить · Ctrl+Shift+Enter — вставить
+Read-only: Resume it to send; the draft goes with it	Только для чтения: возобновите, чтобы отправить; черновик перейдёт вместе с ней
+Starting: the draft goes with it; send when it is up	Запускается: черновик перейдёт к ней; отправить можно, когда она запустится
+Ended: the draft stays here	Завершена: черновик остаётся здесь
+The input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	В поле ввода уже есть текст: очистите его для отправки или вставьте у курсора (Ctrl+Shift+Enter)
+Paste the draft into the session and press Enter (Ctrl+Enter)	Вставить черновик в сессию и нажать Enter (Ctrl+Enter)
+Paste the draft into the session's input without Enter (Ctrl+Shift+Enter)	Вставить черновик в поле ввода сессии без Enter (Ctrl+Shift+Enter)
+Discard	Отбросить
+Not applied yet	Ещё не применено

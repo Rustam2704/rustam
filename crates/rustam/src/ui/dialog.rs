@@ -57,11 +57,13 @@ pub enum DialogAct {
     RestoreTrash,
     /// "Go back" of the question of the settings page: the window restarts on the previous build (`settings_dialog.rs`).
     GoBack,
-    /// A choice of the settings page's section "Language": the window switches to it at once (`Ui::set_language`).
+    /// "Apply" of the settings page: everything pending is given to the window (`Ui::apply_settings`); the page stays.
+    Apply,
+    /// A choice of the settings page's section "Language": it is chosen and waits for "Apply" (`Ui::language_pick`).
     Language(crate::i18n::Lang),
     /// A button of the settings page's group "Style" (`settings_style.rs`); the page stays.
     Style(super::settings_style::StyleAct),
-    /// The name asked by "New style…": the style is made and chosen, and the settings page opens again on it.
+    /// The name asked by "New style…": the style is made and becomes the page's pending choice, and the settings page opens again.
     NewStyle,
     /// Make and register the project the form describes (`Ui::submit_new_project`; the dialog stays open on an error).
     NewProject,
@@ -151,7 +153,8 @@ impl Dialog {
             Dialog::Prompt { editor, .. } => !editor.text().is_empty(),
             Dialog::Form(form) => form.typed(),
             Dialog::NewProject(form) => !form.fields[1].editor.text().is_empty(),
-            Dialog::Settings(page) => page.prompts != *saved,
+            // what the page holds pending (a chosen language or style, colours, typed texts) would go with the window too
+            Dialog::Settings(page) => page.prompts != *saved || page.is_pending(),
         }
     }
     /// The dialog has a text field (the input method goes with it).
@@ -212,7 +215,7 @@ impl Dialog {
             Dialog::Alert { buttons, focus, .. } => { if k >= buttons.len() { return Reaction::Stay(false); } *focus = k; }
             Dialog::Prompt { focus, .. } => { if k > 1 { return Reaction::Stay(false); } *focus = k + 1; }
             // 3 and 4: "Reset to default" of the section "Prompts".
-            Dialog::Settings(page) => { if k > if page.listing.is_some() { 7 } else { super::settings_dialog::FOCUS_LANG + crate::i18n::Lang::ALL.len() - 1 } { return Reaction::Stay(false); } page.focus = k; }
+            Dialog::Settings(page) => { let last = if page.listing.is_some() { 7 } else if k == super::settings_dialog::FOCUS_APPLY { k } else { super::settings_dialog::FOCUS_LANG + crate::i18n::Lang::ALL.len() - 1 }; if k > last { return Reaction::Stay(false); } page.focus = k; }
             Dialog::Form(form) => match k {
                 0 | 1 => form.focus = k + 3,
                 2 | 3 => { form.focus = 2; form.program = if k == 2 { Program::Claude } else { Program::Codex }; return Reaction::Stay(true); }
@@ -250,18 +253,22 @@ impl Dialog {
     }
     /// A key press (the dialog takes every key: Esc cancels, Enter presses the focused button, Tab walks the buttons).
     pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, text: Option<&str>, cx: &mut Cx) -> Reaction {
+        // Ctrl+Enter anywhere on the page is "Apply" (dimmed: nothing pending, nothing happens); a question or the chooser answers by its buttons.
+        if let Dialog::Settings(page) = self && mods.ctrl && matches!(keysym, 0xff0d | 0xff8d) && page.asking.is_none() && page.listing.is_none() && !page.list_busy {
+            return if page.is_pending() { Reaction::Run(DialogAct::Apply, None) } else { Reaction::Stay(false) };
+        }
         // The open palette of the group "Style" takes every key (Esc closes it, a second Esc the page).
         if let Dialog::Settings(page) = self && page.palette.is_some() { return page.palette_key(keysym, unshifted, mods, text, cx); }
         // A prompt of the settings is a text of lines: Enter, Up and Down are its own; Esc and Tab stay the dialog's.
         if let Dialog::Settings(page) = self && let Some(k) = page.field_focus() && !matches!(keysym, 0xff1b | 0xff09 | 0xfe20) {
-            // a number of GB is one line: Enter does nothing there (the value is kept when the page closes)
+            // a number of GB is one line: Enter does nothing there (the value is taken by "Apply")
             let prompt = k < super::settings_dialog::MEMORY_AT;
             if !prompt && matches!(keysym, 0xff0d | 0xff8d) { return Reaction::Stay(false); }
             return Reaction::Stay(super::overview::edit_key(&mut page.prompts.0[k], keysym, unshifted, mods, text, prompt, cx));
         }
         match keysym {
             // Esc on the question of the settings page answers Cancel: the page stays.
-            0xff1b => return if let Dialog::Settings(page) = self && page.cancel_question() { Reaction::Stay(true) } else { Reaction::Close },
+            0xff1b => return if let Dialog::Settings(page) = self { page.escape() } else { Reaction::Close },
             0xff09 | 0xfe20 => {
                 let back = keysym == 0xfe20 || mods.shift;
                 let n = self.slots();
@@ -497,11 +504,12 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 buttons.push(if page.selected.is_some() { restore } else { super::view::dimmed(restore) });
             } else {
                 col.children.push(scrolled(super::settings_dialog::content(page), viewport, scale120));
-                let empty = button(0, &tr("Empty…"), true, !asking && page.focus == 0);
-                buttons.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
-                let restore = button(2, &tr("Restore…"), false, !asking && page.focus == 2);
-                buttons.push(if page.can_restore() { restore } else { super::view::dimmed(restore) });
-                buttons.push(button(1, &tr("Close"), false, !asking && page.focus == 1));
+                let apply = button(super::settings_dialog::FOCUS_APPLY, &tr("Apply"), false, !asking && page.focus == super::settings_dialog::FOCUS_APPLY);
+                // What is chosen on the page looks as what is in force does (a selected button): these words beside "Apply" say
+                // that the window has not taken it yet.
+                if page.is_pending() { buttons.push(text(dialog_key().child_text("pending"), tr("Not applied yet"), rustam_style::Role::Accent.color(), 12.0, false)); }
+                buttons.push(if page.is_pending() { suggested(apply) } else { super::view::dimmed(apply) });
+                buttons.push(button(super::settings_dialog::FOCUS_CLOSE, &tr("Close"), false, !asking && page.focus == super::settings_dialog::FOCUS_CLOSE));
             }
         },
         Dialog::Form(form) => {
@@ -629,12 +637,6 @@ impl Ui {
     pub(super) fn close_dialog(&mut self, cx: &mut Cx) -> bool {
         let Some(dialog) = self.dialog.take() else { return false };
         if dialog.has_field() { cx.ime(None); }
-        // the settings page keeps what its prompts say when it closes (Close, Esc)
-        if let Dialog::Settings(page) = &dialog {
-            let (prompts, memory) = page.prompts.split();
-            self.keep_prompts(prompts, cx);
-            self.keep_memory(memory, page.memory_opened.clone(), cx);
-        }
         true
     }
     /// What a key or a click did: the dialog stays, or it closes and its act runs.
@@ -649,7 +651,7 @@ impl Ui {
                 // The question of "New style…" closed the settings page to stand in its place; without an answer the page comes back.
                 let style_name = matches!(&self.dialog, Some(Dialog::Prompt { act: DialogAct::NewStyle, .. }));
                 self.close_dialog(cx);
-                if style_name { self.open_settings(cx); }
+                if style_name { self.reopen_settings(cx); }
                 if held { self.held_answered(super::close_all::HeldAct::Leave, cx); }
                 self.held_due(cx);
                 self.rebuild(cx);
@@ -662,7 +664,8 @@ impl Ui {
             // The settings page stays open: it shows the emptying and the new count.
             Reaction::Run(DialogAct::EmptyTrash, _) => self.empty_trash_now(cx),
             Reaction::Run(DialogAct::GoBack, _) => self.go_back_now(cx),
-            Reaction::Run(DialogAct::Language(lang), _) => self.set_language(lang, cx),
+            Reaction::Run(DialogAct::Language(lang), _) => self.language_pick(lang, cx),
+            Reaction::Run(DialogAct::Apply, _) => self.apply_settings(cx),
             // The page stays: the group's buttons act on the styles and the palette (`settings_style.rs`).
             Reaction::Run(DialogAct::Style(act), _) => { self.style_act(act, cx); }
             Reaction::Run(DialogAct::ListTrash, _) => self.list_trash_now(cx),
@@ -672,11 +675,11 @@ impl Ui {
     }
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
         match act {
-            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::Language(_) | DialogAct::Style(_) | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose => {}
+            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::GoBack | DialogAct::Apply | DialogAct::Language(_) | DialogAct::Style(_) | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose => {}
             DialogAct::NewStyle => match answer.filter(|name| !name.trim().is_empty()) {
                 Some(name) => self.style_create(name.trim(), cx),
                 // an empty name makes nothing; the page comes back as after Cancel
-                None => self.open_settings(cx),
+                None => self.reopen_settings(cx),
             },
             DialogAct::UpdateNow => self.update_download_now(cx),
             DialogAct::NewFolder(project) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.create_folder(&name, project, cx); },

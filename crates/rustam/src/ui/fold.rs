@@ -218,9 +218,8 @@ impl super::Ui {
     pub(super) fn more_branch(&self, ask: Vec<Node>) -> Option<Node> {
         if !self.state.bar_more { return None; }
         let row = super::view::selected_row(&self.model, &self.state)?;
-        let live = super::view::selected_terminal(&self.model, &self.state).is_some();
         let entry = row.terminal.as_deref().and_then(|id| self.state.bars.get(id));
-        Some(super::bar::more_branch(row, entry, ask, live, self.state.room().bar))
+        Some(super::bar::more_branch(row, entry, ask, self.resume_shown().as_ref(), self.state.room().bar))
     }
 }
 

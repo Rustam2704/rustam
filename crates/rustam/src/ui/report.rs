@@ -27,7 +27,7 @@ use super::gallery::Gallery;
 use super::read_select::{Join, ReadSelect};
 use crate::app::Board;
 use crate::wl::input::InputEvent;
-use super::widgets::{fill, fixed, icon_button, panel, text};
+use super::widgets::{fill, fixed, fold_chevron, icon_button, panel, text};
 use crate::app::Cx;
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
@@ -267,6 +267,15 @@ pub(super) fn pieces(line: &str) -> Vec<Piece> {
 }
 
 /// A plain text that wraps to the width of its column.
+/// The chevron of a heading that folds, in the place of the heading's first line: a cell as high as one line of text of
+/// `size` (a line is about 1.3 times the size) with the chevron in its middle, so a heading that wraps keeps it at the top.
+fn line_mark(key: Key, open: bool, size: f32) -> Node {
+    let mut cell = Node::new(key, Kind::Row);
+    cell.size.w = fixed(size); cell.size.h = fixed((size * 1.3).round());
+    cell.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+    cell.children.push(fold_chevron(key.child_text("chevron"), open, size, rustam_style::Role::Accent.color()));
+    cell
+}
 fn wrapped(key: Key, value: impl Into<String>, color: rustam_tree::Color, size: f32, bold: bool) -> Node {
     let mut n = text(key, value, color, size, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut n.kind {
@@ -384,9 +393,7 @@ impl Reports {
         head.style.radius = 4.0;
         head.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold") } else { tr("Unfold") }.into_owned()), ..Behave::default() };
-        let mut mark = text(heading_key(key_session, id, s).child_text("mark"), if open { "▾" } else { "▸" }, rustam_style::Role::Accent.color(), 13.0, false);
-        mark.size.w = fixed(12.0);
-        head.children.push(mark);
+        head.children.push(line_mark(heading_key(key_session, id, s).child_text("mark"), open, SIZE));
         head.children.push(self.select.text(wrapped(heading_key(key_session, id, s).child_text("text"), section.heading.as_str(), rustam_style::Role::Text.color(), SIZE, true), Join::Line));
         node.children.push(head);
         if !open { return node; }
@@ -431,9 +438,7 @@ impl Reports {
             title.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if unfolded { tr("Fold") } else { tr("Unfold") }.into_owned()), ..Behave::default() };
             title.style.radius = 4.0;
             title.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
-            let mut mark = text(title_key(key_session, id).child_text("mark"), if unfolded { "▾" } else { "▸" }, rustam_style::Role::Accent.color(), 14.0, false);
-            mark.size.w = fixed(12.0);
-            title.children.push(mark);
+            title.children.push(line_mark(title_key(key_session, id).child_text("mark"), unfolded, 14.0));
         }
         title.children.push(self.select.text(wrapped(title_key(key_session, id).child_text("text"), report.input.title.as_str(), rustam_style::Role::Accent.color(), 14.0, true), Join::Line));
         let mut remove = icon_button(remove_key(key_session, id), "×");
@@ -478,7 +483,8 @@ impl Reports {
                     band.style.radius = 4.0;
                     band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
                     band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold the older reports") } else { tr("Show the older reports") }.into_owned()), ..Behave::default() };
-                    band.children.push(text(archive_key().child_text("label"), trf("{0} Archive ({1})", &[&if open { "▾" } else { "▸" }, &older.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
+                    band.children.push(fold_chevron(archive_key().child_text("chevron"), open, 12.0, rustam_style::Role::TextMuted.color()));
+                    band.children.push(text(archive_key().child_text("label"), trf("Archive ({0})", &[&older.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
                     content.children.push(band);
                     if open { for report in older.iter().rev() { content.children.push(self.card(session, report, gallery)); } }
                 }
@@ -495,7 +501,8 @@ impl Reports {
             band.style.radius = 4.0;
             band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold the reports of closed tabs") } else { tr("Show the reports of this project's closed tabs") }.into_owned()), ..Behave::default() };
-            band.children.push(text(closed_key().child_text("label"), trf("{0} From closed tabs ({1})", &[&if open { "▾" } else { "▸" }, &closed.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
+            band.children.push(fold_chevron(closed_key().child_text("chevron"), open, 12.0, rustam_style::Role::TextMuted.color()));
+            band.children.push(text(closed_key().child_text("label"), trf("From closed tabs ({0})", &[&closed.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
             content.children.push(band);
             if open { for report in closed { content.children.push(self.card(&report.session, report, gallery)); } }
         }
@@ -777,14 +784,13 @@ impl Ui {
     /// its buttons, laid out from the same nodes the bar is made of (`bar::least_row`), so a longer label or another
     /// button moves it with them; a layout that changes none of it measures nothing. The open reader's bar is measured the
     /// same way from its own nodes (`reader::bar_least_row`: Resume, «Reports», ⋯), and an ended tab's from its bar and
-    /// its strip «Session ended» (`bar::ended_least_row`). None shown: 0.
+    /// its "Resume" and "Remove" (`bar::ended_ladder_row`). None shown: 0.
     pub(super) fn right_least(&mut self, session: Option<&str>, cx: &mut Cx) {
         let row = session.and_then(|s| self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(s)));
         let node = row.zip(session).and_then(|(row, session)| {
             let ask = super::ask::button(self.questions.count(session), self.questions.showing);
             let own = row.own.as_ref()?;
-            let strip = super::view::ended(row).then_some(row.claude.is_some());
-            Some(super::bar::ladder_row(row, Some((own, self.state.bars.get(session))), self.right_buttons(session, Some(ask)), strip))
+            Some(super::bar::ladder_row(row, own, self.state.bars.get(session), self.right_buttons(session, Some(ask))))
         }).or_else(|| self.ended_least())
             .or_else(|| self.reader.row().map(|_| super::reader::bar_least_row(if self.shown_reader().is_some() { self.reader_buttons() } else { Vec::new() })));
         // No bar of a live session, an ended tab or a reader (none shown): the work area keeps its plain least, not
@@ -803,15 +809,13 @@ impl Ui {
         let measure = super::text::TextMeasure::new(cx, &self.measures);
         (self.state.bar_least, self.state.bar_icons, self.state.bar_ladder) = super::bar::measure_steps(&node, scale, &measure);
     }
-    /// The least of the work area of an ended tab: its held last screen (bar and strip «Session ended») or its card (bar),
+    /// The least of the work area of an ended tab: its held last screen or its card (the same bar),
     /// as the view shows them (`view.rs`: a screen before the reader, the reader before the card).
     fn ended_least(&self) -> Option<Node> {
         let row = self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project)?;
         if row.terminal.is_some() { return None; }
-        let held = self.state.held.as_ref().filter(|_| super::view::holds(&self.state, row));
-        if held.is_none() && (self.reader.row().is_some() || row.card.is_none()) { return None; }
-        let session = held.map(|h| h.session.as_str()).or_else(|| row.card.as_ref().map(|c| c.session.as_str()))?;
-        Some(super::bar::ladder_row(row, None, self.held_buttons(session), held.map(|h| h.can_resume)))
+        let resume = self.resume_shown()?;
+        Some(super::bar::ended_ladder_row(row, self.held_buttons(self.ended_session()?), &resume))
     }
     /// The pictures the panel shows now (the unfolded sections of the shown reports), for the gallery's prepare.
     pub(super) fn report_images(&self) -> Vec<PathBuf> {
@@ -915,7 +919,7 @@ impl Ui {
     /// text has the same menu (`chat.rs`).
     pub(super) fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
         let copy = self.right_select().selected().is_some();
-        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item(tr_key("Copy"), super::menu::Act::ReportCopy, copy), super::menu::item(tr_key("Select All"), super::menu::Act::ReportSelectAll, true)], actions: false, sends: false, width: super::menu::WIDTH, finger: false, sub: None });
+        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item(tr_key("Copy"), super::menu::Act::ReportCopy, copy), super::menu::item(tr_key("Select All"), super::menu::Act::ReportSelectAll, true)], actions: false, width: super::menu::WIDTH, finger: false, sub: None });
         self.rebuild(cx);
     }
     /// An item of the text's menu.
@@ -1076,6 +1080,19 @@ mod tests {
         id
     }
     fn laid(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some() }
+    /// The drawn chevron under `chevron_key` and every text leaf under `control`, which must carry no triangle glyph.
+    fn chevron_and_texts(r: &Rig, control: Key, chevron_key: Key) -> (Option<super::super::icons::Chevron>, Vec<String>) {
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        fn texts(n: &Node, out: &mut Vec<String>) {
+            if let Kind::Leaf(Leaf::Text(spec)) = &n.kind { out.push(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+            for c in &n.children { texts(c, out); }
+        }
+        let kind = match find(&r.ui.root, chevron_key).map(|n| &n.kind) { Some(Kind::Leaf(Leaf::Image(spec))) => super::super::icons::Chevron::of(&spec.source), _ => None };
+        let mut out = Vec::new();
+        texts(find(&r.ui.root, control).expect("the control is in the tree"), &mut out);
+        assert!(out.iter().all(|t| !t.contains(['▸', '▾', '▴', '◂', '▼', '▶', '▲', '◀'])), "a triangle glyph in {out:?}");
+        (kind, out)
+    }
 
     /// The right button on a report's thumbnail opens the picture's menu (not the text's): "Copy image" puts the picture on
     /// the clipboard in its own type and as PNG (a JPEG made PNG) with a toast, "Copy path" its path. In the viewer the right
@@ -1326,6 +1343,45 @@ mod tests {
         click(&mut r, remove_key("s1", &new));
         assert_eq!(store::read_reports(&root, "s1").0.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), [old.as_str()], "its files went");
         assert!(laid(&r, report_key("s1", &old)) && !laid(&r, archive_key()), "the older one is the newest now");
+    }
+
+    /// A section's heading, «Archive (N)» and «From closed tabs (N)» each mark their fold with a drawn chevron: folded `>`,
+    /// open `v`; no text carries a glyph.
+    #[test]
+    fn the_folds_of_a_report_panel_show_a_drawn_chevron_and_no_glyph() {
+        use super::super::icons::Chevron;
+        let (mut r, root, _) = window("report-fold-chevron");
+        let mut model = r.ui.model.clone();
+        model.sessions.push(SessionRow { id: 9, name: "t9".into(), terminal: Some("s9".into()), claude: None, ..model.sessions[0].clone() });
+        r.ui.apply_model(model, &mut r.cx);
+        journal(&mut r, vec![("s9", Vec::new())]);
+        report_at(&mut r, &root, "s9", &input("From a shell"), SystemTime::now());
+        r.ui.report_links();
+        report(&mut r, &root, "s1", &input("Old"));
+        let new = report(&mut r, &root, "s1", &input("New"));
+        let mut model = r.ui.model.clone();
+        model.sessions.retain(|s| s.id != 9);
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.choose_session(4, &mut r.cx);
+        if !laid(&r, panel_key()) { assert_eq!(r.ui.report_click(button_key(), &mut r.cx), Some(true)); r.ui.rebuild(&mut r.cx); }
+        // The shell tab shows the folded band of the closed tab's report only; the newest report is of "s1".
+        let fold = |r: &mut Rig, control: Key, chevron: Key, label: &str| {
+            let (kind, texts) = chevron_and_texts(r, control, chevron);
+            assert_eq!((kind, texts), (Some(Chevron::Unfold), vec![label.to_owned()]), "{control:?} folded");
+            assert_eq!(r.ui.report_click(control, &mut r.cx), Some(true));
+            r.ui.rebuild(&mut r.cx);
+            let (kind, texts) = chevron_and_texts(r, control, chevron);
+            assert_eq!((kind, texts), (Some(Chevron::Down), vec![label.to_owned()]), "{control:?} open");
+        };
+        fold(&mut r, closed_key(), closed_key().child_text("chevron"), "From closed tabs (1)");
+        click(&mut r, session_key(1));
+        let heading = heading_key("s1", &new, 1);
+        let mark = heading.child_text("mark").child_text("chevron");
+        let (kind, _) = chevron_and_texts(&r, heading, mark);
+        assert_eq!(kind, Some(Chevron::Unfold), "a folded section: the chevron to the end");
+        click(&mut r, heading);
+        assert_eq!(chevron_and_texts(&r, heading, mark).0, Some(Chevron::Down), "open: the chevron down");
+        fold(&mut r, archive_key(), archive_key().child_text("chevron"), "Archive (1)");
     }
 
     #[test]
@@ -1730,10 +1786,10 @@ mod tests {
     }
 
     /// p-crit3 B2, B3: with the right panel open and the owner's wide columns, the bar over the terminal keeps its name
-    /// (at least its first letters and "…") and all four icons, and the strip «Session ended» of an ended tab its Close:
-    /// the columns give way for them, not the bar's buttons.
+    /// (at least its first letters and "…") and all four icons, and the bar of an ended tab its Resume and Remove: the
+    /// columns give way for them, not the bar's buttons.
     #[test]
-    fn beside_the_panel_the_bar_keeps_every_icon_and_the_ended_strip_its_close() {
+    fn beside_the_panel_the_bar_keeps_every_icon_and_the_ended_bar_its_resume_and_remove() {
         use super::super::bar::Tool;
         let (mut r, root, _) = window("report-least-icons");
         report(&mut r, &root, "s1", &input("Wide"));
@@ -1754,7 +1810,7 @@ mod tests {
             // (The tests' text measure gives text no width: the name's letters are seen on the rig, `shots/w9-fix-*`.)
             assert!(laid(&r, Key::from_text("bar-name")) && r.ui.state.work_width_px() as f32 * 120.0 / r.ui.state.scale120 as f32 >= r.ui.state.bar_least - 1.0, "at {w}: the work area keeps the bar's least");
         }
-        // The tab's session ended and its last screen is held: the strip «Session ended — Resume | Close» stands whole.
+        // The tab's session ended and its last screen is held: its bar with «Resume» before the name and «Remove» after the icons stands whole.
         let mut model = r.ui.model.clone();
         if let Some(row) = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("s1")) {
             row.terminal = None;
@@ -1764,8 +1820,10 @@ mod tests {
         r.ui.state.held = Some(super::super::view::Held { session: "s1".into(), conversation: None, can_resume: false });
         for w in [1500, 1100] {
             let divider = shown(&mut r, w);
-            let close = right_of(&r, Tool::EndedClose.key()).expect("the strip's Close");
-            assert!(close.w > 0 && close.x + close.w <= divider.x, "at {w}: Close {close:?} whole, left of the panel {divider:?}");
+            for key in [Tool::Resume.key(), super::super::bar::Act::Remove.key()] {
+                let button = right_of(&r, key).expect("the bar's text button");
+                assert!(button.w > 0 && button.x + button.w <= divider.x, "at {w}: {key:?} {button:?} whole, left of the panel {divider:?}");
+            }
             for tool in Tool::ICONS { assert!(right_of(&r, tool.key()).is_some_and(|i| i.x + i.w <= divider.x), "at {w}: the ended bar's {tool:?}"); }
         }
     }
