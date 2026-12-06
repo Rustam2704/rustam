@@ -1250,9 +1250,10 @@ impl Content for Ui {
         if matches!(ev, InputEvent::KeyboardFocus(false)) { self.voice_keyboard_left(); }
         if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel() | self.field_let_go(cx) | self.summary_let_go(cx)) { self.rebuild(cx); }
         if matches!(ev, InputEvent::PointerLeave) { self.route.let_go(); }
-        // The touchpad's lift ends its swipe over the project list (`folders.rs`), as the leave does; the lift is no one
-        // else's.
-        if matches!(ev, InputEvent::WheelStop | InputEvent::PointerLeave) { self.folder_swipe_end(); }
+        // The touchpad's lift ends its swipe over the project list (`folders.rs`), as the leave and any move of the pointer
+        // do (a swipe is one still pointer's: the parts of a wheel's detent left on the list do not add up after a trip
+        // elsewhere); the lift is no one else's.
+        if matches!(ev, InputEvent::WheelStop | InputEvent::PointerLeave | InputEvent::PointerMove { .. }) { self.folder_swipe_end(); }
         if matches!(ev, InputEvent::WheelStop) { return; }
         if let InputEvent::KeyboardFocus(focused) = ev {
             self.win_focus = focused;

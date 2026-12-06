@@ -809,11 +809,19 @@ mod tests {
         assert_eq!(r.ui.state.folder, Some(9), "two detents, two tabs");
         tilt(&mut r, -1.0);
         assert_eq!(r.ui.state.folder, Some(7));
+        // critic 6.12: parts of a detent left on the list do not add up after the pointer went elsewhere
+        tilt(&mut r, 0.6);
+        r.ui.event(InputEvent::PointerMove { x: 900.0, y: 300.0 }, &mut r.cx);
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        tilt(&mut r, 0.6);
+        assert_eq!(r.ui.state.folder, Some(7), "0.6 and 0.6 with a trip between are no detent");
+        tilt(&mut r, 0.6);
+        assert_eq!(r.ui.state.folder, Some(9), "without one they are");
         // over the strip the sideways scroll stays the strip's: no tab is stepped
         let strip = r.ui.laid.get(strip_key()).unwrap().rect;
         let on_strip = (f64::from(strip.x + 40), f64::from(strip.y + strip.h / 2));
         for _ in 0..30 { r.ui.event(InputEvent::Wheel { x: on_strip.0, y: on_strip.1, horizontal_steps: 0.4, vertical_steps: 0.0, horizontal_pixels: 6.0, vertical_pixels: 0.0 }, &mut r.cx); }
-        assert_eq!(r.ui.state.folder, Some(7), "the strip is no swipe's place");
+        assert_eq!(r.ui.state.folder, Some(9), "the strip is no swipe's place");
     }
     /// The owner 6.12: on the touch screen one finger going sideways over the project list steps the folder at its lift
     /// (to the left: the next tab, as the picture viewer's); up and down it scrolls the list as before.
@@ -840,6 +848,14 @@ mod tests {
         assert_eq!(r.ui.state.folder, Some(7), "too short");
         swipe(&mut r, 10.0, -150.0, 4000);
         assert_eq!(r.ui.state.folder, Some(7), "up and down steps no tab");
-        assert!(r.ui.state.tree.scroll.get(&PROJECT_SCROLL).is_some_and(|o| o.y > 0), "it scrolls the list");
+        let scrolled = r.ui.state.tree.scroll.get(&PROJECT_SCROLL).map_or(0, |o| o.y);
+        assert!(scrolled > 0, "it scrolls the list");
+        // critic 6.12: a finger that starts a little sideways and then goes up scrolls the list after all
+        r.ui.finger_event(Sample { id: 1, phase: TouchPhase::Down, x, y: y + 100.0, time_ms: 5000 }, now, &mut r.cx);
+        r.ui.finger_event(Sample { id: 1, phase: TouchPhase::Move, x: x + 9.0, y: y + 99.0, time_ms: 5020 }, now, &mut r.cx);
+        for k in 1..=5 { r.ui.finger_event(Sample { id: 1, phase: TouchPhase::Move, x: x + 9.0, y: y + 99.0 - 30.0 * f64::from(k), time_ms: 5020 + 20 * k }, now, &mut r.cx); }
+        r.ui.finger_event(Sample { id: 1, phase: TouchPhase::Up, x: x + 9.0, y: y - 51.0, time_ms: 5400 }, now, &mut r.cx);
+        assert_eq!(r.ui.state.folder, Some(7), "no tab");
+        assert!(r.ui.state.tree.scroll.get(&PROJECT_SCROLL).map_or(0, |o| o.y) >= scrolled + 140, "the whole way up is scrolled");
     }
 }

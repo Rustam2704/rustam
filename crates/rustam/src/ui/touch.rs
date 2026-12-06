@@ -244,6 +244,12 @@ impl Ui {
             }
         }
         let finger = &mut self.touch.fingers[i];
+        // On the project list a sideways start is the swipe's only while the finger goes more sideways than up and down:
+        // one that turns up or down scrolls the list after all, the whole way from where it came down.
+        if on_list && !on_strip && !viewer && finger.axis == Some(Axis::Sideways) && (y - finger.down.1).abs() > (x - finger.down.0).abs() {
+            finger.axis = Some(Axis::UpDown);
+            finger.scrolls = !other_scrolls;
+        }
         if on_strip && finger.axis == Some(Axis::Sideways) {
             // the tabs follow the finger: a finger going left brings the tabs on the right
             let (moved, at) = (x - finger.last_x, finger.down);
