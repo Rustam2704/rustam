@@ -1,7 +1,6 @@
-//! The dialog of a new project ("+" over the project list, Ctrl+Shift+N, "New project here…" of a project's menu): a folder
+//! The dialog of a new project ("+" over the project list, Ctrl+Shift+N): a folder
 //! is made (or an existing one taken) and added to the registry. Taken from the old hub's `new_project.rs` and the caller
-//! in its `window.rs`: the parent folder (the first root of the config or the home folder; the project's own folder for
-//! "New project here…"), the folder name, the preview "Will create …", "Start a session", the live checks with their
+//! in its `window.rs`: the parent folder (the first root of the config or the home folder), the folder name, the preview "Will create …", "Start a session", the live checks with their
 //! texts, "Register existing folder", the checks again at Create, then the folder, the registration, the project shown
 //! and, when asked, a session started in it. "Choose…" next to the parent field opens the system's folder chooser
 //! (`picker.rs`).
@@ -140,18 +139,13 @@ impl Form {
 }
 
 impl Ui {
-    /// Open the dialog. `parent`: the project's folder ("New project here…"); otherwise the first root of the config or
-    /// the home folder. True: something changed on screen.
-    pub(super) fn open_new_project(&mut self, parent: Option<PathBuf>, cx: &mut Cx) -> bool {
-        let parent = parent.or_else(|| self.settings.first_root.clone()).unwrap_or_else(home);
+    /// Open the dialog; its parent folder is the first root of the config or the home folder. True: something changed on
+    /// screen.
+    pub(super) fn open_new_project(&mut self, cx: &mut Cx) -> bool {
+        let parent = self.settings.first_root.clone().unwrap_or_else(home);
         let form = Form::new(&parent, self.why_registry_off().map(str::to_owned));
         self.open_dialog(Dialog::NewProject(Box::new(form)), cx);
         true
-    }
-    /// "New project here…" of the project `id` (the script's `new-project-here N` too).
-    pub(super) fn open_new_project_here(&mut self, id: u64, cx: &mut Cx) -> bool {
-        let Some(dir) = self.project_dir(id) else { return false };
-        self.open_new_project(Some(dir), cx)
     }
     /// The script's `dialog-field N TEXT` on this dialog.
     pub(super) fn project_set_field(&mut self, k: usize, text: &str) -> bool {
@@ -404,14 +398,9 @@ mod tests {
         r.ui.event(key(0x4e, Modifiers { ctrl: true, shift: true, ..Modifiers::default() }), &mut r.cx);
         assert!(matches!(r.ui.dialog, Some(Dialog::NewProject(_))), "Ctrl+Shift+N opens it with the focus in the terminal");
         assert!(r.ui.swallowed.contains(&21), "the key was the window's: it does not go on to the terminal");
-        run(&mut r, "dialog-key esc;menu project 0;menu-item 3");
-        assert_eq!(form(&r).text(0), r.dir.display().to_string(), "New project here…: the project's folder");
-        run(&mut r, "dialog-key esc;new-project-here 0");
-        assert_eq!(form(&r).text(0), r.dir.display().to_string());
         run(&mut r, "dialog-key esc");
         assert!(copy.registered.borrow().is_empty() && r.started.borrow().is_empty() && !r.dir.parent().unwrap().join("gone").exists());
-        assert!(matches!(parse_script("new-project;new-project-here 2;dialog-key space").unwrap().as_slice(), [ScriptAction::NewProject, ScriptAction::NewProjectHere(2), ScriptAction::DialogKey(0x20)]));
-        assert!(parse_script("new-project-here x").is_err());
+        assert!(matches!(parse_script("new-project;dialog-key space").unwrap().as_slice(), [ScriptAction::NewProject, ScriptAction::DialogKey(0x20)]));
     }
     #[test]
     fn names_and_the_tilde_as_in_the_old_hub() {

@@ -271,7 +271,6 @@ Name must be a single folder name	Назва має бути назвою одн
 Name must not be empty	Назва не може бути порожньою
 Name must not contain spaces or '/' (it is used for @mentions)	Назва не може містити пробілів і «/» (вона використовується для @-згадок)
 New project	Новий проєкт
-New project here…	Новий проєкт тут…
 New session	Нова сесія
 Next	Далі
 No build of {0} for this system	Немає збірки {0} для цієї системи

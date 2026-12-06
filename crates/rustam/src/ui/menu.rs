@@ -34,7 +34,7 @@ const LABEL_PAD: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    Pin, Archive, OpenFolder, NewProjectHere, CopyPath, CopyReference, Icon,
+    Pin, OpenFolder, CopyPath, CopyReference, Icon,
     Close, ContinueNew, Rename, MoveTo,
     Resume, Read, Fork, SendReference, ShowLocation,
     Attach, StopJob, Delete,
@@ -208,11 +208,8 @@ fn project_items(p: &ProjectRow, rights: Rights, unreadable: bool, tabs: bool) -
     let writer = |label, act, works| registry_item(label, act, works, writable, unreadable);
     vec![
         writer(if p.pinned { tr_key("Unpin") } else { tr_key("Pin") }, Act::Pin, writable),
-        writer(if p.archived { tr_key("Unarchive") } else { tr_key("Archive") }, Act::Archive, writable),
         item(tr_key("Open folder"), Act::OpenFolder, known),
-        item(tr_key("New project here…"), Act::NewProjectHere, known),
         item(tr_key("Copy path"), Act::CopyPath, known),
-        item(tr_key("Copy reference"), Act::CopyReference, known),
         writer(tr_key("Icon…"), Act::Icon, writable && known),
         writer(tr_key("Add to folder ▸"), Act::AddToFolder, writable && known),
         item(tr_key("Close all sessions"), Act::CloseAll, tabs),
@@ -243,12 +240,10 @@ fn session_items(s: &SessionRow, reader: bool, rights: Rights, unreadable: bool)
         ]
     } else {
         // A reader tab (the open row that says "Read-only") has "Close", then the saved conversation's menu (the old hub's
-        // open row of a reader, `workspace.rs:575-577`).
+        // open row of a reader, `workspace.rs:575-577`). The menu has no Read, Resume or Fork (the owner 6.12): a click on
+        // the row reads the conversation, and it is resumed or forked from its reader, after a look at it.
         let close = reader.then(|| item(tr_key("Close"), Act::Close, true));
         close.into_iter().chain([
-            item(tr_key("Resume"), Act::Resume, s.claude.is_some()),
-            item(tr_key("Read"), Act::Read, s.transcript.is_some()),
-            item(tr_key("Fork"), Act::Fork, s.claude.is_some()),
             item(tr_key("Copy reference"), Act::CopyReference, s.claude.is_some()),
             item(tr_key("Send reference to current session"), Act::SendReference, s.claude.is_some()),
             item(tr_key("Continue in new session…"), Act::ContinueNew, s.claude.is_some()),
@@ -296,10 +291,12 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
 }
 /// The items of the reader's "Actions" menu, in this order. They are taken from the saved conversation's own menu, so the acts and the
 /// rules that dim them are those of that menu and not copies.
-const ACTIONS: [&str; 6] = ["Fork", "Copy reference", "Send reference to current session", "Continue in new session…", "Rename…", "Show location"];
+const ACTIONS: [&str; 5] = ["Copy reference", "Send reference to current session", "Continue in new session…", "Rename…", "Show location"];
 pub fn actions_of(model: &Model, row: u64, rights: Rights) -> Option<Vec<Item>> {
     let items = items_of(model, Target::Session(row), rights)?;
-    Some(ACTIONS.iter().filter_map(|label| items.iter().find(|i| i.label == *label).cloned()).collect())
+    // "Fork" is this menu's own: a saved conversation is forked from its reader, not from its row (the owner 6.12).
+    let fork = model.sessions.iter().find(|s| s.id == row && s.terminal.is_none() && s.card.is_none()).map(|s| item(tr_key("Fork"), Act::Fork, s.claude.is_some()));
+    Some(fork.into_iter().chain(ACTIONS.iter().filter_map(|label| items.iter().find(|i| i.label == *label).cloned())).collect())
 }
 /// The row a key of the tree is, when it has a menu.
 fn target_of(model: &Model, key: Key) -> Option<Target> {
@@ -658,7 +655,6 @@ impl Ui {
     fn run_act_from(&mut self, act: Act, target: Target, from: Option<Key>, cx: &mut Cx) {
         match (act, target) {
             (Act::Pin, Target::Project(id)) => self.toggle_pinned(id, cx),
-            (Act::Archive, Target::Project(id)) => self.toggle_archived(id, cx),
             (Act::OpenFolder, Target::Project(id)) => {
                 let Some(dir) = self.model.projects.iter().find(|p| p.id == id).map(|p| p.dir.clone()) else { return };
                 let mut command = std::process::Command::new("xdg-open");
@@ -672,7 +668,6 @@ impl Ui {
                     self.toast(tr("Path copied!"), cx);
                 }
             }
-            (Act::NewProjectHere, Target::Project(id)) => { self.open_new_project_here(id, cx); }
             (Act::AddToFolder, Target::Project(id)) => self.open_folder_menu(id, from),
             (Act::InFolder(folder), Target::ProjectFolders(id)) => { self.toggle_in_folder(folder, id, cx); }
             (Act::NewFolder, Target::ProjectFolders(id)) => self.ask_new_folder(Some(id), cx),
@@ -682,7 +677,7 @@ impl Ui {
             (Act::FolderLeft | Act::FolderRight, Target::Folder(id)) => { self.move_tab(Some(id), act == Act::FolderLeft, cx); }
             (Act::DeleteFolder, Target::Folder(id)) => { self.delete_folder(id, cx); }
             (Act::Icon, Target::Project(id)) => { self.icon_open(id, from, cx); }
-            (Act::CopyReference, Target::Project(_) | Target::Session(_)) => self.copy_reference(target, cx),
+            (Act::CopyReference, Target::Session(_)) => self.copy_reference(target, cx),
             (Act::SendReference, Target::Session(_)) => self.send_reference(target, cx),
             (Act::SendTo(row), Target::Project(id)) => self.send_project_to(id, row, cx),
             (Act::Fork, Target::Session(id)) => self.fork_conversation(id, cx),

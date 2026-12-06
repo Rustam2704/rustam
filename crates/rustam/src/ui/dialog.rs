@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(find(&node, dialog_key().child_text("hint")).map(|n| spans(n).0).as_deref(), Some(super::super::new_session::HINT));
         // A field with text shows the text.
         r.0.dialog = None;
-        r.0.open_new_project(None, &mut r.1);
+        r.0.open_new_project(&mut r.1);
         let node = branch(r.0.dialog.as_ref().unwrap(), view, 120);
         assert_eq!(find(&node, field_n_key(1).child_text("text")).map(|n| spans(n).0).as_deref(), Some("project-folder"));
         let Some(Dialog::NewProject(form)) = r.0.dialog.as_ref() else { panic!("no form") };

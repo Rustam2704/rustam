@@ -271,7 +271,6 @@ Name must be a single folder name	Имя должно быть именем од
 Name must not be empty	Имя не должно быть пустым
 Name must not contain spaces or '/' (it is used for @mentions)	Имя не должно содержать пробелов и «/» (оно используется для @-упоминаний)
 New project	Новый проект
-New project here…	Новый проект здесь…
 New session	Новая сессия
 Next	Далее
 No build of {0} for this system	Нет сборки {0} для этой системы

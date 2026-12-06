@@ -251,7 +251,7 @@ impl Ui {
             Fixed::FoldProjects => { self.fold(Side::Projects); true }
             Fixed::FoldSessions => { self.fold(Side::Sessions); true }
             Fixed::NewSession => self.open_new_dialog(cx),
-            Fixed::NewProject => self.open_new_project(None, cx),
+            Fixed::NewProject => self.open_new_project(cx),
             Fixed::ForeignShow => self.foreign_show(),
             Fixed::ForeignMonitor => self.foreign_monitor(),
             Fixed::ForeignRead => self.foreign_read(cx),
@@ -1016,7 +1016,7 @@ impl Ui {
             Chord::QuickReference => self.quick_chord(cx),
             Chord::Draft => { self.draft_chord(); self.rebuild(cx) }
             Chord::NewSession => { self.open_new_dialog(cx); (0, 0) }
-            Chord::NewProject => { self.open_new_project(None, cx); (0, 0) }
+            Chord::NewProject => { self.open_new_project(cx); (0, 0) }
             // The old hub's `close-tab`: the selected open session is closed as by the bar's close button (with its
             // question "who is alive" when it asks one); a reader tab closes; a saved conversation or an overview: nothing.
             Chord::CloseSession => if self.bar_do(bar::Act::Close, cx) || self.close_selected_reader(cx) { self.rebuild(cx) } else { (0, 0) },
