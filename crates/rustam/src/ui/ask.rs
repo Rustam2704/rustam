@@ -81,16 +81,19 @@ fn own_send_key() -> Key { own_key().child_text("send") }
 
 /// One of the owner's own cards: its lasting number (removing another card does not change it) and its field.
 struct OwnCard { n: u64, field: LinesField }
-/// The owner's own cards of a session, whether they changed since their file was written, and the number of the paste
-/// that carries them while the session has not answered it.
+/// The owner's own cards of a session, whether they changed since their file was written, the number of their own paste
+/// while the session has not answered it, and the cards a paste on its way carries (`carried`: each card's number and the
+/// text that went; their own «Send» or a set's «Send all»). Taken, only those go: a card added or changed meanwhile stays.
 #[derive(Default)]
-struct Own { cards: Vec<OwnCard>, next: u64, dirty: bool, sending: Option<u64> }
+struct Own { cards: Vec<OwnCard>, next: u64, dirty: bool, sending: Option<u64>, carried: Vec<(u64, String)> }
 impl Own {
     fn new(texts: &[String]) -> Self {
         let cards = texts.iter().zip(0..).map(|(t, n)| OwnCard { n, field: LinesField::new(t) }).collect();
-        Self { cards, next: texts.len() as u64, dirty: false, sending: None }
+        Self { cards, next: texts.len() as u64, dirty: false, sending: None, carried: Vec::new() }
     }
     fn texts(&self) -> Vec<String> { self.cards.iter().map(|c| c.field.text()).collect() }
+    /// Each card's number and its text as it is now: what a paste that starts now carries.
+    fn snapshot(&self) -> Vec<(u64, String)> { self.cards.iter().map(|c| (c.n, c.field.text())).collect() }
     /// A new empty card at the end; its number.
     fn add(&mut self) -> u64 {
         let n = self.next;
@@ -422,7 +425,8 @@ impl Questions {
     }
     /// The «Send all» of set `k` carries the owner's cards: it is the session's last set and they have text.
     fn carries_cards(&self, session: &str, k: usize) -> bool {
-        k + 1 == self.list(session).len() && self.own.get(session).is_some_and(|o| !store::own_text(&o.texts()).is_empty())
+        // Cards already on their way (`Own::carried`) do not go a second time with another set.
+        k + 1 == self.list(session).len() && self.own.get(session).is_some_and(|o| o.carried.is_empty() && !store::own_text(&o.texts()).is_empty())
     }
     fn card_mut(&mut self, session: &str, k: usize, q: usize) -> Option<&mut Card> { self.sets.get_mut(session)?.get_mut(k)?.cards.get_mut(q) }
     fn shown_mut(&mut self, session: &str, k: usize) -> Option<&mut Shown> { self.sets.get_mut(session)?.get_mut(k) }
@@ -1116,31 +1120,34 @@ impl Ui {
     fn own_send(&mut self, cx: &mut Cx) -> bool {
         let Some(session) = self.questions.shown.clone() else { return false };
         let own = self.questions.own_mut(&session);
-        if own.sending.is_some() { return false; }
+        if own.sending.is_some() || !own.carried.is_empty() { return false; }
         let text = store::own_text(&own.texts());
         if text.is_empty() { return false; }
+        own.carried = own.snapshot();
         self.questions.save(&session);
         let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str()));
         let name = row.map_or(session.clone(), |r| r.name.clone());
         if row.is_some_and(|r| r.claude.is_some()) {
             match self.paste_to(&session, &name, text, false) {
                 Ok(ask) => self.questions.own_mut(&session).sending = Some(ask),
-                Err(why) => self.toast_error(why, cx),
+                Err(why) => { self.questions.own_mut(&session).carried.clear(); self.toast_error(why, cx); }
             }
             return true;
         }
         let pasted = self.pane.as_ref().is_some_and(|o| o.session == session)
             && self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx)).is_some();
-        if !pasted { self.toast_error(trf("Not sent: the terminal of {0} is not shown", &[&name]), cx); return true; }
+        if !pasted { self.questions.own_mut(&session).carried.clear(); self.toast_error(trf("Not sent: the terminal of {0} is not shown", &[&name]), cx); return true; }
         self.own_done(&session);
         true
     }
     /// The lasting number of the shown session's own card at place `i`.
     fn own_number(&self, i: usize) -> Option<u64> { self.questions.own_cards(self.questions.shown.as_deref()?).get(i).map(|c| c.n) }
-    /// The session took the owner's cards: they go, with their file; the panel stays as it is.
+    /// The session took the owner's cards: the ones the paste carried go (a card added or changed since it went stays, its
+    /// text not sent), with the file when none is left; the panel stays as it is.
     fn own_done(&mut self, session: &str) {
         let own = self.questions.own_mut(session);
-        own.cards.clear();
+        let carried = std::mem::take(&mut own.carried);
+        own.cards.retain(|c| !carried.iter().any(|(n, text)| *n == c.n && *text == c.field.text()));
         own.sending = None;
         own.dirty = true;
         self.questions.save(session);
@@ -1227,20 +1234,24 @@ impl Ui {
         let id = shown.set.id.clone();
         // The last set's «Send all» is one message with the owner's cards (`store::answers_with_cards`), and they are done with it.
         let with_cards = part == Part::All && self.questions.carries_cards(&session, k);
-        let text = if with_cards { store::answers_with_cards(&text, &self.questions.own_mut(&session).texts()) } else { text };
+        let text = if with_cards {
+            let own = self.questions.own_mut(&session);
+            own.carried = own.snapshot();
+            store::answers_with_cards(&text, &own.texts())
+        } else { text };
         self.questions.save(&session);
         let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str()));
         let name = row.map_or(session.clone(), |r| r.name.clone());
         if row.is_some_and(|r| r.claude.is_some()) {
             match self.paste_to(&session, &name, text, false) {
                 Ok(ask) => if let Some(shown) = self.questions.shown_mut(&session, k) { shown.sending = Some((ask, part)); shown.with_cards = with_cards; },
-                Err(why) => self.toast_error(why, cx),
+                Err(why) => { self.questions.own_mut(&session).carried.clear(); self.toast_error(why, cx); }
             }
             return true;
         }
         let pasted = self.pane.as_ref().is_some_and(|o| o.session == session)
             && self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx)).is_some();
-        if !pasted { self.toast_error(trf("Not sent: the terminal of {0} is not shown", &[&name]), cx); return true; }
+        if !pasted { self.questions.own_mut(&session).carried.clear(); self.toast_error(trf("Not sent: the terminal of {0} is not shown", &[&name]), cx); return true; }
         self.ask_part_done(&session, &id, part, Fate::Sent);
         if with_cards { self.own_done(&session); }
         true
@@ -1250,7 +1261,9 @@ impl Ui {
     pub(super) fn ask_pasted(&mut self, session: &str, answer: &rustam_proto::Pasted, cx: &mut Cx) {
         if self.questions.own.get(session).is_some_and(|o| o.sending == Some(answer.id)) {
             if answer.refused.is_some() {
-                self.questions.own_mut(session).sending = None;
+                let own = self.questions.own_mut(session);
+                own.sending = None;
+                own.carried.clear();
             } else {
                 if self.pane.as_ref().is_some_and(|o| o.session == session) { self.with_pane(cx, |pane, cx| pane.press_enter(cx)); }
                 self.own_done(session);
@@ -1263,6 +1276,7 @@ impl Ui {
         let Some((_, part)) = shown.sending.take() else { return };
         let with_cards = std::mem::take(&mut shown.with_cards);
         if answer.refused.is_some() {
+            if with_cards { self.questions.own_mut(session).carried.clear(); }
             self.rebuild(cx);
             return;
         }

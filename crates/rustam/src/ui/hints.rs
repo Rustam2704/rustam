@@ -1,12 +1,12 @@
 //! The keys in a hint (a status line, a tooltip): one reading of the text for every hint of the window, so a key stands
 //! apart from the words around it (the owner's word of 6.12: the keys light and bold, and what a key does after « = » in a
 //! soft yellow, not in one grey sentence). The text stays one translated string (`crate::i18n`); this only tells its
-//! pieces apart: a key ("Ctrl+Enter", "Esc"), a key with what it does ("Ctrl+Enter: Send" → "Ctrl+Enter = Send", up to
-//! the next " · " or the end), and the words between.
+//! pieces apart: a key ("Ctrl+Enter", "Esc"), a key with what it does ("Ctrl+Enter: Send" or, at the start of a part of a
+//! list of keys, "Ctrl+Enter send" → "Ctrl+Enter = send", up to the next " · " or the end), and the words between.
 use rustam_tree::{Color, Span};
 
 /// A key's name alone that reads as a key without a modifier before it.
-const BARE: [&str; 2] = ["Enter", "Esc"];
+const BARE: [&str; 3] = ["Enter", "Esc", "Space"];
 const MODIFIERS: [&str; 4] = ["Ctrl", "Shift", "Alt", "Super"];
 const NAMED: [&str; 18] = ["Enter", "Esc", "Tab", "Space", "Backspace", "Delete", "Insert", "Home", "End", "PgUp", "PgDn", "PageUp", "PageDown", "Up", "Down", "Left", "Right", "Menu"];
 /// The mark between a key and what it does, and between two such pairs.
@@ -38,10 +38,12 @@ pub fn spans(text: &str, color: Color, size: f32) -> Vec<Span> {
         let word = &rest[..run];
         // A key starts a word: "xCtrl+A" is not one.
         if !is_key(word) || words.chars().last().is_some_and(char::is_alphanumeric) { words.push_str(word); rest = &rest[run..]; continue; }
+        // A key that starts the text or a part of a list ("… · Ctrl+Enter send") is followed by what it does.
+        let leads = words.is_empty() || words.ends_with(BETWEEN);
         flush(&mut words, &mut out);
         out.push(Span { weight: 700, ..Span::plain(word, key_color, size) });
         rest = &rest[run..];
-        if let Some(after) = rest.strip_prefix(": ") {
+        if let Some(after) = rest.strip_prefix(": ").or_else(|| rest.strip_prefix(' ').filter(|_| leads)) {
             let end = after.find(BETWEEN).unwrap_or(after.len());
             out.push(Span::plain(" = ", color, size));
             out.push(Span::plain(&after[..end], action_color, size));
@@ -63,6 +65,12 @@ mod tests {
     fn a_key_with_its_action_reads_key_equals_action_and_the_pairs_keep_their_dot() {
         let p = pieces("Ctrl+Enter: Send to «a» · Ctrl+Shift+Enter: Insert · Esc: hide");
         let want = [("Ctrl+Enter", "key"), (" = ", "words"), ("Send to «a»", "action"), (" · ", "words"), ("Ctrl+Shift+Enter", "key"), (" = ", "words"), ("Insert", "action"), (" · ", "words"), ("Esc", "key"), (" = ", "words"), ("hide", "action")];
+        assert_eq!(p, want.map(|(t, k)| (t.to_string(), k)));
+    }
+    #[test]
+    fn a_list_of_keys_without_colons_reads_the_same_and_a_key_inside_words_keeps_them() {
+        let p = pieces("Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate");
+        let want = [("Ctrl+Enter", "key"), (" = ", "words"), ("send", "action"), (" · ", "words"), ("Ctrl+Shift+Enter", "key"), (" = ", "words"), ("insert", "action"), (" · hold ", "words"), ("Space", "key"), (" to dictate", "words")];
         assert_eq!(p, want.map(|(t, k)| (t.to_string(), k)));
     }
     #[test]

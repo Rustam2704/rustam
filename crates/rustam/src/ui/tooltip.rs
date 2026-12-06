@@ -165,7 +165,8 @@ impl Tip {
         n.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
         // The plate takes no pointer: a pointer that comes onto it still points at what lies below.
         n.behave = Behave { no_pointer: true, ..Behave::default() };
-        let mut label = text(tip_key().child_text("text"), t.text.as_str(), rustam_style::Role::Text.color(), SIZE, false);
+        // The label is the text that was measured (`spec`: its keys apart, `hints`), so the plate fits what is drawn.
+        let mut label = Node::new(tip_key().child_text("text"), Kind::Leaf(Leaf::Text(spec(&t.text))));
         if let Some(px) = t.fit.wrap_px {
             if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.wrap = true; }
             label.size.w = fixed(px as f32 * 120.0 / scale120.max(1) as f32);
