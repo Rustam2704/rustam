@@ -72,8 +72,8 @@ fn statuses(model: &Model, folder: Option<&Folder>) -> [usize; 4] {
 fn tab(key: Key, name: &str, counts: [usize; 4], chosen: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
     n.size.h = fill();
-    n.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
-    n.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
+    n.flex = Flex { gap: 5.0, align: Align::Center, ..Flex::default() };
+    n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rustam_style::Role::ProjectHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     // The chosen tab is underlined, as the tab of a messenger's folder.
@@ -81,8 +81,8 @@ fn tab(key: Key, name: &str, counts: [usize; 4], chosen: bool) -> Node {
     let shown = if name.chars().count() > NAME_SHOWN { format!("{}…", name.chars().take(NAME_SHOWN - 1).collect::<String>()) } else { name.to_owned() };
     let color = if chosen { rustam_style::Role::Text.color() } else { rustam_style::Role::TextMuted.color() };
     n.children.push(text(key.child_text("label"), shown.clone(), color, 13.0, false));
-    // The sessions of the tab's projects now: per status the dot its rows show (a working one blinks) and how many projects
-    // have it; a status no project has is not drawn. The tooltip says them in words, after the name when the tab cuts it.
+    // The sessions of the tab's projects now: per status the dot its rows show (a working one blinks) and, when more than
+    // one project has it, how many (a lone dot is one, as in a messenger); a status no project has is not drawn. The tooltip says them in words, after the name when the tab cuts it.
     let mut said: Vec<String> = Vec::new();
     if shown != name { said.push(name.to_owned()); }
     for ((status, slug, words), count) in COUNTED.iter().zip(counts) {
@@ -90,9 +90,9 @@ fn tab(key: Key, name: &str, counts: [usize; 4], chosen: bool) -> Node {
         let at = key.child_text("status").child_text(slug);
         let mut group = Node::new(at, Kind::Row);
         group.size.h = fill();
-        group.flex = Flex { gap: 3.0, align: Align::Center, ..Flex::default() };
+        group.flex = Flex { gap: 2.0, align: Align::Center, ..Flex::default() };
         group.children.push(super::widgets::status_dot(at.child_text("dot"), *status));
-        group.children.push(text(at.child_text("count"), if count > 99 { "99+".to_owned() } else { count.to_string() }, color, 11.0, false));
+        if count > 1 { group.children.push(text(at.child_text("count"), if count > 99 { "99+".to_owned() } else { count.to_string() }, color, 11.0, false)); }
         n.children.push(group);
         said.push(crate::i18n::trf(words, &[&count]));
     }
@@ -490,8 +490,10 @@ mod tests {
         let seen = |tab: Key| ["blocked", "working", "done", "idle"].map(|slug| count(tab, slug));
         let some = |v: &str| Some(v.to_owned());
         assert_eq!(seen(tab_key(7)), [some("2"), some("2"), some("2"), some("6")], "Work 1..=14: waits 1, 8; works 7, 14; done 2, 9; idle 4-6, 11-13");
-        assert_eq!(seen(tab_key(9)), [some("2"), None, None, some("1")], "Home: 8 and 15 wait, 20 idle; nothing at work or done is drawn");
-        assert_eq!(seen(tab_key(12)), [None, None, None, None], "Empty: no dots");
+        assert_eq!(seen(tab_key(9)), [some("2"), None, None, None], "Home: 8 and 15 wait, 20 idle: one, a dot with no number");
+        let dots = |tab: Key| ["blocked", "working", "done", "idle"].map(|slug| find(&n, tab.child_text("status").child_text(slug).child_text("dot")).is_some());
+        assert_eq!(dots(tab_key(9)), [true, false, false, true], "Home: nothing at work or done is drawn");
+        assert_eq!(dots(tab_key(12)), [false; 4], "Empty: no dots");
         assert_eq!(count(all_key(), "blocked"), some("6"), "All: 1, 8, 15, 22, 29, 36 wait");
         // The dot is the one of the rows: a working session's blinks, a waiting one's is the colour of waiting.
         let dot = |slug: &str| find(&n, tab_key(7).child_text("status").child_text(slug).child_text("dot")).expect("the dot");
