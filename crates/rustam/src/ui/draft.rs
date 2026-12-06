@@ -331,7 +331,9 @@ impl Ui {
         };
         // The dictation button first, so it keeps its place whatever the status line says; «×» while a hold runs.
         if let Some(t) = &target { foot.children.extend(self.questions.voice_buttons(&t.session, &VoiceTarget::Draft)); }
-        let mut line = text(panel_key().child_text("status"), status, rustam_style::Role::TextMuted.color(), 12.0, true);
+        let mut line = text(panel_key().child_text("status"), status.as_str(), rustam_style::Role::TextMuted.color(), 12.0, true);
+        // Its keys apart from its words (`hints`).
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut line.kind { spec.spans = super::hints::spans(&status, rustam_style::Role::TextMuted.color(), 12.0); }
         line.size.w = fill();
         foot.children.push(line);
         let name = target.as_ref().map_or_else(String::new, |t| t.name.clone());

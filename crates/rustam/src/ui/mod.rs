@@ -68,6 +68,7 @@ mod style_watch;
 pub(crate) mod text;
 mod toast;
 pub mod update;
+mod hints;
 mod tooltip;
 #[cfg(test)]
 pub(crate) mod test_dir;

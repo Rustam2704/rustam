@@ -16,11 +16,11 @@
 //! - GTK's "browse mode": once a tooltip was shown, the next node's tooltip is shown at once — while the pointer goes from
 //!   node to node, and for `BROWSE` after the last one went because the pointer left its node.
 use std::time::{Duration, Instant};
-use rustam_tree::{Anchor, Behave, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
+use rustam_tree::{Anchor, Behave, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Stroke, TextSpec, logical_px};
 use crate::wl::input::{InputEvent, TouchPhase};
 use super::widgets::{fixed, text};
 
-fn spec(value: &str) -> TextSpec { TextSpec { spans: vec![Span::plain(value, rustam_style::Role::Text.color(), SIZE)], ..TextSpec::default() } }
+fn spec(value: &str) -> TextSpec { TextSpec { spans: super::hints::spans(value, rustam_style::Role::Text.color(), SIZE), ..TextSpec::default() } }
 
 /// How long the pointer rests on a node before its tooltip shows (GTK's hover timeout).
 pub const DELAY: Duration = Duration::from_millis(500);

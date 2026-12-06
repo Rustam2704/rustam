@@ -155,6 +155,7 @@ role_table! {
     AccentDisabled, "colors", "accent_disabled", opaque(0x124660), Relation::Mix(Base::Background, Base::Accent), "An accent button that is off";
     Text, "colors", "text", opaque(0xD8D8D8), Relation::Is(Base::Text), "The text";
     TextMuted, "colors", "text_muted", opaque(0x8A8A8A), Relation::Is(Base::Muted), "The dimmed text";
+    HintAction, "colors", "hint_action", hex(0xF0C850A8), Relation::Mix(Base::Warn, Base::Busy), "What a key does in a hint («Ctrl+Enter = Send»): a soft yellow, since blue is the links'";
     TextDisabled, "colors", "text_disabled", opaque(0x787A7C), Relation::Mix(Base::Raised, Base::Text), "The label of a menu item that is off";
     TextOnAccent, "colors", "text_on_accent", opaque(0x000000), Relation::Is(Base::OnAccent), "The text over an accent fill";
     TextOnStrong, "colors", "text_on_strong", opaque(0xFFFFFF), Relation::Is(Base::OnStrong), "The text over a strong coloured fill";
