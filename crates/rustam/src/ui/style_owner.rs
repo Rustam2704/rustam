@@ -29,7 +29,7 @@ use crate::wl::Win;
 pub const DEFAULT: &str = "default";
 
 /// The id as the window keeps it: empty is the built-in look.
-fn normal(id: &str) -> String {
+pub(super) fn normal(id: &str) -> String {
     let id = id.trim();
     if id == DEFAULT { String::new() } else { id.to_owned() }
 }
@@ -201,7 +201,7 @@ impl Ui {
         self.style_changed(cx);
         self.style_say(cx);
     }
-    fn style_listed(&mut self) { self.style_owner.listed = rustam_style::list(&self.styles_dir()); }
+    pub(super) fn style_listed(&mut self) { self.style_owner.listed = rustam_style::list(&self.styles_dir()); }
     /// The toast of the last load with problems, once.
     pub(super) fn style_say(&mut self, cx: &mut Cx) {
         if let Some(text) = self.style_owner.say.take() { self.config_problem(text, cx); }

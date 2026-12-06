@@ -26,6 +26,7 @@ All projects	Усі проєкти
 An earlier session is still starting	Попередня сесія ще запускається
 Antigravity · main	Antigravity · основний
 Antigravity · second	Antigravity · другий
+Apply	Застосувати
 Apr {0}	{0} квіт.
 Archive	Архівувати
 Archived	В архіві
@@ -159,6 +160,7 @@ Delete {0} sessions	Видалити сесії: {0}
 Delete {0} sessions?	Видалити сесії: {0}?
 Delete {0}…	Видалити: {0}…
 Deleted {0}.	Видалено: {0}.
+Discard the changes?	Відкинути зміни?
 Each is moved to {0} and disappears from /resume. A running session is closed first.	Кожна переміщується до {0} і зникає з /resume. Працююча сесія спершу закривається.
 Exit selection (Esc)	Вийти з виділення (Esc)
 Deleting is off: this window may not change the project list	Видалення вимкнено: це вікно не може змінювати список проєктів
@@ -439,6 +441,7 @@ Summary worker stopped	Генератор підсумку зупинено
 Summary worker stopped: {0}	Генератор підсумку зупинено: {0}
 Sun	Нд
 System	Система
+The colours of this style can be edited after Apply.	Кольори цього стилю можна змінювати після «Застосувати».
 The conversation with Claude Code without the work between. Click a message to see it in the terminal.	Розмова з Claude Code без роботи між репліками. Натисніть на повідомлення, щоб побачити його в терміналі.
 The draft is in the session's input but was not sent: its tab is no longer shown	Чернетку вставлено в поле введення сесії, але не надіслано: її вкладку більше не показано
 The folder {0} is moved to the Trash and its Claude session history to {1}.	Теку {0} буде переміщено до Кошика, а історію сесій Claude — до {1}.
@@ -464,6 +467,7 @@ The session was asked to close	Сесію попросили закритися
 The session was started by a newer version	Сесію запустила новіша версія
 The session was taken by another window. Press Enter to take it back	Сесію забрало інше вікно. Натисніть Enter, щоб забрати її назад
 The session's buttons	Кнопки сесії
+The settings you changed were not applied.	Змінені налаштування не було застосовано.
 The tab {0} cannot be closed now: {1}	Вкладку {0} зараз не можна закрити: {1}
 The terminal changed before it could scroll there.	Термінал змінився, перш ніж вдалося прокрутити туди.
 The terminal of this session is not shown.	Термінал цієї сесії не показано.

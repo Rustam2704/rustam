@@ -26,6 +26,7 @@ All projects	Все проекты
 An earlier session is still starting	Предыдущая сессия ещё запускается
 Antigravity · main	Antigravity · основной
 Antigravity · second	Antigravity · второй
+Apply	Применить
 Apr {0}	{0} апр.
 Archive	Архивировать
 Archived	В архиве
@@ -159,6 +160,7 @@ Delete {0} sessions	Удалить сессии: {0}
 Delete {0} sessions?	Удалить сессии: {0}?
 Delete {0}…	Удалить: {0}…
 Deleted {0}.	Удалено: {0}.
+Discard the changes?	Отбросить изменения?
 Each is moved to {0} and disappears from /resume. A running session is closed first.	Каждая перемещается в {0} и исчезает из /resume. Работающая сессия сначала закрывается.
 Exit selection (Esc)	Выйти из выделения (Esc)
 Deleting is off: this window may not change the project list	Удаление отключено: это окно не может менять список проектов
@@ -439,6 +441,7 @@ Summary worker stopped	Генератор сводки остановлен
 Summary worker stopped: {0}	Генератор сводки остановлен: {0}
 Sun	Вс
 System	Система
+The colours of this style can be edited after Apply.	Цвета этого стиля можно менять после «Применить».
 The conversation with Claude Code without the work between. Click a message to see it in the terminal.	Разговор с Claude Code без работы между репликами. Нажмите на сообщение, чтобы увидеть его в терминале.
 The draft is in the session's input but was not sent: its tab is no longer shown	Черновик вставлен в поле ввода сессии, но не отправлен: её вкладка больше не показана
 The folder {0} is moved to the Trash and its Claude session history to {1}.	Папка {0} будет перемещена в Корзину, а история сессий Claude — в {1}.
@@ -464,6 +467,7 @@ The session was asked to close	Сессию попросили закрытьс�
 The session was started by a newer version	Сессию запустила более новая версия
 The session was taken by another window. Press Enter to take it back	Сессию забрало другое окно. Нажмите Enter, чтобы забрать её обратно
 The session's buttons	Кнопки сессии
+The settings you changed were not applied.	Изменённые настройки не были применены.
 The tab {0} cannot be closed now: {1}	Вкладку {0} сейчас нельзя закрыть: {1}
 The terminal changed before it could scroll there.	Терминал изменился раньше, чем удалось прокрутить туда.
 The terminal of this session is not shown.	Терминал этой сессии не показан.

@@ -3,8 +3,8 @@
 //!
 //! Who owns what:
 //! - which style is in force, its folder, its list and its problems: `style_owner.rs`. The page only shows them (`StyleView`,
-//!   made from the owner again at every rebuild, `Ui::sync_style_page`) and asks it: a choice is `Ui::set_style`, "New
-//!   style…" is `rustam_style::create` and then the same choice;
+//!   made from the owner again at every rebuild, `Ui::sync_style_page`) and asks it: a choice is the page's pending one (`Ui::style_pick`)
+//!   and `Ui::set_style` is called by "Apply" (`Ui::apply_settings`); "New style…" is `rustam_style::create` and then the same choice;
 //! - the colours: the style's file. A colour the owner sets in the palette is written into `style.toml`
 //!   (`rustam_style::write_value`, one key) and NOWHERE else: the window takes the new colour by the same path as a
 //!   file edited by hand (the watch's event, `Ui::style_heard`). The palette's own state (`Palette`) is only the place the
@@ -70,12 +70,12 @@ pub struct StyleView {
 impl StyleView {
     /// The style in force is one of the folder: its file is the one the editor writes.
     pub fn editable(&self) -> bool { !self.chosen.is_empty() && self.list.iter().any(|(id, _)| *id == self.chosen) }
-    /// The places Tab walks, in the order they are drawn.
-    pub fn order(&self) -> Vec<usize> {
+    /// The places Tab walks, in the order they are drawn; `colours`: the editor of the colours is shown (`Page::colours_editable`).
+    pub fn order(&self, colours: bool) -> Vec<usize> {
         let mut order: Vec<usize> = (0..=self.list.len()).map(|k| FOCUS_CHOICE + k).collect();
         order.push(FOCUS_NEW);
-        if self.editable() {
-            order.push(FOCUS_FOLDER);
+        if self.editable() { order.push(FOCUS_FOLDER); }
+        if colours {
             order.extend((0..Base::COUNT).map(|i| FOCUS_SWATCH + i));
             order.push(FOCUS_FILE);
         }
@@ -325,9 +325,11 @@ pub fn content(page: &Page) -> Vec<Node> {
     let focus = |at: usize| page.asking.is_none() && page.palette.is_none() && page.focus == at;
     let key = style_key();
     let mut out = vec![text(key.child_text("group"), tr("Style"), Role::TextMuted.color(), 12.0, false)];
-    let mut choices = vec![super::dialog::choice_with(choice_key(0), &tr("Default"), view.chosen.is_empty(), focus(FOCUS_CHOICE))];
+    // the chosen one is the pending choice, else the style in force
+    let shown = page.style_shown();
+    let mut choices = vec![super::dialog::choice_with(choice_key(0), &tr("Default"), shown.is_empty(), focus(FOCUS_CHOICE))];
     for (k, (id, name)) in view.list.iter().enumerate() {
-        choices.push(super::dialog::choice_with(choice_key(k + 1), name, *id == view.chosen, focus(FOCUS_CHOICE + k + 1)));
+        choices.push(super::dialog::choice_with(choice_key(k + 1), name, id == shown, focus(FOCUS_CHOICE + k + 1)));
     }
     out.push(flowed(key.child_text("choices"), choices));
     let mut actions = vec![super::dialog::button_with(new_key(), &tr("New style…"), false, focus(FOCUS_NEW))];
@@ -336,11 +338,15 @@ pub fn content(page: &Page) -> Vec<Node> {
     for (i, problem) in view.problems.iter().enumerate() {
         out.push(super::dialog::wrapped_sized(key.child_text("problem").child_number(i as u64), problem, Role::Warn.color(), 12.0));
     }
-    if view.chosen.is_empty() {
+    if shown.is_empty() {
         out.push(super::dialog::wrapped_sized(key.child_text("builtin"), &tr("The built-in style cannot be changed. Make your own with New style…"), Role::TextMuted.color(), 12.0));
         return out;
     }
-    if !view.editable() { return out; }
+    if !page.colours_editable() {
+        // a style that is only chosen: its colours are read from its file once it is in force
+        if page.style_pending() { out.push(super::dialog::wrapped_sized(key.child_text("colours-later"), &tr("The colours of this style can be edited after Apply."), Role::TextMuted.color(), 12.0)); }
+        return out;
+    }
     out.push(text(key.child_text("colours"), tr("Base colours"), Role::TextMuted.color(), 12.0, false));
     for (i, base) in Base::ALL.into_iter().enumerate() {
         let colour = view.colours.get(i).copied().unwrap_or_else(|| base.default());
@@ -425,13 +431,17 @@ impl Ui {
             auto: Base::ALL.iter().map(|b| !style.base_given(*b)).collect(),
         }
     }
-    /// The open page takes the styles as they are now (called by every rebuild, so the page is never a copy that lags).
+    /// The open page takes the styles and the language as they are now (called by every rebuild, so the page is never a copy
+    /// that lags).
     pub(super) fn sync_style_page(&mut self) {
         let view = if matches!(self.dialog, Some(Dialog::Settings(_))) { self.style_view() } else { return };
+        let language = self.settings.language;
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
         if page.style != view { page.style = view; }
-        // a style that is no longer in force has no palette
-        if page.palette.as_ref().is_some_and(|_| !page.style.editable()) { page.palette = None; }
+        // the language in force too (a load of `config.toml` can change it under the page); what was chosen stays pending
+        if page.language != language { page.language = language; }
+        // the colours of a style that is not in force have no palette
+        if page.palette.as_ref().is_some_and(|_| !page.colours_editable()) { page.palette = None; }
     }
     /// A click on a key of the group (or of the open palette). `None`: not one of its keys.
     pub(super) fn style_click(&mut self, key: Key) -> Option<(usize, StyleAct, bool)> {
@@ -473,24 +483,38 @@ impl Ui {
     }
     /// The folder of the style in force.
     fn style_folder(&self) -> std::path::PathBuf { self.places.paths.config.join("styles").join(self.style_owner.wanted()) }
-    fn style_pick(&mut self, id: String, cx: &mut Cx) {
-        if let Some(Dialog::Settings(page)) = self.dialog.as_mut() { page.palette = None; }
-        self.set_style(&id, cx);
+    /// A click on a style of the page: it is chosen and waits for "Apply"; the window stays in the style in force.
+    pub(super) fn style_pick(&mut self, id: String, cx: &mut Cx) {
+        let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+        page.palette = None;
+        page.pending.style = Some(super::style_owner::normal(&id));
+        self.rebuild(cx);
     }
-    /// "New style…": the name is asked as "Rename…" asks one. The page closes (it keeps what its fields say) and comes back
-    /// after the question, whatever the answer: with the new style chosen and its editor open (`style_create`), or as it was
-    /// (Cancel, Esc, an empty name: `dialog_reacted`).
+    /// The script's `style ID`: on the open page it is a click on that style (pending); with no page open it puts the style in
+    /// force at once.
+    pub(super) fn script_style(&mut self, id: &str, cx: &mut Cx) {
+        if matches!(self.dialog, Some(Dialog::Settings(_))) { self.style_pick(id.to_owned(), cx); } else { self.set_style(id, cx); }
+    }
+    /// "New style…": the name is asked as "Rename…" asks one. The page is parked while the question stands in its place and comes
+    /// back after it, whatever the answer, with what was pending still pending: with the new style as the chosen one
+    /// (`style_create`), or as it was (Cancel, Esc, an empty name: `dialog_reacted`).
     fn style_ask_name(&mut self, cx: &mut Cx) {
+        if let Some(Dialog::Settings(page)) = &self.dialog { self.settings_parked = Some(page.clone()); }
         self.close_dialog(cx);
         self.open_dialog(Dialog::prompt(tr("New style"), tr("Name"), "", tr("Create"), DialogAct::NewStyle), cx);
     }
-    /// The answer of "New style…": the style is made in the styles folder, chosen, and the page opens again on it.
+    /// The answer of "New style…": the style's folder is made at once (it is files, not a change of the look) and the page opens
+    /// again with the new style as its pending choice.
     pub(super) fn style_create(&mut self, name: &str, cx: &mut Cx) {
-        match rustam_style::create(&self.places.paths.config.join("styles"), name) {
-            Ok(made) => self.set_style(&made.id, cx),
-            Err(why) => self.toast_error(trf("Could not create the style: {0}", &[&why]), cx),
+        let made = match rustam_style::create(&self.places.paths.config.join("styles"), name) {
+            Ok(made) => { self.style_listed(); Some(made.id) }
+            Err(why) => { self.toast_error(trf("Could not create the style: {0}", &[&why]), cx); None }
+        };
+        self.reopen_settings(cx);
+        if let Some(id) = made && let Some(Dialog::Settings(page)) = self.dialog.as_mut() {
+            page.pending.style = Some(id);
+            self.rebuild(cx);
         }
-        self.open_settings(cx);
     }
     fn palette_open(&mut self, i: usize, cx: &mut Cx) {
         let Some(base) = Base::ALL.get(i).copied() else { return };
@@ -670,36 +694,53 @@ mod tests {
         assert!(ui.laid.get(choice_key(2)).is_some_and(|item| item.rect.w > 0));
     }
 
+    /// A click or Enter on a style only chooses it (shown chosen, the window stays in the style in force); "Apply" puts it in force.
     #[test]
-    fn a_choice_by_a_click_or_enter_sets_the_style_and_the_page_stays_open() {
+    fn a_choice_by_a_click_or_enter_waits_for_apply_and_the_page_stays_open() {
         let (mut ui, mut cx, _dir) = page_rig("pick", &[("rose", ROSE)]);
         assert_ne!(accent(), Color::parse("#D6336C").unwrap());
         assert_eq!(ui.style_clicked(choice_key(1), &mut cx), Some(true));
+        assert_eq!(ui.style_owner.wanted(), "", "a click only chooses");
+        assert_eq!(accent(), Role::Accent.default());
+        assert_eq!((page(&ui).pending.style.as_deref(), page(&ui).style_shown(), page(&ui).is_pending()), (Some("rose"), "rose", true));
+        let fill = |ui: &Ui, k: usize| find(&content(page(ui)), choice_key(k)).unwrap().style.fill.as_ref().unwrap().normal;
+        assert_eq!((fill(&ui, 1), fill(&ui, 0)), (Role::Pressed.color(), Role::Button.color()), "the pending style is the one shown chosen");
+        assert!(find(&content(page(&ui)), swatch_key(0)).is_none() && find(&content(page(&ui)), style_key().child_text("colours-later")).is_some(), "the colours of a style not in force are not shown");
+        assert_eq!(page(&ui).focus, FOCUS_CHOICE + 1, "the click moved the keyboard's place there");
+        ui.apply_settings(&mut cx);
         assert_eq!(ui.style_owner.wanted(), "rose");
         assert_eq!(accent(), Color::parse("#D6336C").unwrap());
-        assert_eq!(page(&ui).focus, FOCUS_CHOICE + 1, "the click moved the keyboard's place there");
+        assert!(!page(&ui).is_pending() && find(&content(page(&ui)), swatch_key(0)).is_some(), "after Apply nothing is pending and the colours are shown");
         // the keyboard: Tab to "Default" and Enter
         let mut p = page(&ui).clone();
         while p.focus != FOCUS_CHOICE { p.tab(false, 3); }
         if let Some(Dialog::Settings(open)) = ui.dialog.as_mut() { **open = p; }
         key_event(&mut ui, &mut cx, 0xff0d);
+        assert_eq!((ui.style_owner.wanted(), page(&ui).pending.style.as_deref()), ("rose", Some("")));
+        ui.apply_settings(&mut cx);
         assert_eq!(ui.style_owner.wanted(), "");
         assert_eq!(accent(), Role::Accent.default());
         assert!(matches!(ui.dialog, Some(Dialog::Settings(_))));
     }
 
+    /// "New style…" makes the folder at once and the new style is the page's pending choice, with what was pending kept; the
+    /// style is in force after "Apply".
     #[test]
-    fn new_style_asks_a_name_makes_the_folder_chooses_it_and_opens_the_editor() {
+    fn new_style_asks_a_name_makes_the_folder_chooses_it_and_apply_puts_it_in_force() {
         let (mut ui, mut cx, _dir) = page_rig("new", &[]);
+        ui.dialog_button(crate::ui::settings_dialog::FOCUS_LANG + 1, &mut cx);
         assert_eq!(ui.style_clicked(new_key(), &mut cx), Some(true));
         assert!(matches!(&ui.dialog, Some(Dialog::Prompt { title, .. }) if title == "New style"));
         ui.dialog_reacted(Reaction::Run(DialogAct::NewStyle, Some("My Style".into())), &mut cx);
         let folder = ui.places.paths.config.join("styles").join("my-style");
         assert!(folder.join("style.toml").is_file() && folder.join("pictures").is_dir());
-        assert_eq!(ui.style_owner.wanted(), "my-style");
-        assert!(page(&ui).style.editable(), "the page is open again on the new style");
-        assert!(ui.laid.get(swatch_key(0)).is_some(), "the editor is on the page");
+        assert_eq!(ui.style_owner.wanted(), "", "the window is not restyled yet");
+        assert_eq!((page(&ui).pending.style.as_deref(), page(&ui).pending.language.is_some()), (Some("my-style"), true), "the new style is chosen and the language choice before it is kept");
         assert_eq!(page(&ui).style.list, [("my-style".to_owned(), "My Style".to_owned())]);
+        ui.apply_settings(&mut cx);
+        assert_eq!(ui.style_owner.wanted(), "my-style");
+        assert!(page(&ui).style.editable() && ui.laid.get(swatch_key(0)).is_some(), "the editor is on the page once the style is in force");
+        crate::i18n::set(crate::i18n::Lang::En);
     }
 
     /// Cancel, Esc and an empty name leave the settings page open again, as the answer does, and make no style.
@@ -798,6 +839,7 @@ mod tests {
         let event_loop = calloop::EventLoop::<Win>::try_new().unwrap();
         ui.style_attach(&event_loop.handle());
         ui.style_create("Mine", &mut cx);
+        ui.apply_settings(&mut cx);
         ui.style_owner.pump();
         ui.style_heard(&mut cx);
         let file = ui.places.paths.config.join("styles").join("mine").join("style.toml");
