@@ -678,7 +678,9 @@ impl Pane {
         }
         let key = chord_name(*keysym, *base);
         let plain = !mods.ctrl && !mods.alt;
-        let removes = plain && matches!(key, KEY_BACKSPACE | KEY_DELETE | KEY_KP_DELETE);
+        // Ctrl+Backspace / Ctrl+Delete remove a selection as the plain keys do, as in a text field: the word they take
+        // otherwise (Ctrl+W, Ctrl+Delete) is for the caret with nothing selected. Ctrl+Shift+Backspace is the font's.
+        let removes = !mods.alt && !(mods.ctrl && mods.shift) && matches!(key, KEY_BACKSPACE | KEY_DELETE | KEY_KP_DELETE);
         let printable = plain && text.as_deref().and_then(|t| t.chars().next()).is_some_and(|c| !c.is_control());
         if self.local.box_sel.is_some() && !MODIFIER_KEYS.contains(keysym) {
             // a highlighted input box behaves like a selection: Ctrl+C copies it, anything else dismisses it
