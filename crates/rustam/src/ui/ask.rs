@@ -121,8 +121,9 @@ impl Card {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part { All, One(usize) }
 /// A set in the panel: the set as its file has it, the owner's answers, whether they changed since the draft was written,
-/// and the number of the paste that carries them (and what it carries) while the session has not answered it.
-struct Shown { set: AskSet, cards: Vec<Card>, dirty: bool, sending: Option<(u64, Part)> }
+/// and the number of the paste that carries them (and what it carries) while the session has not answered it;
+/// `with_cards`: that paste carries the owner's own cards too (the last set's «Send all»), and they are done with the set.
+struct Shown { set: AskSet, cards: Vec<Card>, dirty: bool, sending: Option<(u64, Part)>, with_cards: bool }
 impl Shown {
     fn new(set: AskSet, draft: Draft) -> Self {
         let cards = set.questions.iter().enumerate().map(|(k, q)| {
@@ -134,7 +135,7 @@ impl Shown {
             let end = draft.done.contains(&k).then(|| draft.ends.get(&k).copied().unwrap_or(End { fate: Fate::Sent, at: None }));
             Card { chosen, field: LinesField::new(&answer.text), details: false, end }
         }).collect();
-        Self { set, cards, dirty: false, sending: None }
+        Self { set, cards, dirty: false, sending: None, with_cards: false }
     }
     fn draft(&self) -> Draft {
         Draft {
@@ -386,6 +387,8 @@ impl Questions {
     /// The places of the panel in the order Tab walks them, for the session's sets.
     fn spots(&self, session: &str) -> Vec<Spot> {
         let mut out = Vec::new();
+        let last = self.list(session).len().checked_sub(1);
+        let cards = self.own_cards(session);
         for (k, shown) in self.list(session).iter().enumerate() {
             // Each question its own buttons only while it is not the set's last one (`panel`).
             let several = shown.left_count() > 1;
@@ -396,6 +399,8 @@ impl Questions {
                 out.push(Spot::Field(k, q));
                 if several { out.push(Spot::SendOne(k, q)); out.push(Spot::DismissOne(k, q)); }
             }
+            // The owner's cards stand in the last set, between its questions and its foot.
+            if Some(k) == last { self.own_spots(session, &mut out); }
             if self.confirming(session, k) {
                 out.push(Spot::DismissYes(k));
                 out.push(Spot::DismissNo(k));
@@ -404,11 +409,20 @@ impl Questions {
                 out.push(Spot::Dismiss(k));
             }
         }
-        let cards = self.own_cards(session);
-        for card in cards { out.push(Spot::Own(card.n)); out.push(Spot::OwnRemove(card.n)); }
-        out.push(Spot::OwnAdd);
-        if !cards.is_empty() { out.push(Spot::OwnSend); }
+        if last.is_none() {
+            self.own_spots(session, &mut out);
+            if !cards.is_empty() { out.push(Spot::OwnSend); }
+        }
         out
+    }
+    /// The places of the owner's cards: each card and its «×», then «+».
+    fn own_spots(&self, session: &str, out: &mut Vec<Spot>) {
+        for card in self.own_cards(session) { out.push(Spot::Own(card.n)); out.push(Spot::OwnRemove(card.n)); }
+        out.push(Spot::OwnAdd);
+    }
+    /// The «Send all» of set `k` carries the owner's cards: it is the session's last set and they have text.
+    fn carries_cards(&self, session: &str, k: usize) -> bool {
+        k + 1 == self.list(session).len() && self.own.get(session).is_some_and(|o| !store::own_text(&o.texts()).is_empty())
     }
     fn card_mut(&mut self, session: &str, k: usize, q: usize) -> Option<&mut Card> { self.sets.get_mut(session)?.get_mut(k)?.cards.get_mut(q) }
     fn shown_mut(&mut self, session: &str, k: usize) -> Option<&mut Shown> { self.sets.get_mut(session)?.get_mut(k) }
@@ -650,10 +664,12 @@ impl Questions {
                 }
                 block.children.push(node);
             }
+            // The owner's own cards stand in the last set, over its foot: its «Send all» takes them along.
+            if k + 1 == self.list(session).len() { block.children.push(self.own_section(session, focus)); }
             block.children.push(self.set_foot(session, k, shown, focus));
             content.children.push(block);
         }
-        content.children.push(self.own_section(session, focus));
+        if self.list(session).is_empty() { content.children.push(self.own_section(session, focus)); }
         let mut scroll = Node::new(scroll_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
         scroll.size.w = fill(); scroll.size.h = fill();
         scroll.children.push(content);
@@ -695,7 +711,14 @@ impl Questions {
         let sending = shown.sending.map(|(_, part)| part) == Some(Part::All);
         let label = match (sending, all) { (true, _) => tr("Sending…"), (false, true) => tr("Send all"), (false, false) => tr("Send") };
         let mut send = big_button(send_key(id), &label, Fills { normal: rustam_style::Role::AskSendAll.color(), hover: Some(rustam_style::Role::AskSendAllHover.color()), pressed: Some(rustam_style::Role::AskSend.color()), disabled: None, selected: None });
-        send.behave.tooltip = Some(if all { trf("Send the answers to all {0} questions of this set (Ctrl+Enter)", &[&left]) } else { tr("Send the answer to the session (Ctrl+Enter)").into_owned() });
+        // The last set's button takes the owner's cards along when they have text.
+        let cards = self.carries_cards(session, k);
+        send.behave.tooltip = Some(match (all, cards) {
+            (true, false) => trf("Send the answers to all {0} questions of this set (Ctrl+Enter)", &[&left]),
+            (true, true) => trf("Send the answers to all {0} questions of this set and your cards (Ctrl+Enter)", &[&left]),
+            (false, false) => tr("Send the answer to the session (Ctrl+Enter)").into_owned(),
+            (false, true) => tr("Send the answer and your cards to the session (Ctrl+Enter)").into_owned(),
+        });
         ring(&mut send, focus == Some(Spot::Send(k)));
         let mut dismiss = big_button(dismiss_key(id), &if all { tr("Dismiss all") } else { tr("Dismiss") }, plain_fill());
         dismiss.behave.tooltip = Some(if all { trf("Drop all {0} questions of this set without an answer", &[&left]) } else { tr("Drop this question without an answer").into_owned() });
@@ -706,7 +729,8 @@ impl Questions {
         foot.children.push(buttons);
         foot
     }
-    /// The owner's own cards under the sets: each its number, its field and «×»; then «+» and, with a card, «Send».
+    /// The owner's own cards: each its number, its field and «×»; then «+» and, with a card and no set, «Send». With a set
+    /// they stand in the last one, over its foot, and its «Send all» sends them.
     fn own_section(&self, session: &str, focus: Option<Spot>) -> Node {
         let own = self.own.get(session);
         let cards = self.own_cards(session);
@@ -745,7 +769,7 @@ impl Questions {
         if let Some(label) = add.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size = 18.0; } }
         ring(&mut add, focus == Some(Spot::OwnAdd));
         buttons.children.push(add);
-        if !cards.is_empty() {
+        if !cards.is_empty() && self.list(session).is_empty() {
             let sending = own.is_some_and(|o| o.sending.is_some());
             let mut send = text_button(own_send_key(), &if sending { tr("Sending…") } else { tr("Send") });
             send.size.w = button_w(); send.size.h = fixed(32.0);
@@ -1205,12 +1229,15 @@ impl Ui {
             Part::One(_) => return false,
         };
         let id = shown.set.id.clone();
+        // The last set's «Send all» is one message with the owner's cards (`store::answers_with_cards`), and they are done with it.
+        let with_cards = part == Part::All && self.questions.carries_cards(&session, k);
+        let text = if with_cards { store::answers_with_cards(&text, &self.questions.own_mut(&session).texts()) } else { text };
         self.questions.save(&session);
         let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str()));
         let name = row.map_or(session.clone(), |r| r.name.clone());
         if row.is_some_and(|r| r.claude.is_some()) {
             match self.paste_to(&session, &name, text, false) {
-                Ok(ask) => if let Some(shown) = self.questions.shown_mut(&session, k) { shown.sending = Some((ask, part)); },
+                Ok(ask) => if let Some(shown) = self.questions.shown_mut(&session, k) { shown.sending = Some((ask, part)); shown.with_cards = with_cards; },
                 Err(why) => self.toast_error(why, cx),
             }
             return true;
@@ -1219,6 +1246,7 @@ impl Ui {
             && self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx)).is_some();
         if !pasted { self.toast_error(trf("Not sent: the terminal of {0} is not shown", &[&name]), cx); return true; }
         self.ask_part_done(&session, &id, part, Fate::Sent);
+        if with_cards { self.own_done(&session); }
         true
     }
     /// The session's answer to a paste: the set it carried is done when it went in (Enter sends it in Claude Code's box),
@@ -1235,7 +1263,9 @@ impl Ui {
             return;
         }
         let Some(k) = self.questions.list(session).iter().position(|s| s.sending.is_some_and(|(id, _)| id == answer.id)) else { return };
-        let Some((_, part)) = self.questions.shown_mut(session, k).and_then(|s| s.sending.take()) else { return };
+        let Some(shown) = self.questions.shown_mut(session, k) else { return };
+        let Some((_, part)) = shown.sending.take() else { return };
+        let with_cards = std::mem::take(&mut shown.with_cards);
         if answer.refused.is_some() {
             self.rebuild(cx);
             return;
@@ -1243,6 +1273,7 @@ impl Ui {
         if self.pane.as_ref().is_some_and(|o| o.session == session) { self.with_pane(cx, |pane, cx| pane.press_enter(cx)); }
         let id = self.questions.list(session)[k].set.id.clone();
         self.ask_part_done(session, &id, part, Fate::Sent);
+        if with_cards { self.own_done(session); }
         self.rebuild(cx);
     }
     /// The session's unit went: its sets go with its folder.
@@ -1336,7 +1367,8 @@ impl Ui {
                 let Some(spot) = self.ask_spot() else { return false };
                 let enter = matches!(keysym, 0xff0d | 0xff8d);
                 if enter && mods.ctrl {
-                    match spot.set() { Some(k) => { self.ask_send(k, Part::All, cx); } None => { self.own_send(cx); } }
+                    // A card's Ctrl+Enter, with sets, is the last set's «Send all»; without sets, the cards' own «Send».
+                    match spot.set().or_else(|| self.questions.list(&session).len().checked_sub(1)) { Some(k) => { self.ask_send(k, Part::All, cx); } None => { self.own_send(cx); } }
                     self.rebuild(cx);
                     return true;
                 }
@@ -1986,8 +2018,8 @@ mod tests {
         assert!(!laid(&r, confirm_key(&id)), "another press ends the asking");
         // The keyboard: Space on «Dismiss all» asks and moves to «Cancel», so a second Space drops nothing.
         click(&mut r, field_key(&id, 2));
-        for _ in 0..4 { key(&mut r, 0xff09, None, Modifiers::default()); }
-        assert_eq!(r.ui.ask_spot(), Some(Spot::Dismiss(0)));
+        for _ in 0..5 { key(&mut r, 0xff09, None, Modifiers::default()); }
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Dismiss(0)), "past «+» of the owner's cards, which stand over the foot");
         key(&mut r, 0x20, Some(" "), Modifiers::default());
         assert_eq!(r.ui.ask_spot(), Some(Spot::DismissNo(0)));
         key(&mut r, 0x20, Some(" "), Modifiers::default());
@@ -2216,6 +2248,7 @@ mod tests {
     }
 
     fn own(r: &Rig, session: &str) -> Vec<(u64, String)> { r.ui.questions.own_cards(session).iter().map(|c| (c.n, c.field.text())).collect() }
+    fn step(r: &mut Rig, step: Step) { r.ui.run_script(super::super::ScriptAction::Ask(step), &mut r.cx); }
     fn own_type(r: &mut Rig, i: usize, text: &str) { r.ui.run_script(super::super::ScriptAction::Ask(Step::OwnType(i, text.into())), &mut r.cx); }
     fn texts(r: &Rig, session: &str) -> Vec<String> { own(r, session).into_iter().map(|(_, t)| t).collect() }
 
@@ -2354,15 +2387,14 @@ mod tests {
         click(&mut r, own_add_key());
         click(&mut r, own_add_key());
         let [a, b] = [own(&r, "s1")[0].0, own(&r, "s1")[1].0];
-        assert!(r.ui.laid.get(own_key().child_text("title")).is_some(), "the cards stand under Claude's set");
+        assert!(r.ui.laid.get(own_key().child_text("title")).is_some(), "the cards stand in Claude's set");
         click(&mut r, field_key(&id, 2));
         let mut walk = Vec::new();
-        for _ in 0..10 { key(&mut r, 0xff09, None, Modifiers::default()); walk.push(r.ui.ask_spot()); }
-        assert_eq!(walk, [Some(Spot::SendOne(0, 2)), Some(Spot::DismissOne(0, 2)), Some(Spot::Send(0)), Some(Spot::Dismiss(0)), Some(Spot::Own(a)), Some(Spot::OwnRemove(a)), Some(Spot::Own(b)), Some(Spot::OwnRemove(b)), Some(Spot::OwnAdd), Some(Spot::OwnSend)]);
+        for _ in 0..9 { key(&mut r, 0xff09, None, Modifiers::default()); walk.push(r.ui.ask_spot()); }
+        assert_eq!(walk, [Some(Spot::SendOne(0, 2)), Some(Spot::DismissOne(0, 2)), Some(Spot::Own(a)), Some(Spot::OwnRemove(a)), Some(Spot::Own(b)), Some(Spot::OwnRemove(b)), Some(Spot::OwnAdd), Some(Spot::Send(0)), Some(Spot::Dismiss(0))], "the cards between the last question and the foot");
         key(&mut r, 0xff09, None, Modifiers::default());
         assert_eq!(r.ui.ask_spot(), Some(Spot::Details(0, 0)), "and round to the first place");
-        key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() });
-        key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() });
+        for _ in 0..3 { key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() }); }
         assert_eq!(r.ui.ask_spot(), Some(Spot::OwnAdd));
         key(&mut r, 0x20, Some(" "), Modifiers::default());
         let c = own(&r, "s1")[2].0;
@@ -2388,6 +2420,108 @@ mod tests {
         assert_eq!(log.borrow().last().map(String::as_str), Some("drop"));
         said(&mut r, rustam_voice::Event::Done(Some("late".into())));
         assert_eq!(texts(&r, "s1"), [""]);
+    }
+
+    /// The owner's word (6.12): the cards stand in the last set, between its last question and its foot, and have no «Send»
+    /// of their own then; with no set they stand alone with it.
+    #[test]
+    fn the_cards_stand_over_the_last_sets_foot_and_have_their_own_send_only_without_a_set() {
+        let (mut r, root, _) = window("ask-own-place");
+        let first = ask(&mut r, &root, "s1", &input());
+        let second = ask(&mut r, &root, "s1", &input());
+        step(&mut r, Step::OwnAdd);
+        own_type(&mut r, 0, "mine");
+        let rect = |r: &Rig, key: Key| r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+        let (own_at, card) = (rect(&r, own_key()), rect(&r, own_card_key(own(&r, "s1")[0].0)));
+        let (last_question, line) = (rect(&r, question_key(&second, 2)), rect(&r, set_key(&second).child_text("line")));
+        assert!(own_at.y >= last_question.y + last_question.h, "the cards are under the last question: {own_at:?} {last_question:?}");
+        assert!(card.y + card.h <= line.y && own_at.y + own_at.h <= line.y, "and over the foot's line: {own_at:?} {line:?}");
+        assert!(rect(&r, send_key(&second)).y > own_at.y + own_at.h, "its «Send all» is under them");
+        assert!(rect(&r, own_key()).y > rect(&r, send_key(&first)).y, "and they are under the first set's foot, in the second set");
+        assert!(r.ui.laid.get(own_send_key()).is_none(), "no «Send» of their own while a set stands");
+        assert!(r.ui.laid.get(set_key(&first).child_text("title")).is_some() && r.ui.laid.get(own_key().child_text("title")).is_some());
+        // No set left: the cards, «+» and their own «Send».
+        for _ in 0..2 {
+            step(&mut r, Step::Dismiss(0));
+            step(&mut r, Step::DismissYes(0));
+        }
+        assert_eq!(r.ui.questions.list("s1").len(), 0);
+        if r.ui.laid.get(panel_key()).is_none() { click(&mut r, button_key()); }
+        assert!(r.ui.laid.get(own_send_key()).is_some() && r.ui.laid.get(own_add_key()).is_some());
+        assert_eq!(texts(&r, "s1"), ["mine"]);
+    }
+
+    /// The owner's word (6.12): «Send all» of the last set is one message, the answers and then `My points:` with the cards;
+    /// taken, the set and the cards go; refused, both stay. A question's own «Send» and another set's «Send all» leave them.
+    #[test]
+    fn send_all_of_the_last_set_carries_the_cards_and_both_go_when_the_session_takes_it() {
+        let (mut r, root, sent) = window("ask-own-with-set");
+        let first = ask(&mut r, &root, "s1", &input());
+        let second = ask(&mut r, &root, "s1", &input());
+        step(&mut r, Step::OwnAdd);
+        own_type(&mut r, 0, "my first\nline two");
+        step(&mut r, Step::OwnAdd);
+        own_type(&mut r, 1, "my second");
+        let tip = |r: &Rig, key: Key| node(r, key).and_then(|n| n.behave.tooltip.clone());
+        assert!(tip(&r, send_key(&second)).is_some_and(|t| t.contains("your cards")), "the last set's button says it takes the cards");
+        assert!(tip(&r, send_key(&first)).is_some_and(|t| !t.contains("your cards")));
+        // Another set's «Send all», and a question's own «Send»: no cards.
+        step(&mut r, Step::SendOne(1, 2));
+        assert!(!sent.borrow().last().unwrap().1.contains("My points"));
+        let id = r.ui.questions.list("s1")[1].sending.unwrap().0;
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id, refused: Some("busy".into()) }), &mut r.cx);
+        step(&mut r, Step::Send(0));
+        let text = sent.borrow().last().unwrap().1.clone();
+        assert!(!text.contains("My points") && text.starts_with("Answers to your questions: Plan"), "a set that is not the last takes no cards");
+        let id = r.ui.questions.list("s1")[0].sending.unwrap().0;
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id, refused: Some("busy".into()) }), &mut r.cx);
+        // The last set's «Send all»: one message.
+        let answers = { let shown = &r.ui.questions.list("s1")[1]; store::answer_text(&shown.set, &shown.draft()) };
+        step(&mut r, Step::Send(1));
+        assert_eq!(sent.borrow().last().unwrap().1, format!("{answers}\n\nMy points:\n\n1. my first\n   line two\n\n2. my second"));
+        assert_eq!(sent.borrow().len(), 3);
+        // Refused: the set, its draft and the cards stay, and the button works again.
+        let id = r.ui.questions.list("s1")[1].sending.unwrap().0;
+        assert!(r.ui.questions.list("s1")[1].with_cards, "the paste of the last set carries the cards");
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id, refused: Some("Claude Code is not at its input box".into()) }), &mut r.cx);
+        assert_eq!(r.ui.questions.list("s1").len(), 2, "both sets stay");
+        assert_eq!(texts(&r, "s1"), ["my first\nline two", "my second"], "and the cards");
+        assert!(r.ui.questions.list("s1")[1].sending.is_none() && !r.ui.questions.list("s1")[1].with_cards);
+        // Ctrl+Enter in a card is the same «Send all»; taken, the set and the cards are gone.
+        let second_card = own(&r, "s1")[1].0;
+        click(&mut r, own_field_key(second_card));
+        key(&mut r, 0xff0d, None, Modifiers { ctrl: true, ..Modifiers::default() });
+        r.ui.event(InputEvent::Modifiers(Modifiers::default()), &mut r.cx);
+        assert_eq!(sent.borrow().len(), 4);
+        assert!(sent.borrow()[3].1.ends_with("My points:\n\n1. my first\n   line two\n\n2. my second"));
+        let id = r.ui.questions.list("s1")[1].sending.unwrap().0;
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id, refused: None }), &mut r.cx);
+        assert_eq!(r.ui.questions.list("s1").len(), 1, "the last set is done");
+        assert_eq!(r.ui.questions.list("s1")[0].set.id, first);
+        assert!(own(&r, "s1").is_empty(), "and the cards with it");
+        assert!(store::read_cards(&root, "s1").is_empty() && !root.join("s1").join("own.cards.json").exists());
+    }
+
+    /// Empty cards add nothing to the message and are not taken with it; a shell gets the one message as a paste and both are done.
+    #[test]
+    fn empty_cards_ride_along_with_nothing_and_a_shell_takes_both_at_once() {
+        let (mut r, root, sent) = window("ask-own-shell");
+        ask(&mut r, &root, "s1", &input());
+        step(&mut r, Step::OwnAdd);
+        let answers = { let shown = &r.ui.questions.list("s1")[0]; store::answer_text(&shown.set, &shown.draft()) };
+        step(&mut r, Step::Send(0));
+        assert_eq!(sent.borrow().last().unwrap().1, answers, "an empty card adds nothing");
+        assert!(!r.ui.questions.list("s1")[0].with_cards);
+        accept(&mut r, "s1");
+        assert_eq!(r.ui.questions.list("s1").len(), 0);
+        assert_eq!(texts(&r, "s1"), [""], "the empty card is not taken");
+        // A shell: the paste goes through the terminal, the set and the cards are done together.
+        click(&mut r, session_key(4));
+        ask(&mut r, &root, "s4", &input());
+        step(&mut r, Step::OwnAdd);
+        own_type(&mut r, 0, "echo hi");
+        step(&mut r, Step::Send(0));
+        assert_eq!(r.ui.questions.list("s4").len() + own(&r, "s4").len(), 0, "the set and the cards are done");
     }
 
     fn space(r: &mut Rig, pressed: bool, repeat: bool) {

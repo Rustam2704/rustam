@@ -295,6 +295,13 @@ pub fn own_text(cards: &[String]) -> String {
     items.join("\n\n")
 }
 
+/// The one message of a set's answers with the owner's own cards: the answers' text, and when the cards have any text an
+/// empty line, `My points:`, an empty line and the cards' text (`own_text`).
+pub fn answers_with_cards(answers: &str, cards: &[String]) -> String {
+    let own = own_text(cards);
+    if own.is_empty() { answers.to_owned() } else { format!("{answers}\n\nMy points:\n\n{own}") }
+}
+
 /// Removes a set and its draft (the draft first: no draft is left without its set). Missing files are not an error.
 pub fn remove_set(root: &Path, session: &str, id: &str) -> io::Result<()> {
     let dir = session_dir(root, session)?;
@@ -545,6 +552,15 @@ mod tests {
         fs::write(root.join("s1").join(CARDS), b"{broken").unwrap();
         assert!(read_cards(&root, "s1").is_empty());
         assert_eq!(write_cards(&root, "../x", &cards).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn answers_with_cards_adds_the_points_under_the_answers() {
+        let s = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert_eq!(answers_with_cards("Answers:\n\n1. A?\n   yes", &s(&["one"])), "Answers:\n\n1. A?\n   yes\n\nMy points:\n\none");
+        assert_eq!(answers_with_cards("Answers:", &s(&["a", "", "b\nmore"])), "Answers:\n\nMy points:\n\n1. a\n\n2. b\n   more");
+        assert_eq!(answers_with_cards("Answers:", &[]), "Answers:");
+        assert_eq!(answers_with_cards("Answers:", &s(&["", " \n "])), "Answers:", "empty cards add nothing");
     }
 
     #[test]
