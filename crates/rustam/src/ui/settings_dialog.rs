@@ -186,6 +186,11 @@ pub enum State { Sample, Counting, Count(Sizes), Failed(String), Emptying }
 /// default" are the buttons 3 and 4.
 pub const FOCUS_FIELD: usize = 10;
 const FOCUS_RESET: usize = 3;
+/// The focus of "Empty…" and "Restore…" (both in the group "Trash") and of "Close" (the window's bottom row, what Enter
+/// presses when nothing else has the focus).
+pub const FOCUS_EMPTY: usize = 0;
+pub const FOCUS_CLOSE: usize = 1;
+pub const FOCUS_RESTORE: usize = 2;
 /// The focus of "Go back to rustam …" of the group "About": the button after the last "Reset to default".
 pub const FOCUS_BACK: usize = FOCUS_RESET + Prompt::ALL.len();
 /// The focus of the first choice of the group "Language" (one button per language, `Lang::ALL`): after "Go back".
@@ -218,7 +223,7 @@ pub enum Ask { Empty(Sizes), Back }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub state: State,
-    /// 0 "Empty…", 1 "Close" (what Enter presses); while the question is asked: 0 Cancel, 1 Empty.
+    /// 0 "Empty…", 1 "Close" (what Enter presses), 2 "Restore…"; while the question is asked: 0 Cancel, 1 Empty.
     pub focus: usize,
     denied: Option<&'static str>,
     /// The question that is asked over the page, when one is.
@@ -245,7 +250,7 @@ impl Page {
     pub fn open(trash: &Trash, settings: &Settings, about: About) -> Self {
         let prompts = PromptFields::new(settings);
         let memory_opened = prompts.split().1;
-        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about, language: settings.language, style: Default::default(), palette: None }
+        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: FOCUS_CLOSE, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about, language: settings.language, style: Default::default(), palette: None }
     }
     /// What the memory field says of its text: why it is not a number (and what then stays), or `None`.
     pub fn memory_problem(&self) -> Option<&'static str> {
@@ -260,19 +265,19 @@ impl Page {
         let k = self.focus.checked_sub(FOCUS_FIELD)?;
         (k < self.prompts.0.len() && self.asking.is_none() && self.listing.is_none() && !self.list_busy).then_some(k)
     }
-    /// Tab (`back`: Shift+Tab) on the page: the trash's buttons, then the memory fields, then each prompt and its "Reset
-    /// to default" (the order they are drawn in); on the question and the chooser it walks their `n` buttons as before.
+    /// Tab (`back`: Shift+Tab) on the page: the places in the order they are drawn, top to bottom (the group "About",
+    /// "Style", "Language", "Trash": "Restore…", "Empty…", then the memory field, each prompt and its "Reset to default"),
+    /// and "Close" last; on the question and the chooser it walks their `n` buttons as before.
     pub fn tab(&mut self, back: bool, n: usize) {
         if self.asking.is_some() || self.listing.is_some() || self.list_busy { self.focus = if back { (self.focus + n - 1) % n } else { (self.focus + 1) % n }; return; }
-        // "Go back to rustam …" is the page's first field (the group "About" heads it), so it comes right after "Close".
-        let mut order = vec![0, 2, 1];
+        let mut order = Vec::new();
+        // "Go back to rustam …" is the page's first field (the group "About" heads it).
         if self.about.back.is_some() { order.push(FOCUS_BACK); }
-        order.push(FOCUS_FIELD + MEMORY_AT);
-        for k in 0..MEMORY_AT { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
-        // the choices of the group "Language" come last: the walk of the page above them stays as it was
-        order.extend(FOCUS_LANG..FOCUS_LANG + Lang::ALL.len());
-        // then the group "Style": its choices, "New style…", and the editor's places
         order.extend(self.style.order());
+        order.extend(FOCUS_LANG..FOCUS_LANG + Lang::ALL.len());
+        order.extend([FOCUS_RESTORE, FOCUS_EMPTY, FOCUS_FIELD + MEMORY_AT]);
+        for k in 0..MEMORY_AT { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
+        order.push(FOCUS_CLOSE);
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
     }
@@ -295,10 +300,10 @@ impl Page {
         match (self.asking.is_some(), self.focus) {
             (true, 0) => Reaction::Stay(self.cancel_question()),
             (true, _) => Reaction::Run(if self.asking == Some(Ask::Back) { DialogAct::GoBack } else { DialogAct::EmptyTrash }, None),
-            (false, 0) if self.can_empty() => Reaction::Run(DialogAct::EmptyTrash, None),
-            (false, 0) => Reaction::Stay(false),
-            (false, 2) if self.can_restore() => Reaction::Run(DialogAct::ListTrash, None),
-            (false, 2) => Reaction::Stay(false),
+            (false, FOCUS_EMPTY) if self.can_empty() => Reaction::Run(DialogAct::EmptyTrash, None),
+            (false, FOCUS_EMPTY) => Reaction::Stay(false),
+            (false, FOCUS_RESTORE) if self.can_restore() => Reaction::Run(DialogAct::ListTrash, None),
+            (false, FOCUS_RESTORE) => Reaction::Stay(false),
             // "Reset to default" of a prompt: its field gets the built-in text (kept when the page closes).
             (false, k) if (FOCUS_RESET..FOCUS_RESET + Prompt::ALL.len()).contains(&k) => {
                 self.prompts.0[k - FOCUS_RESET].set_text(Prompt::ALL[k - FOCUS_RESET].default_text());
@@ -338,7 +343,7 @@ fn wrapped(key: Key, value: &str, size: f32) -> Node {
     n.size.w = fill();
     n
 }
-/// The lines above the buttons: the title, the group, the row and what is under it.
+/// The lines above the window's buttons: the title and the groups, the group "Trash" with its two buttons among them.
 pub fn content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
     let mut out = vec![text(key.child_text("title"), tr("Settings"), rustam_style::Role::Text.color(), 16.0, false)];
@@ -350,6 +355,16 @@ pub fn content(page: &Page) -> Vec<Node> {
         wrapped(key.child_text("caption"), &page.caption(), 12.0),
     ]);
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
+    // Its two buttons, left-aligned in a row of their own so the page's column does not stretch them.
+    let asking = page.asking.is_some();
+    let restore = super::dialog::button_with(super::dialog::button_key(FOCUS_RESTORE), &tr("Restore…"), false, !asking && page.focus == FOCUS_RESTORE);
+    let empty = super::dialog::button_with(super::dialog::button_key(FOCUS_EMPTY), &tr("Empty…"), true, !asking && page.focus == FOCUS_EMPTY);
+    let mut trash_row = rustam_tree::Node::new(key.child_text("trash-buttons"), rustam_tree::Kind::Row);
+    trash_row.size.w = super::widgets::fill(); trash_row.size.h = super::widgets::fixed(32.0);
+    trash_row.flex.gap = 8.0;
+    trash_row.children.push(if page.can_restore() { restore } else { super::view::dimmed(restore) });
+    trash_row.children.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
+    out.push(trash_row);
     // The section "Memory": a one-line field of GB for the heavy work of all sessions, what it means under it (and why a
     // text is not taken, when it is not).
     out.push(text(key.child_text("group-memory"), tr("Memory"), rustam_style::Role::TextMuted.color(), 12.0, false));
@@ -901,6 +916,7 @@ mod tests {
         assert!(cx.take_hand_over().is_none());
         assert_eq!(ui.toasts.current(), Some(("Can't restart now: a dialog with unsent text is open", false)));
     }
+    fn page_style_first() -> usize { Page::open(&Trash::default(), &Settings::default(), about(false)).style.order()[0] }
     #[test]
     fn tab_reaches_go_back_right_after_close_and_only_when_it_is_there() {
         let walk = |back: bool| {
@@ -911,11 +927,83 @@ mod tests {
         };
         let with = walk(true);
         assert_eq!(with[0], FOCUS_BACK, "the page opens on Close; the next Tab is the first field of the page, Go back");
-        assert_eq!(with[1], FOCUS_FIELD + MEMORY_AT, "then the fields below it");
+        assert_eq!(with[1], page_style_first(), "then the group Style below it");
         assert!(!walk(false).contains(&FOCUS_BACK));
         let mut page = Page::open(&Trash::default(), &Settings::default(), about(false));
         page.focus = FOCUS_BACK;
         assert_eq!(page.activate(), Reaction::Stay(false), "no previous build: the key does nothing, not even closes");
+    }
+    /// The owner 6.12: "Empty…" and "Restore…" act only on the trash, so they stand in the group Trash (under its count
+    /// line, above the next group's heading) and the window's bottom row is "Close" alone.
+    #[test]
+    fn the_trash_buttons_stand_in_the_group_trash_and_the_bottom_row_is_close_alone() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.open_settings(&mut cx);
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(2, 100))));
+        let key = dialog_key();
+        let rect = |k: Key| ui.laid.get(k).unwrap_or_else(|| panic!("{k:?} is not laid out")).rect;
+        let (caption, memory) = (rect(key.child_text("caption")), rect(key.child_text("group-memory")));
+        let (restore, empty) = (rect(button_key(FOCUS_RESTORE)), rect(button_key(FOCUS_EMPTY)));
+        for b in [restore, empty] { assert!(b.y >= caption.y + caption.h && b.y + b.h <= memory.y, "{b:?} between {caption:?} and {memory:?}"); }
+        assert!(restore.x < empty.x && restore.x <= caption.x + 1, "left-aligned, Restore… then Empty…: {restore:?} {empty:?}");
+        let row = rect(key.child_text("buttons-flow"));
+        let inside = |b: rustam_tree::RectPx| b.y >= row.y && b.y + b.h <= row.y + row.h;
+        assert!(inside(rect(button_key(FOCUS_CLOSE))) && !inside(restore) && !inside(empty), "the bottom row holds Close only");
+        assert!(has(&ui, "Close") && has(&ui, "Empty…") && has(&ui, "Restore…"));
+    }
+    /// Tab walks the page as it is drawn: the group Trash's Restore… and Empty… between Language and the memory field,
+    /// Close last; Enter and Space on each do what a click does.
+    #[test]
+    fn tab_walks_the_trash_buttons_where_the_group_stands_and_close_is_last() {
+        let mut page = Page::open(&Trash::default(), &Settings::default(), about(true));
+        let mut seen = Vec::new();
+        for _ in 0..60 { page.tab(false, 3); seen.push(page.focus); if page.focus == FOCUS_CLOSE { break; } }
+        assert_eq!(seen.last(), Some(&FOCUS_CLOSE), "Close comes last");
+        let at = |f: usize| seen.iter().position(|x| *x == f).unwrap();
+        assert_eq!(seen.first(), Some(&FOCUS_BACK), "the walk starts at the top of the page");
+        assert!(at(FOCUS_LANG + Lang::ALL.len() - 1) + 1 == at(FOCUS_RESTORE) && at(FOCUS_RESTORE) + 1 == at(FOCUS_EMPTY) && at(FOCUS_EMPTY) + 1 == at(FOCUS_FIELD + MEMORY_AT), "{seen:?}");
+        page.focus = FOCUS_RESTORE;
+        page.tab(true, 3);
+        assert_eq!(page.focus, FOCUS_LANG + Lang::ALL.len() - 1, "Shift+Tab goes back the same way");
+
+        let (mut ui, mut cx) = rig(granted());
+        ui.open_settings(&mut cx);
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(2, 100))));
+        let press = |ui: &mut Ui, cx: &mut Cx, sym: u32| ui.event(InputEvent::Key { raw: 7, keysym: sym, unshifted: sym, base: sym, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, cx);
+        for sym in [0xff0d, 0x20] {
+            if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = FOCUS_EMPTY; }
+            press(&mut ui, &mut cx, sym);
+            assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking == Some(Ask::Empty(found(2, 100)))), "{sym:#x} on Empty… asks the question");
+            click(&mut ui, &mut cx, question_button_key(0));
+            if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = FOCUS_RESTORE; }
+            press(&mut ui, &mut cx, sym);
+            assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.list_busy), "{sym:#x} on Restore… reads the trash");
+            feed(&mut ui, &mut cx, Done::Listed(Ok(TrashList { entries: vec![entry()], unreadable: 0 })));
+            click(&mut ui, &mut cx, button_key(0));
+            assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.listing.is_none() && !p.list_busy), "Cancel of the chooser: back on the page");
+        }
+        assert_eq!(ui.trash.asked.iter().filter(|j| **j == Job::List).count(), 2);
+    }
+    /// In a low window the group Trash is below the page's view; Tab giving Restore… or Empty… the keyboard scrolls the page
+    /// so the button stands whole in view, as it does for a prompt's field.
+    #[test]
+    fn a_trash_button_that_takes_the_keyboard_comes_into_the_pages_view() {
+        use crate::ui::dialog::scroll_key;
+        let (mut ui, mut cx) = rig(granted());
+        ui.resize(Size { w: 1405, h: 300 }, 120, &mut cx);
+        ui.open_settings(&mut cx);
+        let whole = |ui: &Ui, key: Key| { let (r, v) = (ui.laid.get(key).unwrap().rect, ui.laid.get(scroll_key()).unwrap().inner); r.y >= v.y && r.y + r.h <= v.y + v.h };
+        assert!(!whole(&ui, button_key(FOCUS_EMPTY)), "Empty… is below the view at first");
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(2, 100))));
+        for (n, want) in [FOCUS_RESTORE, FOCUS_EMPTY].into_iter().enumerate() {
+            let mut raw = 30;
+            while !matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.focus == want) {
+                raw += 1;
+                assert!(raw < 90, "Tab reaches the button {n}");
+                ui.event(InputEvent::Key { raw, keysym: 0xff09, unshifted: 0xff09, base: 0xff09, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut cx);
+            }
+            assert!(whole(&ui, button_key(want)), "Tab into the button {n} brought it into view");
+        }
     }
     fn found(entries: usize, bytes: u64) -> Sizes { Sizes { entries, bytes, root: PathBuf::from("/x/trash") } }
     fn entry() -> TrashEntry { TrashEntry { folder: PathBuf::from("/x/trash/copy"), id: "s1".into(), name: "Example".into(), project: PathBuf::from("/work/project"), time: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(), paths: vec![PathBuf::from("/x/projects/p/s1.jsonl")], moved_to: None } }
@@ -1115,16 +1203,21 @@ mod tests {
             ui.event(InputEvent::Key { raw: 7, keysym: sym, unshifted: sym, base: sym, keypad: false, text: typed.map(str::to_owned), mods: Default::default(), pressed: true, repeat: false }, cx);
         };
         let focus = |ui: &Ui| if let Some(Dialog::Settings(p)) = &ui.dialog { p.focus } else { usize::MAX };
-        assert_eq!(focus(&ui), 1, "Close has the focus on open");
+        assert_eq!(focus(&ui), FOCUS_CLOSE, "Close has the focus on open");
         key(&mut ui, &mut cx, 0xff51, None);
-        assert_eq!(focus(&ui), 2, "Left: back to Restore");
-        key(&mut ui, &mut cx, 0xff52, None);
-        assert_eq!(focus(&ui), 0, "Up: back to Empty…");
+        assert_eq!(focus(&ui), FOCUS_RESET + MEMORY_AT - 1, "Left from Close, the last place of the page: the last Reset to default");
         key(&mut ui, &mut cx, 0xff54, None);
+        assert_eq!(focus(&ui), FOCUS_CLOSE, "Down: on to Close");
+        if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = FOCUS_LANG + Lang::ALL.len() - 1; }
         key(&mut ui, &mut cx, 0xff53, None);
-        assert_eq!(focus(&ui), 1, "Down, Right: on to Close");
+        assert_eq!(focus(&ui), FOCUS_RESTORE, "Right from the last language: Restore…, the first button of the group Trash");
         key(&mut ui, &mut cx, 0xff53, None);
-        assert_eq!(focus(&ui), FOCUS_FIELD + MEMORY_AT, "Right from Close: the first field of the page, the memory one");
+        assert_eq!(focus(&ui), FOCUS_EMPTY, "Right: Empty…");
+        key(&mut ui, &mut cx, 0xff52, None);
+        assert_eq!(focus(&ui), FOCUS_RESTORE, "Up: back to Restore…");
+        key(&mut ui, &mut cx, 0xff53, None);
+        key(&mut ui, &mut cx, 0xff53, None);
+        assert_eq!(focus(&ui), FOCUS_FIELD + MEMORY_AT, "Right from Empty…: the first field of the page, the memory one");
         // in a field the arrows are the field's: Tab walks on, from the memory field to the first prompt
         key(&mut ui, &mut cx, 0xff09, None);
         assert_eq!(focus(&ui), FOCUS_FIELD, "Tab: the first prompt");
