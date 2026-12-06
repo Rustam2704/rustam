@@ -126,9 +126,9 @@ fn the_account_menu_is_a_drop_up_panel_as_wide_as_the_bar() {
     let (bar, menu) = (ui.laid.get(account::bar_key()).unwrap().rect, ui.laid.get(account::menu_key()).unwrap().rect);
     assert_eq!((menu.x, menu.w), (bar.x, bar.w));
     let head = ui.laid.get(account::menu_key().child_text("head")).unwrap().rect;
-    let (settings, quit) = (ui.laid.get(account::item_key(0)).unwrap().rect, ui.laid.get(account::item_key(3)).unwrap().rect);
+    let (settings, quit) = (ui.laid.get(account::item_key(0)).unwrap().rect, ui.laid.get(account::item_key(2)).unwrap().rect);
     assert!(head.y < settings.y && settings.y < quit.y && quit.bottom() <= panel.bottom(), "the head at the top, Quit last");
-    assert!(ui.laid.get(account::item_key(3).child_text("icon")).is_some(), "every item has its icon");
+    assert!(ui.laid.get(account::item_key(2).child_text("icon")).is_some(), "every item has its icon");
     assert!(chevron(&ui).contains("pan-down"), "open: the chevron points down");
     let lit = find(&ui.root, account::bar_key()).unwrap().style.fill.as_ref().unwrap().normal;
     assert_ne!(lit.a, 0, "the bar of the open menu is lit");
@@ -146,7 +146,7 @@ fn the_rail_menu_grows_up_from_its_row_and_stays_in_the_window() {
     let (row, menu) = (ui.laid.get(account::rail_key()).unwrap().rect, ui.laid.get(account::menu_key()).unwrap().rect);
     assert_eq!((menu.x, menu.bottom()), (row.x, row.y), "on the rail's row: {menu:?} {row:?}");
     assert!(menu.w > row.w, "wider than the rail");
-    assert!(has(&ui, "zed@example.com") && ui.laid.get(account::item_key(3)).is_some(), "the same menu");
+    assert!(has(&ui, "zed@example.com") && ui.laid.get(account::item_key(2)).is_some(), "the same menu");
     click_at(&mut ui, &mut cx, 1300.0, 100.0);
     assert!(!ui.account.open, "a click outside closes it");
     click(&mut ui, &mut cx, account::bar_key());
@@ -317,8 +317,8 @@ fn the_account_menu_opens_upward_and_only_quit_works() {
     let (bar, menu) = (ui.laid.get(account::bar_key()).unwrap().rect, ui.laid.get(account::menu_key()).unwrap().rect);
     assert!(menu.bottom() <= bar.y + 1 && menu.x == bar.x, "{menu:?} over {bar:?}");
     assert!(has(&ui, "Zed") && has(&ui, "zed@example.com") && has(&ui, "Pro") && has(&ui, "Settings…") && has(&ui, "Quit"));
-    // "Quit" is the last item: Settings…, the separator, the old header menu's three (`header_menu.rs`).
-    click(&mut ui, &mut cx, account::item_key(3));
+    // "Quit" is the last item: Settings…, the separator, the line of the summaries and Quit (`header_menu.rs`).
+    click(&mut ui, &mut cx, account::item_key(2));
     assert!(!ui.account.open && cx.take_quit());
 }
 #[test]
