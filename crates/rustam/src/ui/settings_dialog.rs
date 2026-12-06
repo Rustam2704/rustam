@@ -3,6 +3,9 @@
 //! ("{n} copies ({size}) are removed for good.", Cancel / Empty) before anything is removed; the result is a toast drawn
 //! over the page ("Trash emptied: {size} freed" / "Could not empty the trash: {err}"), the page stays and counts again.
 //!
+//! The page edits a PENDING set (`Pending`, the texts of its fields): the window, `config.toml` and `style.toml` change only on
+//! "Apply" (`Ui::apply_settings`); "Close" with something pending asks "Discard the changes?".
+//!
 //! Who owns what:
 //! - which page is open, what it shows (counting, the count, the failure, emptying), the question and which button has
 //!   the focus: the page `Page`, held by `Dialog::Settings` in `Ui.dialog` (so the dialog's modality, keys and Esc are
@@ -24,6 +27,7 @@ use calloop::{LoopHandle, channel};
 use rustam_data::restore::{self, TrashEntry, TrashList, Restored};
 use rustam_data::store::sessions_fs;
 use rustam_data::write::{self, Access};
+use rustam_style::Base;
 use rustam_tree::{Key, Kind, Leaf, Node};
 use crate::wl::Win;
 use super::account::pipe;
@@ -195,8 +199,11 @@ pub const FOCUS_RESTORE: usize = 2;
 pub const FOCUS_BACK: usize = FOCUS_RESET + Prompt::ALL.len();
 /// The focus of the first choice of the group "Language" (one button per language, `Lang::ALL`): after "Go back".
 pub const FOCUS_LANG: usize = FOCUS_BACK + 1;
+/// The focus of "Apply" (the window's bottom row, left of "Close"): the place right after the last language's.
+pub const FOCUS_APPLY: usize = FOCUS_LANG + Lang::ALL.len();
+const _: () = assert!(FOCUS_APPLY < FOCUS_FIELD);
 /// The fields of the section "Prompts": one editor per prompt (`Prompt::ALL`), filled from the settings when the page
-/// opens; the settings take their texts when it closes (`Ui::keep_prompts`).
+/// opens; the settings take their texts when "Apply" is pressed (`Ui::apply_settings`, `Ui::keep_prompts`).
 #[derive(Clone, Debug)]
 pub struct PromptFields(pub Vec<rustam_edit::Editor>);
 impl PartialEq for PromptFields { fn eq(&self, other: &Self) -> bool { self.texts() == other.texts() } }
@@ -215,9 +222,25 @@ impl PromptFields {
     pub fn split(&self) -> (Vec<String>, Vec<String>) { let mut all = self.texts(); let memory = all.split_off(MEMORY_AT); (all, memory) }
 }
 
-/// What the page asks over itself: "Empty the hub trash?" about the count it shows, or "Go back to rustam …?".
+/// What the page asks over itself: "Empty the hub trash?" about the count it shows, "Go back to rustam …?", or "Discard the
+/// changes?" when it is closed with something pending.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Ask { Empty(Sizes), Back }
+pub enum Ask { Empty(Sizes), Back, Discard }
+
+/// What the owner chose on the page that the window has not taken: the page edits this set and "Apply" gives it to the window
+/// (`Ui::apply_settings`); nothing else holds any of it. What the memory field and the prompts say is pending when their texts
+/// differ from the texts the page opened with (or last applied): see `Page::is_pending`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    /// The language chosen among the buttons of the group "Language".
+    pub language: Option<Lang>,
+    /// The style chosen among the buttons of the group "Style" (an id; "" is the built-in look). Choosing a style drops the
+    /// colours pending for the one before it.
+    pub style: Option<String>,
+    /// The base colours set in the palette of the style the page shows: a colour, or `None` for "reset to the style's default".
+    /// One entry per colour, the last one set. They belong to the style chosen when they were set: choosing a style drops them.
+    pub colours: Vec<(Base, Option<[u8; 3]>)>,
+}
 
 /// The open window of settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,12 +268,39 @@ pub struct Page {
     /// The group "Style": the styles as the last rebuild saw them (`Ui::sync_style_page`), and the open palette of a base colour.
     pub style: super::settings_style::StyleView,
     pub palette: Option<super::settings_style::Palette>,
+    /// What was chosen and not applied yet, and the prompts' texts as the page opened or last applied (`memory_opened` is the
+    /// memory field's).
+    pub pending: Pending,
+    prompts_opened: Vec<String>,
 }
 impl Page {
     pub fn open(trash: &Trash, settings: &Settings, about: About) -> Self {
         let prompts = PromptFields::new(settings);
-        let memory_opened = prompts.split().1;
-        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: FOCUS_CLOSE, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about, language: settings.language, style: Default::default(), palette: None }
+        let (prompts_opened, memory_opened) = prompts.split();
+        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: FOCUS_CLOSE, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine, about, language: settings.language, style: Default::default(), palette: None, pending: Pending::default(), prompts_opened }
+    }
+    /// The page comes back after the question of "New style…" (`Ui::reopen_settings`): the window's side is read again
+    /// (the trash, the group "About", what the page was asking) and what the owner chose stays pending.
+    fn reopened(&mut self, trash: &Trash, about: About) {
+        self.state = if trash.live { State::Counting } else { State::Sample };
+        self.denied = trash.denied;
+        self.about = about;
+        self.focus = FOCUS_CLOSE;
+        (self.asking, self.listing, self.list_busy, self.selected, self.offset, self.palette) = (None, None, false, None, 0, None);
+    }
+    /// The language the buttons show as chosen: the pending one, else the one in force.
+    pub fn language_shown(&self) -> Lang { self.pending.language.unwrap_or(self.language) }
+    /// The style the buttons show as chosen: the pending one, else the one in force.
+    pub fn style_shown(&self) -> &str { self.pending.style.as_deref().unwrap_or(&self.style.chosen) }
+    /// Another style than the one in force is chosen.
+    pub fn style_pending(&self) -> bool { self.pending.style.as_deref().is_some_and(|id| id != self.style.chosen) }
+    /// The editor of the base colours is the one of the style in force: the colours of a style that is only chosen are not
+    /// shown (they are read from its file once it is in force).
+    pub fn colours_editable(&self) -> bool { self.style.editable() && !self.style_pending() }
+    /// Something was chosen or typed that "Apply" would give to the window.
+    pub fn is_pending(&self) -> bool {
+        self.pending.language.is_some_and(|lang| lang != self.language) || self.style_pending() || !self.pending.colours.is_empty()
+            || self.prompts.texts() != [self.prompts_opened.clone(), self.memory_opened.clone()].concat()
     }
     /// What the memory field says of its text: why it is not a number (and what then stays), or `None`.
     pub fn memory_problem(&self) -> Option<&'static str> {
@@ -267,17 +317,17 @@ impl Page {
     }
     /// Tab (`back`: Shift+Tab) on the page: the places in the order they are drawn, top to bottom (the group "About",
     /// "Style", "Language", "Trash": "Restore…", "Empty…", then the memory field, each prompt and its "Reset to default"),
-    /// and "Close" last; on the question and the chooser it walks their `n` buttons as before.
+    /// then "Apply" and "Close" last; on the question and the chooser it walks their `n` buttons as before.
     pub fn tab(&mut self, back: bool, n: usize) {
         if self.asking.is_some() || self.listing.is_some() || self.list_busy { self.focus = if back { (self.focus + n - 1) % n } else { (self.focus + 1) % n }; return; }
         let mut order = Vec::new();
         // "Go back to rustam …" is the page's first field (the group "About" heads it).
         if self.about.back.is_some() { order.push(FOCUS_BACK); }
-        order.extend(self.style.order());
+        order.extend(self.style.order(self.colours_editable()));
         order.extend(FOCUS_LANG..FOCUS_LANG + Lang::ALL.len());
         order.extend([FOCUS_RESTORE, FOCUS_EMPTY, FOCUS_FIELD + MEMORY_AT]);
         for k in 0..MEMORY_AT { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
-        order.push(FOCUS_CLOSE);
+        order.extend([FOCUS_APPLY, FOCUS_CLOSE]);
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
     }
@@ -299,7 +349,7 @@ impl Page {
         }
         match (self.asking.is_some(), self.focus) {
             (true, 0) => Reaction::Stay(self.cancel_question()),
-            (true, _) => Reaction::Run(if self.asking == Some(Ask::Back) { DialogAct::GoBack } else { DialogAct::EmptyTrash }, None),
+            (true, _) => match self.asking { Some(Ask::Back) => Reaction::Run(DialogAct::GoBack, None), Some(Ask::Discard) => Reaction::Close, _ => Reaction::Run(DialogAct::EmptyTrash, None) },
             (false, FOCUS_EMPTY) if self.can_empty() => Reaction::Run(DialogAct::EmptyTrash, None),
             (false, FOCUS_EMPTY) => Reaction::Stay(false),
             (false, FOCUS_RESTORE) if self.can_restore() => Reaction::Run(DialogAct::ListTrash, None),
@@ -312,18 +362,30 @@ impl Page {
             // "Go back to rustam …": the question comes first; its "Go back" is the window's (`Ui::go_back_now`).
             (false, FOCUS_BACK) if self.about.back.is_some() => { self.asking = Some(Ask::Back); self.focus = 0; Reaction::Stay(true) }
             (false, FOCUS_BACK) => Reaction::Stay(false),
-            // A language: the window switches to it at once (`Ui::set_language`); the page stays.
+            // A language: it is chosen, pending until "Apply" (`Ui::language_pick`); the page stays.
             (false, k) if (FOCUS_LANG..FOCUS_LANG + Lang::ALL.len()).contains(&k) => Reaction::Run(DialogAct::Language(Lang::ALL[k - FOCUS_LANG]), None),
-            // A place of the group "Style": the window acts on it and the page stays (`Ui::style_act`).
+            // A place of the group "Style": the page acts on it and stays (`Ui::style_act`).
             (false, k) if super::settings_style::is_focus(k) => Reaction::Run(DialogAct::Style(super::settings_style::act_of(k)), None),
-            (false, _) => Reaction::Close,
+            // "Apply" is dimmed while nothing is pending: it does nothing then.
+            (false, FOCUS_APPLY) if self.is_pending() => Reaction::Run(DialogAct::Apply, None),
+            (false, FOCUS_APPLY) => Reaction::Stay(false),
+            (false, _) => self.close(),
         }
     }
+    /// "Close": with nothing pending the page closes; with something pending it asks "Discard the changes?" first.
+    fn close(&mut self) -> Reaction {
+        if !self.is_pending() { return Reaction::Close; }
+        self.asking = Some(Ask::Discard);
+        self.focus = 0; // Cancel: a stray Enter never throws the changes away
+        Reaction::Stay(true)
+    }
+    /// Esc: the question, the chooser are answered Cancel; on the page itself it is "Close".
+    pub fn escape(&mut self) -> Reaction { if self.cancel_question() { Reaction::Stay(true) } else { self.close() } }
     /// Cancel of the question (its button, Esc): back to the page, "Empty…" focused. True when a question was asked.
     pub fn cancel_question(&mut self) -> bool {
         if self.listing.take().is_some() || self.list_busy { self.list_busy = false; self.selected = None; self.focus = 2; return true; }
         let Some(asked) = self.asking.take() else { return false };
-        self.focus = if asked == Ask::Back { FOCUS_BACK } else { 0 };
+        self.focus = match asked { Ask::Back => FOCUS_BACK, Ask::Discard => FOCUS_APPLY, Ask::Empty(_) => 0 };
         true
     }
     pub fn caption(&self) -> String {
@@ -417,7 +479,7 @@ fn language_content(page: &Page) -> Vec<Node> {
     row.size.w = super::widgets::fill(); row.size.h = super::widgets::fixed(32.0);
     row.flex.gap = 8.0;
     for (k, lang) in Lang::ALL.into_iter().enumerate() {
-        row.children.push(super::dialog::choice(FOCUS_LANG + k, lang.native_name(), lang == page.language, page.asking.is_none() && page.focus == FOCUS_LANG + k));
+        row.children.push(super::dialog::choice(FOCUS_LANG + k, lang.native_name(), lang == page.language_shown(), page.asking.is_none() && page.focus == FOCUS_LANG + k));
     }
     vec![text(key.child_text("group-language"), tr("Language"), rustam_style::Role::TextMuted.color(), 12.0, false), row]
 }
@@ -458,6 +520,7 @@ pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120:
             let body = tr("The window restarts; sessions keep running.").into_owned();
             (trf("Go back to rustam {0}?", &[&label]), body, tr("Go back"), false)
         }
+        Ask::Discard => (tr("Discard the changes?").into_owned(), tr("The settings you changed were not applied.").into_owned(), tr("Discard"), true),
     };
     let key = question_key();
     let mut col = super::dialog::card(key, super::dialog::WIDTH);
@@ -476,11 +539,57 @@ pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120:
 impl super::Ui {
     /// "Settings…": the page opens (the menus close) and the trash is counted.
     pub(super) fn open_settings(&mut self, cx: &mut crate::app::Cx) {
+        self.settings_parked = None;
+        self.show_settings(Page::open(&self.trash, &self.settings, self.settings_about()), cx);
+    }
+    /// The page comes back after the question of "New style…" (the question stood in its place, `Ui::style_ask_name`): the page
+    /// that was parked, with what the owner chose still pending; a fresh page when none is parked.
+    pub(super) fn reopen_settings(&mut self, cx: &mut crate::app::Cx) {
+        let Some(mut page) = self.settings_parked.take() else { return self.open_settings(cx) };
+        page.reopened(&self.trash, self.settings_about());
+        self.show_settings(*page, cx);
+    }
+    fn show_settings(&mut self, page: Page, cx: &mut crate::app::Cx) {
         self.close_chrome();
-        self.open_dialog(Dialog::Settings(Box::new(Page::open(&self.trash, &self.settings, self.settings_about()))), cx);
+        self.open_dialog(Dialog::Settings(Box::new(page)), cx);
         self.trash.ask(Job::Count);
         // A job that could not start has answered already.
         self.take_trash(cx);
+    }
+    /// A click on a language of the page: it is chosen and waits for "Apply"; the window stays in the language in force.
+    pub(super) fn language_pick(&mut self, lang: Lang, cx: &mut crate::app::Cx) {
+        let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+        page.pending.language = Some(lang);
+        self.rebuild(cx);
+    }
+    /// The script's `language CODE`: on the open page it is a click on that language (pending); with no page open it sets the
+    /// window's language at once (how a rig shot starts in a language).
+    pub(super) fn script_language(&mut self, lang: Lang, cx: &mut crate::app::Cx) {
+        if matches!(self.dialog, Some(Dialog::Settings(_))) { self.language_pick(lang, cx); } else { self.set_language(lang, cx); }
+    }
+    /// "Apply" of the page (its button, Ctrl+Enter, the script's `settings-apply`): everything pending is given to the window
+    /// in this order: the style choice, the colours (each one key of `style.toml`; the window takes them by the file watch), the language, the memory, the prompts. Each step does what it did when it ran by
+    /// itself and says its own failure by its own toast; the rest still applies. Afterwards nothing is pending and the page
+    /// stays open, showing what is in force.
+    pub(super) fn apply_settings(&mut self, cx: &mut crate::app::Cx) {
+        let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+        if !page.is_pending() { return; }
+        let pending = std::mem::take(&mut page.pending);
+        page.palette = None;
+        let (prompts, memory) = page.prompts.split();
+        let memory_opened = page.memory_opened.clone();
+        if let Some(id) = pending.style { self.set_style(&id, cx); }
+        for (base, value) in pending.colours { self.palette_write(base, value, cx); }
+        if let Some(lang) = pending.language { self.set_language(lang, cx); }
+        self.keep_memory(memory, memory_opened, cx);
+        self.keep_prompts(prompts, cx);
+        let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+        // the memory field shows the value in force: a number above the fence is the fence now
+        if page.memory_over_fence().is_some() { page.prompts.0[MEMORY_AT].set_text(&memory_shown(&self.settings.memory)); }
+        (page.prompts_opened, page.memory_opened) = page.prompts.split();
+        // "Apply" is dimmed now: the keyboard moves on to "Close"
+        if page.focus == FOCUS_APPLY { page.focus = FOCUS_CLOSE; }
+        self.rebuild(cx);
     }
     /// The script's `settings-prompt N`: the page (opened when it is not) with the keyboard in the field of prompt `N`.
     pub(super) fn script_settings_prompt(&mut self, k: usize, cx: &mut crate::app::Cx) {
@@ -489,22 +598,12 @@ impl super::Ui {
         if let Some(dialog) = self.dialog.as_mut() && dialog.focus_field(k) { self.rebuild(cx); }
         self.dialog_reveal(before, cx);
     }
-    /// The script's `settings-memory GB`: the page (opened when it is not) with the memory field typed as the owner would
-    /// and kept at once, as if the page had been closed (it stays open, with the value in force).
+    /// The script's `settings-memory GB`: the page (opened when it is not: this step's one rule) with the memory field typed as
+    /// the owner would. It is pending like any typed change; `settings-apply` takes it.
     pub(super) fn script_settings_memory(&mut self, gb: String, cx: &mut crate::app::Cx) {
         if !matches!(self.dialog, Some(Dialog::Settings(_))) { self.open_settings(cx); }
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
         page.prompts.0[MEMORY_AT].set_text(&gb);
-        let (memory, opened) = (page.prompts.split().1, std::mem::take(&mut page.memory_opened));
-        // what was typed is the page's new start: a second keep compares against it
-        page.memory_opened = memory.clone();
-        self.keep_memory(memory, opened, cx);
-        // the field shows the value in force: a number above the fence is the fence now
-        let shown = memory_shown(&self.settings.memory);
-        if let Some(Dialog::Settings(page)) = self.dialog.as_mut() && page.memory_over_fence().is_some() {
-            page.prompts.0[MEMORY_AT].set_text(&shown);
-            page.memory_opened = page.prompts.split().1;
-        }
         self.rebuild(cx);
     }
     /// The memory field's `texts` (one), against `opened`, the texts the page had: a field left as it was keeps its value
@@ -528,7 +627,7 @@ impl super::Ui {
             if let Err(why) = rustam_data::store::projects::save_memory(&path, 0.0, gb) { self.toast_error(trf("Could not save the memory budget: {0}", &[&why]), cx); }
         }
     }
-    /// The owner chose `lang` on the page: the settings take it (`i18n::set` is called here and in `config_taken`, nowhere
+    /// "Apply" gives `lang` to the window: the settings take it (`i18n::set` is called here and in `config_taken`, nowhere
     /// else), `config.toml` keeps it (`language`), and the whole window is drawn again in it, the page too.
     pub(super) fn set_language(&mut self, lang: Lang, cx: &mut crate::app::Cx) {
         if self.settings.language == lang { return; }
@@ -540,7 +639,7 @@ impl super::Ui {
         }
         // what the page took when it opened (the group "About") is said in the new language too
         let about = self.settings_about();
-        if let Some(Dialog::Settings(page)) = self.dialog.as_mut() { page.about = about; page.language = lang; }
+        if let Some(Dialog::Settings(page)) = self.dialog.as_mut() { page.about = about; }
         self.language_changed(cx);
     }
     /// The window's language is another one now (`set_language`, or a load of `config.toml` that names another): what the
@@ -916,7 +1015,7 @@ mod tests {
         assert!(cx.take_hand_over().is_none());
         assert_eq!(ui.toasts.current(), Some(("Can't restart now: a dialog with unsent text is open", false)));
     }
-    fn page_style_first() -> usize { Page::open(&Trash::default(), &Settings::default(), about(false)).style.order()[0] }
+    fn page_style_first() -> usize { Page::open(&Trash::default(), &Settings::default(), about(false)).style.order(true)[0] }
     #[test]
     fn tab_reaches_go_back_right_after_close_and_only_when_it_is_there() {
         let walk = |back: bool| {
@@ -936,7 +1035,7 @@ mod tests {
     /// The owner 6.12: "Empty…" and "Restore…" act only on the trash, so they stand in the group Trash (under its count
     /// line, above the next group's heading) and the window's bottom row is "Close" alone.
     #[test]
-    fn the_trash_buttons_stand_in_the_group_trash_and_the_bottom_row_is_close_alone() {
+    fn the_trash_buttons_stand_in_the_group_trash_and_the_bottom_row_is_apply_and_close() {
         let (mut ui, mut cx) = rig(granted());
         ui.open_settings(&mut cx);
         feed(&mut ui, &mut cx, Done::Counted(Ok(found(2, 100))));
@@ -948,8 +1047,10 @@ mod tests {
         assert!(restore.x < empty.x && restore.x <= caption.x + 1, "left-aligned, Restore… then Empty…: {restore:?} {empty:?}");
         let row = rect(key.child_text("buttons-flow"));
         let inside = |b: rustam_tree::RectPx| b.y >= row.y && b.y + b.h <= row.y + row.h;
-        assert!(inside(rect(button_key(FOCUS_CLOSE))) && !inside(restore) && !inside(empty), "the bottom row holds Close only");
-        assert!(has(&ui, "Close") && has(&ui, "Empty…") && has(&ui, "Restore…"));
+        let (apply, close) = (rect(button_key(FOCUS_APPLY)), rect(button_key(FOCUS_CLOSE)));
+        assert!(inside(close) && inside(apply) && !inside(restore) && !inside(empty), "the bottom row holds Apply and Close only");
+        assert!(apply.x + apply.w <= close.x, "Apply, then Close, last at the right: {apply:?} {close:?}");
+        assert!(has(&ui, "Close") && has(&ui, "Apply") && has(&ui, "Empty…") && has(&ui, "Restore…"));
     }
     /// Tab walks the page as it is drawn: the group Trash's Restore… and Empty… between Language and the memory field,
     /// Close last; Enter and Space on each do what a click does.
@@ -959,6 +1060,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..60 { page.tab(false, 3); seen.push(page.focus); if page.focus == FOCUS_CLOSE { break; } }
         assert_eq!(seen.last(), Some(&FOCUS_CLOSE), "Close comes last");
+        assert_eq!(seen[seen.len() - 2], FOCUS_APPLY, "Apply comes right before Close");
         let at = |f: usize| seen.iter().position(|x| *x == f).unwrap();
         assert_eq!(seen.first(), Some(&FOCUS_BACK), "the walk starts at the top of the page");
         assert!(at(FOCUS_LANG + Lang::ALL.len() - 1) + 1 == at(FOCUS_RESTORE) && at(FOCUS_RESTORE) + 1 == at(FOCUS_EMPTY) && at(FOCUS_EMPTY) + 1 == at(FOCUS_FIELD + MEMORY_AT), "{seen:?}");
@@ -1031,15 +1133,22 @@ mod tests {
         if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[1].set_text("changed"); page.focus = 4; }
         if let Some(d) = ui.dialog.as_mut() { assert_eq!(d.press(4), Reaction::Stay(true)); }
         assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.prompts.texts()[1] == crate::ui::settings::Prompt::Continue.default_text()));
-        key(&mut ui, &mut cx, 0xff1b, None);
-        if let Some(Dialog::Settings(_)) = &ui.dialog { ui.close_dialog(&mut cx); }
-        assert!(ui.dialog.is_none());
+        // nothing is kept while the page is open: Esc asks, Cancel gives the page back as it was, Apply keeps the texts
+        let reaction = ui.dialog.as_mut().unwrap().key(0xff1b, 0xff1b, Default::default(), None, &mut cx);
+        assert_eq!(reaction, Reaction::Stay(true));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking == Some(Ask::Discard)), "Esc on a changed page asks");
+        assert_eq!(ui.settings.prompts.summary, rustam_data::store::summary::PROMPT, "nothing is kept before Apply");
+        ui.dialog_button(0, &mut cx);
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_none() && p.focus == FOCUS_APPLY && p.prompts.texts()[0] == "Mine\nx"), "Cancel: back on the page, Apply focused, the texts intact");
+        apply_now(&mut ui, &mut cx);
         assert_eq!(ui.settings.prompts.summary, "Mine\nx");
         assert_eq!(ui.settings.prompts.continue_new, rustam_data::store::projects::CONTINUE_PROMPT);
+        assert!(!page_of(&ui).is_pending(), "after Apply nothing is pending");
+        ui.close_dialog(&mut cx);
         ui.open_settings(&mut cx);
         assert!(has(&ui, "Mine\nx"), "the page opens on the kept text");
         if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[0].set_text(""); }
-        ui.close_dialog(&mut cx);
+        apply_now(&mut ui, &mut cx);
         assert_eq!(ui.settings.prompts.summary, rustam_data::store::summary::PROMPT);
     }
     #[test]
@@ -1205,9 +1314,12 @@ mod tests {
         let focus = |ui: &Ui| if let Some(Dialog::Settings(p)) = &ui.dialog { p.focus } else { usize::MAX };
         assert_eq!(focus(&ui), FOCUS_CLOSE, "Close has the focus on open");
         key(&mut ui, &mut cx, 0xff51, None);
-        assert_eq!(focus(&ui), FOCUS_RESET + MEMORY_AT - 1, "Left from Close, the last place of the page: the last Reset to default");
+        assert_eq!(focus(&ui), FOCUS_APPLY, "Left from Close: Apply");
+        key(&mut ui, &mut cx, 0xff51, None);
+        assert_eq!(focus(&ui), FOCUS_RESET + MEMORY_AT - 1, "Left from Apply, the last place of the page: the last Reset to default");
         key(&mut ui, &mut cx, 0xff54, None);
-        assert_eq!(focus(&ui), FOCUS_CLOSE, "Down: on to Close");
+        key(&mut ui, &mut cx, 0xff54, None);
+        assert_eq!(focus(&ui), FOCUS_CLOSE, "Down, Down: on to Close");
         if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = FOCUS_LANG + Lang::ALL.len() - 1; }
         key(&mut ui, &mut cx, 0xff53, None);
         assert_eq!(focus(&ui), FOCUS_RESTORE, "Right from the last language: Restore…, the first button of the group Trash");
@@ -1231,9 +1343,18 @@ mod tests {
         assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_none()), "Space on Cancel answered it");
         if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = 1; }
         key(&mut ui, &mut cx, 0x20, Some(" "));
-        assert!(ui.dialog.is_none(), "Space on Close closed the page");
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking == Some(Ask::Discard)), "Space on Close with a typed change asks first");
+        if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = 1; }
+        key(&mut ui, &mut cx, 0x20, Some(" "));
+        assert!(ui.dialog.is_none(), "Space on Discard closed the page");
     }
     const GIB: u64 = 1 << 30;
+    fn apply_now(ui: &mut Ui, cx: &mut Cx) { ui.run_script(parse_script("settings-apply").unwrap().remove(0), cx); }
+    fn memory_applied(ui: &mut Ui, cx: &mut Cx, gb: &str) {
+        ui.run_script(parse_script(&format!("settings-memory {gb}")).unwrap().remove(0), cx);
+        apply_now(ui, cx);
+    }
+    fn page_of(ui: &Ui) -> &Page { match &ui.dialog { Some(Dialog::Settings(p)) => p, _ => panic!("the page is not open") } }
     /// The limits whose budget is the machine's fence.
     fn machine_fence(machine: MemoryLimits) -> MemoryLimits { MemoryLimits { all_high: machine.all_max, ..machine } }
     fn memory_rig() -> (Ui, Cx) {
@@ -1255,7 +1376,7 @@ mod tests {
         if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[MEMORY_AT].set_text("lots"); }
         ui.rebuild(&mut cx);
         assert!(has(&ui, "Not a number of GB: the last value stays."));
-        ui.close_dialog(&mut cx);
+        apply_now(&mut ui, &mut cx);
         assert_eq!(ui.settings.memory_gb, 0.0, "the last value stays");
         ui.open_settings(&mut cx);
         assert!(has(&ui, "25.5") && !has(&ui, "lots"), "the page opens on the value in force");
@@ -1266,24 +1387,24 @@ mod tests {
     fn a_changed_memory_value_is_kept_and_only_the_main_window_sets_the_budget() {
         let (mut ui, mut cx) = memory_rig();
         let machine = ui.settings.machine;
-        ui.run_script(parse_script("settings-memory 20").unwrap().remove(0), &mut cx);
+        memory_applied(&mut ui, &mut cx, "20");
         assert_eq!((ui.settings.memory.all_high, ui.settings.memory_gb), (20 * GIB, 20.0));
         assert!(ui.limits_asked.is_empty(), "not the main window on the real folders: no unit is touched");
         ui.limits_live = true;
-        ui.run_script(parse_script("settings-memory 22").unwrap().remove(0), &mut cx);
+        memory_applied(&mut ui, &mut cx, "22");
         assert_eq!(ui.limits_asked, vec![Some(ui.settings.memory)], "the budget of the slice");        assert_eq!(ui.settings.memory.all_high, 22 * GIB);
-        ui.run_script(parse_script("settings-memory 22").unwrap().remove(0), &mut cx);
+        memory_applied(&mut ui, &mut cx, "22");
         assert_eq!(ui.limits_asked.len(), 1, "the same value is no change");
         // one under the minimum is the minimum; the fence never goes up: a budget over it is the fence, and the field says so
-        ui.run_script(parse_script("settings-memory 0.2").unwrap().remove(0), &mut cx);
+        memory_applied(&mut ui, &mut cx, "0.2");
         assert_eq!((ui.settings.memory.all_high, ui.settings.memory_gb), (GIB, 1.0));
-        ui.run_script(parse_script("settings-memory 40").unwrap().remove(0), &mut cx);
+        memory_applied(&mut ui, &mut cx, "40");
         assert_eq!((ui.settings.memory.all_high, ui.settings.memory.all_max), (machine.all_max, machine.all_max));
         assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.prompts.0[MEMORY_AT].text() == memory_shown(&machine_fence(machine))), "the field shows the fence");
         if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[MEMORY_AT].set_text(""); }
-        ui.close_dialog(&mut cx);
+        apply_now(&mut ui, &mut cx);
         assert_eq!(ui.settings.memory, machine, "an empty field is the machine's default");
-        assert_eq!(ui.limits_asked.last(), Some(&Some(machine)), "closing the page kept the field");
+        assert_eq!(ui.limits_asked.last(), Some(&Some(machine)), "Apply kept the field");
         // a field the owner did not touch keeps what it had, however it was drawn
         ui.open_settings(&mut cx);
         ui.close_dialog(&mut cx);
@@ -1452,21 +1573,82 @@ mod tests {
         assert!(matches!(&ui.dialog, Some(Dialog::Settings(page)) if page.state == State::Counting));
         assert!(matches!(parse_script("settings-restore;settings-restore-pick 0;settings-restore-confirm"), Ok(steps) if steps.len() == 3));
     }
-    /// The group "Language": a click on a language switches the page (and the window) at once and the settings keep it;
-    /// the script's `language` does the same; the thread goes back to English for the next test.
+    /// The group "Language": a click on a language only chooses it (shown chosen, "Apply" lit); the window and the settings stay
+    /// in the language in force until "Apply"; the script's `language` on the open page is the same choice, and with no page
+    /// open it sets the language at once; a load of `config.toml` changes the one in force under the page and leaves the
+    /// choice pending. The thread goes back to English for the next test.
     #[test]
-    fn the_language_choice_switches_the_page_at_once() {
+    fn the_language_choice_waits_for_apply() {
+        use rustam_data::store::projects::Config;
         let (mut ui, mut cx) = rig(granted());
         ui.open_settings(&mut cx);
-        for line in ["Language", "English", "Русский", "Українська", "Settings"] { assert!(has(&ui, line), "{line}"); }
+        for line in ["Language", "English", "Русский", "Українська", "Settings", "Apply"] { assert!(has(&ui, line), "{line}"); }
+        assert!(!page_of(&ui).is_pending());
+        ui.dialog_button(FOCUS_APPLY, &mut cx);
+        assert_eq!(ui.settings.language, Lang::En, "Apply is dimmed while nothing is pending: a click does nothing");
         ui.dialog_button(FOCUS_LANG + 1, &mut cx);
-        assert_eq!(ui.settings.language, Lang::Ru);
-        assert!(has(&ui, "Настройки") && has(&ui, "Язык") && !has(&ui, "Settings"), "the page is Russian");
-        assert!(has(&ui, "Русский"), "a language's own name does not change");
-        ui.run_script(parse_script("language uk").unwrap().remove(0), &mut cx);
-        assert!(has(&ui, "Налаштування") && has(&ui, "Мова"));
+        assert_eq!((ui.settings.language, i18n::current()), (Lang::En, Lang::En), "the window stays in the language in force");
+        assert!(has(&ui, "Settings") && !has(&ui, "Настройки"), "the page stays English");
+        assert_eq!((page_of(&ui).language_shown(), page_of(&ui).is_pending()), (Lang::Ru, true), "Russian is chosen, Apply is lit");
+        // the one in force chosen again: nothing is pending
         ui.dialog_button(FOCUS_LANG, &mut cx);
-        assert_eq!((ui.settings.language, i18n::current()), (Lang::En, Lang::En));
-        assert!(has(&ui, "Settings"));
+        assert!(!page_of(&ui).is_pending());
+        ui.run_script(parse_script("language uk").unwrap().remove(0), &mut cx);
+        assert_eq!((ui.settings.language, page_of(&ui).pending.language), (Lang::En, Some(Lang::Uk)), "the script's step on the open page is a choice");
+        // a load of config.toml names another language: it is in force under the page, the choice stays pending
+        ui.config_taken(&Config { language: "ru".into(), ..Config::default() });
+        ui.rebuild(&mut cx);
+        assert_eq!((ui.settings.language, i18n::current(), page_of(&ui).language), (Lang::Ru, Lang::Ru, Lang::Ru));
+        assert_eq!((page_of(&ui).pending.language, page_of(&ui).is_pending()), (Some(Lang::Uk), true));
+        ui.dialog_button(FOCUS_APPLY, &mut cx);
+        assert_eq!((ui.settings.language, i18n::current()), (Lang::Uk, Lang::Uk));
+        assert!(has(&ui, "Налаштування") && has(&ui, "Мова") && !page_of(&ui).is_pending(), "Applied: the page is Ukrainian and nothing is pending");
+        ui.close_dialog(&mut cx);
+        ui.run_script(parse_script("language en").unwrap().remove(0), &mut cx);
+        assert_eq!((ui.settings.language, i18n::current()), (Lang::En, Lang::En), "with no page open the step sets the language at once");
+    }
+    /// "Close" with nothing pending closes; with something pending it asks "Discard the changes?": Cancel gives the page back
+    /// with the pending set intact and Apply focused, Esc on the page is Close and on the question is Cancel, Discard closes and
+    /// applies nothing (what was typed in the memory field is not kept either).
+    #[test]
+    fn close_asks_when_something_is_pending_and_cancel_keeps_it_and_discard_drops_it() {
+        let (mut ui, mut cx) = memory_rig();
+        ui.open_settings(&mut cx);
+        click(&mut ui, &mut cx, button_key(FOCUS_CLOSE));
+        assert!(ui.dialog.is_none(), "nothing pending: Close closes");
+        ui.open_settings(&mut cx);
+        ui.dialog_button(FOCUS_LANG + 1, &mut cx);
+        ui.run_script(parse_script("settings-memory 20").unwrap().remove(0), &mut cx);
+        click(&mut ui, &mut cx, button_key(FOCUS_CLOSE));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking == Some(Ask::Discard)));
+        assert!(has(&ui, "Discard the changes?") && has(&ui, "The settings you changed were not applied.") && has(&ui, "Discard"));
+        click(&mut ui, &mut cx, question_button_key(0));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_none() && p.focus == FOCUS_APPLY && p.pending.language == Some(Lang::Ru) && p.prompts.texts()[MEMORY_AT] == "20"), "Cancel: the pending set is intact");
+        let esc = |ui: &mut Ui, cx: &mut Cx| ui.event(InputEvent::Key { raw: 7, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, cx);
+        esc(&mut ui, &mut cx);
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking == Some(Ask::Discard)), "Esc on the page is Close");
+        esc(&mut ui, &mut cx);
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_none() && p.pending.language == Some(Lang::Ru)), "Esc on the question is Cancel");
+        click(&mut ui, &mut cx, button_key(FOCUS_CLOSE));
+        click(&mut ui, &mut cx, question_button_key(1));
+        assert!(ui.dialog.is_none(), "Discard closes the page");
+        assert_eq!((ui.settings.language, ui.settings.memory_gb), (Lang::En, 0.0), "nothing was applied");
+        ui.open_settings(&mut cx);
+        assert!(!page_of(&ui).is_pending(), "a page opened again has nothing pending");
+    }
+    /// Ctrl+Enter anywhere on the page is "Apply" (a field, a button); with nothing pending it does nothing.
+    #[test]
+    fn ctrl_enter_applies_from_anywhere_on_the_page() {
+        let (mut ui, mut cx) = memory_rig();
+        ui.open_settings(&mut cx);
+        let ctrl_enter = |ui: &mut Ui, cx: &mut Cx| ui.event(InputEvent::Key { raw: 7, keysym: 0xff0d, unshifted: 0xff0d, base: 0xff0d, keypad: false, text: None, mods: crate::wl::input::Modifiers { ctrl: true, ..Default::default() }, pressed: true, repeat: false }, cx);
+        ctrl_enter(&mut ui, &mut cx);
+        assert!(ui.dialog.is_some(), "nothing pending: nothing happens");
+        ui.run_script(parse_script("settings-memory 20").unwrap().remove(0), &mut cx);
+        if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = FOCUS_FIELD + MEMORY_AT; }
+        assert_eq!(ui.settings.memory_gb, 0.0, "typed, not applied");
+        ctrl_enter(&mut ui, &mut cx);
+        assert_eq!(ui.settings.memory_gb, 20.0);
+        assert!(ui.dialog.is_some() && !page_of(&ui).is_pending(), "the page stays open with nothing pending");
     }
 }
