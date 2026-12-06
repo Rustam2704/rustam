@@ -40,6 +40,10 @@ struct Args {
     /// `--claude`: the program is Claude Code (its launcher says so, whatever the file is called): the session takes
     /// the events of its plugin.
     claude: bool,
+    /// `--claude-session`: the Claude Code conversation the program is started to continue (its launcher gives the very
+    /// id it puts after `--resume`; a branch, `--fork-session`, is a new conversation and has none). The session says it
+    /// from its start: Claude Code itself names its conversation only with its first event, a second or more later.
+    claude_session: Option<String>,
     /// `--env-hex` (repeatable): variables for the program whose name or value is not UTF-8, which the unit's own
     /// environment cannot carry. The session's own environment is not changed.
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
@@ -104,6 +108,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut scrollback = 10_000;
     let mut journal = None;
     let mut claude = false;
+    let mut claude_session = None;
     let mut env = Vec::new();
     let mut env_file = false;
     let mut env_credential = false;
@@ -151,6 +156,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 scrollback = value.parse::<usize>().map_err(|_| "invalid scrollback")?;
             }
             "--journal" => journal = Some(value.into()),
+            "--claude-session" => {
+                if value.is_empty() { return Err("empty claude-session".into()); }
+                claude_session = Some(value.clone());
+            }
             "--view-limit" => {
                 view_limit = value.parse::<usize>().ok().filter(|&n| n > 0).ok_or("invalid view-limit")?;
             }
@@ -176,6 +185,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if [size.cols, size.rows, size.cell_w, size.cell_h].contains(&0) {
         return Err("zero dimension".into());
     }
+    // Only Claude Code has conversations: the id without `--claude` is a launcher's mistake, not a thing to keep.
+    if claude_session.is_some() && !claude {
+        return Err("--claude-session without --claude".into());
+    }
     Ok(Args {
         id,
         name,
@@ -186,6 +199,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         scrollback,
         journal,
         claude,
+        claude_session,
         env,
         env_file,
         env_credential,
@@ -1017,8 +1031,13 @@ fn run(mut args: Args) -> io::Result<()> {
             ("RUSTAM_LAUNCH_NAME", args.name.clone()),
         ],
     );
+    // The conversation it continues is journaled as Claude Code's own word of it is (`Session::on_hook_event`): the
+    // record of the session holds it whether or not the program lives to say it.
+    if let Some(conversation) = &args.claude_session {
+        journal.record("claude-session", "Claude Code session id", &[("RUSTAM_CLAUDE_SESSION", conversation.clone())]);
+    }
     let core = Core::new(args.size, args.scrollback, args.fg, args.bg);
-    let session = session::Session::new(args.id, program_name, cwd, program.child.id(), args.claude);
+    let session = session::Session::new(args.id, program_name, cwd, program.child.id(), args.claude, args.claude_session);
     let mut app = App {
         job,
         pty,
@@ -1134,6 +1153,11 @@ mod tests {
         assert!(!parse_args(&with(&[])).unwrap().env_credential);
         let parsed = parse_args(&with(&["--env-credential", "--claude"])).unwrap();
         assert!(parsed.env_credential && !parsed.env_file && parsed.claude && parsed.env.is_empty());
+        // The conversation a Claude Code session continues; no other program has one.
+        assert_eq!(parsed.claude_session, None);
+        assert_eq!(parse_args(&with(&["--claude", "--claude-session", "c-1"])).unwrap().claude_session.as_deref(), Some("c-1"));
+        assert!(parse_args(&with(&["--claude-session", "c-1"])).is_err(), "not without --claude");
+        assert!(parse_args(&with(&["--claude", "--claude-session", ""])).is_err());
         let lines = parse_env_file("41ff=80\n42=\n").unwrap();
         assert_eq!((lines[0].0.as_bytes(), lines[0].1.as_bytes()), (&b"A\xff"[..], &b"\x80"[..]));
         assert_eq!(lines.len(), 2);

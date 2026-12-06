@@ -140,6 +140,9 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv, delegate_
             "--cols".into(), request.cols.to_string(), "--rows".into(), request.rows.to_string(),
             "--cell-w".into(), request.cell_w.to_string(), "--cell-h".into(), request.cell_h.to_string()];
         if request.claude { command.push("--claude".into()); }
+        // The conversation the program continues is the session's from its start (`rustam-session --claude-session`): the
+        // very id that stands after `--resume`. A branch (`fork`) is a new conversation, which only Claude Code can name.
+        if let Some(conversation) = request.resume.as_deref().filter(|_| request.claude && !request.fork) { command.extend(["--claude-session".into(), conversation.into()]); }
         // The values go in the unit's credential, never in the command line, which every user of the machine can read
         // in /proc.
         if credential { command.push("--env-credential".into()); }
@@ -459,6 +462,23 @@ mod tests {
         let Some((_, PropValue::Strings(exec))) = plain.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
         assert!(!exec.iter().any(|a| a == "--env-credential" || a == "--env-file" || a == "--env-hex"), "{exec:?}");
         assert!(!plain.iter().any(|(name, _)| name == "SetCredential"));
+    }
+    /// A session started to continue a conversation is told which one (`--claude-session`), so it says it from its
+    /// first welcome; a branch and a new session have none to tell, and no other program has conversations.
+    #[test]
+    fn a_resume_tells_the_session_its_conversation_and_a_branch_does_not() {
+        let command = |request: &SessionRequest| -> Vec<String> {
+            let properties = prepared(request, "abc123def456", &unit_env(vec![("PATH".into(), "/bin".into())]), true).unwrap().0;
+            let Some((_, PropValue::Strings(exec))) = properties.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
+            let split = exec.iter().position(|a| a == "--").expect("no -- in the session command");
+            exec[..split].to_vec()
+        };
+        let claude = |resume: Option<&str>, fork: bool| SessionRequest { program: vec!["claude".into()], resume: resume.map(str::to_owned), fork, ..request(true) };
+        let told = |own: &[String]| own.iter().position(|a| a == "--claude-session").map(|at| own[at + 1].clone());
+        assert_eq!(told(&command(&claude(Some("c-1"), false))).as_deref(), Some("c-1"));
+        assert_eq!(told(&command(&claude(Some("c-1"), true))), None, "a branch is a new conversation");
+        assert_eq!(told(&command(&claude(None, false))), None);
+        assert_eq!(told(&command(&SessionRequest { resume: Some("c-1".into()), ..request(false) })), None, "not Claude Code");
     }
     /// The bytes of the session's credential among the unit's properties (`SetCredential`), if any.
     fn credential(properties: &[(String, PropValue)]) -> Option<Vec<u8>> {

@@ -63,7 +63,9 @@ pub struct HelloResult {
     pub core_actions: Vec<Action>,
 }
 impl Session {
-    pub fn new(id: String, name: String, cwd: String, pid: u32, claude: bool) -> Self {
+    /// `claude_session`: the Claude Code conversation the program was started to continue (`--claude-session` of the
+    /// command line): the session says it from its first welcome, before the program's own first event.
+    pub fn new(id: String, name: String, cwd: String, pid: u32, claude: bool, claude_session: Option<String>) -> Self {
         let activity = Activity::new(Kind::of(&name, claude));
         Self {
             id,
@@ -77,7 +79,7 @@ impl Session {
             view_params: None,
             rules: rules::State::default(),
             agents: Agents::default(),
-            claude_session: None,
+            claude_session,
             rejected: HashSet::new(),
         }
     }
@@ -489,7 +491,7 @@ mod tests {
         assert!(core.sync_deadline().is_some(), "the block is open");
         let hello = Hello { proto: rustam_proto::PROTO, role: Role::View, cols: Some(40), rows: Some(5),
             cell_w: Some(10), cell_h: Some(20), colors: Default::default(), focused: true, take: false, build: None };
-        let mut s = Session::new("id".into(), "sh".into(), "/".into(), 100, false);
+        let mut s = Session::new("id".into(), "sh".into(), "/".into(), 100, false, None);
         let result = s.hello(1, &hello, &mut pty, &mut core, None).unwrap();
         let mut view = Core::new(size, 100, "cdd6f4".into(), "1e1e2e".into());
         for (_, message) in &result.outgoing {
@@ -524,7 +526,7 @@ mod tests {
         let tree = HashMap::from([(200, 100), (300, 250), (250, 100), (400, 1)]);
         let parent_of = |pid| tree.get(&pid).copied();
         // Claude Code under another file name: the launcher's word decides, not the name.
-        let mut s = Session::new("id".into(), "cc-wrapper".into(), "/".into(), 100, true);
+        let mut s = Session::new("id".into(), "cc-wrapper".into(), "/".into(), 100, true, None);
         let start = hook("SubagentStart", serde_json::json!({"session_id": "s", "agent_id": "a1"}));
         let ok = s.on_hook_event(Some(200), start.clone(), parent_of);
         assert_eq!(ok.reply, Message::Accepted);
@@ -548,21 +550,38 @@ mod tests {
         assert_eq!(s.agents.by_id.len(), 1);
 
         // A program that is not Claude Code accepts nothing, even from its own child.
-        let mut sh = Session::new("id".into(), "bash".into(), "/".into(), 100, false);
+        let mut sh = Session::new("id".into(), "bash".into(), "/".into(), 100, false, None);
         assert!(matches!(sh.on_hook_event(Some(200), start.clone(), parent_of).reply, Message::Rejected(_)));
         // Nor one called `claude` that its launcher did not say is Claude Code.
-        let mut named = Session::new("id".into(), "claude".into(), "/".into(), 100, false);
+        let mut named = Session::new("id".into(), "claude".into(), "/".into(), 100, false, None);
         assert!(matches!(named.on_hook_event(Some(200), start.clone(), parent_of).reply, Message::Rejected(_)));
         // Nor does a program that has already exited.
         s.apply(rules::Event::ProgramExit { code: Some(0), signal: None, job_empty: true });
         assert!(matches!(s.on_hook_event(Some(200), start, parent_of).reply, Message::Rejected(_)));
     }
 
+    /// A session started to continue a conversation knows it before Claude Code says anything (the owner 6.12: for the
+    /// second and a half until the plugin's first event the window showed the resumed tab and its conversation as two rows).
+    #[test]
+    fn a_resumed_conversation_is_in_the_first_welcome_and_its_own_event_is_no_news() {
+        let tree = HashMap::from([(200, 100)]);
+        let parent_of = |pid| tree.get(&pid).copied();
+        let mut s = Session::new("id".into(), "claude".into(), "/".into(), 100, true, Some("c1".into()));
+        let core = Core::new(Resize { cols: 80, rows: 24, cell_w: 10, cell_h: 20 }, 100, "ffffff".into(), "000000".into());
+        let Message::Welcome(welcome) = s.welcome(1, &core) else { panic!("a welcome") };
+        assert_eq!(welcome.claude_session_id.as_deref(), Some("c1"));
+        let resumed = hook("SessionStart", serde_json::json!({"session_id": "c1", "source": "resume"}));
+        let out = s.on_hook_event(Some(200), resumed, parent_of);
+        assert!(out.update.claude_session.is_none() && out.update.notes.is_empty(), "the same conversation: nothing to tell");
+        // The program went on to another conversation (`/clear`, `/resume`): told as before.
+        let clear = hook("SessionStart", serde_json::json!({"session_id": "c2", "source": "clear"}));
+        assert_eq!(s.on_hook_event(Some(200), clear, parent_of).update.claude_session.as_deref(), Some("c2"));
+    }
     #[test]
     fn session_id_and_counts_are_journaled_once() {
         let tree = HashMap::from([(200, 100)]);
         let parent_of = |pid| tree.get(&pid).copied();
-        let mut s = Session::new("id".into(), "claude".into(), "/".into(), 100, true);
+        let mut s = Session::new("id".into(), "claude".into(), "/".into(), 100, true, None);
         let start = hook("SessionStart", serde_json::json!({"session_id": "c1", "source": "startup"}));
         let out = s.on_hook_event(Some(200), start.clone(), parent_of);
         assert_eq!(out.update.notes.len(), 1);
