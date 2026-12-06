@@ -118,21 +118,24 @@ impl Section {
 const SECTION_ASSET: u64 = 0x5345_4354_0000;
 
 /// The chevron of a column's fold toggle: the old hub's `panel_icon` (`collapsible.rs:5-23`), one stroke of 2 units with
-/// round ends in a 20-unit box, pointing where the column goes (`Unfold`: `>`, `Fold`: `<`), in the button's colour.
+/// round ends in a 20-unit box, pointing where the column goes (`Unfold`: `>`, `Fold`: `<`), in the button's colour; the
+/// same stroke turned points down or up (`Down`: `v`, `Up`: `^`), as the draft strip's arrow.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum Chevron { Fold, Unfold }
+pub enum Chevron { Fold, Unfold, Down, Up }
 impl Chevron {
     /// The image source of the chevron (the painter asks `Cache::chevron` for it).
     pub fn source(self) -> ImageSource { ImageSource::Raster(CHEVRON_ASSET + self as u64) }
     /// The chevron a source made by `source` names; `None` for any other source.
     pub fn of(source: &ImageSource) -> Option<Self> {
         let ImageSource::Raster(id) = source else { return None };
-        [Self::Fold, Self::Unfold].into_iter().find(|c| CHEVRON_ASSET + *c as u64 == *id)
+        [Self::Fold, Self::Unfold, Self::Down, Self::Up].into_iter().find(|c| CHEVRON_ASSET + *c as u64 == *id)
     }
-    /// The old hub's drawing as an SVG: from the tail at (tail, 3.5) to the tip at (tip, 10) and back to (tail, 16.5).
+    /// The old hub's drawing as an SVG: from the tail at (tail, 3.5) to the tip at (tip, 10) and back to (tail, 16.5);
+    /// `Down` and `Up` are the same turned a quarter: the tail and tip on the vertical.
     fn svg(self) -> String {
-        let (tip, tail) = match self { Self::Unfold => (13.25, 6.75), Self::Fold => (6.75, 13.25) };
-        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M{tail} 3.5L{tip} 10L{tail} 16.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
+        let (tip, tail) = match self { Self::Unfold | Self::Down => (13.25, 6.75), Self::Fold | Self::Up => (6.75, 13.25) };
+        let path = match self { Self::Fold | Self::Unfold => format!("M{tail} 3.5L{tip} 10L{tail} 16.5"), Self::Down | Self::Up => format!("M3.5 {tail}L10 {tip}L16.5 {tail}") };
+        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="{path}" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
     }
 }
 const CHEVRON_ASSET: u64 = 0x4348_4556_0000;

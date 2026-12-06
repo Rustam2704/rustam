@@ -169,16 +169,17 @@ impl Ui {
     fn open_field_menu(&mut self, f: FieldId, at: Point, cx: &mut Cx) -> bool {
         let Some((editor, _)) = self.field_editor(f) else { return false };
         let (selected, any) = (editor.selected_text().is_some_and(|s| !s.is_empty()), !editor.text().is_empty());
-        self.open_text_field_menu((selected, any), at, cx);
+        self.open_text_field_menu((selected, any), true, at, cx);
         true
     }
     /// The fields' menu at the device point `at`, for the field that has the keyboard: `selected` — it has a selection,
     /// `any` — it has text. A field of lines held by a finger gets it too (`touch_text.rs`).
-    pub(super) fn open_text_field_menu(&mut self, (selected, any): (bool, bool), at: Point, cx: &mut Cx) {
+    pub(super) fn open_text_field_menu(&mut self, (selected, any): (bool, bool), delete: bool, at: Point, cx: &mut Cx) {
         use super::menu::{Act, Menu, Target, WIDTH, item};
         use crate::i18n::tr_key;
-        let items = vec![item(tr_key("Cut"), Act::FieldCut, selected), item(tr_key("Copy"), Act::FieldCopy, selected), item(tr_key("Paste"), Act::FieldPaste, true),
-            item(tr_key("Delete"), Act::FieldDelete, selected), item(tr_key("Select All"), Act::FieldSelectAll, any)];
+        let mut items = vec![item(tr_key("Cut"), Act::FieldCut, selected), item(tr_key("Copy"), Act::FieldCopy, selected), item(tr_key("Paste"), Act::FieldPaste, true)];
+        if delete { items.push(item(tr_key("Delete"), Act::FieldDelete, selected)); }
+        items.push(item(tr_key("Select All"), Act::FieldSelectAll, any));
         self.show_menu(Menu { anchor: at, around: None, target: Target::Field, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None });
         self.rebuild(cx);
     }
