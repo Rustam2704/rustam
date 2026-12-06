@@ -564,7 +564,7 @@ fn bar(c: &Controls) -> Node {
     // The old hub's refresh, previous and top are the theme's icons alone with these tooltips (`transcript_page.rs:34-39`).
     let icon = |button: Node, name: &str, tip: &'static str| {
         let mut n = super::theme_icons::with_symbol(button, name);
-        n.size.w = fixed(32.0); n.style.padding.left = 0.0; n.behave.tooltip = Some(tr(tip).into_owned());
+        n.size.w = fixed(32.0); n.behave.tooltip = Some(tr(tip).into_owned());
         n
     };
     // The labels are the glyphs that stand in where no theme has the icon.

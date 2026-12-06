@@ -386,9 +386,11 @@ Select all	Выделить всё
 Send	Отправить
 Send all	Отправить все
 Send reference to current session	Отправить ссылку в текущую сессию
+Send the answer and your cards to the session (Ctrl+Enter)	Отправить ответ и карточки в сессию (Ctrl+Enter)
 Send the answer to the session (Ctrl+Enter)	Отправить ответ в сессию (Ctrl+Enter)
 Send the answer to this question only	Отправить ответ только на этот вопрос
 Send the answers to all {0} questions of this set (Ctrl+Enter)	Отправить ответы на все вопросы набора, всего {0} (Ctrl+Enter)
+Send the answers to all {0} questions of this set and your cards (Ctrl+Enter)	Отправить ответы на все вопросы набора, всего {0}, и карточки (Ctrl+Enter)
 Send your cards to the session as one message (Ctrl+Enter)	Отправить карточки в сессию одним сообщением (Ctrl+Enter)
 Sending…	Отправка…
 Sent to {0}	Отправлено в {0}

@@ -115,10 +115,9 @@ impl Resume {
     pub fn card(card: &Card) -> Self { Self { can: card.can_resume, tip: card.no_id.then(|| tr("No conversation id was recorded for this tab").into_owned()) } }
 }
 /// A text button of the bar: the words with the same padding each side (the chip fits its words), 6 px apart.
+/// A worded button of the bar: the bar's one chip (`widgets::bar_chip`), 6 px apart in the bar.
 fn chip(key: Key, label: &str, dim: bool) -> Node {
-    let mut n = text_button(key, label);
-    n.size.w = AxisRule::new(SizeRule::Content); n.size.h = fixed(22.0);
-    n.style.padding.left = 10.0; n.style.padding.right = 10.0;
+    let n = super::widgets::bar_chip(key, label);
     if dim { dimmed(n) } else { n }
 }
 /// "Resume", the first node of the bar of a session that does not run (as the reader's bar starts with its Resume).

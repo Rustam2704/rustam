@@ -10,7 +10,7 @@
 //!   the results is made through the same steps as a click on a row of the lists.
 use std::collections::HashMap;
 use rustam_edit::Editor;
-use rustam_tree::{Align, Color, Edges, Fills, Key, Kind, Leaf, Node, Offset, Span, TextSpec, logical_px};
+use rustam_tree::{Align, Color, Edges, Fills, Key, Kind, Node, Offset, logical_px};
 use super::overview::{edit_key, edit_spans_with};
 use super::columns::Column;
 use super::model::{Model, ProjectRow, SessionRow};
@@ -186,16 +186,15 @@ pub fn field_node(search: &Search, focused: bool) -> Node {
     n.behave.tab_stop = true; n.behave.takes_keys = true;
     // The hint stays while the field is empty, with the keyboard or without it (GTK 4's entry hides it only for text or
     // an input method's preview); with the keyboard the caret stands before it.
-    let (spans, caret) = if search.editor.text().is_empty() && search.editor.preedit().is_none() {
-        let caret = focused.then_some(rustam_tree::Caret { span: 0, at: 0, color: rustam_style::Role::Accent.color(), size: 11.0, scroll: None, selection: None });
-        (vec![Span { text: tr(PLACEHOLDER).into_owned(), color: rustam_style::Role::TextMuted.color(), size: 11.0, weight: 400, italic: false, image: None, family: None }], caret)
+    let empty = search.editor.text().is_empty() && search.editor.preedit().is_none();
+    let (spans, caret) = if empty {
+        (Vec::new(), focused.then_some(rustam_tree::Caret { span: 0, at: 0, color: rustam_style::Role::Accent.color(), size: 11.0, scroll: None, selection: None }))
     } else {
         let (spans, caret) = edit_spans_with(&search.editor, 11.0, if focused { rustam_style::Role::Accent.color() } else { Color { r: 0, g: 0, b: 0, a: 0 } });
         (spans, Some(caret))
     };
-    let mut body = Node::new(field_key().child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
-    body.size.w = fill();
-    n.children.push(body);
+    let placeholder = tr(PLACEHOLDER);
+    n.children.push(super::caret::one_line(field_key(), spans, caret, empty.then_some((placeholder.as_ref(), 11.0))));
     // The old hub's field is a GTK search entry (`sidebar.rs`): its magnifier, and its clear icon while it holds text.
     super::icon_picker::search_icons(&mut n, field_key(), !search.editor.text().is_empty());
     n
@@ -461,6 +460,7 @@ impl Ui {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use rustam_tree::Leaf;
     use crate::app::{Board, Content, Size};
     use crate::ui::model::Model;
     use crate::ui::view::project_key;
@@ -470,22 +470,25 @@ mod tests {
     /// the keyboard and without it; grey is only the hint of the empty field.
     #[test]
     fn the_typed_text_is_the_text_colour_and_only_the_empty_fields_hint_is_grey() {
-        let leaf = |s: &Search, focused: bool| field_node(s, focused).children.into_iter().find(|c| c.key == field_key().child_text("text")).expect("the field's text leaf");
-        let colours = |s: &Search, focused: bool| match leaf(s, focused).kind {
+        fn find(n: Node, key: Key) -> Option<Node> { if n.key == key { Some(n) } else { n.children.into_iter().find_map(|c| find(c, key)) } }
+        let leaf = |s: &Search, focused: bool, key: Key| find(field_node(s, focused), key).expect("the field's leaf");
+        let colours = |s: &Search, focused: bool, key: Key| match leaf(s, focused, key).kind {
             Kind::Leaf(Leaf::Text(t)) => t.spans.iter().filter(|s| !s.text.is_empty()).map(|s| s.color).collect::<Vec<_>>(),
             _ => panic!("the field's text leaf"),
         };
         let keys = |s: &Search| field_node(s, false).children.iter().map(|c| c.key).collect::<Vec<_>>();
         let (icon, text, clear) = (field_key().child_text("icon"), field_key().child_text("text"), super::super::icon_picker::clear_key(field_key()));
+        let (stack, hint) = (field_key().child_text("stack"), field_key().child_text("hint"));
         let mut s = Search::default();
-        assert_eq!(colours(&s, false), [rustam_style::Role::TextMuted.color()], "the hint");
-        assert_eq!(keys(&s), [icon, text], "a search entry's magnifier before the text, no clear icon while empty");
-        assert_eq!(colours(&s, true), [rustam_style::Role::TextMuted.color()], "the hint stays under the caret of the empty field with the keyboard");
-        assert!(matches!(&leaf(&s, true).kind, Kind::Leaf(Leaf::Text(t)) if t.caret.is_some()), "and the caret is drawn");
+        assert_eq!(colours(&s, false, hint), [rustam_style::Role::TextMuted.color()], "the hint");
+        assert_eq!(keys(&s), [icon, stack], "a search entry's magnifier before the text, no clear icon while empty");
+        assert_eq!(colours(&s, true, hint), [rustam_style::Role::TextMuted.color()], "the hint stays under the caret of the empty field with the keyboard");
+        assert!(matches!(&leaf(&s, true, text).kind, Kind::Leaf(Leaf::Text(t)) if t.caret.is_some()), "and the caret is drawn");
+        assert_eq!(leaf(&s, true, hint).style.padding.left, crate::ui::caret::HINT_ROOM, "the hint past the caret's line, not under it");
         s.editor.set_text("sample words");
-        assert_eq!(colours(&s, false), [rustam_style::Role::Text.color()], "the text without the keyboard");
+        assert_eq!(colours(&s, false, text), [rustam_style::Role::Text.color()], "the text without the keyboard");
         assert_eq!(keys(&s), [icon, text, clear], "the clear icon at the right end while the field holds text");
-        assert_eq!(colours(&s, true), [rustam_style::Role::Text.color()], "the text with the keyboard");
+        assert_eq!(colours(&s, true, text), [rustam_style::Role::Text.color()], "the text with the keyboard");
     }
     use crate::wl::input::Modifiers;
 

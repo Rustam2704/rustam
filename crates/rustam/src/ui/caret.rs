@@ -14,6 +14,35 @@ use super::text::{self, Lines};
 /// height × `gtk-cursor-aspect-ratio` 0.04, rounded).
 pub(super) const CARET_W: f32 = 1.0;
 
+/// The room before an empty field's placeholder: the caret stands at the start of the empty text and is drawn rightwards
+/// from there (`line`), so a placeholder from the same start had its first letter under the line ("|ession name", the
+/// owner's word of 6.12: move the placeholder, not the caret). Kept whether the field has the keyboard or not, so the
+/// placeholder does not move when it takes it.
+pub(super) const HINT_ROOM: f32 = CARET_W + 2.0;
+
+/// The placeholder of an empty field: one muted leaf `HINT_ROOM` right of the text's start, as wide as the field allows;
+/// the field's own text leaf (with the caret) stays before it, empty. Every field's placeholder is this one.
+pub(super) fn hint(key: rustam_tree::Key, text: &str, size: f32, wrap: bool) -> Node {
+    let span = rustam_tree::Span::plain(text, rustam_style::Role::TextMuted.color(), size);
+    let mut n = Node::new(key, Kind::Leaf(Leaf::Text(TextSpec { spans: vec![span], wrap, ellipsis: !wrap, ..TextSpec::default() })));
+    n.size.w = super::widgets::fill();
+    n.style.padding.left = HINT_ROOM;
+    n
+}
+
+/// The text of a one-line field (the leaf `<key>/text`, as wide as the field, with its caret) and, while the field is
+/// empty, its placeholder `hint` (text and size) under it in one stack (`<key>/stack`), `HINT_ROOM` in (`hint`): the caret
+/// stands at the start of the empty text, the placeholder past it. Every one-line field's text is this one.
+pub(super) fn one_line(key: rustam_tree::Key, spans: Vec<rustam_tree::Span>, caret: Option<rustam_tree::Caret>, placeholder: Option<(&str, f32)>) -> Node {
+    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
+    body.size.w = super::widgets::fill();
+    let Some((text, size)) = placeholder else { return body };
+    let mut stack = Node::new(key.child_text("stack"), Kind::Stack);
+    stack.size.w = super::widgets::fill();
+    stack.children = vec![hint(key.child_text("hint"), text, size, false), body];
+    stack
+}
+
 /// The drawn line of the caret of `lines` laid out with its top left at (`left`, `top`), device pixels of the window.
 pub fn line(lines: &Lines, (left, top): (i32, i32), scale120: u32) -> Option<Rect> {
     let (x, y, h) = lines.caret?;

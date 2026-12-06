@@ -323,7 +323,9 @@ impl Ui {
         };
         // The dictation button first, so it keeps its place whatever the status line says; «×» while a hold runs.
         if let Some(t) = &target { foot.children.extend(self.questions.voice_buttons(&t.session, &VoiceTarget::Draft)); }
-        let mut line = text(panel_key().child_text("status"), status, rustam_style::Role::TextMuted.color(), 12.0, true);
+        let mut line = text(panel_key().child_text("status"), status.as_str(), rustam_style::Role::TextMuted.color(), 12.0, true);
+        // Its keys apart from its words (`hints`).
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut line.kind { spec.spans = super::hints::spans(&status, rustam_style::Role::TextMuted.color(), 12.0); }
         line.size.w = fill();
         foot.children.push(line);
         foot.children.push(button(insert_key(), &tr("Insert"), tr("Paste the draft into the session's input without Enter (Ctrl+Shift+Enter)").into_owned(), can, false));
@@ -947,7 +949,7 @@ mod tests {
         let name = r.ui.draft_target().unwrap().name;
         let words = all_words(&r);
         assert!(words.iter().any(|w| w == "Your draft goes here…"), "{words:?}");
-        assert!(words.iter().any(|w| w == "Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate"), "{words:?}");
+        assert!(words.iter().any(|w| w == "Ctrl+Enter = send · Ctrl+Shift+Enter = insert · hold Space to dictate"), "{words:?}");
         assert!(words.iter().all(|w| !w.contains(&name) && !w.contains("Hide") && !w.contains("Draft for") && !w.contains("Esc")), "{words:?}");
         assert!(r.ui.laid.get(panel_key().child_text("head")).is_none());
         assert_eq!(strip_words(&r), "✎|Draft||Ctrl+Shift+D|", "the strip: the sign, the word, nothing for an empty draft, the key");

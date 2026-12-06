@@ -81,6 +81,21 @@ pub fn text_button(key: Key, label: &str) -> Node {
     n.behave.tooltip = None;
     n
 }
+/// A worded button of the bar over the terminal («Questions», «Reports», «Chat», «Close», …): one size and one look for
+/// all of them, so they stand on one line, as tall, with the same room around their words (the owner's word of 6.12:
+/// «Close» was 13 pt with 10 px sides and stood apart from its neighbours at 12 pt with 8). Off-toggle fill; a button that
+/// opens something sets `toggle_fill(open)` over it.
+pub fn bar_chip(key: Key, label: &str) -> Node {
+    let mut n = icon_button(key, label);
+    n.size.w = AxisRule { rule: SizeRule::Content, min: None, max: None };
+    n.size.h = fixed(BAR_CHIP_H);
+    n.style.padding = rustam_tree::Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
+    n.style.fill = Some(toggle_fill(false));
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = rustam_style::Role::Text.color(); s.size = 12.0; } }
+    n
+}
+/// The height of a worded button of the bar (`bar_chip`).
+pub const BAR_CHIP_H: f32 = 22.0;
 /// The fill of a button that opens and closes something (the bar's «Questions» and «Reports»): on — the look of a chosen
 /// choice, as a pressed toggle (`dialog::choice`) — exactly while what it opens is shown; off, a text button's. A "new"
 /// mark of the button is its own (a dot, a count) and does not change this.
