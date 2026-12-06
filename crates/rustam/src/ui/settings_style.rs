@@ -5,8 +5,8 @@
 //! - which style is in force, its folder, its list and its problems: `style_owner.rs`. The page only shows them (`StyleView`,
 //!   made from the owner again at every rebuild, `Ui::sync_style_page`) and asks it: a choice is the page's pending one (`Ui::style_pick`)
 //!   and `Ui::set_style` is called by "Apply" (`Ui::apply_settings`); "New style…" is `rustam_style::create` and then the same choice;
-//! - the colours: the style's file. A colour the owner sets in the palette is written into `style.toml`
-//!   (`rustam_style::write_value`, one key) and NOWHERE else: the window takes the new colour by the same path as a
+//! - the colours: the style's file. A colour the owner sets in the palette is pending on the page (`Pending::colours`) and shown
+//!   on its swatch; "Apply" writes it into `style.toml` (`rustam_style::write_value`, one key) and NOWHERE else: the window takes the new colour by the same path as a
 //!   file edited by hand (the watch's event, `Ui::style_heard`). The palette's own state (`Palette`) is only the place the
 //!   pointer is at in the square and the strip, so a grey does not forget its hue;
 //! - the pictures of the square and the strip: drawn from a number in the image's source (`palette_source`, `picture`), so
@@ -294,6 +294,20 @@ impl Palette {
 }
 
 impl Page {
+    /// The colour of the `i`-th base colour as the page shows it, and whether it is worked out (`auto`): the pending one when one
+    /// was set in the palette (a reset one is the default, worked out), else the one of the style in force.
+    pub fn colour_shown(&self, i: usize, base: Base) -> (Color, bool) {
+        match self.pending.colours.iter().find(|(b, _)| *b == base) {
+            Some((_, Some([r, g, b]))) => (Color { r: *r, g: *g, b: *b, a: 255 }, false),
+            Some((_, None)) => (base.default(), true),
+            None => (self.style.colours.get(i).copied().unwrap_or_else(|| base.default()), self.style.auto.get(i).copied().unwrap_or(false)),
+        }
+    }
+    /// The palette set `base` to `value` (`None`: reset): it is pending, the file is not written (`Ui::apply_settings` does).
+    fn pend_colour(&mut self, base: Base, value: Option<[u8; 3]>) {
+        self.pending.colours.retain(|(b, _)| *b != base);
+        self.pending.colours.push((base, value));
+    }
     /// A key while the palette is open: it is the palette's alone. Esc closes it (a second Esc closes the page), Tab moves
     /// between the field and "Reset", Enter takes what the field says (or presses "Reset"), the rest is the field's.
     pub fn palette_key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, text: Option<&str>, cx: &mut Cx) -> Reaction {
@@ -349,8 +363,7 @@ pub fn content(page: &Page) -> Vec<Node> {
     }
     out.push(text(key.child_text("colours"), tr("Base colours"), Role::TextMuted.color(), 12.0, false));
     for (i, base) in Base::ALL.into_iter().enumerate() {
-        let colour = view.colours.get(i).copied().unwrap_or_else(|| base.default());
-        let auto = view.auto.get(i).copied().unwrap_or(false);
+        let (colour, auto) = page.colour_shown(i, base);
         out.push(swatch_row(i, base, colour, auto, focus(FOCUS_SWATCH + i), page.palette.as_ref().is_some_and(|p| p.base == base)));
     }
     out.push(super::dialog::wrapped_sized(key.child_text("more-note"), &tr("The other colours, the pictures, the font and the roundness are set in the file."), Role::TextMuted.color(), 12.0));
@@ -487,6 +500,8 @@ impl Ui {
     pub(super) fn style_pick(&mut self, id: String, cx: &mut Cx) {
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
         page.palette = None;
+        // the colours pending were set for the style chosen before: they go (they are not the new style's)
+        page.pending.colours.clear();
         page.pending.style = Some(super::style_owner::normal(&id));
         self.rebuild(cx);
     }
@@ -513,14 +528,15 @@ impl Ui {
         self.reopen_settings(cx);
         if let Some(id) = made && let Some(Dialog::Settings(page)) = self.dialog.as_mut() {
             page.pending.style = Some(id);
+            page.pending.colours.clear();
             self.rebuild(cx);
         }
     }
     fn palette_open(&mut self, i: usize, cx: &mut Cx) {
         let Some(base) = Base::ALL.get(i).copied() else { return };
-        let colour = rustam_style::current().base(base);
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
-        if !page.style.editable() { return; }
+        if !page.colours_editable() { return; }
+        let colour = page.colour_shown(i, base).0;
         page.palette = Some(Palette::new(base, colour));
         self.rebuild(cx);
     }
@@ -528,23 +544,23 @@ impl Ui {
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return false };
         page.palette.take().is_some()
     }
-    /// The colour of the open palette is written into the style's file, and nowhere else: the window takes it when the watch
-    /// hears the file (`style_heard`), as for a file edited by hand.
-    fn palette_write(&mut self, base: Base, value: Option<[u8; 3]>, cx: &mut Cx) {
+    /// "Apply" writes a pending colour of the palette into the style's file, and nowhere else: the window takes it when the
+    /// watch hears the file (`style_heard`), as for a file edited by hand.
+    pub(super) fn palette_write(&mut self, base: Base, value: Option<[u8; 3]>, cx: &mut Cx) {
         let file = self.style_folder().join("style.toml");
         let hex = value.map(hex_of);
         if let Err(why) = rustam_style::write_value(&file, base.section(), base.key(), hex.as_deref()) {
             self.toast_error(trf("Could not write the style: {0}", &[&why]), cx);
         }
     }
-    /// The pointer or a script sets the colour of the open palette.
+    /// The pointer or a script sets the colour of the open palette: it is pending (`Page::pend_colour`).
     fn palette_set(&mut self, rgb: [u8; 3], cx: &mut Cx) {
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
         let Some(palette) = page.palette.as_mut() else { return };
         palette.hsv = palette.hsv.typed(rgb);
         palette.show_hex();
         let base = palette.base;
-        self.palette_write(base, Some(rgb), cx);
+        page.pend_colour(base, Some(rgb));
         self.rebuild(cx);
     }
     /// Enter in the field: the colour it names, when it names one.
@@ -553,18 +569,18 @@ impl Ui {
         let Some(rgb) = page.palette.as_ref().and_then(Palette::typed) else { return };
         self.palette_set(rgb, cx);
     }
-    /// "Reset": the colour's line leaves the file, and the palette shows the colour it has without it.
+    /// "Reset": pending, the colour's line leaves the file on "Apply"; the palette shows the colour it has without it.
     fn palette_reset(&mut self, cx: &mut Cx) {
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
         let Some(palette) = page.palette.as_mut() else { return };
         let base = palette.base;
         palette.hsv = palette.hsv.typed(base.default().rgb());
         palette.show_hex();
-        self.palette_write(base, None, cx);
+        page.pend_colour(base, None);
         self.rebuild(cx);
     }
     /// The left button and the pointer on the square and the strip of the open palette: a press takes the part under it and
-    /// sets the colour, a move with it held sets the colour again, the release lets go. One write per pointer event.
+    /// sets the colour, a move with it held sets the colour again, the release lets go. Each sets the pending colour (`Page::pend_colour`).
     pub(super) fn palette_pointer(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         let Some(Dialog::Settings(page)) = self.dialog.as_ref() else { return false };
         let Some(palette) = page.palette.as_ref() else { return false };
@@ -592,7 +608,7 @@ impl Ui {
         palette.held = Some(part);
         palette.set_from_pointer(part, across, down);
         let (base, rgb) = (palette.base, palette.rgb());
-        self.palette_write(base, Some(rgb), cx);
+        page.pend_colour(base, Some(rgb));
         self.rebuild(cx);
         true
     }
@@ -832,9 +848,10 @@ mod tests {
         for base in Base::ALL { assert_eq!(meaning(base), base.meaning()); }
     }
 
-    /// The colour of the palette goes to the file only; the window takes it when the watch hears the file.
+    /// A colour set in the palette is the page's pending colour: its swatch shows it and the file is not written; "Apply" writes
+    /// the one key and the window takes it by the watch; choosing another style drops the pending colours.
     #[test]
-    fn a_colour_set_in_the_palette_is_written_to_the_file_and_the_window_takes_it_by_the_watch() {
+    fn a_colour_set_in_the_palette_waits_for_apply_and_the_window_takes_it_by_the_watch() {
         let (mut ui, mut cx, _dir) = page_rig("write", &[]);
         let event_loop = calloop::EventLoop::<Win>::try_new().unwrap();
         ui.style_attach(&event_loop.handle());
@@ -845,23 +862,43 @@ mod tests {
         let file = ui.places.paths.config.join("styles").join("mine").join("style.toml");
         let before = std::fs::read_to_string(&file).unwrap();
         assert!(before.contains("# A Rustam style.") && before.contains("# The accent: the chosen"));
+        let at = Base::ALL.iter().position(|b| *b == Base::Accent).unwrap();
+        let swatch = |ui: &Ui| {
+            let nodes = content(page(ui));
+            let row = find(&nodes, swatch_key(at)).expect("a swatch").clone();
+            (find(&row.children, swatch_key(at).child_text("chip")).unwrap().style.fill.as_ref().unwrap().normal, words(find(&row.children, swatch_key(at).child_text("value")).unwrap()), find(&row.children, swatch_key(at).child_text("auto")).is_some())
+        };
         ui.script_style_color("accent", "#336699", &mut cx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "the file is not written before Apply");
+        assert_eq!(accent(), Role::Accent.default(), "the window is not painted before Apply");
+        assert_eq!(swatch(&ui), (Color::parse("#336699").unwrap(), "#336699".to_owned(), false), "the swatch shows the pending colour");
+        assert!(page(&ui).is_pending());
+        assert!(!words(&palette_branch(ui.dialog.as_ref().unwrap()).unwrap()).contains("Apply"), "no second Apply on the screen");
+        ui.apply_settings(&mut cx);
         let after = std::fs::read_to_string(&file).unwrap();
         assert!(after.contains("accent = \"#336699\"") && after.contains("# The accent: the chosen") && after.contains("# A Rustam style."), "{after}");
+        assert!(!page(&ui).is_pending() && page(&ui).palette.is_none());
         assert_eq!(accent(), Role::Accent.default(), "nothing paints the colour but the file");
         ui.style_owner.pump();
         ui.style_heard(&mut cx);
         assert_eq!(accent(), Color::parse("#336699").unwrap());
-        // the built tree took it: the choice that is chosen is filled in the new colours of the page
-        assert_eq!(page(&ui).style.colours[Base::ALL.iter().position(|b| *b == Base::Accent).unwrap()], Color::parse("#336699").unwrap());
-        // "Reset": the key leaves the file, the colour is the default again after the watch
+        assert_eq!(page(&ui).style.colours[at], Color::parse("#336699").unwrap());
+        // "Reset": pending, the swatch shows the default; the key leaves the file on Apply
         ui.script_style_reset("accent", &mut cx);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("accent = \"#336699\""), "not written before Apply");
+        assert_eq!(swatch(&ui), (Role::Accent.default(), hex_of(Role::Accent.default().rgb()), true));
+        ui.apply_settings(&mut cx);
         assert!(!std::fs::read_to_string(&file).unwrap().contains("accent = \"#336699\""));
         ui.style_owner.pump();
         ui.style_heard(&mut cx);
         assert_eq!(accent(), Role::Accent.default());
         let end = std::fs::read_to_string(&file).unwrap();
         assert!(end.contains("# A Rustam style.") && end.contains("on_accent = \"#000000\" # The text over an accent fill"), "the other lines and their comments stay: {end}");
+        // choosing another style drops the colours pending for this one
+        ui.script_style_color("terminal.text", "#102030", &mut cx);
+        assert_eq!(page(&ui).pending.colours.len(), 1);
+        ui.style_pick("default".to_owned(), &mut cx);
+        assert!(page(&ui).pending.colours.is_empty() && page(&ui).palette.is_none(), "the colours went with the choice");
     }
 
     #[test]
@@ -872,21 +909,25 @@ mod tests {
         let Some(Dialog::Settings(p)) = ui.dialog.as_mut() else { panic!() };
         p.palette.as_mut().unwrap().hex.set_text("#102030");
         key_event(&mut ui, &mut cx, 0xff0d);
-        let file = std::fs::read_to_string(ui.places.paths.config.join("styles").join("rose").join("style.toml")).unwrap();
+        assert_eq!(page(&ui).pending.colours, [(Base::TerminalText, Some([0x10, 0x20, 0x30]))]);
+        let style_file = ui.places.paths.config.join("styles").join("rose").join("style.toml");
+        assert!(!std::fs::read_to_string(&style_file).unwrap().contains("#102030"), "not written before Apply");
+        ui.apply_settings(&mut cx);
+        let file = std::fs::read_to_string(&style_file).unwrap();
         assert!(file.contains("[terminal]") && file.contains("text = \"#102030\""), "{file}");
+        ui.script_style_palette("terminal.text", &mut cx);
         let Some(Dialog::Settings(p)) = ui.dialog.as_mut() else { panic!() };
         p.palette.as_mut().unwrap().hex.set_text("#12");
         key_event(&mut ui, &mut cx, 0xff0d);
-        let after = std::fs::read_to_string(ui.places.paths.config.join("styles").join("rose").join("style.toml")).unwrap();
-        assert_eq!(file, after, "nothing is written for a text that is no colour");
+        assert!(page(&ui).pending.colours.is_empty(), "nothing is taken for a text that is no colour");
     }
 
     #[test]
-    fn the_pointer_on_the_square_and_the_strip_writes_once_per_event_and_lets_go() {
+    fn the_pointer_on_the_square_and_the_strip_sets_the_pending_colour_and_lets_go() {
         let (mut ui, mut cx, _dir) = page_rig("pointer", &[("rose", ROSE)]);
         ui.set_style("rose", &mut cx);
         ui.script_style_palette("accent", &mut cx);
-        let file = ui.places.paths.config.join("styles").join("rose").join("style.toml");
+        let pending = |ui: &Ui| page(ui).pending.colours.clone();
         let square = ui.laid.get(square_key()).expect("the square is laid out").rect;
         let bar = ui.laid.get(bar_key()).expect("the strip is laid out").rect;
         assert!(square.w > 100 && bar.h > 8);
@@ -897,14 +938,14 @@ mod tests {
         let hue = { let Some(Dialog::Settings(p)) = &ui.dialog else { panic!() }; p.palette.as_ref().unwrap().hsv.h };
         let (x, y) = at(square.x + square.w - 1, square.y);
         ui.event(InputEvent::PointerMove { x, y }, &mut cx);
-        let want = hex_of(Hsv { h: hue, s: 1.0, v: 1.0 }.to_rgb());
-        assert!(std::fs::read_to_string(&file).unwrap().contains(&format!("accent = \"{want}\"")), "the corner of the square is the pure hue {want}");
+        let want = Hsv { h: hue, s: 1.0, v: 1.0 }.to_rgb();
+        assert_eq!(pending(&ui), [(Base::Accent, Some(want))], "the corner of the square is the pure hue {}", hex_of(want));
         ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut cx);
         // after the release a move changes nothing
-        let written = std::fs::read_to_string(&file).unwrap();
+        let written = pending(&ui);
         let (x, y) = at(square.x, square.y + square.h - 1);
         ui.event(InputEvent::PointerMove { x, y }, &mut cx);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+        assert_eq!(pending(&ui), written);
         // the strip: the left end is red at full colour, the middle is the other side of the wheel
         let (x, y) = at(bar.x + bar.w / 2, bar.y + bar.h / 2);
         ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut cx);
@@ -912,7 +953,7 @@ mod tests {
         let Some(Dialog::Settings(p)) = &ui.dialog else { panic!() };
         let palette = p.palette.as_ref().unwrap();
         assert!((palette.hsv.h - 180.0).abs() < 2.0, "{}", palette.hsv.h);
-        assert!(std::fs::read_to_string(&file).unwrap().contains(&format!("accent = \"{}\"", hex_of(palette.rgb()))));
+        assert_eq!(pending(&ui), [(Base::Accent, Some(palette.rgb()))]);
     }
 
     #[test]

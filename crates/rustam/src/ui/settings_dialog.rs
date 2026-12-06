@@ -27,6 +27,7 @@ use calloop::{LoopHandle, channel};
 use rustam_data::restore::{self, TrashEntry, TrashList, Restored};
 use rustam_data::store::sessions_fs;
 use rustam_data::write::{self, Access};
+use rustam_style::Base;
 use rustam_tree::{Key, Kind, Leaf, Node};
 use crate::wl::Win;
 use super::account::pipe;
@@ -236,6 +237,9 @@ pub struct Pending {
     /// The style chosen among the buttons of the group "Style" (an id; "" is the built-in look). Choosing a style drops the
     /// colours pending for the one before it.
     pub style: Option<String>,
+    /// The base colours set in the palette of the style the page shows: a colour, or `None` for "reset to the style's default".
+    /// One entry per colour, the last one set. They belong to the style chosen when they were set: choosing a style drops them.
+    pub colours: Vec<(Base, Option<[u8; 3]>)>,
 }
 
 /// The open window of settings.
@@ -295,7 +299,7 @@ impl Page {
     pub fn colours_editable(&self) -> bool { self.style.editable() && !self.style_pending() }
     /// Something was chosen or typed that "Apply" would give to the window.
     pub fn is_pending(&self) -> bool {
-        self.pending.language.is_some_and(|lang| lang != self.language) || self.style_pending()
+        self.pending.language.is_some_and(|lang| lang != self.language) || self.style_pending() || !self.pending.colours.is_empty()
             || self.prompts.texts() != [self.prompts_opened.clone(), self.memory_opened.clone()].concat()
     }
     /// What the memory field says of its text: why it is not a number (and what then stays), or `None`.
@@ -564,16 +568,18 @@ impl super::Ui {
         if matches!(self.dialog, Some(Dialog::Settings(_))) { self.language_pick(lang, cx); } else { self.set_language(lang, cx); }
     }
     /// "Apply" of the page (its button, Ctrl+Enter, the script's `settings-apply`): everything pending is given to the window
-    /// in this order: the style choice, the language, the memory, the prompts. Each step does what it did when it ran by
+    /// in this order: the style choice, the colours (each one key of `style.toml`; the window takes them by the file watch), the language, the memory, the prompts. Each step does what it did when it ran by
     /// itself and says its own failure by its own toast; the rest still applies. Afterwards nothing is pending and the page
     /// stays open, showing what is in force.
     pub(super) fn apply_settings(&mut self, cx: &mut crate::app::Cx) {
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
         if !page.is_pending() { return; }
         let pending = std::mem::take(&mut page.pending);
+        page.palette = None;
         let (prompts, memory) = page.prompts.split();
         let memory_opened = page.memory_opened.clone();
         if let Some(id) = pending.style { self.set_style(&id, cx); }
+        for (base, value) in pending.colours { self.palette_write(base, value, cx); }
         if let Some(lang) = pending.language { self.set_language(lang, cx); }
         self.keep_memory(memory, memory_opened, cx);
         self.keep_prompts(prompts, cx);
