@@ -397,9 +397,11 @@ Send	Надіслати
 Send all	Надіслати всі
 Send pastes the draft into «{0}» and presses Enter; Insert only pastes it	«Надіслати» вставить чернетку в «{0}» і натисне Enter; «Вставити» лише вставить її
 Send reference to current session	Надіслати посилання до поточної сесії
+Send the answer and your cards to the session (Ctrl+Enter)	Надіслати відповідь і картки в сесію (Ctrl+Enter)
 Send the answer to the session (Ctrl+Enter)	Надіслати відповідь у сесію (Ctrl+Enter)
 Send the answer to this question only	Надіслати відповідь лише на це питання
 Send the answers to all {0} questions of this set (Ctrl+Enter)	Надіслати відповіді на всі питання набору, усього {0} (Ctrl+Enter)
+Send the answers to all {0} questions of this set and your cards (Ctrl+Enter)	Надіслати відповіді на всі питання набору, усього {0}, і картки (Ctrl+Enter)
 Send to session	Надіслати до сесії
 Send your cards to the session as one message (Ctrl+Enter)	Надіслати картки в сесію одним повідомленням (Ctrl+Enter)
 Sending to «{0}»…	Надсилання в «{0}»…
