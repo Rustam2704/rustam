@@ -161,7 +161,7 @@ fn without_the_right_the_items_and_the_button_say_why_and_the_registry_is_not_ca
     let mut r = rig("m5-off");
     r.ui.registry = Gate::off("sample data");
     run(&mut r, "menu project 0");
-    let item = r.ui.menu.as_ref().unwrap().items[8].clone();
+    let item = r.ui.menu.as_ref().unwrap().items[9].clone();
     assert!(item.label == "Delete…" && item.act.is_none() && item.why.is_some());
     run(&mut r, "menu-close;menu session 0");
     let item = r.ui.menu.as_ref().unwrap().items[5].clone();

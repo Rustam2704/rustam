@@ -1001,8 +1001,10 @@ mod tests {
         assert!(ui.menu.is_some());
         finger(&mut ui, &mut cx, TouchPhase::Up, row1, 1600, t1 + ms(600));
         // an open menu stays open under a new finger's Down and its pressed look: a row clear of the menu
+        // (the menu of a project has ten items: the row under it is a copy of a pinned or recent one, `project_all_key`; the
+        // row above the menu is the first)
         let menu = ui.laid.get(crate::ui::menu::menu_key()).expect("the menu").rect;
-        let at = row_centre(&ui, row_under(&ui, (row1.0, f64::from(menu.bottom()) + 30.0)).expect("a row below the menu"));
+        let at = row_centre(&ui, row_under(&ui, (row1.0, f64::from(menu.y) - 70.0)).expect("a row above the menu"));
         let t2 = t1 + ms(1000);
         finger(&mut ui, &mut cx, TouchPhase::Down, at, 2000, t2);
         ui.timer(t2 + PRESS_SHOWN, &mut cx);

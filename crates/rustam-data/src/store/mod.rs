@@ -1023,7 +1023,7 @@ pub(crate) mod tests {
     #[test]
     fn a_folder_is_made_renamed_moved_and_deleted_and_the_file_has_it() {
         let (dir, mut store, [a, b, c]) = store_of_three("folders-life");
-        let work = store.create_folder("  Work ", &[a.clone()]).unwrap();
+        let work = store.create_folder("  Work ", std::slice::from_ref(&a)).unwrap();
         let play = store.create_folder("Play", &[]).unwrap();
         assert_eq!(store.folders().iter().map(|f| (f.name.as_str(), f.projects.len())).collect::<Vec<_>>(), [("Work", 1), ("Play", 0)], "trimmed, in the order made");
         assert!(store.create_folder("  ", &[]).is_err() && store.rename_folder(play, "").is_err(), "a name is needed");
@@ -1037,9 +1037,9 @@ pub(crate) mod tests {
         assert_eq!(store.folders().iter().map(|f| f.id).collect::<Vec<_>>(), [work, play], "past the end is the last place");
         store.set_in_folder(work, &[b.clone(), a.clone(), c.clone()], true).unwrap();
         assert_eq!(store.folders()[0].projects, vec![a.clone(), b.clone(), c.clone()], "a project already in stays once");
-        store.set_in_folder(work, &[b.clone()], false).unwrap();
+        store.set_in_folder(work, std::slice::from_ref(&b), false).unwrap();
         assert_eq!(store.folders()[0].projects, vec![a.clone(), c.clone()]);
-        assert!(store.set_in_folder(99, &[a.clone()], true).is_err() && store.rename_folder(99, "x").is_err() && store.delete_folder(99).is_err());
+        assert!(store.set_in_folder(99, std::slice::from_ref(&a), true).is_err() && store.rename_folder(99, "x").is_err() && store.delete_folder(99).is_err());
         store.delete_folder(work).unwrap();
         assert_eq!(store.projects().len(), 3, "the projects of a deleted folder stay");
         assert_eq!(registry::load(&dir.join("projects.json")).folders.iter().map(|f| f.id).collect::<Vec<_>>(), [play]);

@@ -1016,15 +1016,15 @@ mod tests {
         let mut r = rig("eight");
         let (x, y) = centre(&r, project_key(0));
         right_click(&mut r, x, y);
-        assert!(r.ui.menu.is_some() && rows(&r) == 9);
+        assert!(r.ui.menu.is_some() && rows(&r) == 10);
         assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))));
         let menu = r.ui.laid.get(menu_key()).unwrap();
         assert!(menu.overlay.is_some_and(|o| o.modal), "a branch of the tree over the root, not a window of its own");
         assert!(r.ui.laid.get(item_key(2)).is_some_and(|i| !i.behave.disabled), "Open folder works");
         assert!(r.ui.laid.get(item_key(0)).is_some_and(|i| i.behave.disabled), "Pin waits for the registry");
         let labels: Vec<_> = r.ui.menu.as_ref().unwrap().items.iter().map(|i| i.label).collect();
-        assert_eq!(labels, ["Pin", "Archive", "Open folder", "New project here…", "Copy path", "Copy reference", "Icon…", "Close all sessions", "Delete…"]);
-        assert!(r.ui.menu.as_ref().unwrap().items[8].danger);
+        assert_eq!(labels, ["Pin", "Archive", "Open folder", "New project here…", "Copy path", "Copy reference", "Icon…", "Add to folder ▸", "Close all sessions", "Delete…"]);
+        assert!(r.ui.menu.as_ref().unwrap().items[9].danger);
     }
     #[test]
     fn the_menu_has_the_size_the_item_rows_give_it() {
@@ -1247,7 +1247,7 @@ mod tests {
         assert_eq!(rows(&r), 11, "only the second menu is in the tree");
         let (x, y) = centre(&r, project_key(0));
         right_click(&mut r, x, y);
-        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 9);
+        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 10);
     }
     #[test]
     fn the_menu_goes_with_its_row() {
@@ -1350,7 +1350,7 @@ mod tests {
         assert!(parse_script("menu table 1").is_err() && parse_script("menu-item x").is_err());
         let mut r = rig("script");
         r.ui.run_script(ScriptAction::Menu(RowKind::Project, 0), &mut r.cx);
-        assert!(r.ui.menu.is_some() && rows(&r) == 9);
+        assert!(r.ui.menu.is_some() && rows(&r) == 10);
         r.ui.run_script(ScriptAction::MenuItem(4), &mut r.cx);
         assert!(r.ui.menu.is_none());
         assert_eq!(r.cx.take_copies().len(), 1);
@@ -1592,13 +1592,13 @@ mod tests {
     fn the_other_deletes_work_with_the_right_and_say_why_without_it() {
         let (mut r, calls) = conversations("delete-others", true, true);
         open_at(&mut r, project_key(0), 100, 100);
-        assert_eq!(r.ui.menu.as_ref().unwrap().items[8].act, Some(Act::Delete), "a project");
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[9].act, Some(Act::Delete), "a project");
         open_at(&mut r, session_key(1), 300, 200);
         assert_eq!(r.ui.menu.as_ref().unwrap().items[5].act, Some(Act::Delete), "an open session");
         r.ui.run_script(ScriptAction::MenuItem(5), &mut r.cx);
         assert!(r.ui.dialog.is_some() && calls.borrow().is_empty(), "the question first");
         let (mut r, _) = conversations("delete-others-off", true, false);
-        for (row, k) in [(project_key(0), 8), (session_key(1), 5)] {
+        for (row, k) in [(project_key(0), 9), (session_key(1), 5)] {
             open_at(&mut r, row, 100, 100);
             let item = r.ui.menu.as_ref().unwrap().items[k].clone();
             assert!(item.act.is_none() && item.why == Some(NO_DELETE));
