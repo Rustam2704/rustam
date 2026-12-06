@@ -1084,6 +1084,19 @@ mod tests {
         id
     }
     fn laid(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some() }
+    /// The drawn chevron under `chevron_key` and every text leaf under `control`, which must carry no triangle glyph.
+    fn chevron_and_texts(r: &Rig, control: Key, chevron_key: Key) -> (Option<super::super::icons::Chevron>, Vec<String>) {
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        fn texts(n: &Node, out: &mut Vec<String>) {
+            if let Kind::Leaf(Leaf::Text(spec)) = &n.kind { out.push(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+            for c in &n.children { texts(c, out); }
+        }
+        let kind = match find(&r.ui.root, chevron_key).map(|n| &n.kind) { Some(Kind::Leaf(Leaf::Image(spec))) => super::super::icons::Chevron::of(&spec.source), _ => None };
+        let mut out = Vec::new();
+        texts(find(&r.ui.root, control).expect("the control is in the tree"), &mut out);
+        assert!(out.iter().all(|t| !t.contains(['▸', '▾', '▴', '◂', '▼', '▶', '▲', '◀'])), "a triangle glyph in {out:?}");
+        (kind, out)
+    }
 
     /// The right button on a report's thumbnail opens the picture's menu (not the text's): "Copy image" puts the picture on
     /// the clipboard in its own type and as PNG (a JPEG made PNG) with a toast, "Copy path" its path. In the viewer the right
@@ -1334,6 +1347,45 @@ mod tests {
         click(&mut r, remove_key("s1", &new));
         assert_eq!(store::read_reports(&root, "s1").0.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), [old.as_str()], "its files went");
         assert!(laid(&r, report_key("s1", &old)) && !laid(&r, archive_key()), "the older one is the newest now");
+    }
+
+    /// A section's heading, «Archive (N)» and «From closed tabs (N)» each mark their fold with a drawn chevron: folded `>`,
+    /// open `v`; no text carries a glyph.
+    #[test]
+    fn the_folds_of_a_report_panel_show_a_drawn_chevron_and_no_glyph() {
+        use super::super::icons::Chevron;
+        let (mut r, root, _) = window("report-fold-chevron");
+        let mut model = r.ui.model.clone();
+        model.sessions.push(SessionRow { id: 9, name: "t9".into(), terminal: Some("s9".into()), claude: None, ..model.sessions[0].clone() });
+        r.ui.apply_model(model, &mut r.cx);
+        journal(&mut r, vec![("s9", Vec::new())]);
+        report_at(&mut r, &root, "s9", &input("From a shell"), SystemTime::now());
+        r.ui.report_links();
+        report(&mut r, &root, "s1", &input("Old"));
+        let new = report(&mut r, &root, "s1", &input("New"));
+        let mut model = r.ui.model.clone();
+        model.sessions.retain(|s| s.id != 9);
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.choose_session(4, &mut r.cx);
+        if !laid(&r, panel_key()) { assert_eq!(r.ui.report_click(button_key(), &mut r.cx), Some(true)); r.ui.rebuild(&mut r.cx); }
+        // The shell tab shows the folded band of the closed tab's report only; the newest report is of "s1".
+        let fold = |r: &mut Rig, control: Key, chevron: Key, label: &str| {
+            let (kind, texts) = chevron_and_texts(r, control, chevron);
+            assert_eq!((kind, texts), (Some(Chevron::Unfold), vec![label.to_owned()]), "{control:?} folded");
+            assert_eq!(r.ui.report_click(control, &mut r.cx), Some(true));
+            r.ui.rebuild(&mut r.cx);
+            let (kind, texts) = chevron_and_texts(r, control, chevron);
+            assert_eq!((kind, texts), (Some(Chevron::Down), vec![label.to_owned()]), "{control:?} open");
+        };
+        fold(&mut r, closed_key(), closed_key().child_text("chevron"), "From closed tabs (1)");
+        click(&mut r, session_key(1));
+        let heading = heading_key("s1", &new, 1);
+        let mark = heading.child_text("mark").child_text("chevron");
+        let (kind, _) = chevron_and_texts(&r, heading, mark);
+        assert_eq!(kind, Some(Chevron::Unfold), "a folded section: the chevron to the end");
+        click(&mut r, heading);
+        assert_eq!(chevron_and_texts(&r, heading, mark).0, Some(Chevron::Down), "open: the chevron down");
+        fold(&mut r, archive_key(), archive_key().child_text("chevron"), "Archive (1)");
     }
 
     #[test]
