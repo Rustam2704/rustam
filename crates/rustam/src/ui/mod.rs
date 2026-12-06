@@ -1176,10 +1176,13 @@ impl Ui {
         }
         let finger = self.by_finger();
         let (wheel_step, look, pane) = (&mut self.wheel_step, &self.settings.look, self.pane.as_ref().map(|open| &open.pane));
+        let was_hover = self.state.tree.hover;
         if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), finger, |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);
+            // The pointer coming onto an item that opens a list beside the menu opens it at once (not on a click's release).
+            if self.hover_opens_sub(was_hover) { self.rebuild(cx); }
             self.bars_pointer(&ev, cx);
             // A drag of a selection goes on when the wheel moved the text under the still pointer: the pointer's place is sent
             // again (as GTK's window does after a layout, `gdk_surface_request_motion`), and the drag's own step takes it (the

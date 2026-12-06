@@ -179,7 +179,7 @@ impl Ui {
         use crate::i18n::tr_key;
         let items = vec![item(tr_key("Cut"), Act::FieldCut, selected), item(tr_key("Copy"), Act::FieldCopy, selected), item(tr_key("Paste"), Act::FieldPaste, true),
             item(tr_key("Delete"), Act::FieldDelete, selected), item(tr_key("Select All"), Act::FieldSelectAll, any)];
-        self.show_menu(Menu { anchor: at, around: None, target: Target::Field, items, actions: false, sends: false, width: WIDTH, finger: false });
+        self.show_menu(Menu { anchor: at, around: None, target: Target::Field, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None });
         self.rebuild(cx);
     }
     /// The script's `field-menu`: the right button in the middle of the text of the search field (`None`) or of the dialog's

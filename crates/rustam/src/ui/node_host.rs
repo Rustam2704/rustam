@@ -115,6 +115,9 @@ pub(super) enum Picked {
     Changed(bool),
     /// An item of the menu was chosen: the menu has closed; the window runs the act on the target.
     Chosen(Act, Target),
+    /// The item at that place of the menu opens the list of that target beside the menu (`Item::sub`): the menu stays open;
+    /// the window opens the list (`Ui::open_sub`).
+    Sub(usize, Target),
 }
 
 impl Overlays<'_> {
@@ -139,18 +142,22 @@ impl Overlays<'_> {
     }
     /// A click on `key` when it is a key of the overlays (`None` otherwise): on the toast it closes it at once (painted
     /// after the menu, the toast takes the pointer over an open menu too); on an item of the open menu, the item is
-    /// chosen and the menu closes; a dimmed item does nothing, and when it knows why it says so in a toast (the menu
-    /// stays).
+    /// chosen and the menu closes; an item that opens a list beside the menu keeps the menu (`Picked::Sub`); a dimmed
+    /// item does nothing, and when it knows why it says so in a toast (the menu stays).
     pub(super) fn click(&mut self, key: Key, now: Instant) -> Option<Picked> {
         if key == toast::toast_key() { return Some(Picked::Changed(self.toasts.dismiss(now))); }
         let menu = self.menu.as_ref()?;
-        let item = menu::item_at(menu, key)?;
+        // An item of the list beside the menu is chosen for the list's own target; an item of the menu for the menu's.
+        let (item, by, target) = match (menu::sub_pos(menu, key), menu.sub.as_ref()) {
+            (Some(k), Some(sub)) => (&sub.items[k], None, sub.target),
+            _ => { let k = menu::item_pos(menu, key)?; (&menu.items[k], Some(k), menu.target) }
+        };
         let Some(act) = item.act else {
             let Some(why) = item.why else { return Some(Picked::Changed(false)) };
             self.toasts.push_with(tr_known(why).into_owned(), false, None, now);
             return Some(Picked::Changed(true));
         };
-        let target = menu.target;
+        if let (Some(opens), Some(k)) = (item.sub, by) { return Some(Picked::Sub(k, opens)); }
         *self.menu = None;
         Some(Picked::Chosen(act, target))
     }
@@ -472,7 +479,7 @@ mod tests {
         assert_eq!(o.click(Key::from_text("elsewhere"), t0), None);
         assert_eq!(o.click(menu::item_key(1), t0), Some(Picked::Chosen(Act::Term(MenuAct::Paste), Target::Terminal)));
         assert!(o.menu.is_none() && !o.dismiss(menu::menu_key()), "the chosen item closed the menu");
-        *o.menu = Some(Menu { anchor: Point { x: 0, y: 0 }, around: None, target: Target::Project(1), items: vec![menu::Item { label: "Delete…", act: None, danger: true, why: Some("Not now"), shown: None }], actions: false, sends: false, width: 220.0, finger: false });
+        *o.menu = Some(Menu { anchor: Point { x: 0, y: 0 }, around: None, target: Target::Project(1), items: vec![menu::Item { label: "Delete…", act: None, danger: true, why: Some("Not now"), shown: None, sub: None, tick: None }], actions: false, sends: false, width: 220.0, finger: false, sub: None });
         assert_eq!(o.click(menu::item_key(0), t0), Some(Picked::Changed(true)));
         assert!(o.menu.is_some() && o.toasts.current() == Some(("Not now", false)), "the reason is a toast and the menu stays");
         assert_eq!(o.click(toast::toast_key(), t0), Some(Picked::Changed(true)));
