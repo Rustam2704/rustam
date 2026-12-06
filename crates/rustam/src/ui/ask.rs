@@ -608,7 +608,9 @@ impl Questions {
                 if !question.images.is_empty() { node.children.push(super::gallery::strip(images_key(id, q), &question.images.iter().map(PathBuf::from).collect::<Vec<_>>(), gallery)); }
                 if let Some(details) = question.details.as_deref().filter(|d| !d.trim().is_empty()) {
                     let mut toggle = click_row(details_key(id, q));
-                    toggle.children.push(text(details_key(id, q).child_text("label"), if card.details { tr("▾ Details") } else { tr("▸ Details") }, rustam_style::Role::Accent.color(), 12.0, false));
+                    toggle.flex.align = Align::Center;
+                    toggle.children.push(super::widgets::fold_chevron(details_key(id, q).child_text("chevron"), card.details, 12.0, rustam_style::Role::Accent.color()));
+                    toggle.children.push(text(details_key(id, q).child_text("label"), tr("Details"), rustam_style::Role::Accent.color(), 12.0, false));
                     ring(&mut toggle, focus == Some(Spot::Details(k, q)));
                     node.children.push(toggle);
                     if card.details { node.children.push(wrapped(details_key(id, q).child_text("text"), details, rustam_style::Role::TextMuted.color(), 12.0)); }

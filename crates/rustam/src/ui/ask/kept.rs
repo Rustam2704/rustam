@@ -16,7 +16,7 @@ use chrono::{DateTime, Local};
 use rustam_data::ask::{self as store, Answer, End, Fate, Origin, Question};
 use rustam_tree::{Align, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Node, ScrollAxis, ScrollSpec};
 use super::super::Ui;
-use super::super::widgets::{fill, fixed, icon_button, panel, text};
+use super::super::widgets::{fill, fixed, fold_chevron, icon_button, panel, text};
 use super::{CARD_PAD, PAD, SET_GAP, SIZE, big_button, button, close_key, plain_fill, scroll_key, wrapped};
 use crate::i18n::{tr, trf};
 
@@ -129,7 +129,8 @@ impl Ui {
             band.style.radius = 4.0;
             band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold the questions answered") } else { tr("Show the questions answered and dismissed, with your answers") }.into_owned()), ..Behave::default() };
-            band.children.push(text(band_key().child_text("label"), trf("{0} History ({1})", &[&if open { "▾" } else { "▸" }, &over.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
+            band.children.push(fold_chevron(band_key().child_text("chevron"), open, 12.0, rustam_style::Role::TextMuted.color()));
+            band.children.push(text(band_key().child_text("label"), trf("History ({0})", &[&over.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
             content.children.push(band);
             if open { for item in &over { content.children.push(self.kept_set(item)); } }
         }

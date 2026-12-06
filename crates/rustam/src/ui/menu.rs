@@ -481,9 +481,7 @@ fn item_node(k: usize, it: &Item, (width, row): (f32, f32), list: List) -> Node 
     n.children.push(text(key.child_text("label"), shown, color, 13.0, true));
     // An item that opens a list beside the menu ends in the chevron of the column's fold toggle, in its text's colour.
     if it.sub.is_some() {
-        let mut chevron = Node::new(key.child_text("chevron"), Kind::Leaf(Leaf::Image(ImageSpec { source: Chevron::Unfold.source(), tint: Some(color), round: false })));
-        chevron.size.w = fixed(CHEVRON); chevron.size.h = fixed(CHEVRON);
-        n.children.push(chevron);
+        n.children.push(super::widgets::chevron(key.child_text("chevron"), Chevron::Unfold, CHEVRON, color));
     }
     if it.act.is_some() { return n; }
     // Dimmed to the eye as the old hub's insensitive popover button is (libadwaita's `filter: opacity(50%)`; a red Delete

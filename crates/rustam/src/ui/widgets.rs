@@ -24,6 +24,18 @@ pub fn text(key: Key, value: impl Into<String>, color: Color, size: f32, ellipsi
     if ellipsis { n.size.w = fill(); }
     n
 }
+/// A drawn chevron of `kind`, `size` logical px square, in `color`: the sign of a list that folds, unfolds or opens,
+/// drawn beside its words in place of a triangle of the font. Put into a row that centres its children, it stands on the
+/// line of the words.
+pub fn chevron(key: Key, kind: super::icons::Chevron, size: f32, color: Color) -> Node {
+    let mut n = Node::new(key, Kind::Leaf(Leaf::Image(ImageSpec { source: kind.source(), tint: Some(color), round: false })));
+    n.size.w = fixed(size); n.size.h = fixed(size);
+    n
+}
+/// The chevron of a fold: `Down` while it is open, `Unfold` (`>`) while it is folded.
+pub fn fold_chevron(key: Key, open: bool, size: f32, color: Color) -> Node {
+    chevron(key, if open { super::icons::Chevron::Down } else { super::icons::Chevron::Unfold }, size, color)
+}
 pub fn panel(key: Key, width: Option<f32>, children: Vec<Node>) -> Node {
     let mut n = Node::new(key, Kind::Col);
     n.size.w = width.map_or_else(fill, fixed);

@@ -632,9 +632,6 @@ worker panicked	рабочий поток аварийно завершился
 your messages	ваши сообщения
 {0}: no such key	{0}: нет такого ключа
 {0}: {1}	{0}: {1}
-{0} Archive ({1})	{0} Архив ({1})
-{0} Delegate runs ({1})	{0} Запуски делегатов ({1})
-{0} From closed tabs ({1})	{0} Из закрытых вкладок ({1})
 {0} asks permission	{0} просит разрешения
 {0} asks permission: {1}	{0} просит разрешения: {1}
 {0} not deleted: {1}	Не удалено ({0}): {1}
@@ -675,10 +672,6 @@ your messages	ваши сообщения
 …{0} more	…ещё {0}
 ↓ 1 new message	↓ 1 новое сообщение
 ↓ {0} new messages	↓ Новых сообщений: {0}
-▴ Show less	▴ Показать меньше
-▸ Details	▸ Подробности
-▾ Details	▾ Подробности
-▾ Show all ({0} more characters)	▾ Показать всё (ещё символов: {0})
 Base colours	Основные цвета
 Could not create the style: {0}	Не удалось создать стиль: {0}
 Could not write the style: {0}	Не удалось записать стиль: {0}
@@ -715,7 +708,6 @@ Show the questions of this conversation	Показать вопросы этог
 No questions in this conversation.	В этом разговоре нет вопросов.
 Fold the questions answered	Свернуть отвеченные вопросы
 Show the questions answered and dismissed, with your answers	Показать отвеченные и отклонённые вопросы с вашими ответами
-{0} History ({1})	{0} История ({1})
 Sent	Отправлено
 Sent {0}	Отправлено {0}
 Dismissed	Отклонено
@@ -737,3 +729,8 @@ Waiting for you: {0}	Ждут ответа: {0}
 At work: {0}	В работе: {0}
 Finished: {0}	Закончили: {0}
 Idle: {0}	Простаивают: {0}
+Show less	Показать меньше
+Show all ({0} more characters)	Показать всё (ещё символов: {0})
+Archive ({0})	Архив ({0})
+From closed tabs ({0})	Из закрытых вкладок ({0})
+History ({0})	История ({0})

@@ -35,7 +35,8 @@ use super::markdown::{self, Doc};
 use super::read_select::{CopyOf, Join, ReadSelect};
 use super::report::Right;
 use super::text::{MeasureCache, TextMeasure};
-use super::widgets::{fill, fixed, icon_button, panel, text};
+use super::icons::Chevron;
+use super::widgets::{fill, fixed, chevron, icon_button, panel, text};
 use crate::app::Cx;
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
@@ -656,7 +657,9 @@ impl Chat {
             more.style.padding = Edges { left: 4.0, top: 0.0, right: 6.0, bottom: 0.0 };
             more.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             more.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
-            let label = if unfolded { tr("▴ Show less").into_owned() } else { trf("▾ Show all ({0} more characters)", &[&hidden]) };
+            let label = if unfolded { tr("Show less").into_owned() } else { trf("Show all ({0} more characters)", &[&hidden]) };
+            more.flex.gap = 4.0;
+            more.children.push(chevron(more_key(card.id).child_text("chevron"), if unfolded { Chevron::Up } else { Chevron::Down }, 12.0, rustam_style::Role::Accent.color()));
             more.children.push(text(more_key(card.id).child_text("label"), label, rustam_style::Role::Accent.color(), 12.0, false));
             n.children.push(more);
         }

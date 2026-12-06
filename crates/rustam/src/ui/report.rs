@@ -27,7 +27,7 @@ use super::gallery::Gallery;
 use super::read_select::{Join, ReadSelect};
 use crate::app::Board;
 use crate::wl::input::InputEvent;
-use super::widgets::{fill, fixed, icon_button, panel, text};
+use super::widgets::{fill, fixed, fold_chevron, icon_button, panel, text};
 use crate::app::Cx;
 use crate::i18n::{tr, tr_key, trf};
 use crate::wl::Win;
@@ -267,6 +267,15 @@ pub(super) fn pieces(line: &str) -> Vec<Piece> {
 }
 
 /// A plain text that wraps to the width of its column.
+/// The chevron of a heading that folds, in the place of the heading's first line: a cell as high as one line of text of
+/// `size` (a line is about 1.3 times the size) with the chevron in its middle, so a heading that wraps keeps it at the top.
+fn line_mark(key: Key, open: bool, size: f32) -> Node {
+    let mut cell = Node::new(key, Kind::Row);
+    cell.size.w = fixed(size); cell.size.h = fixed((size * 1.3).round());
+    cell.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+    cell.children.push(fold_chevron(key.child_text("chevron"), open, size, rustam_style::Role::Accent.color()));
+    cell
+}
 fn wrapped(key: Key, value: impl Into<String>, color: rustam_tree::Color, size: f32, bold: bool) -> Node {
     let mut n = text(key, value, color, size, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut n.kind {
@@ -384,9 +393,7 @@ impl Reports {
         head.style.radius = 4.0;
         head.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
         head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold") } else { tr("Unfold") }.into_owned()), ..Behave::default() };
-        let mut mark = text(heading_key(key_session, id, s).child_text("mark"), if open { "▾" } else { "▸" }, rustam_style::Role::Accent.color(), 13.0, false);
-        mark.size.w = fixed(12.0);
-        head.children.push(mark);
+        head.children.push(line_mark(heading_key(key_session, id, s).child_text("mark"), open, SIZE));
         head.children.push(self.select.text(wrapped(heading_key(key_session, id, s).child_text("text"), section.heading.as_str(), rustam_style::Role::Text.color(), SIZE, true), Join::Line));
         node.children.push(head);
         if !open { return node; }
@@ -431,9 +438,7 @@ impl Reports {
             title.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if unfolded { tr("Fold") } else { tr("Unfold") }.into_owned()), ..Behave::default() };
             title.style.radius = 4.0;
             title.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
-            let mut mark = text(title_key(key_session, id).child_text("mark"), if unfolded { "▾" } else { "▸" }, rustam_style::Role::Accent.color(), 14.0, false);
-            mark.size.w = fixed(12.0);
-            title.children.push(mark);
+            title.children.push(line_mark(title_key(key_session, id).child_text("mark"), unfolded, 14.0));
         }
         title.children.push(self.select.text(wrapped(title_key(key_session, id).child_text("text"), report.input.title.as_str(), rustam_style::Role::Accent.color(), 14.0, true), Join::Line));
         let mut remove = icon_button(remove_key(key_session, id), "×");
@@ -478,7 +483,8 @@ impl Reports {
                     band.style.radius = 4.0;
                     band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
                     band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold the older reports") } else { tr("Show the older reports") }.into_owned()), ..Behave::default() };
-                    band.children.push(text(archive_key().child_text("label"), trf("{0} Archive ({1})", &[&if open { "▾" } else { "▸" }, &older.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
+                    band.children.push(fold_chevron(archive_key().child_text("chevron"), open, 12.0, rustam_style::Role::TextMuted.color()));
+                    band.children.push(text(archive_key().child_text("label"), trf("Archive ({0})", &[&older.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
                     content.children.push(band);
                     if open { for report in older.iter().rev() { content.children.push(self.card(session, report, gallery)); } }
                 }
@@ -495,7 +501,8 @@ impl Reports {
             band.style.radius = 4.0;
             band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
             band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { tr("Fold the reports of closed tabs") } else { tr("Show the reports of this project's closed tabs") }.into_owned()), ..Behave::default() };
-            band.children.push(text(closed_key().child_text("label"), trf("{0} From closed tabs ({1})", &[&if open { "▾" } else { "▸" }, &closed.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
+            band.children.push(fold_chevron(closed_key().child_text("chevron"), open, 12.0, rustam_style::Role::TextMuted.color()));
+            band.children.push(text(closed_key().child_text("label"), trf("From closed tabs ({0})", &[&closed.len()]), rustam_style::Role::TextMuted.color(), 12.0, true));
             content.children.push(band);
             if open { for report in closed { content.children.push(self.card(&report.session, report, gallery)); } }
         }
