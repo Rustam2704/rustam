@@ -38,6 +38,11 @@ pub enum Act {
     Close, ContinueNew, Rename, MoveTo,
     Resume, Read, Fork, SendReference, ShowLocation,
     Attach, StopJob, Delete,
+    /// "Add to folder ▸" of a project's menu opens the list of folders (`Target::ProjectFolders`); an item of that list puts
+    /// the project into the folder (or takes it out); "New folder…" asks a name (`folders.rs`).
+    AddToFolder, InFolder(u64), NewFolder,
+    /// The items of the menu of a folder's tab (`Target::Folder`).
+    RenameFolder, FolderLeft, FolderRight, DeleteFolder,
     /// "Close all sessions" of a project: every tab of the project in this window closes as its own Close does.
     CloseAll,
     /// The items of the menu of the ticked rows (`Target::Marked`, `multisel.rs`): close the open ones among them, delete them.
@@ -68,6 +73,12 @@ pub enum Act {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window,
+    /// The tab of a folder of projects (`folders.rs`): rename, move, delete.
+    Folder(u64),
+    /// The tab "All" and the strip beside the tabs: a new folder.
+    Folders,
+    /// The list "Add to folder ▸" of the project: its folders, ticked where it is in them, and "New folder…".
+    ProjectFolders(u64),
     /// The menu of the terminal node shown in the work area (right button, long touch); its target text is the node's.
     Terminal,
     /// The menu of the text of the conversation the reader shows (right button on it): Copy, Select All.
@@ -201,13 +212,14 @@ fn project_items(p: &ProjectRow, rights: Rights, unreadable: bool, tabs: bool) -
         item(tr_key("Copy path"), Act::CopyPath, known),
         item(tr_key("Copy reference"), Act::CopyReference, known),
         writer(tr_key("Icon…"), Act::Icon, writable && known),
+        writer(tr_key("Add to folder ▸"), Act::AddToFolder, writable && known),
         item(tr_key("Close all sessions"), Act::CloseAll, tabs),
         delete_item(known, rights),
     ]
 }
 /// An item that writes the registry: it works when `works`; dimmed because the registry file cannot be read, it says
 /// so when clicked.
-fn registry_item(label: &'static str, act: Act, works: bool, writable: bool, unreadable: bool) -> Item {
+pub(super) fn registry_item(label: &'static str, act: Act, works: bool, writable: bool, unreadable: bool) -> Item {
     Item { why: (!writable && unreadable).then_some(super::registry::UNREADABLE_OFF), ..item(label, act, works) }
 }
 /// "Rename…": the name goes to the registry. Always offered (the old hub's), except while the registry file cannot be
@@ -261,6 +273,9 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
         Target::Background(id) => model.background.iter().find(|b| b.id == id).map(background_items),
         // Made by its owner from the window's state (`header_items`), not from the model.
         Target::Window => None,
+        Target::Folder(id) => super::folders::tab_items(model, id, rights.write, model.registry_unreadable.is_some()),
+        Target::Folders => Some(super::folders::all_items(rights.write, model.registry_unreadable.is_some())),
+        Target::ProjectFolders(id) => super::folders::project_items(model, id, rights.write, model.registry_unreadable.is_some()),
         // Made by the node from what is under the pointer and its selection when the menu is asked for (`open_term_menu`).
         Target::Terminal => None,
         // Made by the reader from its selection when the menu is asked for (`open_reader_menu`).
@@ -286,6 +301,7 @@ pub fn actions_of(model: &Model, row: u64, rights: Rights) -> Option<Vec<Item>> 
 /// The row a key of the tree is, when it has a menu.
 fn target_of(model: &Model, key: Key) -> Option<Target> {
     super::view::project_of_key(model, key).map(|(id, _)| Target::Project(id))
+        .or_else(|| super::folders::menu_target(model, key))
         .or_else(|| model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| Target::Session(s.id)))
         .or_else(|| model.background.iter().find(|b| background_key(b.id) == key).map(|b| Target::Background(b.id)))
 }
@@ -654,6 +670,13 @@ impl Ui {
                 }
             }
             (Act::NewProjectHere, Target::Project(id)) => { self.open_new_project_here(id, cx); }
+            (Act::AddToFolder, Target::Project(id)) => self.open_folder_menu(id, from),
+            (Act::InFolder(folder), Target::ProjectFolders(id)) => { self.toggle_in_folder(folder, id, cx); }
+            (Act::NewFolder, Target::ProjectFolders(id)) => self.ask_new_folder(Some(id), cx),
+            (Act::NewFolder, Target::Folders) => self.ask_new_folder(None, cx),
+            (Act::RenameFolder, Target::Folder(id)) => self.ask_rename_folder(id, cx),
+            (Act::FolderLeft | Act::FolderRight, Target::Folder(id)) => { self.move_folder(id, act == Act::FolderLeft, cx); }
+            (Act::DeleteFolder, Target::Folder(id)) => { self.delete_folder(id, cx); }
             (Act::Icon, Target::Project(id)) => { self.icon_open(id, from, cx); }
             (Act::CopyReference, Target::Project(_) | Target::Session(_)) => self.copy_reference(target, cx),
             (Act::SendReference, Target::Session(_)) => self.send_reference(target, cx),

@@ -46,6 +46,17 @@ pub trait Sink {
     /// Put the pinned project at `to_index` among the shown pinned projects.
     fn move_pinned(&mut self, project: &Path, to_index: usize) -> io::Result<()>;
     fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()>;
+    /// The calls of the owner's folders of projects (`folders.rs`). A test's registry that does not look at folders takes
+    /// them as done.
+    /// A new folder at the end of the tabs, holding `projects`; its id.
+    fn create_folder(&mut self, _name: &str, _projects: &[PathBuf]) -> io::Result<u64> { Ok(0) }
+    fn rename_folder(&mut self, _id: u64, _name: &str) -> io::Result<()> { Ok(()) }
+    /// The folder goes, its projects stay.
+    fn delete_folder(&mut self, _id: u64) -> io::Result<()> { Ok(()) }
+    /// The folder's tab goes to `to_index` among the tabs.
+    fn move_folder(&mut self, _id: u64, _to_index: usize) -> io::Result<()> { Ok(()) }
+    /// `projects` go into the folder (`value`) or out of it.
+    fn set_in_folder(&mut self, _id: u64, _projects: &[PathBuf], _value: bool) -> io::Result<()> { Ok(()) }
     /// Move the transcript of the conversation `id` to the hub's trash; the registry itself re-checks the right. `bg`: the
     /// background jobs alive now, as the window knows them (the store refuses a conversation one of them holds).
     fn delete_session(&mut self, id: &str, closed: bool, bg: &[BgSession]) -> io::Result<PathBuf>;
@@ -99,6 +110,11 @@ impl Sink for Registry {
     fn set_summary(&mut self, project: &Path, value: String) -> io::Result<()> { Registry::set_summary(self, project, value) }
     fn move_pinned(&mut self, project: &Path, to_index: usize) -> io::Result<()> { Registry::move_pinned(self, project, to_index) }
     fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()> { Registry::set_session_name(self, id, name) }
+    fn create_folder(&mut self, name: &str, projects: &[PathBuf]) -> io::Result<u64> { Registry::create_folder(self, name, projects) }
+    fn rename_folder(&mut self, id: u64, name: &str) -> io::Result<()> { Registry::rename_folder(self, id, name) }
+    fn delete_folder(&mut self, id: u64) -> io::Result<()> { Registry::delete_folder(self, id) }
+    fn move_folder(&mut self, id: u64, to_index: usize) -> io::Result<()> { Registry::move_folder(self, id, to_index) }
+    fn set_in_folder(&mut self, id: u64, projects: &[PathBuf], value: bool) -> io::Result<()> { Registry::set_in_folder(self, id, projects, value) }
     fn delete_session(&mut self, id: &str, closed: bool, bg: &[BgSession]) -> io::Result<PathBuf> { Registry::delete_session(self, id, closed, bg) }
     fn project_delete_blocker(&mut self, project: &Path, bg: &[BgSession]) -> Option<String> { Registry::project_delete_blocker(self, project, bg) }
     fn delete_project(&mut self, project: &Path, bg: &[BgSession]) -> io::Result<usize> { Registry::delete_project(self, project, bg) }

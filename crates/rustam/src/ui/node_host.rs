@@ -258,7 +258,11 @@ pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, s
         }
         InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
             let wheel = std::cell::RefCell::new(wheel);
-            tree.wheel_with(laid, device_point(x, y, scale120), |scroll, _| (wheel.borrow_mut())(scroll, (horizontal_steps, vertical_steps), (horizontal_pixels, vertical_pixels)))
+            tree.wheel_with(laid, device_point(x, y, scale120), |scroll, _| {
+                let (dx, dy) = (wheel.borrow_mut())(scroll, (horizontal_steps, vertical_steps), (horizontal_pixels, vertical_pixels));
+                // A scroll that only goes sideways (the strip of folder tabs) takes the wheel's up and down as its own sideways.
+                if laid.get(scroll).and_then(|i| i.scroll_spec).is_some_and(|s| s.axis == rustam_tree::ScrollAxis::Horizontal) { (dx + dy, 0) } else { (dx, dy) }
+            })
         }
         _ => return None,
     })

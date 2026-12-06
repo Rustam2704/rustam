@@ -1,6 +1,6 @@
 use rustam_tree::{Align, Behave, Edges, Fills, Flex, ImageSpec, Justify, Key, Kind, Leaf, Node, Offset, ScrollAxis, ScrollSpec, SizePx, TermSpec, TreeState};
 use super::bar::{self, Bars};
-use super::model::{Card, Model, SessionRow, Status, split_sections};
+use super::model::{Card, Model, SessionRow, Status};
 use super::data::stable_id;
 use crate::i18n::{tr, trf};
 use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
@@ -20,7 +20,7 @@ pub fn project_of_key(model: &Model, key: Key) -> Option<(u64, bool)> {
 /// The key of the row of project `id` the window marks as chosen: the owner's pick between its two rows
 /// (`ViewState::project_in_all`) when it has two, else its one row.
 pub fn chosen_project_key(model: &Model, state: &ViewState, id: u64) -> Key {
-    let two = model.projects.iter().find(|p| p.id == id).is_some_and(|p| !p.archived && split_sections(&model.projects)[..2].iter().flatten().any(|&i| model.projects[i].id == id));
+    let two = model.projects.iter().find(|p| p.id == id).is_some_and(|p| !p.archived && super::folders::shown_sections(model, state)[..2].iter().flatten().any(|&i| model.projects[i].id == id));
     if two && state.project_in_all { project_all_key(id) } else { project_key(id) }
 }
 pub fn session_key(id: u64) -> Key { Key::from_text("session-row").child_number(id) }
@@ -114,6 +114,14 @@ pub struct ViewState {
     /// The open draft panel's height in device pixels, 0 while it is closed: the columns end above it (`body_h`). Its owner
     /// is `draft.rs`, which sets it before every layout (`Ui::draft_prepare`).
     pub draft_h: i32,
+    /// The folder of projects whose tab the project column shows (`folders.rs`); none: "All". A folder the model does not
+    /// have (deleted, in another window) shows as "All" and is let go by `Ui::folder_follows_model`.
+    pub folder: Option<u64>,
+    /// The strip of folder tabs brings the chosen tab into view at the next layout (`Ui::folder_reveal`): set by whatever
+    /// moves the choice or the tabs, not kept, so the owner's own scrolling of the strip stays.
+    pub folder_reveal: bool,
+    /// The width of the strip as the last layout had it: a strip that is narrower or wider brings the chosen tab into view.
+    pub folder_strip_w: i32,
 }
 /// The nodes and the scale the window's least widths were last measured from (`ViewState::measured`).
 #[derive(Default)]
@@ -141,7 +149,7 @@ impl Room {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, marks: Default::default(), collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, open_folded: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, bar_icons: 0.0, bar_ladder: Default::default(), columns_over: false, bar_more: false, column_least: [0.0; 2], kept_open: None, measured: Measured::default(), draft_h: 0 } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, marks: Default::default(), collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, open_folded: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, bar_icons: 0.0, bar_ladder: Default::default(), columns_over: false, bar_more: false, column_least: [0.0; 2], kept_open: None, measured: Measured::default(), draft_h: 0, folder: None, folder_reveal: false, folder_strip_w: 0 } }
 }
 impl ViewState {
     /// The height the columns have: the window's less the notice lane over them.
@@ -327,7 +335,8 @@ pub const ARCHIVED_H: f32 = 28.0;
 fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane, rail: bool) -> Vec<(f32, Node)> {
     use super::icons::Section;
     let mut out = Vec::new();
-    let sections = split_sections(&model.projects);
+    // Of the folder the owner chose, when one is (`folders.rs`); the sections and their order are the same.
+    let sections = super::folders::shown_sections(model, state);
     let chosen = chosen_project_key(model, state, state.selected_project);
     for (section, rows) in sections.iter().enumerate() {
         if rows.is_empty() || (rail && section == 3) { continue; }
@@ -865,7 +874,11 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     project_head.size.w = fill(); project_head.size.h = fixed(TOP_H);
     project_head.children.push(project_top);
     let mut project_children = vec![project_head];
-    let head = TOP_H;
+    // The owner's folders of projects: a strip of tabs under the head (`folders.rs`). The rail keeps the strip's place
+    // empty, so no row moves when the column folds.
+    let folders = super::folders::head(model, state, projects_folded, chrome.search_rows.is_some());
+    let head = TOP_H + if folders.is_some() { super::folders::STRIP_H } else { 0.0 };
+    project_children.extend(folders);
     let note = [model.note.as_deref(), state.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
     // The note lies under the list, above the account bar: the list starts under the head in both views, so a note that
     // only the full column has moves no row when the column folds.

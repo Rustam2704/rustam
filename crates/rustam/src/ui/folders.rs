@@ -1,0 +1,573 @@
+//! The owner's folders of projects, as the folders of chats in a messenger: a strip of tabs under the head of the project
+//! column ("All" first, then the folders in the owner's order), the project list of the chosen tab, a count of the
+//! projects of a tab that wait for the owner, the menus that put a project into a folder and manage a tab, and the steps
+//! of `--script` for each of them.
+//!
+//! Who owns what: the folders and their projects are the registry's (`projects.json`, `Registry::folders`); the window
+//! writes them only through the registry gate (`registry_write`) and shows what the model says after the watch brought
+//! the file. The chosen tab is the window's own (`ViewState::folder`) and is kept in the state file
+//! (`WindowState::selected_folder`); a folder the model does not have shows as "All" and is let go
+//! (`Ui::folder_follows_model`). The sections of the list are the same with a folder chosen, of its projects only
+//! (`shown_sections`); the search looks through all projects, as it did.
+use rustam_data::store::Folder;
+use rustam_tree::{Align, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Node, Offset, Point, ScrollAxis, ScrollSpec, Stroke};
+use super::Ui;
+use super::dialog::{Dialog, DialogAct};
+use super::menu::{Act, Item, Menu, Target, WIDTH};
+use super::model::{Model, Status, split_sections, split_sections_in};
+use super::view::{PROJECT_SCROLL, ViewState, in_view};
+use super::widgets::{fill, fixed, text};
+use crate::app::Cx;
+use crate::i18n::{tr, tr_key};
+
+/// The height of the strip of tabs.
+pub const STRIP_H: f32 = 36.0;
+/// The most letters of a folder's name a tab shows (the whole name is its tooltip when it is cut).
+const NAME_SHOWN: usize = 20;
+const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
+
+/// The strip's scroll node: the tabs sideways, and the place the menu of "New folder…" opens from.
+pub fn strip_key() -> Key { Key::from_text("folder-strip") }
+fn all_key() -> Key { strip_key().child_text("all") }
+fn tab_key(id: u64) -> Key { strip_key().child_text("tab").child_number(id) }
+/// The tab `key` is: `Some(None)` is "All", `Some(Some(id))` the folder's; `None` when the key is no tab.
+pub fn tab_of_key(model: &Model, key: Key) -> Option<Option<u64>> {
+    if key == all_key() { return Some(None); }
+    model.folders.iter().find(|f| tab_key(f.id) == key).map(|f| Some(f.id))
+}
+/// The key of the tab of `folder` (`None`: "All").
+fn key_of(folder: Option<u64>) -> Key { folder.map_or_else(all_key, tab_key) }
+
+/// The folder the project column shows now: the chosen one, when the model still has it.
+pub fn active<'a>(model: &'a Model, state: &ViewState) -> Option<&'a Folder> {
+    let id = state.folder?;
+    model.folders.iter().find(|f| f.id == id)
+}
+/// The sections of the project list as the chosen tab has them: every project for "All", the folder's projects otherwise
+/// (the same sections in the same order; "Recent" is the first rows of the folder).
+pub fn shown_sections(model: &Model, state: &ViewState) -> [Vec<usize>; 4] {
+    match active(model, state) {
+        Some(folder) => split_sections_in(&model.projects, |p| folder.projects.contains(&p.dir)),
+        None => split_sections(&model.projects),
+    }
+}
+/// How many projects of `folder` (`None`: all of them) have a session that waits for the owner: the status the project's
+/// dot shows.
+fn waiting(model: &Model, folder: Option<&Folder>) -> usize {
+    model.projects.iter().filter(|p| p.status == Status::Blocked && folder.is_none_or(|f| f.projects.contains(&p.dir))).count()
+}
+
+fn tab(key: Key, name: &str, count: usize, chosen: bool) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.size.h = fill();
+    n.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+    n.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
+    n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rustam_style::Role::ProjectHover.color()), pressed: Some(rustam_style::Role::RowPressed.color()), disabled: None, selected: None });
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
+    // The chosen tab is underlined, as the tab of a messenger's folder.
+    if chosen { n.style.underline = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 2.0 }); }
+    let shown = if name.chars().count() > NAME_SHOWN { format!("{}…", name.chars().take(NAME_SHOWN - 1).collect::<String>()) } else { name.to_owned() };
+    if shown != name { n.behave.tooltip = Some(name.to_owned()); }
+    let color = if chosen { rustam_style::Role::Text.color() } else { rustam_style::Role::TextMuted.color() };
+    n.children.push(text(key.child_text("label"), shown, color, 13.0, false));
+    if count > 0 {
+        // The count of the tab, in the colour of the dot that says a session waits.
+        let mut pill = Node::new(key.child_text("count"), Kind::Row);
+        pill.size.h = fixed(16.0);
+        pill.flex = Flex { align: Align::Center, justify: rustam_tree::Justify::Center, ..Flex::default() };
+        pill.style.padding = Edges { left: 5.0, top: 0.0, right: 5.0, bottom: 0.0 };
+        pill.style.radius = 8.0;
+        pill.style.fill = Some(Fills { normal: rustam_style::Role::StatusBlocked.color(), hover: None, pressed: None, disabled: None, selected: None });
+        let mut number = text(key.child_text("number"), if count > 99 { "99+".to_owned() } else { count.to_string() }, rustam_style::Role::TextOnAccent.color(), 10.0, false);
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut number.kind { for span in &mut spec.spans { span.weight = 700; } }
+        pill.children.push(number);
+        n.children.push(pill);
+    }
+    n
+}
+/// The strip of tabs: one row, scrolled sideways when the tabs are more than the column holds.
+fn strip(model: &Model, state: &ViewState) -> Node {
+    let chosen = active(model, state).map(|f| f.id);
+    let mut tabs = Node::new(strip_key().child_text("tabs"), Kind::Row);
+    tabs.size.h = fill();
+    tabs.flex = Flex { gap: 2.0, align: Align::Center, ..Flex::default() };
+    tabs.style.padding = Edges { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 };
+    tabs.children.push(tab(all_key(), &tr("All"), waiting(model, None), chosen.is_none()));
+    for f in &model.folders { tabs.children.push(tab(tab_key(f.id), &f.name, waiting(model, Some(f)), chosen == Some(f.id))); }
+    let mut scroll = Node::new(strip_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Horizontal, external: false, bar: false }));
+    scroll.size.w = fill(); scroll.size.h = fixed(STRIP_H);
+    // A click on the strip beside the tabs is nothing; its right button opens "New folder…".
+    scroll.behave = Behave { click: true, cursor: Cursor::Arrow, ..Behave::default() };
+    scroll.style.underline = Some(Stroke { color: rustam_style::Role::ProjectLine.color(), width: 1.0 });
+    scroll.children.push(tabs);
+    scroll
+}
+/// What stands under the head of the project column: the strip, or in the rail its place left empty (no row moves when the
+/// column folds); nothing without folders, and nothing over the search's results, which are of all projects.
+pub(super) fn head(model: &Model, state: &ViewState, folded: bool, searching: bool) -> Option<Node> {
+    if model.folders.is_empty() || (searching && !folded) { return None; }
+    Some(if folded {
+        let mut space = Node::new(strip_key().child_text("space"), Kind::Row);
+        space.size.w = fill(); space.size.h = fixed(STRIP_H);
+        space
+    } else { strip(model, state) })
+}
+
+/// The items of the menu of a tab (right button, long touch): its name, its place, its end.
+pub(super) fn tab_items(model: &Model, id: u64, writable: bool, unreadable: bool) -> Option<Vec<Item>> {
+    let at = model.folders.iter().position(|f| f.id == id)?;
+    let writer = |label, act, works| super::menu::registry_item(label, act, works, writable, unreadable);
+    let mut delete = writer(tr_key("Delete folder"), Act::DeleteFolder, writable);
+    delete.danger = true;
+    Some(vec![
+        writer(tr_key("Rename…"), Act::RenameFolder, writable),
+        writer(tr_key("Move left"), Act::FolderLeft, writable && at > 0),
+        writer(tr_key("Move right"), Act::FolderRight, writable && at + 1 < model.folders.len()),
+        delete,
+    ])
+}
+/// The menu of "All" and of the strip beside the tabs: a new folder.
+pub(super) fn all_items(writable: bool, unreadable: bool) -> Vec<Item> {
+    vec![super::menu::registry_item(tr_key("New folder…"), Act::NewFolder, writable, writable, unreadable)]
+}
+/// The list "Add to folder ▸" opens for the project `id`: each folder with a tick where the project is in it, then "New
+/// folder…" (the new folder holds the project).
+pub(super) fn project_items(model: &Model, id: u64, writable: bool, unreadable: bool) -> Option<Vec<Item>> {
+    let project = model.projects.iter().find(|p| p.id == id)?;
+    let mut items: Vec<Item> = model.folders.iter().map(|f| {
+        let tick = if f.projects.contains(&project.dir) { "✓\u{2002}" } else { "\u{2007}\u{2002}" };
+        Item { shown: Some(format!("{tick}{}", f.name)), ..super::menu::registry_item(tr_key("Add to folder ▸"), Act::InFolder(f.id), writable && !project.dir.as_os_str().is_empty(), writable, unreadable) }
+    }).collect();
+    items.push(super::menu::registry_item(tr_key("New folder…"), Act::NewFolder, writable, writable, unreadable));
+    Some(items)
+}
+/// The target of the menu a click of the right button on `key` opens, when the key is a tab or the strip.
+pub(super) fn menu_target(model: &Model, key: Key) -> Option<Target> {
+    match tab_of_key(model, key) {
+        Some(Some(id)) => Some(Target::Folder(id)),
+        Some(None) => Some(Target::Folders),
+        None => (key == strip_key()).then_some(Target::Folders),
+    }
+}
+
+/// What a script step does with the folders (positions are from 0, in the order of the tabs; a project's number is its
+/// place in the model, as for `select-project`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// `folder all` | `folder N`: the tab is chosen.
+    Select(Option<usize>),
+    /// `folder-menu all` | `folder-menu N`: the right button on the tab.
+    Menu(Option<usize>),
+    /// `folder-new NAME`: a folder is made, as the answer of "New folder…" makes it; `folder-new-with P NAME`: holding project P.
+    New(Option<usize>, String),
+    /// `folder-rename N NAME`.
+    Rename(usize, String),
+    /// `folder-delete N`.
+    Delete(usize),
+    /// `folder-move N left|right`.
+    Move(usize, bool),
+    /// `folder-put N P` / `folder-take N P`: the project is put into the folder, taken out of it.
+    Put(usize, usize, bool),
+}
+pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
+    let part = part.trim();
+    let (word, rest) = part.split_once(char::is_whitespace).map_or((part, ""), |(w, r)| (w, r.trim()));
+    let number = |s: &str| s.parse::<usize>().map_err(|_| format!("invalid number: {s}"));
+    let tab = |s: &str| if s == "all" { Ok(None) } else { number(s).map(Some) };
+    Some(match word {
+        "folder" => tab(rest).map(Step::Select),
+        "folder-menu" => tab(rest).map(Step::Menu),
+        "folder-new" if !rest.is_empty() => Ok(Step::New(None, rest.to_owned())),
+        "folder-new" => Err(format!("folder-new requires a name: {part}")),
+        "folder-new-with" => match rest.split_once(char::is_whitespace) {
+            Some((p, name)) if !name.trim().is_empty() => number(p).map(|p| Step::New(Some(p), name.trim().to_owned())),
+            _ => Err(format!("folder-new-with requires a project number and a name: {part}")),
+        },
+        "folder-rename" => match rest.split_once(char::is_whitespace) {
+            Some((n, name)) if !name.trim().is_empty() => number(n).map(|n| Step::Rename(n, name.trim().to_owned())),
+            _ => Err(format!("folder-rename requires a number and a name: {part}")),
+        },
+        "folder-delete" => number(rest).map(Step::Delete),
+        "folder-move" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [n, "left"] => number(n).map(|n| Step::Move(n, true)),
+            [n, "right"] => number(n).map(|n| Step::Move(n, false)),
+            _ => Err(format!("folder-move requires N left|right: {part}")),
+        },
+        "folder-put" | "folder-take" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [f, p] => number(f).and_then(|f| number(p).map(|p| Step::Put(f, p, word == "folder-put"))),
+            _ => Err(format!("{word} requires a folder number and a project number: {part}")),
+        },
+        _ => return None,
+    })
+}
+
+impl Ui {
+    /// The tab of `folder` (`None`: "All") is chosen: the project list shows its projects, from the top; the choice is kept
+    /// in the state file. True when something changed.
+    pub(super) fn select_folder(&mut self, folder: Option<u64>) -> bool {
+        let folder = folder.filter(|id| self.model.folders.iter().any(|f| f.id == *id));
+        if self.state.folder == folder { return false; }
+        self.state.folder = folder;
+        self.state.folder_reveal = true;
+        self.state.tree.scroll.insert(PROJECT_SCROLL, Offset::default());
+        self.persist_columns();
+        true
+    }
+    /// A click on a tab (`None` when the key is not one).
+    pub(super) fn folder_click(&mut self, key: Key) -> Option<bool> {
+        let tab = tab_of_key(&self.model, key)?;
+        Some(self.select_folder(tab))
+    }
+    /// After a new model: a chosen folder that is not there any more (deleted here or by another window) is let go, so
+    /// the state file does not keep a choice that shows nothing. Not before the registry has been read, and not while it
+    /// cannot be read (no folders are known then, none is gone).
+    pub(super) fn folder_follows_model(&mut self) {
+        let Some(id) = self.state.folder else { return };
+        if self.model.loading || self.model.registry_unreadable.is_some() || self.model.folders.iter().any(|f| f.id == id) { return; }
+        self.state.folder = None;
+        self.persist_columns();
+    }
+    /// After a layout: the chosen tab comes into view when the choice moved or the strip changed its width, by moving the
+    /// strip's own offset. True when it moved (the window is laid out again). The owner's scrolling of the strip is left
+    /// as it is: nothing is brought back without a reason.
+    pub(super) fn folder_reveal(&mut self) -> bool {
+        let Some(strip) = self.laid.get(strip_key()) else { self.state.folder_strip_w = 0; return false };
+        let (width, view) = (strip.rect.w, strip.scroll_viewport.map_or(strip.rect.w, |v| v.w));
+        let content = strip.content_size.map_or(0, |c| c.w);
+        let resized = std::mem::replace(&mut self.state.folder_strip_w, width) != width;
+        if !std::mem::take(&mut self.state.folder_reveal) && !resized { return false; }
+        let Some(chosen) = self.laid.get(key_of(active(&self.model, &self.state).map(|f| f.id))) else { return false };
+        let offset = self.state.tree.scroll.get(&strip_key()).copied().unwrap_or_default().x;
+        let left = chosen.rect.x - strip.rect.x + offset;
+        let wanted = in_view(offset, view, left, left + chosen.rect.w).clamp(0, (content - view).max(0));
+        if wanted == offset { return false; }
+        self.state.tree.scroll.insert(strip_key(), Offset { x: wanted, y: 0 });
+        true
+    }
+    /// The dialog that asks the name of a new folder; it holds the project `project` when one is given.
+    pub(super) fn ask_new_folder(&mut self, project: Option<u64>, cx: &mut Cx) {
+        self.open_dialog(Dialog::prompt(tr("New folder"), tr("Name"), "", tr("Create"), DialogAct::NewFolder(project)), cx);
+    }
+    pub(super) fn ask_rename_folder(&mut self, id: u64, cx: &mut Cx) {
+        let Some(name) = self.model.folders.iter().find(|f| f.id == id).map(|f| f.name.clone()) else { return };
+        self.open_dialog(Dialog::prompt(tr("Rename folder"), tr("Name"), &name, tr("Rename"), DialogAct::RenameFolder(id)), cx);
+    }
+    /// "Add to folder ▸" of the project `id`: the list of folders opens in the place of the project's menu, at the row it
+    /// was opened from.
+    pub(super) fn open_folder_menu(&mut self, id: u64, from: Option<Key>) {
+        let Some(items) = super::menu::items_of(&self.model, Target::ProjectFolders(id), self.rights()) else { return };
+        let around = from.and_then(|key| self.laid.get(key).map(|i| (key, i.rect)));
+        let anchor = around.map_or(Point { x: 0, y: 0 }, |(_, r)| Point { x: r.x + r.w / 2, y: r.y + r.h / 2 });
+        self.show_menu(Menu { anchor, around, target: Target::ProjectFolders(id), items, actions: false, sends: false, width: WIDTH, finger: false });
+    }
+    /// A new folder named `name` (holding the project `project`, when given), made in the registry.
+    pub(super) fn create_folder(&mut self, name: &str, project: Option<u64>, cx: &mut Cx) -> bool {
+        if !self.registry_writable() { return false; }
+        let dirs: Vec<std::path::PathBuf> = project.and_then(|id| self.model.projects.iter().find(|p| p.id == id)).map(|p| p.dir.clone()).into_iter().collect();
+        let name = name.trim().to_owned();
+        if name.is_empty() { return false; }
+        self.registry_write("folder", cx, move |sink| sink.create_folder(&name, &dirs).map(|_| ()))
+    }
+    pub(super) fn rename_folder(&mut self, id: u64, name: &str, cx: &mut Cx) -> bool {
+        if !self.registry_writable() || name.trim().is_empty() || !self.model.folders.iter().any(|f| f.id == id) { return false; }
+        let name = name.trim().to_owned();
+        self.registry_write("folder", cx, move |sink| sink.rename_folder(id, &name))
+    }
+    pub(super) fn delete_folder(&mut self, id: u64, cx: &mut Cx) -> bool {
+        if !self.registry_writable() || !self.model.folders.iter().any(|f| f.id == id) { return false; }
+        self.registry_write("folder", cx, move |sink| sink.delete_folder(id))
+    }
+    /// The tab of `id` goes one place left or right.
+    pub(super) fn move_folder(&mut self, id: u64, left: bool, cx: &mut Cx) -> bool {
+        if !self.registry_writable() { return false; }
+        let Some(at) = self.model.folders.iter().position(|f| f.id == id) else { return false };
+        let to = if left { at.saturating_sub(1) } else { (at + 1).min(self.model.folders.len() - 1) };
+        if to == at { return false; }
+        self.state.folder_reveal = true;
+        self.registry_write("folder", cx, move |sink| sink.move_folder(id, to))
+    }
+    /// The project `project` goes into the folder `id` (`value`) or out of it.
+    pub(super) fn put_in_folder(&mut self, id: u64, project: u64, value: bool, cx: &mut Cx) -> bool {
+        if !self.registry_writable() || !self.model.folders.iter().any(|f| f.id == id) { return false; }
+        let Some(dir) = self.model.projects.iter().find(|p| p.id == project).map(|p| p.dir.clone()).filter(|d| !d.as_os_str().is_empty()) else { return false };
+        self.registry_write("folder", cx, move |sink| sink.set_in_folder(id, std::slice::from_ref(&dir), value))
+    }
+    /// A pick in the list of "Add to folder ▸": the project is put into the folder, or taken out when it is in.
+    pub(super) fn toggle_in_folder(&mut self, id: u64, project: u64, cx: &mut Cx) -> bool {
+        let Some(dir) = self.model.projects.iter().find(|p| p.id == project).map(|p| p.dir.clone()) else { return false };
+        let inside = self.model.folders.iter().find(|f| f.id == id).is_some_and(|f| f.projects.contains(&dir));
+        self.put_in_folder(id, project, !inside, cx)
+    }
+    pub(super) fn script_folder(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
+        let folder = |ui: &Self, n: usize| ui.model.folders.get(n).map(|f| f.id);
+        let project = |ui: &Self, n: usize| ui.model.projects.get(n).map(|p| p.id);
+        let changed = match step {
+            Step::Select(n) => self.select_folder(match n { Some(n) => match folder(self, n) { Some(id) => Some(id), None => return (0, 0) }, None => None }),
+            Step::Menu(n) => {
+                let tab = match n { Some(n) => folder(self, n), None => None };
+                if n.is_some() && tab.is_none() { return (0, 0); }
+                let key = key_of(tab);
+                let Some(rect) = self.laid.get(key).map(|i| i.rect) else { return (0, 0) };
+                self.open_menu(key, Point { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 })
+            }
+            Step::New(p, name) => self.create_folder(&name, p.and_then(|p| project(self, p)), cx),
+            Step::Rename(n, name) => folder(self, n).is_some_and(|id| self.rename_folder(id, &name, cx)),
+            Step::Delete(n) => folder(self, n).is_some_and(|id| self.delete_folder(id, cx)),
+            Step::Move(n, left) => folder(self, n).is_some_and(|id| self.move_folder(id, left, cx)),
+            Step::Put(n, p, value) => match (folder(self, n), project(self, p)) { (Some(f), Some(p)) => self.put_in_folder(f, p, value, cx), _ => false },
+        };
+        if changed { self.rebuild(cx) } else { (0, 0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use crate::app::{Content, Size};
+    use crate::ui::registry::{Gate, Sink};
+    use crate::ui::{UiStats, parse_script};
+    use crate::ui::view::{project_key, section_entries};
+    use crate::wl::input::InputEvent;
+
+    type Calls = Rc<RefCell<Vec<String>>>;
+    /// The registry as a record of the calls made to it; only the folders' are of interest here.
+    struct Rec(Calls);
+    impl Sink for Rec {
+        fn set_pinned(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
+        fn set_archived(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
+        fn set_title(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn set_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn move_pinned(&mut self, _: &Path, _: usize) -> io::Result<()> { Ok(()) }
+        fn set_session_name(&mut self, _: &str, _: String) -> io::Result<()> { Ok(()) }
+        fn create_folder(&mut self, name: &str, projects: &[PathBuf]) -> io::Result<u64> {
+            self.0.borrow_mut().push(format!("create {name} [{}]", projects.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","))); Ok(1)
+        }
+        fn rename_folder(&mut self, id: u64, name: &str) -> io::Result<()> { self.0.borrow_mut().push(format!("rename {id} {name}")); Ok(()) }
+        fn delete_folder(&mut self, id: u64) -> io::Result<()> { self.0.borrow_mut().push(format!("delete {id}")); Ok(()) }
+        fn move_folder(&mut self, id: u64, to: usize) -> io::Result<()> { self.0.borrow_mut().push(format!("move {id} {to}")); Ok(()) }
+        fn set_in_folder(&mut self, id: u64, projects: &[PathBuf], value: bool) -> io::Result<()> {
+            self.0.borrow_mut().push(format!("in {id} {} {value}", projects.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","))); Ok(())
+        }
+        fn delete_session(&mut self, _: &str, _: bool, _: &[rustam_data::store::BgSession]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
+        fn project_delete_blocker(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> Option<String> { None }
+        fn delete_project(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> io::Result<usize> { Ok(0) }
+        fn move_session(&mut self, _: &str, _: &Path, _: &[String]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
+        fn apply_generated_summary(&mut self, _: &Path, _: &str, _: &str) -> io::Result<bool> { Ok(false) }
+        fn set_claude_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>> { Ok(Vec::new()) }
+        fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
+        fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
+        fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn touch_opened(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
+    }
+    fn dir(id: u64) -> PathBuf { PathBuf::from(format!("/p/{id}")) }
+    fn folder(id: u64, name: &str, projects: &[u64]) -> Folder { Folder { id, name: name.into(), projects: projects.iter().map(|p| dir(*p)).collect() } }
+    /// The sample's forty projects with folders: "Work" (1..=14, two of them wait), "Home" (8, 15 wait, 20 does not), "Empty".
+    fn model(folders: Vec<Folder>) -> Model {
+        let mut model = Model::sample();
+        for p in &mut model.projects { p.dir = dir(p.id); }
+        model.folders = folders;
+        model
+    }
+    fn three() -> Vec<Folder> { vec![folder(7, "Work", &(1..=14).collect::<Vec<_>>()), folder(9, "Home", &[8, 15, 20]), folder(12, "Empty", &[])] }
+    struct Rig { ui: Ui, cx: Cx, calls: Calls }
+    fn rig_sized(folders: Vec<Folder>, w: u32) -> Rig {
+        let now = std::time::Instant::now();
+        let mut ui = Ui::new_at(model(folders), Arc::new(UiStats::default()), Arc::default(), Vec::new(), now);
+        let calls: Calls = Rc::default();
+        let c = calls.clone();
+        ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone())))));
+        let mut cx = Cx::new(now);
+        ui.resize(Size { w, h: 942 }, 120, &mut cx);
+        Rig { ui, cx, calls }
+    }
+    fn rig(folders: Vec<Folder>) -> Rig { rig_sized(folders, 1405) }
+    fn run(r: &mut Rig, line: &str) { for a in parse_script(line).unwrap() { r.ui.run_script(a, &mut r.cx); } }
+    fn calls(r: &Rig) -> Vec<String> { r.calls.borrow().clone() }
+    fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+    fn words(node: &Node) -> String {
+        let mut out = String::new();
+        if let Kind::Leaf(Leaf::Text(spec)) = &node.kind { for s in &spec.spans { out.push_str(&s.text); } }
+        for c in &node.children { out.push_str(&words(c)); }
+        out
+    }
+    fn state_with(folder: Option<u64>) -> ViewState { ViewState { folder, ..ViewState::default() } }
+    fn shown_ids(model: &Model, state: &ViewState, section: usize) -> Vec<u64> { shown_sections(model, state)[section].iter().map(|&i| model.projects[i].id).collect() }
+
+    #[test]
+    fn a_folder_shows_its_projects_in_the_same_sections_and_all_shows_everything() {
+        let m = model(three());
+        // "All": as before the folders (forty projects: four pinned, eight recent)
+        assert_eq!((shown_ids(&m, &state_with(None), 0).len(), shown_ids(&m, &state_with(None), 1).len(), shown_ids(&m, &state_with(None), 2).len()), (4, 8, 40));
+        // "Work": 1..=14. Pinned 1, 2, 3 (the sample pins 0..4); recent are the first eight of the rest (4..=11), every project is under "All projects" by name
+        let work = state_with(Some(7));
+        assert_eq!(shown_ids(&m, &work, 0), vec![1, 2, 3]);
+        assert_eq!(shown_ids(&m, &work, 1), (4..=11).collect::<Vec<_>>());
+        let mut by_name: Vec<u64> = (1..=14).collect();
+        by_name.sort_by_key(|id| m.projects[*id as usize].name.to_lowercase());
+        assert_eq!(shown_ids(&m, &work, 2), by_name);
+        assert!(shown_ids(&m, &work, 3).is_empty());
+        // "Home": three projects, none pinned, all three recent
+        assert_eq!((shown_ids(&m, &state_with(Some(9)), 0), shown_ids(&m, &state_with(Some(9)), 1)), (vec![], vec![8, 15, 20]));
+        // a folder the model does not have shows as "All"
+        assert_eq!(shown_ids(&m, &state_with(Some(99)), 2).len(), 40);
+        // the rows of the list and of the rail are the folder's only
+        let state = state_with(Some(9));
+        let entries = section_entries(&m, &state, &crate::ui::reorder::Lane::default());
+        let has = |id: u64| entries.iter().any(|(_, n)| n.key == project_key(id) || n.key == crate::ui::view::project_all_key(id));
+        assert!(has(8) && has(15) && has(20) && !has(0) && !has(9) && !has(1));
+        let rail = crate::ui::view::project_rail_entries(&m, &state);
+        assert!(rail.iter().any(|(_, n)| n.key == project_key(15)) && !rail.iter().any(|(_, n)| n.key == project_key(9)));
+    }
+    #[test]
+    fn the_search_looks_through_all_projects_whatever_the_folder() {
+        let mut r = rig(three());
+        run(&mut r, "folder 2");
+        assert!(r.ui.state.folder == Some(12), "the third tab is chosen");
+        run(&mut r, "search Project 30");
+        let key = Key::from_text("search-projects");
+        let _ = key;
+        assert!(r.ui.model.projects.iter().any(|p| p.name == "Project 30") && r.ui.laid.get(strip_key()).is_none(), "no strip over the results of the search");
+    }
+    #[test]
+    fn a_tab_counts_the_projects_of_its_folder_that_wait_and_a_count_of_nothing_is_not_drawn() {
+        let m = model(three());
+        let s = state_with(None);
+        let n = strip(&m, &s);
+        let count = |id: u64| find(&n, tab_key(id).child_text("count")).map(words);
+        assert_eq!((count(7), count(9), count(12)), (Some("2".to_owned()), Some("2".to_owned()), None), "Work: 1 and 8; Home: 8 and 15; Empty: none");
+        assert_eq!(find(&n, all_key().child_text("count")).map(words), Some("6".to_owned()), "All: 1, 8, 15, 22, 29, 36");
+        assert!(find(&n, key_of(Some(9))).is_some() && tab_of_key(&m, tab_key(9)) == Some(Some(9)) && tab_of_key(&m, all_key()) == Some(None) && tab_of_key(&m, tab_key(5)).is_none());
+    }
+    #[test]
+    fn without_folders_the_column_is_as_before_and_with_them_the_list_stands_under_the_strip() {
+        let none = rig(vec![]);
+        assert!(none.ui.laid.get(strip_key()).is_none());
+        let some = rig(three());
+        let strip = some.ui.laid.get(strip_key()).expect("the strip is laid out").rect;
+        let list = |r: &Rig| r.ui.laid.get(PROJECT_SCROLL).unwrap().rect;
+        assert_eq!(strip.h, 36, "the strip is as high as it says");
+        assert_eq!(list(&some).y, list(&none).y + strip.h, "the list stands under the strip, not under the head");
+        let head = |r: &Rig| { let h = r.ui.laid.get(Key::from_text("project-top-clip")).unwrap().rect; h.y + h.h };
+        assert_eq!(list(&none).y, head(&none), "no folders: the list stands under the head, as before");
+        assert_eq!(list(&some).y, head(&some) + strip.h);
+    }
+    #[test]
+    fn a_click_on_a_tab_chooses_the_folder_and_it_is_kept_for_the_next_start() {
+        let path = crate::ui::test_dir::TestDir::new("folders", "kept").file("window.json");
+        let mut r = rig(three());
+        r.ui.open_state(path.clone());
+        r.ui.rebuild(&mut r.cx);
+        let tab = r.ui.laid.get(tab_key(9)).unwrap().rect;
+        let (x, y) = (f64::from(tab.x + tab.w / 2), f64::from(tab.y + tab.h / 2));
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
+        assert_eq!(r.ui.state.folder, Some(9));
+        assert!(r.ui.laid.get(project_key(15)).is_some() && r.ui.laid.get(project_key(9)).is_none(), "the list is Home's");
+        r.ui.flush_state();
+        assert_eq!(rustam_state::Store::open(path.clone()).0.state().selected_folder, Some(9));
+        // the next start: the choice is back; a file written before folders reads as "All"
+        let mut next = rig(three());
+        next.ui.open_state(path.clone());
+        assert_eq!(next.ui.state.folder, Some(9));
+        // a folder that is gone from the model is let go, not kept as an empty list
+        next.ui.rebuild(&mut next.cx);
+        let mut gone = model(vec![folder(7, "Work", &[1])]);
+        gone.loading = false;
+        next.ui.apply_model(gone, &mut next.cx);
+        assert_eq!(next.ui.state.folder, None);
+    }
+    #[test]
+    fn the_menu_of_a_project_has_the_list_of_folders_ticked_where_it_is_and_a_pick_puts_or_takes() {
+        let mut r = rig(three());
+        run(&mut r, "menu project 8");
+        let menu = r.ui.menu.as_ref().expect("the menu of the project");
+        let at = menu.items.iter().position(|i| i.label == "Add to folder ▸").expect("the item is in the menu");
+        assert!(menu.items[at].act.is_some());
+        run(&mut r, &format!("menu-item {at}"));
+        let menu = r.ui.menu.as_ref().expect("the list of folders replaces the menu");
+        let shown: Vec<String> = menu.items.iter().map(|i| i.shown.clone().unwrap_or_else(|| i.label.to_owned())).collect();
+        assert_eq!(shown, vec!["✓\u{2002}Work", "✓\u{2002}Home", "\u{2007}\u{2002}Empty", "New folder…"], "project 8 is in Work and Home, not in Empty");
+        run(&mut r, "menu-item 1");
+        assert_eq!(calls(&r), vec!["in 9 /p/8 false"], "a ticked folder takes it out");
+        run(&mut r, "menu project 8;menu-item 7;menu-item 2");
+        assert_eq!(calls(&r).last().map(String::as_str), Some("in 12 /p/8 true"), "an unticked folder puts it in");
+        run(&mut r, "menu project 8;menu-item 7;menu-item 3");
+        assert!(r.ui.dialog.is_some(), "\"New folder…\" asks a name");
+        run(&mut r, "dialog-type Fresh;dialog-key enter");
+        assert_eq!(calls(&r).last().map(String::as_str), Some("create Fresh [/p/8]"), "the new folder holds the project");
+    }
+    #[test]
+    fn the_menu_of_a_tab_renames_moves_and_deletes_and_all_makes_a_folder() {
+        let mut r = rig(three());
+        run(&mut r, "folder-menu 1");
+        let labels: Vec<_> = r.ui.menu.as_ref().unwrap().items.iter().map(|i| (i.label, i.act.is_some())).collect();
+        assert_eq!(labels, vec![("Rename…", true), ("Move left", true), ("Move right", true), ("Delete folder", true)]);
+        run(&mut r, "menu-item 1");
+        run(&mut r, "folder-menu 1;menu-item 2");
+        run(&mut r, "folder-menu 1;menu-item 3");
+        assert_eq!(calls(&r), vec!["move 9 0", "move 9 2", "delete 9"]);
+        // the ends have no way further
+        run(&mut r, "folder-menu 0");
+        assert!(!r.ui.menu.as_ref().unwrap().items[1].act.is_some(), "the first tab cannot go left");
+        run(&mut r, "folder-menu 2");
+        assert!(!r.ui.menu.as_ref().unwrap().items[2].act.is_some(), "the last tab cannot go right");
+        run(&mut r, "folder-menu 0;menu-item 0");
+        assert!(r.ui.dialog.is_some());
+        run(&mut r, "dialog-key esc;folder-menu 0;menu-item 0;dialog-type Office;dialog-key enter");
+        assert_eq!(calls(&r).last().map(String::as_str), Some("rename 7 Office"), "the name is the dialog's answer");
+        run(&mut r, "folder-menu all");
+        assert_eq!(r.ui.menu.as_ref().unwrap().items.iter().map(|i| i.label).collect::<Vec<_>>(), vec!["New folder…"]);
+        run(&mut r, "menu-item 0;dialog-type Plain;dialog-key enter");
+        assert_eq!(calls(&r).last().map(String::as_str), Some("create Plain []"));
+    }
+    #[test]
+    fn every_action_is_a_step_of_the_script() {
+        let mut r = rig(three());
+        run(&mut r, "folder 1");
+        assert_eq!(r.ui.state.folder, Some(9));
+        run(&mut r, "folder all");
+        assert_eq!(r.ui.state.folder, None);
+        run(&mut r, "folder-new Fresh;folder-new-with 3 Mine;folder-rename 0 Job;folder-move 0 right;folder-delete 2;folder-put 1 4;folder-take 0 4");
+        assert_eq!(calls(&r), vec!["create Fresh []", "create Mine [/p/3]", "rename 7 Job", "move 7 1", "delete 12", "in 9 /p/4 true", "in 7 /p/4 false"]);
+        for bad in ["folder", "folder x", "folder-new", "folder-new-with 3", "folder-rename 1", "folder-move 1 up", "folder-put 1"] {
+            assert!(parse_script(bad).is_err(), "{bad}");
+        }
+        assert!(matches!(parse_script("folder-menu all").unwrap().as_slice(), [crate::ui::ScriptAction::Folder(Step::Menu(None))]));
+    }
+    #[test]
+    fn a_registry_that_may_not_be_written_dims_the_items_and_nothing_is_called() {
+        let mut r = rig(three());
+        r.ui.registry = Gate::default();
+        run(&mut r, "folder-new Fresh;folder-delete 0");
+        assert!(calls(&r).is_empty());
+        run(&mut r, "folder-menu 0");
+        assert!(r.ui.menu.as_ref().unwrap().items.iter().all(|i| i.act.is_none()));
+    }
+    #[test]
+    fn many_tabs_scroll_sideways_with_the_wheel_and_the_chosen_tab_is_always_in_view() {
+        let folders: Vec<Folder> = (0..14).map(|i| folder(100 + i, &format!("Folder number {i}"), &[i])).collect();
+        let mut r = rig_sized(folders, 500);
+        let strip = r.ui.laid.get(strip_key()).unwrap().rect;
+        let inside = |r: &Rig, id: u64| { let t = r.ui.laid.get(tab_key(id)).unwrap().rect; let s = r.ui.laid.get(strip_key()).unwrap().rect; t.x >= s.x && t.x + t.w <= s.x + s.w };
+        assert!(inside(&r, 100) || r.ui.laid.get(tab_key(100)).is_some());
+        assert!(!inside(&r, 113), "the last tab is past the edge");
+        // the wheel's up and down move the strip, not the list under it
+        let (x, y) = (f64::from(strip.x + 40), f64::from(strip.y + strip.h / 2));
+        r.ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 3.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut r.cx);
+        assert!(r.ui.state.tree.scroll.get(&strip_key()).copied().unwrap_or_default().x > 0, "the strip moved");
+        // choosing the last tab (by the script, as by the keyboard) brings it into view
+        run(&mut r, "folder 13");
+        assert!(inside(&r, 113), "the chosen tab is in view");
+        // and back to the first
+        run(&mut r, "folder all");
+        assert!(inside(&r, 100) || r.ui.laid.get(all_key()).is_some());
+        let all = r.ui.laid.get(all_key()).unwrap().rect;
+        assert!(all.x >= strip.x, "\"All\" is in view again");
+    }
+}

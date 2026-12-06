@@ -111,6 +111,8 @@ pub struct BgRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub projects: Vec<ProjectRow>,
+    /// The owner's folders of projects (the registry's), in the order of their tabs (`folders.rs`).
+    pub folders: Vec<rustam_data::store::Folder>,
     pub sessions: Vec<SessionRow>,
     pub background: Vec<BgRow>,
     /// Count of live background jobs over all projects.
@@ -143,9 +145,13 @@ pub const RECENT: usize = 8;
 /// The project rows of each section: 0 pinned, 1 recent, 2 all, 3 archived. Pinned, recent and archived keep the order
 /// the store gave them; "All projects" lists every project that is not archived — the pinned and recent ones too — by
 /// name, as the old hub's `sections` (`sidebar.rs:105-112`). A project in Pinned or Recent therefore has two rows.
-pub fn split_sections(projects: &[ProjectRow]) -> [Vec<usize>; 4] {
+pub fn split_sections(projects: &[ProjectRow]) -> [Vec<usize>; 4] { split_sections_in(projects, |_| true) }
+/// `split_sections` of the rows `keep` takes (the projects of the folder the owner chose): the same sections in the same
+/// order, "Recent" being the first `RECENT` of the rows kept. The indices are those of `projects`.
+pub fn split_sections_in(projects: &[ProjectRow], keep: impl Fn(&ProjectRow) -> bool) -> [Vec<usize>; 4] {
     let mut out: [Vec<usize>; 4] = Default::default();
     for (i, p) in projects.iter().enumerate() {
+        if !keep(p) { continue; }
         if p.archived { out[3].push(i); continue; }
         if p.pinned { out[0].push(i); } else if out[1].len() < RECENT { out[1].push(i); }
         out[2].push(i);

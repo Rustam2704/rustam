@@ -69,6 +69,10 @@ pub enum DialogAct {
     Choose,
     /// "Update now" of the question before an update: the download starts (`update.rs`).
     UpdateNow,
+    /// The name asked by "New folder…": the folder is made, holding the project of this row when there is one (`folders.rs`).
+    NewFolder(Option<u64>),
+    /// The new name of the folder of this id (`folders.rs`).
+    RenameFolder(u64),
 }
 /// The focus of "Choose…" in the forms of a new session and a new project (after their other places).
 pub const FOCUS_CHOOSE: usize = 5;
@@ -679,6 +683,8 @@ impl Ui {
                 None => self.open_settings(cx),
             },
             DialogAct::UpdateNow => self.update_download_now(cx),
+            DialogAct::NewFolder(project) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.create_folder(&name, project, cx); },
+            DialogAct::RenameFolder(id) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_folder(id, &name, cx); },
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
             DialogAct::DeleteProject(id) => self.delete_project_now(id, cx),

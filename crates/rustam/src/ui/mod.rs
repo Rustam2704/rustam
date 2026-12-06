@@ -22,6 +22,7 @@ mod chrome_tests;
 mod stamp_tests;
 mod columns;
 mod fold;
+mod folders;
 mod least;
 mod icons;
 mod theme_icons;
@@ -156,7 +157,7 @@ type ClickOwner = fn(&mut Ui, Key, &mut Cx) -> Option<Clicked>;
 /// window's: the dialog over everything, then the toast's button, the toast and the open menu (their keys are parsed as
 /// in `--attach`, `node_host::Overlays::click`), the popups, the account and usage chrome above the overview, the
 /// search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
-const CLICK_OWNERS: [ClickOwner; 25] = [
+const CLICK_OWNERS: [ClickOwner; 26] = [
     |ui, key, cx| dialog::button_index(key).or_else(|| settings_dialog::question_button(key)).map(|k| Clicked::changed(ui.dialog_button(k, cx))),
     |ui, key, cx| ui.style_clicked(key, cx).map(Clicked::changed),
     |ui, key, _| dialog::field_index(key).map(|k| Clicked::changed(ui.dialog_field_clicked(k))),
@@ -173,6 +174,7 @@ const CLICK_OWNERS: [ClickOwner; 25] = [
     |ui, key, cx| ui.permission_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.notices_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.search_click(key, cx).map(Clicked::changed),
+    |ui, key, _| ui.folder_click(key).map(Clicked::changed),
     |ui, key, cx| ui.click_project(key, cx),
     |ui, key, cx| ui.selbar_click(key, cx).map(Clicked::changed),
     Ui::click_session,
@@ -527,6 +529,7 @@ impl Ui {
         self.resolve_new_project(cx);
         self.keep_chosen_row(&before, cx);
         self.marks_follow_model();
+        self.folder_follows_model();
         let restored = self.resolve_want(cx);
         self.sync_pane(restored.unwrap_or(false));
         // The tab of the last run takes the keyboard as the old hub's selected page did (`select_page` → `focus_page`):
@@ -787,6 +790,11 @@ impl Ui {
         self.stats.marked_area.fetch_add(area, Ordering::Relaxed);
         self.laid = next;
         reconcile(&mut self.state.tree, &self.laid);
+        // The chosen tab of the folders' strip is brought into view (by the strip's offset), then the window is laid out again.
+        if self.folder_reveal() {
+            let (more, more_area) = self.rebuild_now(cx);
+            return (count + more, area + more_area);
+        }
         laps.lap("diff");
         node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
         self.place_pane(cx);

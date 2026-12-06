@@ -368,6 +368,9 @@ impl Ui {
         let (store, error) = Store::open(path);
         let saved = store.state();
         self.state.collapsed = saved.collapsed;
+        // The folder of projects the owner left chosen; the first model lets it go when it is not there (`folder_follows_model`).
+        self.state.folder = saved.selected_folder;
+        self.state.folder_reveal = true;
         let defaults = super::view::ViewState::default();
         self.state.set_projects_column(Column::restored(saved.project_width, saved.project_folded, defaults.project_width));
         self.state.set_sessions_column(Column::restored(saved.session_width, saved.session_folded, defaults.session_width));
@@ -683,8 +686,9 @@ impl Ui {
     /// The widths, the folds and the hidden panel go to the file (once per finished change: a button, F9, the end of a drag).
     pub fn persist_columns(&mut self) -> bool {
         let (p, s, hidden) = (self.state.projects_column(), self.state.sessions_column(), self.state.projects_hidden);
-        let ask = self.state.ask_width;
+        let (ask, folder) = (self.state.ask_width, self.state.folder);
         self.write(|w| {
+            w.selected_folder = folder;
             w.project_width = p.width; w.project_folded = p.folded;
             w.session_width = s.width; w.session_folded = s.folded;
             w.projects_hidden = hidden;

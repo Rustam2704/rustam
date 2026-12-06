@@ -145,6 +145,8 @@ pub struct World {
     session_names: BTreeMap<String, String>,
     /// When the hub gave each of `session_names` (the registry's `session_named_at`).
     session_named_at: BTreeMap<String, i64>,
+    /// The owner's folders of projects of the last load (the registry's `folders`).
+    folders: Vec<rustam_data::store::Folder>,
     /// The names this window wrote ("Rename…": name, time, and the registry's write number once it was written), until
     /// a load that began after a later write brings them from the file: a load that began before the write does not
     /// take them back.
@@ -332,6 +334,7 @@ impl World {
         self.live = live;
         self.session_names = l.session_names;
         self.session_named_at = l.session_named_at;
+        self.folders = l.folders;
         // A program that ended before this load began has its last word in the transcripts the load read.
         let loads = self.loads;
         self.ended.retain(|_, (_, at)| *at >= loads);
@@ -583,7 +586,7 @@ impl World {
             background.push(BgRow { id: stable_id(&b.id), project_id: path_id(&self.projects[i].path), name, subtitle, status: bg_status(b), time: ago(now, b.started_at), job: b.id.clone() });
         }
         let note = [self.note.as_deref(), self.sessions_error.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
-        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), registry_unreadable: self.registry_unreadable.clone(), stream_status: stream, index, delegates, readers: Default::default(), titles, permission: self.asking.clone() }
+        Model { projects, folders: self.folders.clone(), sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), registry_unreadable: self.registry_unreadable.clone(), stream_status: stream, index, delegates, readers: Default::default(), titles, permission: self.asking.clone() }
     }
 }
 
@@ -911,7 +914,7 @@ mod tests {
                 project("/w/plain", false, false, vec![meta("b1", "/w/plain", 6)]),
                 project("/w/old", false, true, vec![]),
             ],
-            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default(),
+            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_named_at: Default::default(), folders: Vec::new(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default(),
         }
     }
     pub(super) fn world(live: Vec<LiveSession>) -> World { let mut w = World::default(); w.replace(loaded(live, None)); w }
@@ -1303,7 +1306,7 @@ mod registry_tests {
         data.sender = Some(sender);
         (data, receiver, root)
     }
-    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default() })))); }
+    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), folders: Vec::new(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
     /// The transcript of a live session the list does not have appeared (`Watch::await_transcripts`): the list is read.
@@ -1378,7 +1381,7 @@ mod registry_tests {
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents), "the read's tasks are the world's");
         assert_eq!((data.live_read.running, data.live_read.pending), (true, false), "the waiting read started");
         // A load reads the records only: the tasks stay the last read's until the next one.
-        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default() }))));
+        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), folders: Vec::new(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(), read: Default::default() }))));
         data.pump();
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents));
     }

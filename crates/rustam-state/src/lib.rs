@@ -85,6 +85,10 @@ pub struct WindowState {
     /// window that does not know the field reads the file as before and a file without it reads as no panel closed).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub ask_closed: BTreeMap<String, Vec<String>>,
+    /// The id of the folder of projects whose tab the project column shows (`Registry::folders`); none: "All". Written
+    /// only when one is chosen (a window that does not know the field reads the file as before).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_folder: Option<u64>,
 }
 
 impl WindowState {
@@ -146,6 +150,7 @@ impl Default for WindowState {
             draft_height: None,
             drafts: BTreeMap::new(),
             ask_closed: BTreeMap::new(),
+            selected_folder: None,
         }
     }
 }
@@ -933,6 +938,24 @@ mod tests {
         assert_eq!(store.state().ask_closed.get("s1").map(Vec::as_slice), Some(["set-1".to_owned(), "set-2".to_owned()].as_slice()));
         let old: WindowState = serde_json::from_str(r#"{"version":1,"project_width":200.0}"#).unwrap();
         assert!(old.ask_closed.is_empty());
+    }
+
+    /// The folder of projects the owner left chosen is kept in the file, written only once one is chosen; a file without
+    /// the field reads as "All" (none chosen).
+    #[test]
+    fn the_chosen_folder_of_projects_is_kept_and_written_only_when_there_is_one() {
+        let d = dir("selected-folder");
+        let path = d.join("window.json");
+        let (mut store, _) = Store::open(path.clone());
+        store.put_tab(tab("s1", "claude")).unwrap();
+        store.flush().unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("selected_folder"));
+        store.update(|w| w.selected_folder = Some(7)).unwrap();
+        drop(store);
+        let (store, _) = Store::open(path.clone());
+        assert_eq!(store.state().selected_folder, Some(7));
+        let old: WindowState = serde_json::from_str(r#"{"version":1,"project_width":200.0}"#).unwrap();
+        assert_eq!(old.selected_folder, None);
     }
 
     #[test]

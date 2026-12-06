@@ -122,7 +122,9 @@ impl Ui {
     /// The rows of `list` that may be dragged, in the order of the list.
     fn rows_of(&self, list: List) -> Vec<u64> {
         match list {
-            List::Pinned if self.registry_writable() => split_sections(&self.model.projects)[0].iter().map(|&i| self.model.projects[i].id).collect(),
+            // The pinned rows are ordered among all pinned projects (`move_pinned`): not from the list of a folder, which
+            // shows only some of them.
+            List::Pinned if self.registry_writable() && super::folders::active(&self.model, &self.state).is_none() => split_sections(&self.model.projects)[0].iter().map(|&i| self.model.projects[i].id).collect(),
             List::Pinned => Vec::new(),
             List::Open => column_groups(&self.model, &self.state).0.into_iter().filter(|s| self.keeps_place(s)).map(|s| s.id).collect(),
         }
