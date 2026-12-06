@@ -163,7 +163,6 @@ Each is moved to {0} and disappears from /resume. A running session is closed fi
 Exit selection (Esc)	Выйти из выделения (Esc)
 Deleting is off: this window may not change the project list	Удаление отключено: это окно не может менять список проектов
 Details	Подробности
-Discard	Отбросить
 Discard dictation	Отбросить диктовку
 Dictate (or hold Space)	Диктовать (или удерживать пробел)
 Stop and insert	Остановить и вставить
@@ -279,7 +278,6 @@ No sessions	Нет сессий
 No summary yet	Сводки пока нет
 No summary yet — Regenerate with Claude	Сводки пока нет — создайте её заново через Claude
 No tab with id {0}	Нет вкладки с id {0}
-No transcript was found for this tab	Для этой вкладки не найдена запись разговора
 Not a number of GB: the last value stays.	Это не число ГБ: остаётся прежнее значение.
 Not closed now: {0}	Сейчас не закрыты: {0}
 Not installed: it runs from {0}.	Не установлен: запущен из {0}.
@@ -373,7 +371,6 @@ Resume	Возобновить
 Resume lets it grow until the kernel kills it at {0} GB; Stop ends it	«Возобновить» даст ей расти, пока ядро не завершит её на {0} ГБ; «Остановить» завершит её сейчас
 Resume lets it grow until the kernel kills it; Stop ends it	«Возобновить» даст ей расти, пока ядро её не завершит; «Остановить» завершит её сейчас
 Resume or Stop under What uses it	«Возобновить» и «Остановить» — в списке «Что использует»
-Resume session	Возобновить сессию
 Running in another terminal · pid {0}	Работает в другом терминале · pid {0}
 Sat	Сб
 Scroll to the beginning	К началу
@@ -397,7 +394,6 @@ Sep {0}	{0} сент.
 Session actions	Действия сессии
 Session closed, not deleted: {0}	Сессия закрыта, но не удалена: {0}
 Session ended	Сессия завершена
-Session ended —	Сессия завершена —
 Session exited with code {0}	Сессия завершилась с кодом {0}
 Session killed by signal {0}	Сессия убита сигналом {0}
 Sessions	Сессии

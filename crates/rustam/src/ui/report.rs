@@ -788,14 +788,13 @@ impl Ui {
     /// its buttons, laid out from the same nodes the bar is made of (`bar::least_row`), so a longer label or another
     /// button moves it with them; a layout that changes none of it measures nothing. The open reader's bar is measured the
     /// same way from its own nodes (`reader::bar_least_row`: Resume, «Reports», ⋯), and an ended tab's from its bar and
-    /// its strip «Session ended» (`bar::ended_least_row`). None shown: 0.
+    /// its "Resume" and "Remove" (`bar::ended_ladder_row`). None shown: 0.
     pub(super) fn right_least(&mut self, session: Option<&str>, cx: &mut Cx) {
         let row = session.and_then(|s| self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(s)));
         let node = row.zip(session).and_then(|(row, session)| {
             let ask = super::ask::button(self.questions.count(session), self.questions.showing);
             let own = row.own.as_ref()?;
-            let strip = super::view::ended(row).then_some(row.claude.is_some());
-            Some(super::bar::ladder_row(row, Some((own, self.state.bars.get(session))), self.right_buttons(session, Some(ask)), strip))
+            Some(super::bar::ladder_row(row, own, self.state.bars.get(session), self.right_buttons(session, Some(ask))))
         }).or_else(|| self.ended_least())
             .or_else(|| self.reader.row().map(|_| super::reader::bar_least_row(if self.shown_reader().is_some() { self.reader_buttons() } else { Vec::new() })));
         // No bar of a live session, an ended tab or a reader (none shown): the work area keeps its plain least, not
@@ -814,15 +813,13 @@ impl Ui {
         let measure = super::text::TextMeasure::new(cx, &self.measures);
         (self.state.bar_least, self.state.bar_icons, self.state.bar_ladder) = super::bar::measure_steps(&node, scale, &measure);
     }
-    /// The least of the work area of an ended tab: its held last screen (bar and strip «Session ended») or its card (bar),
+    /// The least of the work area of an ended tab: its held last screen or its card (the same bar),
     /// as the view shows them (`view.rs`: a screen before the reader, the reader before the card).
     fn ended_least(&self) -> Option<Node> {
         let row = self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project)?;
         if row.terminal.is_some() { return None; }
-        let held = self.state.held.as_ref().filter(|_| super::view::holds(&self.state, row));
-        if held.is_none() && (self.reader.row().is_some() || row.card.is_none()) { return None; }
-        let session = held.map(|h| h.session.as_str()).or_else(|| row.card.as_ref().map(|c| c.session.as_str()))?;
-        Some(super::bar::ladder_row(row, None, self.held_buttons(session), held.map(|h| h.can_resume)))
+        let resume = self.resume_shown()?;
+        Some(super::bar::ended_ladder_row(row, self.held_buttons(self.ended_session()?), &resume))
     }
     /// The pictures the panel shows now (the unfolded sections of the shown reports), for the gallery's prepare.
     pub(super) fn report_images(&self) -> Vec<PathBuf> {
@@ -1741,10 +1738,10 @@ mod tests {
     }
 
     /// p-crit3 B2, B3: with the right panel open and the owner's wide columns, the bar over the terminal keeps its name
-    /// (at least its first letters and "…") and all four icons, and the strip «Session ended» of an ended tab its Close:
-    /// the columns give way for them, not the bar's buttons.
+    /// (at least its first letters and "…") and all four icons, and the bar of an ended tab its Resume and Remove: the
+    /// columns give way for them, not the bar's buttons.
     #[test]
-    fn beside_the_panel_the_bar_keeps_every_icon_and_the_ended_strip_its_close() {
+    fn beside_the_panel_the_bar_keeps_every_icon_and_the_ended_bar_its_resume_and_remove() {
         use super::super::bar::Tool;
         let (mut r, root, _) = window("report-least-icons");
         report(&mut r, &root, "s1", &input("Wide"));
@@ -1765,7 +1762,7 @@ mod tests {
             // (The tests' text measure gives text no width: the name's letters are seen on the rig, `shots/w9-fix-*`.)
             assert!(laid(&r, Key::from_text("bar-name")) && r.ui.state.work_width_px() as f32 * 120.0 / r.ui.state.scale120 as f32 >= r.ui.state.bar_least - 1.0, "at {w}: the work area keeps the bar's least");
         }
-        // The tab's session ended and its last screen is held: the strip «Session ended — Resume | Close» stands whole.
+        // The tab's session ended and its last screen is held: its bar with «Resume» before the name and «Remove» after the icons stands whole.
         let mut model = r.ui.model.clone();
         if let Some(row) = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("s1")) {
             row.terminal = None;
@@ -1775,8 +1772,10 @@ mod tests {
         r.ui.state.held = Some(super::super::view::Held { session: "s1".into(), conversation: None, can_resume: false });
         for w in [1500, 1100] {
             let divider = shown(&mut r, w);
-            let close = right_of(&r, Tool::EndedClose.key()).expect("the strip's Close");
-            assert!(close.w > 0 && close.x + close.w <= divider.x, "at {w}: Close {close:?} whole, left of the panel {divider:?}");
+            for key in [Tool::Resume.key(), super::super::bar::Act::Remove.key()] {
+                let button = right_of(&r, key).expect("the bar's text button");
+                assert!(button.w > 0 && button.x + button.w <= divider.x, "at {w}: {key:?} {button:?} whole, left of the panel {divider:?}");
+            }
             for tool in Tool::ICONS { assert!(right_of(&r, tool.key()).is_some_and(|i| i.x + i.w <= divider.x), "at {w}: the ended bar's {tool:?}"); }
         }
     }
