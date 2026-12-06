@@ -10,7 +10,7 @@
 //!   the results is made through the same steps as a click on a row of the lists.
 use std::collections::HashMap;
 use rustam_edit::Editor;
-use rustam_tree::{Align, Color, Edges, Fills, Key, Kind, Leaf, Node, Offset, logical_px};
+use rustam_tree::{Align, Color, Edges, Fills, Key, Kind, Node, Offset, logical_px};
 use super::overview::{edit_key, edit_spans_with};
 use super::columns::Column;
 use super::model::{Model, ProjectRow, SessionRow};
@@ -460,6 +460,7 @@ impl Ui {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use rustam_tree::Leaf;
     use crate::app::{Board, Content, Size};
     use crate::ui::model::Model;
     use crate::ui::view::project_key;

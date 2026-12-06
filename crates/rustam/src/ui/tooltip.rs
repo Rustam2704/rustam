@@ -18,7 +18,7 @@
 use std::time::{Duration, Instant};
 use rustam_tree::{Anchor, Behave, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Stroke, TextSpec, logical_px};
 use crate::wl::input::{InputEvent, TouchPhase};
-use super::widgets::{fixed, text};
+use super::widgets::fixed;
 
 fn spec(value: &str) -> TextSpec { TextSpec { spans: super::hints::spans(value, rustam_style::Role::Text.color(), SIZE), ..TextSpec::default() } }
 
