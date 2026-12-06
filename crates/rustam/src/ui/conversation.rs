@@ -128,7 +128,7 @@ impl Ui {
         self.paste_to(&session, &name, text, announce)?;
         Ok(name)
     }
-    /// The label of a session in the "Send to session" list and the toast "Sent to …": "name — folder", the name alone when
+    /// The label of a session in the toast "Sent to …": "name — folder", the name alone when
 /// there is no folder to show.
 pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() { name.to_string() } else { format!("{name} — {dir}") } }
 /// The live sessions of rustam a text can go to, as the original's `live_targets` (`sessions.rs:451`): every running
@@ -189,13 +189,6 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
         sent?;
         self.sending.asks.push(Ask { id, session: session.to_owned(), name: name.to_owned(), tell });
         Ok(id)
-    }
-    /// The page's "Send to session" for one live session (the only one, or the one chosen from the list): the project's
-    /// reference goes to it, "Sent to {name — folder}" when it took it. (original `project_page.rs:547-558`)
-    pub(super) fn send_project_to(&mut self, project: u64, row: u64, cx: &mut Cx) {
-        let Some((_, session, label)) = self.live_targets().into_iter().find(|(r, ..)| *r == row) else { self.toast_error(tr(NO_SESSION), cx); return };
-        let sent = self.reference_of(Target::Project(project)).map_err(|why| trf("No reference: {0}", &[&why])).and_then(|text| self.paste_to(&session, &label, text, true).map(drop));
-        if let Err(why) = sent { self.toast_error(why, cx); }
     }
     /// The session can answer nothing more through this window's connection (it went, or the connection closed): its
     /// requests wait no more (an answer comes only through the connection that asked).

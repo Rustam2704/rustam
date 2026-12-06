@@ -1011,7 +1011,7 @@ impl Ui {
     pub(super) fn reader_send_live(&mut self, reader: u64, conversation: &str, text: String, cx: &mut Cx) -> Option<bool> {
         let session = self.live_tab_of(conversation)?;
         if self.link.reader_sent.is_some() { return Some(false); }
-        // Its acceptance is told like the overview's "Send to session": "Sent to {name — folder}", by `paste_answered`.
+        // Its acceptance is told as "Sent to {name — folder}", by `paste_answered`.
         let label = self.live_targets().into_iter().find(|(_, t, _)| *t == session).map(|(.., label)| label).unwrap_or_else(|| session.clone());
         match self.paste_to(&session, &label, text, true) {
             Ok(ask) => { self.reader.compose_sent(); self.link.reader_sent = Some((session, ask, reader)); }
@@ -2257,7 +2257,7 @@ mod tests {
         ui.session_news(None, vec![SessionEvent::Pasted("t-live".into(), rustam_proto::Pasted { id: ask, refused: None })], &mut cx);
         assert_eq!(ui.state.selected_session, Some(stable_id("t-live")));
         assert!(ui.model.sessions.iter().all(|s| s.id != reader) && starts.borrow().is_empty());
-        // One message tells it, as the overview's "Send to session" does: "Sent to {name — folder}".
+        // One message tells it: "Sent to {name — folder}".
         let label = ui.live_targets().into_iter().find(|(_, t, _)| t == "t-live").map(|(.., label)| label).unwrap();
         assert!(label.contains(" — "), "{label}");
         assert_eq!(ui.toasts.current(), Some((format!("Sent to {label}").as_str(), false)));

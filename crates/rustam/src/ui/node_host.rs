@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(o.click(Key::from_text("elsewhere"), t0), None);
         assert_eq!(o.click(menu::item_key(1), t0), Some(Picked::Chosen(Act::Term(MenuAct::Paste), Target::Terminal)));
         assert!(o.menu.is_none() && !o.dismiss(menu::menu_key()), "the chosen item closed the menu");
-        *o.menu = Some(Menu { anchor: Point { x: 0, y: 0 }, around: None, target: Target::Project(1), items: vec![menu::Item { label: "Delete…", act: None, danger: true, why: Some("Not now"), shown: None, sub: None, tick: None }], actions: false, sends: false, width: 220.0, finger: false, sub: None });
+        *o.menu = Some(Menu { anchor: Point { x: 0, y: 0 }, around: None, target: Target::Project(1), items: vec![menu::Item { label: "Delete…", act: None, danger: true, why: Some("Not now"), shown: None, sub: None, tick: None }], actions: false, width: 220.0, finger: false, sub: None });
         assert_eq!(o.click(menu::item_key(0), t0), Some(Picked::Changed(true)));
         assert!(o.menu.is_some() && o.toasts.current() == Some(("Not now", false)), "the reason is a toast and the menu stays");
         assert_eq!(o.click(toast::toast_key(), t0), Some(Picked::Changed(true)));

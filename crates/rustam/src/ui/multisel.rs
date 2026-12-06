@@ -95,7 +95,7 @@ impl Ui {
         let items = self.marked_items();
         if items.is_empty() { return false; }
         let around = self.laid.get(key).map(|i| (key, i.rect));
-        self.show_menu(Menu { anchor: at, around, target: Target::Marked, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None });
+        self.show_menu(Menu { anchor: at, around, target: Target::Marked, items, actions: false, width: WIDTH, finger: false, sub: None });
         true
     }
     /// The items of the menu of the set: "Close N sessions" (N: the ticked rows that are open tabs; none without one),

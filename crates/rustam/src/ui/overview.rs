@@ -24,7 +24,6 @@ use rustam_edit::{Editor, Move, Pos};
 use rustam_tree::{Align, AxisRule, Caret, Color, Edges, Fills, Flex, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use super::Ui;
-use super::menu::Target;
 use super::model::ProjectRow;
 use super::reader::{EDGE_STEP, ViewPointer, view_spot};
 use super::view::dimmed;
@@ -125,11 +124,8 @@ pub fn pin_key() -> Key { Key::from_text("ov-pin") }
 pub fn archive_key() -> Key { Key::from_text("ov-archive") }
 pub fn path_key() -> Key { Key::from_text("ov-path") }
 pub fn folder_key() -> Key { Key::from_text("ov-folder") }
-pub fn new_key() -> Key { Key::from_text("ov-new-session") }
 pub fn off_key() -> Key { Key::from_text("ov-off") }
 pub fn regenerate_key() -> Key { Key::from_text("ov-regenerate") }
-pub fn reference_key() -> Key { Key::from_text("ov-reference") }
-pub fn send_key() -> Key { Key::from_text("ov-send") }
 pub fn delete_key() -> Key { Key::from_text("ov-delete") }
 pub fn file_key(i: usize) -> Key { Key::from_text("ov-file").child_number(i as u64) }
 fn field_key(field: Field) -> Key { match field { Field::Title => title_key(), Field::Summary => summary_key() } }
@@ -389,15 +385,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     if let rustam_tree::SizeRule::Fixed(w) = regenerate.size.w.rule { regenerate.size.w = fixed(w + super::widgets::SPINNER + 6.0); }
     if running { regenerate.children.insert(0, super::widgets::spinner(regenerate_key().child_text("spinner"))); }
     tools.children.push(regenerate);
-    // The old hub's "Copy reference" is the chain link, 16 px, alone on a flat button (`project_page.rs:518-524`).
-    tools.children.push(flat_icon(reference_key(), super::theme_icons::LINK, "⛓", 36.0, 16.0, &tr("Copy reference"), None));
-    tools.children.push(button(send_key(), &tr("Send to session"), false, None));
     col.children.push(tools);
-
-    col.children.push(label("ov-actions-label", &tr("Actions")));
-    let mut actions = flow("ov-actions", 8.0);
-    actions.children.push(button(new_key(), &tr("New session"), false, None));
-    col.children.push(actions);
 
     if !p.key_files.is_empty() {
         col.children.push(label("ov-files-label", &tr("Key files")));
@@ -555,10 +543,7 @@ impl Ui {
         if key == archive_key() { self.toggle_archived(id, cx); return Some(false); }
         if key == path_key() { self.copy_project_path(cx); return Some(false); }
         if key == folder_key() { self.open_project_folder(); return Some(true); }
-        if key == new_key() { return Some(self.open_new_dialog(cx)); }
         if key == regenerate_key() { self.regenerate_selected(cx); return Some(false); }
-        if key == reference_key() { self.copy_project_reference(cx); return Some(false); }
-        if key == send_key() { return Some(self.send_project_reference(cx)); }
         if key == delete_key() { return Some(self.ask_delete_project(id, false, cx)); }
         let i = (0..self.selected_row()?.key_files.len()).find(|i| file_key(*i) == key)?;
         let file = self.selected_row()?.key_files.get(i)?.clone();
@@ -570,26 +555,6 @@ impl Ui {
         let Some(dir) = self.selected_row().map(|p| p.dir.display().to_string()) else { return };
         cx.copy(Board::Clipboard, dir);
         self.toast(tr("Path copied!"), cx);
-    }
-    /// "Copy reference" of the page: the same act as the menu's item for the selected project.
-    pub(super) fn copy_project_reference(&mut self, cx: &mut Cx) {
-        let id = self.state.selected_project;
-        self.copy_reference(Target::Project(id), cx);
-    }
-    /// "Send to session" of the page (original `project_page.rs:538`): the project's reference into the input box of a
-    /// live session, whether its terminal is on screen or not — the only one at once, a list to choose from when
-    /// several run (under the button), "No live session tabs" when none does. True when the list opened.
-    pub(super) fn send_project_reference(&mut self, cx: &mut Cx) -> bool {
-        let id = self.state.selected_project;
-        let targets = self.live_targets();
-        match targets[..] {
-            [] => { self.toast_error(tr("No live session tabs"), cx); false }
-            [(row, ..)] => { self.send_project_to(id, row, cx); false }
-            _ => {
-                let at = self.laid.get(send_key()).map_or(rustam_tree::Point { x: 0, y: 0 }, |item| rustam_tree::Point { x: item.rect.x, y: item.rect.y + item.rect.h });
-                self.open_send_menu(id, at)
-            }
-        }
     }
     /// "Regenerate with Claude" of the page: the generator for the selected project.
     pub(super) fn regenerate_selected(&mut self, cx: &mut Cx) -> bool {
@@ -853,8 +818,6 @@ mod tests {
     use crate::ui::model::{Model, Status};
     use crate::ui::view::project_key;
     use crate::ui::{ScriptAction, UiStats, parse_script};
-    use rustam_client::sessions::SessionEvent;
-    use rustam_proto::frame::Message;
 
     type Calls = Rc<RefCell<Vec<String>>>;
     type Spawned = Rc<RefCell<Vec<(String, Vec<String>)>>>;
@@ -1034,21 +997,19 @@ mod tests {
         let rect = |r: &Rig, key: Key| r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
         let work = rect(&r, Key::from_text("work-panel"));
         assert!(work.w <= 260, "a narrow work area: {work:?}");
-        for key in [pin_key(), archive_key(), delete_key(), folder_key(), regenerate_key(), reference_key(), send_key(), new_key()] {
+        for key in [pin_key(), archive_key(), delete_key(), folder_key(), regenerate_key()] {
             let b = rect(&r, key);
             assert!(b.x >= work.x && b.right() <= work.right(), "{key:?} {b:?} passes the work area {work:?}");
             let label = rect(&r, key.child_text("label"));
             assert!(label.right() <= b.right(), "the label of {key:?} stays in its button");
         }
-        let (regenerate, reference, send) = (rect(&r, regenerate_key()), rect(&r, reference_key()), rect(&r, send_key()));
-        assert!(reference.y > regenerate.y && send.y > regenerate.y, "the buttons went on to more lines");
         let controls = rect(&r, Key::from_text("ov-controls"));
         assert!(rect(&r, Key::from_text("ov-place")).y >= controls.bottom(), "the head grew by its lines");
         // Wide, each row is one line as before.
         r.ui.resize(Size { w: 1405, h: 942 }, 120, &mut r.cx);
-        let (regenerate, send, pin, delete) = (rect(&r, regenerate_key()), rect(&r, send_key()), rect(&r, pin_key()), rect(&r, delete_key()));
+        let (pin, delete) = (rect(&r, pin_key()), rect(&r, delete_key()));
         let head = rect(&r, Key::from_text("ov-head"));
-        assert!(regenerate.y == send.y && pin.y == delete.y && head.h == 48, "{regenerate:?} {send:?} {pin:?} {delete:?} {head:?} {:?}", rect(&r, Key::from_text("ov-controls")));
+        assert!(pin.y == delete.y && head.h == 48, "{pin:?} {delete:?} {head:?} {:?}", rect(&r, Key::from_text("ov-controls")));
         assert_eq!(delete.right(), rect(&r, Key::from_text("ov-head")).right(), "the head's buttons end at the page's right edge");
     }
 
@@ -1058,12 +1019,12 @@ mod tests {
     fn the_spinner_does_not_move_the_buttons_of_its_row() {
         let mut r = rig(true);
         let started = fake_generator(&mut r);
-        let keys = [regenerate_key(), reference_key(), send_key()];
+        let keys = [regenerate_key()];
         let rects = |r: &Rig| keys.map(|k| r.ui.laid.get(k).expect("laid out").rect);
         let idle = rects(&r);
         // the room kept for the spinner is shared by both sides: half of it stands before the idle label
         let label_x = |r: &Rig| r.ui.laid.get(regenerate_key().child_text("label")).expect("the label").rect.x;
-        let (plain, idle_x) = (r.ui.laid.get(send_key().child_text("label")).expect("a label").rect.x - idle[2].x, label_x(&r) - idle[0].x);
+        let (plain, idle_x) = (r.ui.laid.get(archive_key().child_text("label")).expect("a label").rect.x - r.ui.laid.get(archive_key()).expect("a button").rect.x, label_x(&r) - idle[0].x);
         assert!((idle_x - plain - 11).abs() <= 1, "the idle label stands {idle_x} px in, a plain button's {plain} px");
         click(&mut r, regenerate_key());
         assert_eq!(started.borrow().len(), 1);
@@ -1108,11 +1069,11 @@ mod tests {
     #[test]
     fn the_page_is_in_the_tree_when_overview_is_selected_and_gone_with_a_session() {
         let mut r = rig(true);
-        for key in [title_key(), pin_key(), archive_key(), path_key(), folder_key(), summary_key(), new_key(), file_key(0), Key::from_text("work-panel"), Key::from_text("ov-regenerate"), Key::from_text("ov-reference"), Key::from_text("ov-send"), Key::from_text("ov-delete")] {
+        for key in [title_key(), pin_key(), archive_key(), path_key(), folder_key(), summary_key(), file_key(0), Key::from_text("work-panel"), Key::from_text("ov-regenerate"), Key::from_text("ov-delete")] {
             assert!(r.ui.laid.get(key).is_some(), "{key:?} is on the page");
         }
         assert!(r.ui.laid.get(off_key()).is_none(), "with the right to write there is no line of explanation");
-        for key in [regenerate_key(), reference_key(), send_key()] { assert!(!disabled(&r, key), "{key:?} is live"); }
+        assert!(!disabled(&r, regenerate_key()), "Regenerate is live");
         // Writing is given here, deleting is not: the button looks dimmed, says why and still takes the click.
         let delete = r.ui.laid.get(delete_key()).unwrap();
         assert!(!delete.behave.disabled && delete.behave.click && delete.behave.tooltip.as_deref() == Some("Deleting is off: this window may not change the project list"));
@@ -1159,7 +1120,7 @@ mod tests {
         let page_node = page(&p, &r.ui.overview, None, None);
         assert_eq!(find(&page_node, folder_key()).and_then(|n| n.behave.tooltip.as_deref()), Some(NO_FOLDER));
         // The old hub's icons stand where it had them, at its sizes: the nail (31 px, 45 % unpinned), the red trash, the
-        // folder (20 px), the chain link (16 px); no text in place of any.
+        // folder (20 px); no text in place of any.
         let mut q = p.clone(); q.dir = r.ui.model.projects[0].dir.clone(); q.pinned = false;
         let unpinned = page(&q, &r.ui.overview, None, None);
         let icon_of = |key: Key| -> (String, f32, Color) {
@@ -1174,8 +1135,6 @@ mod tests {
         assert_eq!(icon_of(delete_key()), ("user-trash-symbolic".to_owned(), 16.0, rustam_style::Role::Danger.color()));
         assert_eq!(icon_of(folder_key()).0.as_str(), super::super::theme_icons::FOLDER);
         assert_eq!(icon_of(folder_key()).1, 20.0);
-        assert_eq!((icon_of(reference_key()).0.as_str(), icon_of(reference_key()).1), (super::super::theme_icons::LINK, 16.0));
-        assert_eq!(find(&unpinned, reference_key()).and_then(|n| n.behave.tooltip.as_deref()), Some("Copy reference"));
         // The old hub's pin, a picture alone, says what a click does.
         assert!(find(&page_node, pin_key()).is_some_and(|n| n.behave.tooltip.as_deref() == Some(if p.pinned { "Unpin" } else { "Pin" }) && !n.behave.disabled), "a working button has no reason");
         assert!(find(&page_node, archive_key()).is_some_and(|n| n.behave.tooltip.is_none() && !n.behave.disabled), "a working button has no reason");
@@ -1648,84 +1607,30 @@ mod tests {
     }
     #[test]
     fn the_new_script_words_parse() {
-        let list = parse_script("overview-regenerate;overview-reference;overview-send").unwrap();
-        assert!(matches!(list[..], [ScriptAction::OverviewRegenerate, ScriptAction::OverviewReference, ScriptAction::OverviewSend]));
+        let list = parse_script("overview-regenerate").unwrap();
+        assert!(matches!(list[..], [ScriptAction::OverviewRegenerate]));
+        assert!(parse_script("overview-reference").is_err() && parse_script("overview-send").is_err(), "the page has no such buttons");
     }
+    /// The owner's word of 6.12: no "Actions" heading with "New session" under it, no chain link "Copy reference" and no
+    /// "Send to session"; the row under the summary holds "Regenerate with Claude" alone.
     #[test]
-    fn copy_reference_puts_the_projects_reference_on_the_clipboard_with_the_message() {
-        let mut r = rig(false);
-        let asked: Calls = Rc::default();
-        let log = asked.clone();
-        r.ui.link.hooks.reference = Box::new(move |subject| match subject {
-            super::super::conversation::Subject::Project(dir) => { log.borrow_mut().push(dir.display().to_string()); Ok(format!("project {}", dir.display())) }
-            super::super::conversation::Subject::Session(_) => Err("not a project".into()),
-        });
-        click(&mut r, reference_key());
-        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "project /tmp/p".to_string())]);
-        assert_eq!(toast_of(&r), Some(("Reference copied".to_string(), false)));
-        assert_eq!(*asked.borrow(), ["/tmp/p"], "no right to write is needed for it");
-        r.ui.run_script(ScriptAction::OverviewReference, &mut r.cx);
-        assert_eq!(r.cx.take_copies().len(), 1);
-        // A reference that cannot be made is the menu's message.
-        r.ui.link.hooks.reference = Box::new(|_| Err("the project is not in the list".into()));
-        dismiss(&mut r); dismiss(&mut r);
-        click(&mut r, reference_key());
-        assert!(r.cx.take_copies().is_empty());
-        assert_eq!(toast_of(&r), Some(("No reference: the project is not in the list".to_string(), true)));
-    }
-    #[test]
-    fn send_to_session_asks_a_live_session_or_offers_a_list_or_says_there_is_none() {
-        let mut r = rig(false);
-        let asked: Calls = Rc::default();
-        let log = asked.clone();
-        r.ui.link.hooks.reference = Box::new(move |subject| match subject {
-            super::super::conversation::Subject::Project(dir) => { log.borrow_mut().push(dir.display().to_string()); Ok(format!("project {}", dir.display())) }
-            super::super::conversation::Subject::Session(_) => Err("not a project".into()),
-        });
-        assert!(r.ui.pane.is_none());
-        click(&mut r, send_key());
-        assert_eq!(toast_of(&r), Some(("No live session tabs".to_string(), true)));
-        assert!(asked.borrow().is_empty());
-        dismiss(&mut r);
-        // The window's observer connections, recorded: which session is asked what.
-        let sent: Rc<RefCell<Vec<(String, Message)>>> = Rc::default();
-        let log = sent.clone();
-        r.ui.link.hooks.send = Some(Box::new(move |id, message| { log.borrow_mut().push((id.to_owned(), message)); Ok(()) }));
-        let ask = |id: u64| Message::Paste(rustam_proto::Paste { id, text: "project /tmp/p".into(), wait: false, terminal: false });
-        let row = |id: u64, name: &str, terminal: &str| crate::ui::model::SessionRow { id, project_id: 0, name: name.into(), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: Some(terminal.into()), card: None, own: None, claude: None, transcript: None, foreign_pid: None };
-        // One live session whose terminal is not on screen (the page is shown): it is asked at once.
-        r.ui.model.sessions.push(row(1, "Work tab", "s1"));
-        click(&mut r, send_key());
-        assert!(r.ui.pane.is_none());
-        assert_eq!(*sent.borrow(), [("s1".to_string(), ask(1))]);
-        assert_eq!(*asked.borrow(), ["/tmp/p"], "the project's reference is the text asked to be pasted");
-        assert!(r.cx.take_copies().is_empty(), "it goes to the session, not to the clipboard");
-        assert!(!r.ui.toasts.is_shown(), "nothing is told before the session answers");
-        // the session took it: the original's message with the original's label of the session
-        r.ui.session_event(SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 1, refused: None }), &mut r.cx);
-        assert_eq!(toast_of(&r), Some(("Sent to Work tab — /tmp/p".to_string(), false)));
-        dismiss(&mut r);
-        // the script's step; the session refuses with its reason (a question is up)
-        r.ui.run_script(ScriptAction::OverviewSend, &mut r.cx);
-        assert_eq!(sent.borrow().last(), Some(&("s1".to_string(), ask(2))));
-        r.ui.session_event(SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 2, refused: Some(rustam_inputbox::NOT_AT_INPUT.into()) }), &mut r.cx);
-        assert_eq!(toast_of(&r), Some((rustam_inputbox::NOT_AT_INPUT.to_string(), true)));
-        dismiss(&mut r);
-        // an answer nobody waits for (again, or of another session) says nothing
-        r.ui.session_event(SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 2, refused: None }), &mut r.cx);
-        r.ui.session_event(SessionEvent::Pasted("s9".into(), rustam_proto::Pasted { id: 1, refused: None }), &mut r.cx);
-        assert!(!r.ui.toasts.is_shown());
-        // Two live sessions: their list opens under the button, nothing is sent until one is chosen.
-        r.ui.model.sessions.push(row(2, "Other", "s2"));
-        click(&mut r, send_key());
-        let shown = r.ui.menu.as_ref().map(|m| m.items.iter().map(|i| i.shown.clone().unwrap_or_default()).collect::<Vec<_>>());
-        assert_eq!(shown, Some(vec!["Work tab — /tmp/p".to_string(), "Other — /tmp/p".to_string()]));
-        assert_eq!(sent.borrow().len(), 2);
-        r.ui.run_script(ScriptAction::MenuItem(1), &mut r.cx);
-        assert!(r.ui.menu.is_none());
-        assert_eq!(sent.borrow().last(), Some(&("s2".to_string(), ask(3))));
-        r.ui.session_event(SessionEvent::Pasted("s2".into(), rustam_proto::Pasted { id: 3, refused: None }), &mut r.cx);
-        assert_eq!(toast_of(&r), Some(("Sent to Other — /tmp/p".to_string(), false)));
+    fn the_page_has_no_actions_heading_no_new_session_no_reference_and_no_send_and_regenerate_stands_alone() {
+        fn texts(n: &Node, out: &mut Vec<String>) {
+            if let Kind::Leaf(Leaf::Text(spec)) = &n.kind { out.push(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+            if let Some(tip) = n.behave.tooltip.as_deref() { out.push(tip.to_owned()); }
+            for c in &n.children { texts(c, out); }
+        }
+        fn find(n: &Node, key: Key) -> Option<&Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
+        let r = rig(true);
+        let page_node = page(&project(false, "s"), &r.ui.overview, None, None);
+        let mut all = Vec::new();
+        texts(&page_node, &mut all);
+        for gone in ["Actions", "New session", "Send to session", "Copy reference"] {
+            assert!(!all.iter().any(|t| t == gone), "{gone:?} is not on the page: {all:?}");
+        }
+        assert!(all.iter().any(|t| t == "Regenerate with Claude"), "Regenerate stays");
+        let tools = find(&page_node, Key::from_text("ov-tools")).expect("the row under the summary");
+        assert_eq!(tools.children.iter().map(|c| c.key).collect::<Vec<_>>(), [regenerate_key()], "Regenerate with Claude alone");
     }
     #[test]
     fn regenerate_runs_once_at_a_time_and_its_result_goes_to_the_registry() {

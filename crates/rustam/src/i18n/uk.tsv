@@ -21,7 +21,6 @@ A session with this name is already running in this folder	Сесія з так�
 About	Про програму
 Above the fence: it is taken as {0} GB.	Вище межі: буде прийнято {0} ГБ.
 Account	Обліковий запис
-Actions	Дії
 Add a card	Додати картку
 All projects	Усі проєкти
 An earlier session is still starting	Попередня сесія ще запускається
@@ -275,7 +274,6 @@ New session	Нова сесія
 Next	Далі
 No build of {0} for this system	Немає збірки {0} для цієї системи
 No conversation id was recorded for this tab	Для цієї вкладки не записано id розмови
-No live session tabs	Немає відкритих вкладок сесій
 No messages yet.	Повідомлень поки немає.
 No readable copies	Немає читабельних копій
 No reference: {0}	Немає посилання: {0}
@@ -399,7 +397,6 @@ Send reference to current session	Надіслати посилання до п�
 Send the answer to the session (Ctrl+Enter)	Надіслати відповідь у сесію (Ctrl+Enter)
 Send the answer to this question only	Надіслати відповідь лише на це питання
 Send the answers to all {0} questions of this set (Ctrl+Enter)	Надіслати відповіді на всі питання набору, усього {0} (Ctrl+Enter)
-Send to session	Надіслати до сесії
 Send your cards to the session as one message (Ctrl+Enter)	Надіслати картки в сесію одним повідомленням (Ctrl+Enter)
 Sending to «{0}»…	Надсилання в «{0}»…
 Sending…	Надсилання…

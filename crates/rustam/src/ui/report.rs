@@ -919,7 +919,7 @@ impl Ui {
     /// text has the same menu (`chat.rs`).
     pub(super) fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
         let copy = self.right_select().selected().is_some();
-        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item(tr_key("Copy"), super::menu::Act::ReportCopy, copy), super::menu::item(tr_key("Select All"), super::menu::Act::ReportSelectAll, true)], actions: false, sends: false, width: super::menu::WIDTH, finger: false, sub: None });
+        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item(tr_key("Copy"), super::menu::Act::ReportCopy, copy), super::menu::item(tr_key("Select All"), super::menu::Act::ReportSelectAll, true)], actions: false, width: super::menu::WIDTH, finger: false, sub: None });
         self.rebuild(cx);
     }
     /// An item of the text's menu.

@@ -50,8 +50,6 @@ pub enum Act {
     /// "Select" of a session row's menu: the row joins the ticked set as Ctrl+click ticks it (`selection.rs`; dimmed on a
     /// row already ticked); "Clear selection" of the set's menu lets the set go.
     Select, ClearMarks,
-    /// One live session of the page's "Send to session" list (its row): the reference of the menu's project goes there.
-    SendTo(u64),
     /// The items of the menu of the window's header (`header_menu.rs`).
     GenerateSummaries, CancelSummaries, Quit,
     /// An item of the terminal's menu: the node runs it (`Pane::menu_act`).
@@ -125,8 +123,6 @@ pub struct Menu {
     pub around: Option<(Key, RectPx)>,
     /// The "Actions" menu of the reader: only the items of the row's menu that act on the conversation (`actions_of`).
     pub actions: bool,
-    /// The list of live sessions of the page's "Send to session" (`send_items`); the target is the page's project.
-    pub sends: bool,
     /// The menu's width (logical): as wide as its widest item, at least `WIDTH`, as GTK's popover of the old hub takes
     /// its content's width (`fit`, before every layout; the window's width limits it, `width`).
     pub width: f32,
@@ -219,11 +215,6 @@ pub(super) fn item(label: &'static str, act: Act, works: bool) -> Item { Item { 
 /// The red "Delete…": it works when `works` and the right to delete is given; without the right it says why.
 fn delete_item(works: bool, rights: Rights) -> Item {
     Item { label: tr_key("Delete…"), act: (works && rights.delete).then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE), shown: None, sub: None, tick: None }
-}
-/// The list of the page's "Send to session" when several sessions run (original `project_page.rs:551`): one item per
-/// live session, "name — folder". `targets` are `Ui::live_targets`.
-fn send_items(targets: Vec<(u64, String, String)>) -> Vec<Item> {
-    targets.into_iter().map(|(row, _, label)| Item { label: tr_key("Send to session"), act: Some(Act::SendTo(row)), danger: false, why: None, shown: Some(label), sub: None, tick: None }).collect()
 }
 /// "Delete…" of a saved conversation: it works only with the right to delete and with a known transcript; without the
 /// right it says why.
@@ -580,7 +571,7 @@ pub fn scroll_by_key(tree: &mut TreeState, laid: &Laid, keysym: u32, row: f32, s
 pub fn term_menu(at: (i32, i32), over: Option<RectPx>, items: Vec<(&'static str, crate::term::MenuAct, bool)>) -> Menu {
     let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
     let around = over.map(|rect| (selection_key(), rect));
-    Menu { anchor: Point { x: at.0, y: at.1 }, around, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None }
+    Menu { anchor: Point { x: at.0, y: at.1 }, around, target: Target::Terminal, items, actions: false, width: WIDTH, finger: false, sub: None }
 }
 /// The key a menu over a finger's selection is opened from (`term_menu`, the window's text, `touch_text.rs`): not a node
 /// of the tree.
@@ -644,7 +635,7 @@ impl Ui {
         let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
         let items = super::multisel::with_marks(items, target, &self.state.marks);
         let around = self.laid.get(key).map(|i| (key, i.rect));
-        self.show_menu(Menu { anchor: at, around, target, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None });
+        self.show_menu(Menu { anchor: at, around, target, items, actions: false, width: WIDTH, finger: false, sub: None });
         true
     }
     /// Every menu of this window opens here, the same way as in the window of `--attach` (`node_host::show_menu`). A menu
@@ -659,20 +650,11 @@ impl Ui {
     pub(super) fn overlays(&mut self) -> super::node_host::Overlays<'_> {
         super::node_host::Overlays { menu: &mut self.menu, toasts: &mut self.toasts, tree: &mut self.state.tree, route: &mut self.route, viewport: self.state.viewport, scale120: self.state.scale120 }
     }
-    /// The page's "Send to session" with several live sessions: their list opens at the point (original
-    /// `project_page.rs:551`, a popover under the button). Nothing opens without two sessions to choose from.
-    pub(super) fn open_send_menu(&mut self, project: u64, at: Point) -> bool {
-        let items = send_items(self.live_targets());
-        if items.len() < 2 { return false; }
-        let around = self.laid.get(super::overview::send_key()).map(|i| (super::overview::send_key(), i.rect));
-        self.show_menu(Menu { anchor: at, around, target: Target::Project(project), items, actions: false, sends: true, width: WIDTH, finger: false, sub: None });
-        true
-    }
     /// The reader's "Actions" button: the menu of the conversation's actions opens at the point.
     pub(super) fn open_actions(&mut self, row: u64, at: Point) -> bool {
         let Some(items) = actions_of(&self.model, row, self.rights()) else { return false };
         let around = self.laid.get(super::reader::actions_key()).map(|i| (super::reader::actions_key(), i.rect));
-        self.show_menu(Menu { anchor: at, around, target: Target::Session(row), items, actions: true, sends: false, width: WIDTH, finger: false, sub: None });
+        self.show_menu(Menu { anchor: at, around, target: Target::Session(row), items, actions: true, width: WIDTH, finger: false, sub: None });
         true
     }
     /// What the registry gate says the owner may do now.
@@ -682,7 +664,6 @@ impl Ui {
     /// Before every layout: the menu is what the model says of its row, or it is gone with the row.
     pub(super) fn refresh_menu(&mut self) {
         let rights = self.rights();
-        let targets = self.live_targets();
         let header = self.header_items();
         let term = self.pane.is_some();
         let text = self.reader_menu_holds();
@@ -712,12 +693,6 @@ impl Ui {
         }
         // The terminal's menu keeps the items it was opened with (the original's popover too); it goes with its node.
         if menu.target == Target::Terminal { if !term { self.menu = None; } return; }
-        // The list of sessions follows the sessions that run; it closes when none is left.
-        if menu.sends {
-            let items = send_items(targets);
-            if items.is_empty() { self.menu = None; } else { menu.items = items; }
-            return;
-        }
         let items = match (menu.actions, menu.target) {
             (true, Target::Session(row)) => actions_of(&self.model, row, rights),
             _ => items_of(&self.model, menu.target, rights).map(|items| super::multisel::with_marks(items, menu.target, &self.state.marks)),
@@ -798,7 +773,6 @@ impl Ui {
             (Act::Icon, Target::Project(id)) => { self.icon_open(id, from, cx); }
             (Act::CopyReference, Target::Session(_)) => self.copy_reference(target, cx),
             (Act::SendReference, Target::Session(_)) => self.send_reference(target, cx),
-            (Act::SendTo(row), Target::Project(id)) => self.send_project_to(id, row, cx),
             (Act::Fork, Target::Session(id)) => self.fork_conversation(id, cx),
             (Act::ContinueNew, Target::Session(id)) => self.continue_new(id, cx),
             (Act::MoveTo, Target::Session(id)) => { self.move_open(id, false, cx); }
@@ -874,7 +848,7 @@ impl Ui {
     /// (dimmed without a selection), Select All. A menu already open is replaced, as for the rows.
     pub(super) fn open_reader_menu(&mut self, at: Point, copy: bool, cx: &mut Cx) {
         let items = vec![item(tr_key("Copy"), Act::ReaderCopy, copy), item(tr_key("Select All"), Act::ReaderSelectAll, true)];
-        self.show_menu(Menu { anchor: at, around: None, target: Target::Reader, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None });
+        self.show_menu(Menu { anchor: at, around: None, target: Target::Reader, items, actions: false, width: WIDTH, finger: false, sub: None });
         self.rebuild(cx);
     }
     /// The script's `term-menu X Y`: the right button at the point (X, Y) of the terminal (points from its top left
@@ -1098,7 +1072,7 @@ mod tests {
     fn a_menu_that_fits_on_neither_side_of_its_row_is_cut_to_the_larger_side() {
         let viewport = SizePx { w: 800, h: 600 };
         let items = (0..11).map(|_| item("Item", Act::Term(crate::term::MenuAct::Paste), true)).collect::<Vec<_>>();
-        let menu = |y: i32| Menu { anchor: Point { x: 100, y }, around: Some((session_key(3), RectPx { x: 50, y, w: 170, h: 58 })), target: Target::Session(3), items: items.clone(), actions: true, sends: false, width: WIDTH, finger: true, sub: None };
+        let menu = |y: i32| Menu { anchor: Point { x: 100, y }, around: Some((session_key(3), RectPx { x: 50, y, w: 170, h: 58 })), target: Target::Session(3), items: items.clone(), actions: true, width: WIDTH, finger: true, sub: None };
         assert!(full_height(&menu(250), viewport, 120) > 400.0, "eleven rows of a fingertip do not fit in 600 either way");
         for y in [150, 250, 380] {
             let m = menu(y);
@@ -1151,7 +1125,7 @@ mod tests {
         assert!(!dim.behave.click, "and opens nothing");
         let lit = item_node(4, &opens, (WIDTH, ROW), List::Menu { lit: true });
         assert_eq!(lit.style.fill.as_ref().map(|f| f.normal), Some(rustam_style::Role::Hover.color()), "the item of the open list stays lit");
-        let mut menu = Menu { anchor: Point { x: 0, y: 0 }, around: None, target: Target::Project(1), items: vec![item("Copy path", Act::CopyPath, true), opens], actions: false, sends: false, width: WIDTH, finger: false, sub: None };
+        let mut menu = Menu { anchor: Point { x: 0, y: 0 }, around: None, target: Target::Project(1), items: vec![item("Copy path", Act::CopyPath, true), opens], actions: false, width: WIDTH, finger: false, sub: None };
         menu.sub = Some(SubMenu { target: Target::ProjectFolders(1), items: vec![item("A", Act::NewFolder, true)], by: 1, width: SUB_WIDTH });
         let branch = over(&menu, &ScrollOffsets::default(), SizePx { w: 800, h: 600 }, 120);
         let list = branch.children.iter().find(|c| c.key == sub_key()).expect("the list is a child of the menu's branch");
@@ -1258,31 +1232,33 @@ mod tests {
     /// The item `k` is laid out and seen whole inside the menu.
     fn seen(r: &Rig, k: usize) -> bool { let m = menu_rect(r); r.ui.laid.get(item_key(k)).is_some_and(|i| i.rect.y >= m.y && i.rect.bottom() <= m.bottom()) }
     #[test]
-    fn a_menu_of_thirty_sessions_fits_the_window_scrolls_and_its_twenty_sixth_item_sends() {
-        let sessions = (1..=30).map(|id| session(id, Some(&format!("t{id}")), Some(&format!("c{id}")))).collect();
-        let mut r = rig_with("thirty", sessions);
+    fn a_menu_of_thirty_items_fits_the_window_scrolls_and_its_twenty_sixth_item_acts() {
+        let mut r = rig_with("thirty", Vec::new());
         // A window lower than the thirty rows (908 px).
         r.ui.resize(Size { w: 1405, h: 600 }, 120, &mut r.cx);
-        r.ui.link.hooks.reference = Box::new(|_| Ok("@ref".into()));
-        let to: Rc<RefCell<Vec<String>>> = Rc::default();
-        let log = to.clone();
-        r.ui.link.hooks.send = Some(Box::new(move |id, m| { if matches!(m, Message::Paste(_)) { log.borrow_mut().push(id.to_string()); } Ok(()) }));
-        assert!(r.ui.open_send_menu(0, Point { x: 300, y: 100 }));
+        // A menu built by hand over a dialog's field: only the 26th item is Select All, the others paste.
+        for step in parse_script("new-dialog;dialog-field 1 hello world").unwrap() { r.ui.run_script(step, &mut r.cx); }
+        r.ui.dialog_field_clicked(1);
+        r.ui.rebuild(&mut r.cx);
+        let items = (0..30).map(|k| Item { shown: Some(format!("t{}", k + 1)), ..item("Item", if k == 25 { Act::FieldSelectAll } else { Act::FieldPaste }, true) }).collect();
+        r.ui.show_menu(Menu { anchor: Point { x: 300, y: 100 }, around: None, target: Target::Field, items, actions: false, width: WIDTH, finger: false, sub: None });
         r.ui.rebuild(&mut r.cx);
         assert_eq!(r.ui.menu.as_ref().map(|m| m.items.len()), Some(30));
         let (m, vh) = (menu_rect(&r), r.ui.state.viewport.h);
         assert!(m.y >= 0 && m.bottom() <= vh && m.h < px(2.0 * PAD + 30.0 * ROW, 120), "the menu fits the window: {m:?} in {vh}");
         assert!(seen(&r, 0) && !seen(&r, 25), "the first items are seen, the 26th is below");
-        // The wheel over the items moves them; the 26th is pressed where it is seen and sends to its session.
+        // The wheel over the items moves them; the 26th is pressed where it is seen and acts.
         let (x, y) = centre(&r, menu_key());
         r.ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 10.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut r.cx);
         assert!(!seen(&r, 0) && seen(&r, 25), "scrolled by the wheel");
         let (x, y) = centre(&r, item_key(25));
         left_click(&mut r, x, y);
         assert!(r.ui.menu.is_none(), "the item was chosen");
-        assert_eq!(to.borrow().as_slice(), ["t26"]);
+        let selected = r.ui.dialog.as_mut().and_then(|d| d.field_editor_mut(1)).and_then(|e| e.selected_text());
+        assert!(selected.as_deref() == Some("hello world") && r.cx.take_pastes().is_empty(), "the 26th item is the one that acted");
         // A new menu starts from the top; the keys move it: End to the last item, Home back, Down by a row.
-        assert!(r.ui.open_send_menu(0, Point { x: 300, y: 100 }));
+        let items = (0..30).map(|_| item("Item", Act::FieldPaste, true)).collect();
+        r.ui.show_menu(Menu { anchor: Point { x: 300, y: 100 }, around: None, target: Target::Field, items, actions: false, width: WIDTH, finger: false, sub: None });
         r.ui.rebuild(&mut r.cx);
         assert!(seen(&r, 0), "the scroll of the menu before went with it");
         key(&mut r, 0xff57);
