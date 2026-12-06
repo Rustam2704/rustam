@@ -505,9 +505,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             } else {
                 col.children.push(scrolled(super::settings_dialog::content(page), viewport, scale120));
                 let apply = button(super::settings_dialog::FOCUS_APPLY, &tr("Apply"), false, !asking && page.focus == super::settings_dialog::FOCUS_APPLY);
-                // What is chosen on the page looks as what is in force does (a selected button): these words beside "Apply" say
-                // that the window has not taken it yet.
-                if page.is_pending() { buttons.push(text(dialog_key().child_text("pending"), tr("Not applied yet"), rustam_style::Role::Accent.color(), 12.0, false)); }
+                // "Apply" alone says whether something waits: grey while the page holds what is in force, lit after a change.
                 buttons.push(if page.is_pending() { suggested(apply) } else { super::view::dimmed(apply) });
                 buttons.push(button(super::settings_dialog::FOCUS_CLOSE, &tr("Close"), false, !asking && page.focus == super::settings_dialog::FOCUS_CLOSE));
             }
