@@ -2193,10 +2193,10 @@ mod ui_tests {
         assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.terminal.as_deref(), row.live), ("title a2", "last a2", Some("r1"), true), "the stored row lends its name and second line");
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("r1".into(), None));
         // It ended while its terminal was shown here: it stays as a tab of this window (it had none in the file), its
-        // last screen held under the strip "Session ended", and the stored row of its conversation stands for it.
+        // last screen held under the bar of a session that does not run, and the stored row of its conversation stands for it.
         assert!(ui.state.held.as_ref().is_some_and(|h| h.session == "r1" && h.conversation.as_deref() == Some("a2")));
         assert_eq!(ui.state.selected_session, Some(stable_id("a2")));
-        assert!(ui.laid.get(super::super::bar::ended_key()).is_some(), "the strip over the held screen");
+        assert!(ui.laid.get(super::super::bar::Tool::Resume.key()).is_some(), "Resume in the bar over the held screen");
         assert!(row_of(&ui, stable_id("a2")).is_some_and(|r| r.terminal.is_none()), "the stored row shows itself again");
         assert!(row_of(&ui, stable_id("r1")).is_none());
     }
@@ -2257,12 +2257,14 @@ mod ui_tests {
         ui.run_script(ScriptAction::SelectSession(n), &mut cx);
         assert_eq!(ui.state.selected_session, Some(stable_id("d1")));
         assert!(ui.pane.is_none());
-        for key in ["dead-card", "dead-title", "resume-tab", "drop-tab"] { assert!(ui.laid.get(Key::from_text(key)).is_some(), "{key}"); }
-        // The dimmed "Read transcript" says why it is dimmed.
+        for key in ["dead-card", "dead-title"] { assert!(ui.laid.get(Key::from_text(key)).is_some(), "{key}"); }
+        // The card's buttons are the bar's: Resume and Remove; the card has none of its own.
+        for key in [super::super::bar::Tool::Resume.key(), super::super::bar::Act::Remove.key()] { assert!(ui.laid.get(key).is_some(), "{key:?}"); }
+        for key in ["resume-tab", "read-tab", "drop-tab"] { assert!(ui.laid.get(Key::from_text(key)).is_none(), "{key}"); }
+        // The dimmed "Read transcript" of the bar says why it is dimmed.
         assert!(row_of(&ui, stable_id("d1")).is_some_and(|row| row.transcript.is_none()));
-        let card = super::super::view::view(&ui.model, &ui.state);
         fn find(n: &rustam_tree::Node, key: Key) -> Option<&rustam_tree::Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
-        assert_eq!(find(&card, Key::from_text("read-tab")).and_then(|n| n.behave.tooltip.as_deref()), Some("No transcript was found for this tab"));
+        assert_eq!(find(&ui.root, super::super::bar::Tool::Read.key()).and_then(|n| n.behave.tooltip.as_deref()), Some("Read transcript\nTranscript is not available yet"));
         assert!(ui.laid.get(TERM_VIEW).is_none() && ui.laid.get(super::super::overview::title_key()).is_none());
         let lines = card_lines(&ui, "d1");
         assert!(lines.contains(&"program: claude".to_string()) && lines.contains(&"folder: /w/pinned".to_string()) && lines.iter().any(|l| l.starts_with("no records in the journal")), "{lines:?}");
@@ -2281,7 +2283,7 @@ mod ui_tests {
         assert!(ui.pane.is_some(), "the node keeps the last screen (u-t3: the old hub's ended tab)");
         let row = row_of(&ui, stable_id("n1")).unwrap();
         assert_eq!((row.subtitle.as_str(), row.terminal.as_deref()), (super::ENDED, None));
-        assert!(ui.laid.get(super::super::bar::ended_key()).is_some() && ui.laid.get(TERM_VIEW).is_some() && ui.laid.get(Key::from_text("dead-card")).is_none());
+        assert!(ui.laid.get(super::super::bar::Tool::Resume.key()).is_some() && ui.laid.get(TERM_VIEW).is_some() && ui.laid.get(Key::from_text("dead-card")).is_none());
         // Another row and back: the node is gone with its screen, the tab is its card.
         click(&mut ui, &mut cx, Key::from_text("overview"));
         click(&mut ui, &mut cx, session_key(stable_id("n1")));
@@ -2357,7 +2359,7 @@ mod ui_tests {
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert!(row_of(&ui, stable_id("n1")).is_some_and(|r| r.card.as_ref().is_some_and(|c| !c.can_resume)));
-        assert!(find(&ui.root, super::super::bar::Tool::EndedResume.key()).unwrap().behave.disabled, "the held screen's strip: Resume dimmed");
+        assert!(find(&ui.root, super::super::bar::Tool::Resume.key()).unwrap().behave.disabled, "the held screen's bar: Resume dimmed");
         assert_eq!(ui.run_script(ScriptAction::ResumeTab, &mut cx), (0, 0));
         assert_eq!(requests.borrow().len(), 1);
     }
@@ -2368,8 +2370,8 @@ mod ui_tests {
         tab_up(&mut ui, &mut cx, &mut w);
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
-        // The last screen is held: the strip's Close is the card's "Discard".
-        click(&mut ui, &mut cx, super::super::bar::Tool::EndedClose.key());
+        // The last screen is held: the bar's Remove is the card's one.
+        click(&mut ui, &mut cx, super::super::bar::Act::Remove.key());
         assert!(ui.pane.is_none());
         assert!(stored(&mut ui, &path).tabs.is_empty());
         assert!(stored(&mut ui, &path).selected_tab.is_empty());

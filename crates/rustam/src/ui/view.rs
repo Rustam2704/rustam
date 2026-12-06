@@ -710,18 +710,14 @@ pub fn selected_card<'a>(model: &'a Model, state: &ViewState) -> Option<&'a Card
     let id = state.selected_session?;
     model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)?.card.as_ref()
 }
-pub const RESUME_TAB: &str = "resume-tab";
-pub const READ_TAB: &str = "read-tab";
-pub const DROP_TAB: &str = "drop-tab";
-/// The card of a tab without a session (the old hub's dormant card): its title, what is known of it, and "Resume session",
-/// "Read transcript" (the reader of the row's transcript, when there is one) and "Discard".
-/// Under the buttons, the last screen of the program (`screen`: the picture's size in device pixels, when the card has one and
+/// The card of a tab without a session (the old hub's dormant card): its title and what is known of it. Its buttons are the
+/// bar's (`bar::card_column`): "Resume", the icon that reads the transcript, "Remove".
+/// Under the words, the last screen of the program (`screen`: the picture's size in device pixels, when the card has one and
 /// it was made): its caption and the picture at its size, scaled down to the card's width when wider; the card then scrolls.
-pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<&super::card_screen::Shown>, state: &ViewState) -> Node {
+pub(super) fn dead_card(card: &Card, screen: Option<&super::card_screen::Shown>, state: &ViewState) -> Node {
     let mut work_panel = panel(Key::from_text("dead-card"), None, Vec::new());
     work_panel.style.fill.as_mut().unwrap().normal = rustam_style::Role::WorkGround.color();
     work_panel.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
-    // The buttons keep their width (the column would stretch them across the work area).
     work_panel.flex.gap = 6.0; work_panel.flex.align = Align::Start;
     let screen = screen.filter(|_| card.screen.is_some());
     let mut body = Node::new(Key::from_text("dead-body"), Kind::Col);
@@ -731,13 +727,6 @@ pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<&super::ca
     for (i, line) in card.lines.iter().enumerate() {
         work.children.push(text(Key::from_text("dead-line").child_number(i as u64), line.as_str(), rustam_style::Role::TextMuted.color(), 13.0, true));
     }
-    let mut resume = text_button(Key::from_text(RESUME_TAB), &tr("Resume session"));
-    if card.no_id { resume.behave.tooltip = Some(tr("No conversation id was recorded for this tab").into_owned()); }
-    work.children.push(if card.can_resume { resume } else { dimmed(resume) });
-    let mut read = text_button(Key::from_text(READ_TAB), &tr("Read transcript"));
-    if row.transcript.is_none() { read.behave.tooltip = Some(tr("No transcript was found for this tab").into_owned()); }
-    work.children.push(if row.transcript.is_some() { read } else { dimmed(read) });
-    work.children.push(text_button(Key::from_text(DROP_TAB), &tr("Discard")));
     let Some(super::card_screen::Shown { w, h, source }) = screen.cloned() else { work_panel.children = body.children; return work_panel };
     body.children.push(text(Key::from_text("dead-screen-caption"), tr("Last screen"), rustam_style::Role::TextMuted.color(), 13.0, true));
     // The room the picture has: the work area less the card's padding and the frame's (device pixels).
@@ -973,9 +962,9 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
         // The terminal takes the whole work area, with no panel padding.
         let mut term = Node::new(TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: stable_id(id) })));
         term.size.w = fill(); term.size.h = fill();
-        // A live rustam session has its bar over the terminal; a held last screen has the strip "Session ended" over it.
+        // A live rustam session has its bar over the terminal, so has a held last screen (its bar is a dead tab's).
         let work = match (selected_row(model, state), &state.held) {
-            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume, std::mem::take(&mut chrome.ask_button), fit),
+            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, &bar::Resume::held(held.can_resume), std::mem::take(&mut chrome.ask_button), fit),
             (Some(row), _) => super::memory::with_strip(bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button), fit),
                 row.terminal.as_ref().and_then(|_| state.memory.panel(|id| model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).map(|s| s.name.clone())))),
             (None, _) => term,
@@ -994,7 +983,7 @@ fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: C
     }
     if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) {
         // The card's bar is an ended tab's: «Reports» while its session has reports, with their panel right of it.
-        let card = bar::card_column(row, dead_card(card, row, chrome.card_screen.as_ref(), state), std::mem::take(&mut chrome.ask_button), fit);
+        let card = bar::card_column(row, dead_card(card, chrome.card_screen.as_ref(), state), &bar::Resume::card(card), std::mem::take(&mut chrome.ask_button), fit);
         root.children.push(columns_over(over(card, &mut chrome.ask)));
         beside(&mut root, &mut chrome.ask);
         return root;
