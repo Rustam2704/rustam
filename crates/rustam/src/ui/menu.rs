@@ -398,11 +398,15 @@ fn placed(menu: &Menu, viewport: SizePx, scale120: u32) -> Option<(Side, Option<
     } else if below { Side::Below } else { Side::Above };
     Some((side, None))
 }
-/// The height (logical) of a menu of `rows` items `row` high in the window `viewport`.
+/// The height (logical) of a menu of `rows` items `row` high in the window `viewport`. It is counted in device pixels as
+/// the tree lays the box out — each row and each padding rounded by itself — and said in logical points: at a scale that
+/// is not whole the rounding of the logical sum is not the sum of the roundings, and a box a pixel or two short of its
+/// own rows had something to scroll and showed a scroll bar (the owner 6.12, his screen is 1.4 times).
 fn rows_height(rows: usize, row: f32, viewport: SizePx, scale120: u32) -> f32 {
-    let full = 2.0 * PAD + row * rows as f32;
+    let logical = |px: i32| px as f32 * 120.0 / scale120 as f32;
+    let of = |rows: usize| logical(2 * px(PAD, scale120) + rows as i32 * px(row, scale120));
     let room = viewport.h as f32 * 120.0 / scale120 as f32 - 2.0 * EDGE;
-    full.min(room.max(2.0 * PAD + row))
+    of(rows).min(room.max(of(1)))
 }
 /// The menu's width (logical): its own (`Menu::fit`), or the window's width less `EDGE` on each side when that is
 /// narrower (the labels then end in "…"); never less than a row's padding.
@@ -517,7 +521,7 @@ fn boxed(key: Key, (w, h): (f32, f32), entries: Vec<(f32, Node)>, scroll: Key, o
     col.style.radius = 8.0;
     col.style.fill = Some(Fills { normal: rustam_style::Role::Popup.color(), hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
-    col.children.push(vscroll(scroll, entries, offset_px, px(h - 2.0 * PAD, scale120), scale120));
+    col.children.push(vscroll(scroll, entries, offset_px, px(h, scale120) - 2 * px(PAD, scale120), scale120));
     col
 }
 /// The list beside the menu: a box of its own, an overlay child of the menu's branch (so a click on it is inside the menu,

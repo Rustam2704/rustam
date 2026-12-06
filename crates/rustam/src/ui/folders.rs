@@ -814,6 +814,22 @@ mod tests {
         assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_none()), "a click opens nothing");
         assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()), Some(crate::i18n::tr_known(crate::ui::registry::UNREADABLE_OFF).into_owned()), "it says why");
     }
+    /// The owner's screen is 1.4 times (6.12: the list beside the menu showed a scroll bar with nothing to scroll): at any
+    /// scale a box of a menu that shows all its rows has exactly their height, so there is nothing to scroll and no bar.
+    #[test]
+    fn at_every_scale_the_menu_and_its_list_have_nothing_to_scroll() {
+        use crate::ui::menu::{scroll_key, sub_scroll_key};
+        for scale in [120, 132, 144, 150, 168, 180, 210, 240] {
+            let mut r = rig(three());
+            r.ui.resize(Size { w: 1405 * scale / 120, h: 942 * scale / 120 }, scale, &mut r.cx);
+            let at = menu_of_8(&mut r);
+            run(&mut r, &format!("menu-item {at}"));
+            for key in [scroll_key(), sub_scroll_key()] {
+                let (area, content) = (rect(&r, key), rect(&r, key.child_text("content")));
+                assert_eq!(content.h, area.h, "scale {scale}: the rows of {key:?} against its area");
+            }
+        }
+    }
     fn menu_of_8_dimmed(r: &mut Rig) -> usize {
         run(r, "menu project 8");
         let menu = r.ui.menu.as_ref().expect("the menu of the project");
