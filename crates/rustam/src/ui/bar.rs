@@ -275,10 +275,8 @@ fn available(own: &OwnState, entry: Option<&Entry>) -> Vec<Act> {
 }
 
 fn button(act: Act, dim: bool) -> Node {
-    let mut n = text_button(act.key(), &tr(act.label()));
-    // Every text button is the text with the same padding each side (the chip fits its words), 6 px apart in the bar.
-    n.size.w = AxisRule::new(SizeRule::Content); n.size.h = fixed(22.0);
-    n.style.padding.left = 10.0; n.style.padding.right = 10.0;
+    // The bar's worded buttons are one chip (`bar_chip`), 6 px apart in the bar.
+    let n = super::widgets::bar_chip(act.key(), &tr(act.label()));
     if dim { dimmed(n) } else { n }
 }
 const LINE: f32 = 18.0;

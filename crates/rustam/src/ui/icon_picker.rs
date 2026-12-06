@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use rustam_client::portal::{Answer, Filter, Pattern, Request};
 use rustam_edit::Editor;
-use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, Span, Stroke, TextSpec};
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, Stroke};
 use super::Ui;
 use super::icons;
 use super::overview::{edit_key, edit_spans_with};
@@ -196,16 +196,12 @@ pub(super) fn text_field(key: Key, width: f32, editor: &Editor, focused: bool, p
     if focused { n.style.stroke = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 1.0 }); }
     n.behave = Behave { click: true, hover: true, cursor: Cursor::Text, ..Behave::default() };
     // An empty field shows its label, with the caret before it while it has the keyboard (a GTK entry's placeholder).
-    let (mut spans, caret) = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
+    let (spans, caret) = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
         let (spans, caret) = edit_spans_with(editor, 11.0, if focused { rustam_style::Role::Accent.color() } else { Color { r: 0, g: 0, b: 0, a: 0 } });
         (spans, Some(caret))
     } else { (Vec::new(), None) };
-    if editor.text().is_empty() && editor.preedit().is_none() {
-        spans.push(Span { text: placeholder.into(), color: rustam_style::Role::TextMuted.color(), size: 11.0, weight: 400, italic: false, image: None, family: None });
-    }
-    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
-    body.size.w = super::widgets::fill();
-    n.children.push(body);
+    let empty = editor.text().is_empty() && editor.preedit().is_none();
+    n.children.push(super::caret::one_line(key, spans, caret, empty.then_some((placeholder, 11.0))));
     n
 }
 /// `text_field` as a GTK search entry (the old hub's choosers' `gtk::SearchEntry`): the theme's magnifier before the

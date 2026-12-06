@@ -207,7 +207,11 @@ fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
     n.size.w = fixed(28.0 + value.chars().count() as f32 * 7.5); n.size.h = fixed(34.0);
     // The old hub's label of a button ends in "…" when the button is narrower than it (`project_page.rs:105-108`): a
     // flow narrows a button wider than its line (`flow`). The owner's word of 25.11: cut with "…", as the old hub.
-    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = true; label.size.w = fill(); }
+    // The label is as wide as its text and stands in the middle of the button (the owner's word of 6.12: the width as it
+    // is, the label in the middle): a label that fills the button put all the room left over to its right. Narrower than
+    // the text, the label gives up its width and ends in "…" (`linear_lengths` shrinks a content text with an ellipsis).
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = true; label.size.w = rustam_tree::AxisRule::new(rustam_tree::SizeRule::Content); }
+    n.flex.justify = rustam_tree::Justify::Center; n.style.padding.right = n.style.padding.left;
     n.style.fill = Some(Fills { normal: if on { rustam_style::Role::Selected.color() } else { rustam_style::Role::Choice.color() }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave.selected = on;
     match off {
@@ -220,7 +224,7 @@ fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
 /// reason it is dimmed (`off`).
 fn flat_icon(key: Key, name: &str, glyph: &str, w: f32, side: f32, tip: &str, off: Option<&str>) -> Node {
     let mut n = super::theme_icons::with_symbol(button(key, glyph, false, off), name);
-    n.size.w = fixed(w); n.style.padding.left = 0.0;
+    n.size.w = fixed(w);
     if let Some(fills) = &mut n.style.fill { fills.normal = Color { a: 0, ..fills.normal }; }
     for child in &mut n.children { if matches!(child.kind, Kind::Leaf(Leaf::Image(_))) { child.size.w = fixed(side); child.size.h = fixed(side); } }
     if off.is_none() { n.behave.tooltip = Some(tip.into()); }
@@ -237,11 +241,14 @@ const PIN_H: f32 = 41.0;
 /// The room at each side of the project's path inside its hover plate. The page's column starts this much to the left of
 /// its text and every other row is inset by the same, so the path's text lines up with the project's badge above it.
 const PATH_PLATE_PAD: f32 = 4.0;
+/// The width of the trash beside the title and of "Open folder" under it: one width, so the two icons stand on one line
+/// down the page's right edge (the folder's was 40 and stood 3 px left of the trash, the owner's word of 6.12).
+const TRASH_W: f32 = 34.0;
 /// The space between the path, the room left over and "Open folder" in the path's row.
 const PATH_ROW_GAP: f32 = 8.0;
 fn pin_button(pinned: bool, off: Option<&str>) -> Node {
     let mut n = super::theme_icons::with_symbol(button(pin_key(), "⚲", pinned, off), super::theme_icons::PIN);
-    n.size.w = fixed(51.0); n.size.h = fixed(PIN_H); n.style.padding.left = 0.0;
+    n.size.w = fixed(51.0); n.size.h = fixed(PIN_H);
     for child in &mut n.children {
         if let Kind::Leaf(Leaf::Image(spec)) = &mut child.kind {
             child.size.w = fixed(31.0); child.size.h = fixed(31.0);
@@ -327,7 +334,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     // "Delete" (`delete.rs`): without the right to delete it is dimmed, says why and still takes the click, to say why.
     // The old hub's button is the theme's `user-trash-symbolic` alone on a flat button, red (`destructive-action`;
     // dimmed it is grey, `style.css:103`), with its tooltip (`project_page.rs:320-323`).
-    let mut delete = flat_icon(delete_key(), "user-trash-symbolic", "✕", 34.0, super::theme_icons::SIZE, &tr("Move the project folder to the Trash and its session history to the hub trash"), delete_off);
+    let mut delete = flat_icon(delete_key(), "user-trash-symbolic", "✕", TRASH_W, super::theme_icons::SIZE, &tr("Move the project folder to the Trash and its session history to the hub trash"), delete_off);
     if delete_off.is_some() { delete.behave.disabled = false; delete.behave.click = true; } else { tint_icon(&mut delete, rustam_style::Role::Danger.color()); }
     controls.children.push(delete);
     // A line of a GTK flow box is as tall as its tallest child and the others fill it: Archive and the trash are as tall
@@ -363,7 +370,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     place.children.push(room("ov-place-room-folder", PATH_ROW_GAP));
     let no_folder = p.dir.as_os_str().is_empty().then_some(NO_FOLDER);
     // The old hub's "Open folder" is Dolphin's folder icon, 20 px, alone on a flat button (`project_page.rs:416-419`).
-    place.children.push(flat_icon(folder_key(), super::theme_icons::FOLDER, "▭", 40.0, 20.0, &tr("Open folder"), no_folder));
+    place.children.push(flat_icon(folder_key(), super::theme_icons::FOLDER, "▭", TRASH_W, 20.0, &tr("Open folder"), no_folder));
     col.children.push(place);
 
     col.children.push(label("ov-summary-label", &tr("Summary")));
@@ -382,10 +389,10 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     // The old hub shows its spinner before the label while Claude writes, 6 px apart (its spinner stands beside the button
     // and the line it is in is not moved by it, `project_page.rs:487-500`). The button keeps the room of the spinner and the
     // gap in both states, so it is the same width with the generation running or not and its neighbours stay where they are.
-    // Done: the spinner goes, and with it the film and the window's clock; the room stays. The idle button shares the kept
-    // room between its two sides (half of it before the label), so it is not lopsided with all the room on the right.
+    // Done: the spinner goes, and with it the film and the window's clock; the room stays. The label stands in the middle
+    // of the button (`button`), so the kept room is on both sides of it, and the spinner and the label are in the middle
+    // together while Claude writes.
     regenerate.flex.gap = 6.0;
-    if !running { regenerate.style.padding.left += (super::widgets::SPINNER + 6.0) / 2.0; }
     if let rustam_tree::SizeRule::Fixed(w) = regenerate.size.w.rule { regenerate.size.w = fixed(w + super::widgets::SPINNER + 6.0); }
     if running { regenerate.children.insert(0, super::widgets::spinner(regenerate_key().child_text("spinner"))); }
     tools.children.push(regenerate);
@@ -1061,10 +1068,12 @@ mod tests {
         let keys = [regenerate_key(), reference_key(), send_key()];
         let rects = |r: &Rig| keys.map(|k| r.ui.laid.get(k).expect("laid out").rect);
         let idle = rects(&r);
-        // the room kept for the spinner is shared by both sides: half of it stands before the idle label
-        let label_x = |r: &Rig| r.ui.laid.get(regenerate_key().child_text("label")).expect("the label").rect.x;
-        let (plain, idle_x) = (r.ui.laid.get(send_key().child_text("label")).expect("a label").rect.x - idle[2].x, label_x(&r) - idle[0].x);
-        assert!((idle_x - plain - 11).abs() <= 1, "the idle label stands {idle_x} px in, a plain button's {plain} px");
+        // every label stands in the middle of its button, the idle one with the spinner's room kept too
+        let label = |r: &Rig, k: Key| r.ui.laid.get(k.child_text("label")).expect("the label").rect;
+        for (k, b) in [(regenerate_key(), idle[0]), (send_key(), idle[2])] {
+            let l = label(&r, k);
+            assert!(((l.x - b.x) - (b.right() - l.right())).abs() <= 1, "{k:?}: {} px before the label, {} after", l.x - b.x, b.right() - l.right());
+        }
         click(&mut r, regenerate_key());
         assert_eq!(started.borrow().len(), 1);
         assert!(running(&r) && r.ui.laid.get(regenerate_key().child_text("spinner")).is_some(), "the spinner turns");

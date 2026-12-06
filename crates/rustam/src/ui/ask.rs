@@ -539,14 +539,10 @@ fn big_button(key: Key, label: &str, fills: Fills) -> Node {
 }
 pub fn button(count: usize, open: bool) -> Node {
     let label = if count == 0 { tr("Questions").into_owned() } else { trf("Questions {0}", &[&count]) };
-    let mut n = icon_button(button_key(), &label);
-    n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Content, min: None, max: None };
-    n.size.h = fixed(22.0);
-    n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
+    let mut n = super::widgets::bar_chip(button_key(), &label);
     // On exactly while the panel shows the questions; the count is the button's own mark of them.
     n.style.fill = Some(super::widgets::toggle_fill(open));
     n.behave.tooltip = Some(if open { tr("Hide the questions") } else { tr("Show the questions") }.into_owned());
-    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = rustam_style::Role::Text.color(); s.size = 12.0; } }
     n
 }
 /// The mark of a session row whose session waits for answers: the number of its questions on an accent plate.

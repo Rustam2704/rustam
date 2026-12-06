@@ -532,15 +532,11 @@ fn when(id: &str) -> String {
 
 /// The button over the terminal beside «Questions»: a dot while the session has a report the owner has not seen.
 pub fn button(unread: bool, open: bool) -> Node {
-    let mut n = icon_button(button_key(), &tr("Reports"));
-    n.size.w = content_w();
-    n.size.h = fixed(22.0);
+    let mut n = super::widgets::bar_chip(button_key(), &tr("Reports"));
     n.flex.gap = 5.0;
-    n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
     // On exactly while the panel shows the reports; the dot of a new one is apart from it.
     n.style.fill = Some(super::widgets::toggle_fill(open));
     n.behave.tooltip = Some(if open { tr("Hide the reports") } else if unread { tr("Show the reports: a new one came") } else { tr("Show the reports") }.into_owned());
-    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = rustam_style::Role::Text.color(); s.size = 12.0; } }
     if unread {
         let mut dot = Node::new(dot_key(), Kind::Row);
         dot.size.w = fixed(8.0); dot.size.h = fixed(8.0);

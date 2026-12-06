@@ -23,7 +23,7 @@ use super::caret;
 use super::overview::{edit_key, edit_spans_in, offset as text_offset};
 use super::reader::{CLEAR, ViewPointer, display_rows, spot_in};
 use super::text::{self, Lines};
-use super::widgets::{fill, fixed, text as text_node};
+use super::widgets::{fill, fixed};
 
 /// The fewest lines the box is high, empty or not.
 #[allow(dead_code)] // used by the ask panel
@@ -286,10 +286,7 @@ impl LinesField {
         field.style.stroke = Some(Stroke { color: if focused { rustam_style::Role::Accent.color() } else { rustam_style::Role::Edge.color() }, width: if focused { 2.0 } else { 1.0 } });
         field.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
         if self.editor.is_empty() && self.editor.preedit().is_none() {
-            let mut shown = text_node(key.child_text("hint"), hint, rustam_style::Role::TextMuted.color(), size, false);
-            if let Kind::Leaf(Leaf::Text(spec)) = &mut shown.kind { spec.wrap = true; }
-            shown.size.w = fill();
-            field.children.push(shown);
+            field.children.push(super::caret::hint(key.child_text("hint"), hint, size, true));
         }
         let (spans, caret) = edit_spans_in(&self.editor, self.shown.first..=self.shown.last, size, if focused { rustam_style::Role::Accent.color() } else { CLEAR });
         let mut body = Node::new(text_key(key), Kind::Leaf(Leaf::Text(wrapped((spans, Some(caret))))));

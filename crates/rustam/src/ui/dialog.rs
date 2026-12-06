@@ -11,7 +11,7 @@
 //!   that scroll as laid out, and the input method stands at the caret of the same layout (`Ui::dialog_ime`);
 //! - the answer: the dialog only says what the owner chose (`Reaction`); `Ui` closes it and runs the act (`run_dialog`).
 use rustam_edit::Editor;
-use rustam_tree::{Align, Anchor, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, SizePx, SizeRule, Span, Stroke, TextSpec, Wrap, logical_px};
+use rustam_tree::{Align, Anchor, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, SizePx, SizeRule, Stroke, TextSpec, Wrap, logical_px};
 use super::Ui;
 use super::overview::edit_spans_with;
 use super::menu::Target;
@@ -368,16 +368,12 @@ pub(super) fn field(key: Key, focused: bool, editor: &Editor, placeholder: &str)
     n.style.stroke = Some(Stroke { color: if focused { rustam_style::Role::Accent.color() } else { rustam_style::Role::Edge.color() }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     // The caret's line is the text's colour (GTK's entry); a clear one (no keyboard) is not drawn and does not scroll.
-    let (mut spans, caret) = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
+    let (spans, caret) = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
         let (spans, caret) = edit_spans_with(editor, FIELD_TEXT, if focused { rustam_style::Role::Text.color() } else { Color { r: 0, g: 0, b: 0, a: 0 } });
         (spans, Some(caret))
     } else { (Vec::new(), None) };
-    if editor.text().is_empty() && editor.preedit().is_none() {
-        spans.push(Span { text: placeholder.into(), color: rustam_style::Role::TextMuted.color(), size: FIELD_TEXT, weight: 400, italic: false, image: None, family: None });
-    }
-    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
-    body.size.w = fill();
-    n.children.push(body);
+    let empty = editor.text().is_empty() && editor.preedit().is_none();
+    n.children.push(super::caret::one_line(key, spans, caret, empty.then_some((placeholder, FIELD_TEXT))));
     n
 }
 /// A field of lines (a prompt of the settings), drawn as `field` but wrapped and as tall as its text.
@@ -1007,15 +1003,17 @@ mod tests {
         form.focus = 1;
         let view = SizePx { w: 1405, h: 942 };
         let node = branch(r.0.dialog.as_ref().unwrap(), view, 120);
-        assert_eq!(find(&node, field_n_key(1).child_text("text")).map(spans), Some(("session name (for @mentions)".to_string(), rustam_style::Role::TextMuted.color())), "shown while empty, in focus too");
+        let hint = find(&node, field_n_key(1).child_text("hint"));
+        assert_eq!(hint.map(spans), Some(("session name (for @mentions)".to_string(), rustam_style::Role::TextMuted.color())), "shown while empty, in focus too");
+        assert_eq!(hint.map(|n| n.style.padding.left), Some(super::super::caret::HINT_ROOM), "past the caret's line, not under it");
         let caret = find(&node, field_n_key(1).child_text("text")).and_then(|n| if let Kind::Leaf(Leaf::Text(s)) = &n.kind { s.caret } else { None });
         assert_eq!(caret.map(|c| (c.span, c.at, c.color)), Some((0, 0, rustam_style::Role::Text.color())), "the caret's line before the placeholder");
         assert_eq!(find(&node, dialog_key().child_text("hint")).map(|n| spans(n).0).as_deref(), Some(super::super::new_session::HINT));
-        // A field with text shows the text.
+        // An empty field of another form shows its placeholder the same way.
         r.0.dialog = None;
         r.0.open_new_project(None, &mut r.1);
         let node = branch(r.0.dialog.as_ref().unwrap(), view, 120);
-        assert_eq!(find(&node, field_n_key(1).child_text("text")).map(|n| spans(n).0).as_deref(), Some("project-folder"));
+        assert_eq!(find(&node, field_n_key(1).child_text("hint")).map(|n| spans(n).0).as_deref(), Some("project-folder"));
         let Some(Dialog::NewProject(form)) = r.0.dialog.as_ref() else { panic!("no form") };
         assert_eq!((form.fields[0].placeholder, form.fields[1].placeholder), ("/path/to/parent", "project-folder"));
         let parent = form.fields[0].editor.text();

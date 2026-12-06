@@ -707,13 +707,9 @@ impl Chat {
 
 /// The button over the terminal beside «Questions» and «Reports».
 pub fn button(open: bool) -> Node {
-    let mut n = icon_button(button_key(), &tr("Chat"));
-    n.size.w = content_w();
-    n.size.h = fixed(22.0);
-    n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
+    let mut n = super::widgets::bar_chip(button_key(), &tr("Chat"));
     n.style.fill = Some(super::widgets::toggle_fill(open));
     n.behave.tooltip = Some(if open { tr("Hide the chat") } else { tr("Show only the conversation: your messages and Claude's answers") }.into_owned());
-    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = rustam_style::Role::Text.color(); s.size = 12.0; } }
     n
 }
 

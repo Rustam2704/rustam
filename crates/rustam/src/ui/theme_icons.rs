@@ -46,8 +46,11 @@ pub fn with_symbol(mut button: Node, name: &str) -> Node {
         let glyph: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
         let color = spec.spans.first().map_or(rustam_style::Role::Text.color(), |s| s.color);
         *child = symbol(child.key, name, &glyph, color);
-        // The icon is in the middle of its button, as GTK's image in an icon button.
+        // The icon is in the middle of its button, as GTK's image in an icon button: the middle of the whole button, so
+        // no side keeps a label's room (a labelled button's left or right padding left one side wider and the icon off
+        // the middle, the owner's "⋮" and "refresh" of 6.12).
         button.flex.align = Align::Center; button.flex.justify = Justify::Center;
+        button.style.padding.left = 0.0; button.style.padding.right = 0.0;
         break;
     }
     button
