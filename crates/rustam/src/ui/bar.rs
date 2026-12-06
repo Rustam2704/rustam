@@ -122,11 +122,19 @@ fn chip(key: Key, label: &str, dim: bool) -> Node {
     if dim { dimmed(n) } else { n }
 }
 /// "Resume", the first node of the bar of a session that does not run (as the reader's bar starts with its Resume).
+/// It is the reader's Resume in the bar's height: the same fill, corners and least width (`reader/page.rs` `button`), so
+/// the two read as one button whichever view of a session that does not run is shown.
 fn resume_button(resume: &Resume) -> Node {
-    let mut n = chip(Tool::Resume.key(), &tr(Tool::Resume.text()), !resume.can);
+    let mut n = chip(Tool::Resume.key(), &tr(Tool::Resume.text()), false);
+    n.size.w = AxisRule { rule: SizeRule::Content, min: Some(RESUME_W), max: None };
+    n.flex.justify = rustam_tree::Justify::Center;
+    n.style.radius = 6.0;
+    n.style.fill = Some(Fills { normal: rustam_style::Role::Choice.color(), hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave.tooltip = resume.tip.clone();
-    n
+    if resume.can { n } else { dimmed(n) }
 }
+/// The least width of "Resume": the reader's.
+const RESUME_W: f32 = 72.0;
 /// The bar's own text buttons of a session that does not run and has no live session: "Remove" alone.
 fn ended_acts() -> Vec<Node> { vec![button(Act::Remove, false)] }
 
@@ -229,7 +237,9 @@ fn bar_buttons(own: &OwnState, entry: Option<&Entry>) -> Vec<(Act, bool)> {
     let cut = entry.is_some_and(|e| e.lost.is_some());
     let stopping = entry.is_some_and(|e| e.stopping);
     match &own.state {
-        Some(ProgramState::Exited { .. }) => vec![(Act::Remove, cut)],
+        // "Remove" takes the tab out of the window's file whether the session hears it or not (`remove_ended`), as the
+        // strip's Close did: it is not dimmed by a lost connection.
+        Some(ProgramState::Exited { .. }) => vec![(Act::Remove, false)],
         Some(ProgramState::Leftover) => vec![(Act::EndAll, cut), (Act::StopUnit, stopping), (Act::Remove, cut)],
         Some(ProgramState::CloseRequested) => vec![(Act::EndAll, cut)],
         Some(ProgramState::Running) | None => vec![(Act::Close, inflight || cut)],

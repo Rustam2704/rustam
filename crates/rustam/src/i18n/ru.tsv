@@ -718,7 +718,7 @@ Archive ({0})	Архив ({0})
 From closed tabs ({0})	Из закрытых вкладок ({0})
 History ({0})	История ({0})
 Your draft goes here…	Здесь будет ваш черновик…
-Enter new line · Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate	Enter — новая строка · Ctrl+Enter — отправить · Ctrl+Shift+Enter — вставить · удерживайте пробел для диктовки
+Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate	Ctrl+Enter — отправить · Ctrl+Shift+Enter — вставить · удерживайте пробел для диктовки
 Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert	Уйдёт в «{0}» · Ctrl+Enter — отправить · Ctrl+Shift+Enter — вставить
 Read-only: Resume it to send; the draft goes with it	Только для чтения: возобновите, чтобы отправить; черновик перейдёт вместе с ней
 Starting: the draft goes with it; send when it is up	Запускается: черновик перейдёт к ней; отправить можно, когда она запустится
@@ -727,3 +727,4 @@ The input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift
 Paste the draft into the session and press Enter (Ctrl+Enter)	Вставить черновик в сессию и нажать Enter (Ctrl+Enter)
 Paste the draft into the session's input without Enter (Ctrl+Shift+Enter)	Вставить черновик в поле ввода сессии без Enter (Ctrl+Shift+Enter)
 Discard	Отбросить
+Not applied yet	Ещё не применено

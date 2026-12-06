@@ -303,11 +303,13 @@ impl Ui {
         let has_text = target.as_ref().is_some_and(|t| !self.draft_text(&t.session).trim().is_empty());
         let sending = self.drafts.sending.is_some();
         // The selected row says whose draft it is: a name is in the line only when the draft goes to another session than the
-        // one shown (a reader tab of a conversation that runs elsewhere).
-        let shown = self.state.selected_session.and_then(|id| self.model.sessions.iter().find(|s| s.id == id)).map(|s| s.name.as_str());
+        // one shown (a reader tab of a conversation that runs in a tab of its own). The sessions are compared, not their
+        // names: two tabs may share a name, and a reader has its conversation's.
+        let shown = self.state.selected_session.and_then(|id| self.model.sessions.iter().find(|s| s.id == id));
+        let elsewhere = |t: &Target| t.live && shown.is_some_and(|row| row.terminal.as_deref() != Some(t.session.as_str()) && row.card.as_ref().is_none_or(|c| c.session != t.session));
         let keys = match &target {
-            Some(t) if shown.is_some_and(|name| name != t.name) => trf("Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert", &[&t.name]),
-            _ => tr("Enter new line · Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate").into_owned(),
+            Some(t) if elsewhere(t) => trf("Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert", &[&t.name]),
+            _ => tr("Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate").into_owned(),
         };
         let (status, can) = match &target {
             None => (tr("Nothing to send to").into_owned(), false),
@@ -945,7 +947,7 @@ mod tests {
         let name = r.ui.draft_target().unwrap().name;
         let words = all_words(&r);
         assert!(words.iter().any(|w| w == "Your draft goes here…"), "{words:?}");
-        assert!(words.iter().any(|w| w == "Enter new line · Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate"), "{words:?}");
+        assert!(words.iter().any(|w| w == "Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate"), "{words:?}");
         assert!(words.iter().all(|w| !w.contains(&name) && !w.contains("Hide") && !w.contains("Draft for") && !w.contains("Esc")), "{words:?}");
         assert!(r.ui.laid.get(panel_key().child_text("head")).is_none());
         assert_eq!(strip_words(&r), "✎|Draft||Ctrl+Shift+D|", "the strip: the sign, the word, nothing for an empty draft, the key");

@@ -153,7 +153,8 @@ impl Dialog {
             Dialog::Prompt { editor, .. } => !editor.text().is_empty(),
             Dialog::Form(form) => form.typed(),
             Dialog::NewProject(form) => !form.fields[1].editor.text().is_empty(),
-            Dialog::Settings(page) => page.prompts != *saved,
+            // what the page holds pending (a chosen language or style, colours, typed texts) would go with the window too
+            Dialog::Settings(page) => page.prompts != *saved || page.is_pending(),
         }
     }
     /// The dialog has a text field (the input method goes with it).
@@ -260,7 +261,7 @@ impl Dialog {
         if let Dialog::Settings(page) = self && page.palette.is_some() { return page.palette_key(keysym, unshifted, mods, text, cx); }
         // A prompt of the settings is a text of lines: Enter, Up and Down are its own; Esc and Tab stay the dialog's.
         if let Dialog::Settings(page) = self && let Some(k) = page.field_focus() && !matches!(keysym, 0xff1b | 0xff09 | 0xfe20) {
-            // a number of GB is one line: Enter does nothing there (the value is kept when the page closes)
+            // a number of GB is one line: Enter does nothing there (the value is taken by "Apply")
             let prompt = k < super::settings_dialog::MEMORY_AT;
             if !prompt && matches!(keysym, 0xff0d | 0xff8d) { return Reaction::Stay(false); }
             return Reaction::Stay(super::overview::edit_key(&mut page.prompts.0[k], keysym, unshifted, mods, text, prompt, cx));
@@ -508,6 +509,9 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             } else {
                 col.children.push(scrolled(super::settings_dialog::content(page), viewport, scale120));
                 let apply = button(super::settings_dialog::FOCUS_APPLY, &tr("Apply"), false, !asking && page.focus == super::settings_dialog::FOCUS_APPLY);
+                // What is chosen on the page looks as what is in force does (a selected button): these words beside "Apply" say
+                // that the window has not taken it yet.
+                if page.is_pending() { buttons.push(text(dialog_key().child_text("pending"), tr("Not applied yet"), rustam_style::Role::Accent.color(), 12.0, false)); }
                 buttons.push(if page.is_pending() { suggested(apply) } else { super::view::dimmed(apply) });
                 buttons.push(button(super::settings_dialog::FOCUS_CLOSE, &tr("Close"), false, !asking && page.focus == super::settings_dialog::FOCUS_CLOSE));
             }

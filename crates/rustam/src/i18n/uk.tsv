@@ -718,7 +718,7 @@ Archive ({0})	Архів ({0})
 From closed tabs ({0})	Із закритих вкладок ({0})
 History ({0})	Історія ({0})
 Your draft goes here…	Тут буде ваша чернетка…
-Enter new line · Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate	Enter — новий рядок · Ctrl+Enter — надіслати · Ctrl+Shift+Enter — вставити · утримуйте пробіл для диктування
+Ctrl+Enter send · Ctrl+Shift+Enter insert · hold Space to dictate	Ctrl+Enter — надіслати · Ctrl+Shift+Enter — вставити · утримуйте пробіл для диктування
 Goes to «{0}» · Ctrl+Enter send · Ctrl+Shift+Enter insert	Піде до «{0}» · Ctrl+Enter — надіслати · Ctrl+Shift+Enter — вставити
 Read-only: Resume it to send; the draft goes with it	Лише для читання: відновіть, щоб надіслати; чернетка перейде разом із нею
 Starting: the draft goes with it; send when it is up	Запускається: чернетка перейде до неї; надіслати можна, коли вона запуститься
@@ -727,3 +727,4 @@ The input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift
 Paste the draft into the session and press Enter (Ctrl+Enter)	Вставити чернетку в сесію й натиснути Enter (Ctrl+Enter)
 Paste the draft into the session's input without Enter (Ctrl+Shift+Enter)	Вставити чернетку в поле введення сесії без Enter (Ctrl+Shift+Enter)
 Discard	Відкинути
+Not applied yet	Ще не застосовано

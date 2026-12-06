@@ -586,9 +586,12 @@ impl super::Ui {
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
         // the memory field shows the value in force: a number above the fence is the fence now
         if page.memory_over_fence().is_some() { page.prompts.0[MEMORY_AT].set_text(&memory_shown(&self.settings.memory)); }
-        (page.prompts_opened, page.memory_opened) = page.prompts.split();
+        // A memory field that is not a number was not taken (`keep_memory`): it stays pending, and the line under it says why.
+        let (prompts_now, memory_now) = page.prompts.split();
+        page.prompts_opened = prompts_now;
+        if page.memory_problem().is_none() { page.memory_opened = memory_now; }
         // "Apply" is dimmed now: the keyboard moves on to "Close"
-        if page.focus == FOCUS_APPLY { page.focus = FOCUS_CLOSE; }
+        if page.focus == FOCUS_APPLY && !page.is_pending() { page.focus = FOCUS_CLOSE; }
         self.rebuild(cx);
     }
     /// The script's `settings-prompt N`: the page (opened when it is not) with the keyboard in the field of prompt `N`.
