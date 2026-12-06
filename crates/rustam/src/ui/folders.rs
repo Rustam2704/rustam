@@ -109,6 +109,14 @@ pub(super) fn head(model: &Model, state: &ViewState, folded: bool, searching: bo
     Some(if folded {
         let mut space = Node::new(strip_key().child_text("space"), Kind::Row);
         space.size.w = fill(); space.size.h = fixed(STRIP_H);
+        // The rail shows the chosen folder's letters, underlined as its tab, so a shorter rail reads as a folder's list
+        // and not as projects gone; with "All" the place stays empty.
+        if let Some(folder) = active(model, state) {
+            space.flex = Flex { align: Align::Center, justify: rustam_tree::Justify::Center, ..Flex::default() };
+            space.style.underline = Some(Stroke { color: rustam_style::Role::Accent.color(), width: 2.0 });
+            space.behave.tooltip = Some(crate::i18n::trf("Folder “{0}”: the list shows its projects", &[&folder.name]));
+            space.children.push(text(strip_key().child_text("space-letters"), super::widgets::abbreviation(&folder.name), rustam_style::Role::Text.color(), 13.0, false));
+        }
         space
     } else { strip(model, state) })
 }
@@ -399,6 +407,29 @@ mod tests {
     }
     fn state_with(folder: Option<u64>) -> ViewState { ViewState { folder, ..ViewState::default() } }
     fn shown_ids(model: &Model, state: &ViewState, section: usize) -> Vec<u64> { shown_sections(model, state)[section].iter().map(|&i| model.projects[i].id).collect() }
+
+    /// Critic 6.12: a chosen folder without projects left the column black and wordless; it says how a project comes in.
+    #[test]
+    fn an_empty_folder_says_so_and_how_a_project_comes_in() {
+        let m = model(three());
+        let rows = section_entries(&m, &state_with(Some(12)), &crate::ui::reorder::Lane::default());
+        assert_eq!(rows.len(), 1);
+        assert!(words(&rows[0].1).starts_with("Empty: “Add to folder”"), "{}", words(&rows[0].1));
+        // a folder with projects and "All" have no such row
+        assert!(section_entries(&m, &state_with(Some(9)), &crate::ui::reorder::Lane::default()).iter().all(|(_, n)| n.key != Key::from_text("folder-empty")));
+    }
+
+    /// Critic 6.12: the folded column with a folder chosen showed fewer badges and nothing that said why: it shows the
+    /// folder's letters with its name in the tooltip; with "All" its place stays empty.
+    #[test]
+    fn the_rail_shows_the_chosen_folder() {
+        let m = model(three());
+        let shown = head(&m, &state_with(Some(9)), true, false).expect("the rail's place");
+        assert_eq!(words(&shown), "ho", "the letters of the rail's rows (`widgets::abbreviation`)");
+        assert_eq!(shown.behave.tooltip.as_deref(), Some("Folder “Home”: the list shows its projects"));
+        let all = head(&m, &state_with(None), true, false).expect("the rail's place");
+        assert!(all.children.is_empty() && all.behave.tooltip.is_none());
+    }
 
     #[test]
     fn a_folder_shows_its_projects_in_the_same_sections_and_all_shows_everything() {

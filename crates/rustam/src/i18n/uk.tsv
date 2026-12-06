@@ -732,3 +732,5 @@ Rename folder	Перейменувати теку
 Move left	Посунути ліворуч
 Move right	Посунути праворуч
 Delete folder	Видалити теку
+Empty: “Add to folder” on a project	Порожньо: «До теки» в меню проєкту
+Folder “{0}”: the list shows its projects	Тека «{0}»: у списку її проєкти

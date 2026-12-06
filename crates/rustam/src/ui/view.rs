@@ -337,6 +337,10 @@ fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     let mut out = Vec::new();
     // Of the folder the owner chose, when one is (`folders.rs`); the sections and their order are the same.
     let sections = super::folders::shown_sections(model, state);
+    // A chosen folder with no project yet says so and how one comes in, instead of a column that stands empty.
+    if !rail && sections.iter().all(Vec::is_empty) && super::folders::active(model, state).is_some() {
+        return vec![(ROW_H, note_row(Key::from_text("folder-empty"), &tr("Empty: “Add to folder” on a project")))];
+    }
     let chosen = chosen_project_key(model, state, state.selected_project);
     for (section, rows) in sections.iter().enumerate() {
         if rows.is_empty() || (rail && section == 3) { continue; }
