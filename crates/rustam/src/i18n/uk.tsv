@@ -726,3 +726,4 @@ Ended: the draft stays here	Завершена: чернетка залишає�
 The input already has text: clear it to Send, or Insert at its caret (Ctrl+Shift+Enter)	У полі введення вже є текст: очистіть його для надсилання або вставте біля курсора (Ctrl+Shift+Enter)
 Paste the draft into the session and press Enter (Ctrl+Enter)	Вставити чернетку в сесію й натиснути Enter (Ctrl+Enter)
 Paste the draft into the session's input without Enter (Ctrl+Shift+Enter)	Вставити чернетку в поле введення сесії без Enter (Ctrl+Shift+Enter)
+Discard	Відкинути
