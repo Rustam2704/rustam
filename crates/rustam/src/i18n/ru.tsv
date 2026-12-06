@@ -21,7 +21,6 @@ A session with this name is already running in this folder	Сессия с та�
 About	О программе
 Above the fence: it is taken as {0} GB.	Выше предела: будет принято {0} ГБ.
 Account	Аккаунт
-Actions	Действия
 Add a card	Добавить карточку
 All projects	Все проекты
 An earlier session is still starting	Предыдущая сессия ещё запускается
@@ -275,7 +274,6 @@ New session	Новая сессия
 Next	Далее
 No build of {0} for this system	Нет сборки {0} для этой системы
 No conversation id was recorded for this tab	Для этой вкладки не записан id разговора
-No live session tabs	Нет открытых вкладок сессий
 No messages yet.	Сообщений пока нет.
 No readable copies	Нет читаемых копий
 No reference: {0}	Нет ссылки: {0}
@@ -399,7 +397,6 @@ Send reference to current session	Отправить ссылку в текущ�
 Send the answer to the session (Ctrl+Enter)	Отправить ответ в сессию (Ctrl+Enter)
 Send the answer to this question only	Отправить ответ только на этот вопрос
 Send the answers to all {0} questions of this set (Ctrl+Enter)	Отправить ответы на все вопросы набора, всего {0} (Ctrl+Enter)
-Send to session	Отправить в сессию
 Send your cards to the session as one message (Ctrl+Enter)	Отправить карточки в сессию одним сообщением (Ctrl+Enter)
 Sending to «{0}»…	Отправка в «{0}»…
 Sending…	Отправка…

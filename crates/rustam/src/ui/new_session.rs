@@ -345,16 +345,13 @@ mod tests {
         assert_eq!(Form::new(folder.clone(), (counters, Vec::new())).default_name(&folder), "p-2");
     }
     #[test]
-    fn the_plus_button_the_overview_button_and_the_chord_open_it_and_a_terminal_gets_nothing() {
+    fn the_plus_button_and_the_chord_open_it_and_a_terminal_gets_nothing() {
         let mut r = rig("dlg-open2");
         click(&mut r, Key::from_text("new-session"));
         assert!(matches!(r.ui.dialog, Some(Dialog::Form(_))) && r.started.borrow().is_empty());
         run(&mut r, "dialog-key esc");
         assert!(r.ui.dialog.is_none(), "Esc closes it and starts nothing");
         assert!(r.started.borrow().is_empty() && !r.cx.take_quit());
-        click(&mut r, Key::from_text("ov-new-session"));
-        assert!(matches!(r.ui.dialog, Some(Dialog::Form(_))));
-        run(&mut r, "dialog-key esc");
         r.ui.give_keys(crate::ui::Holder::Terminal);
         r.ui.event(key(0x6e, Modifiers { ctrl: true, ..Modifiers::default() }), &mut r.cx);
         assert!(matches!(r.ui.dialog, Some(Dialog::Form(_))), "Ctrl+N (as in the old hub) opens it with the focus in the terminal");

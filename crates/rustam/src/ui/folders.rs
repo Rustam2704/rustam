@@ -684,7 +684,7 @@ mod tests {
         let mut r = rig(three());
         // the menu of the project 8 opened by a point at the right edge: the menu turns left there, and so must its list
         let items = crate::ui::menu::items_of(&r.ui.model, Target::Project(8), r.ui.rights()).expect("items");
-        r.ui.show_menu(crate::ui::menu::Menu { anchor: rustam_tree::Point { x: 1400, y: 300 }, around: None, target: Target::Project(8), items, actions: false, sends: false, width: crate::ui::menu::WIDTH, finger: false, sub: None });
+        r.ui.show_menu(crate::ui::menu::Menu { anchor: rustam_tree::Point { x: 1400, y: 300 }, around: None, target: Target::Project(8), items, actions: false, width: crate::ui::menu::WIDTH, finger: false, sub: None });
         run(&mut r, "menu-item 4");
         let (item, body, sub) = (rect(&r, item_key(4)), rect(&r, body_key()), rect(&r, sub_key()));
         assert!(body.right() > 1405 - 40, "the menu is at the right edge: {body:?}");
