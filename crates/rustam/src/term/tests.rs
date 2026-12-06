@@ -745,6 +745,44 @@ fn backspace_with_a_selection_in_the_box_deletes_it_with_arrows_and_del() {
     assert!(!p.core.has_selection());
 }
 
+/// Owner 6.12: a mouse selection in the box and Ctrl+Backspace sent Ctrl+W (the word before the caret) and left the
+/// selection standing. Ctrl+Backspace and Ctrl+Delete remove the selection as the plain keys do.
+#[test]
+fn ctrl_backspace_and_ctrl_delete_with_a_selection_in_the_box_delete_it() {
+    for keysym in [BACKSPACE, DELETE] {
+        let (mut p, mut cx) = pane_sized(40, 6);
+        box_screen(&mut p, &mut cx);
+        drag(&mut p, &mut cx, (5, 3), (9, 3));
+        p.event(named(keysym, true, false, false), &mut cx);
+        assert_eq!(inputs(&mut p), vec![arrows(3, 5)], "{keysym:#x}");
+        assert!(!p.core.has_selection());
+    }
+}
+
+/// Ctrl+Backspace on the draft highlighted by Ctrl+Shift+A removes it as Backspace does, not a word of it.
+#[test]
+fn ctrl_backspace_on_the_highlighted_real_draft_removes_it_whole() {
+    let (mut p, mut cx) = claude_draft();
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(named(BACKSPACE, true, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(0, 172)]);
+}
+
+/// With nothing selected Ctrl+Backspace is still the word before the caret, Ctrl+Shift+Backspace with a selection still
+/// the font's reset.
+#[test]
+fn ctrl_backspace_without_a_selection_is_still_ctrl_w() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    p.event(named(BACKSPACE, true, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![0x17u8]]);
+    sent(&mut p).clear();
+    drag(&mut p, &mut cx, (5, 3), (9, 3));
+    p.event(named(BACKSPACE, true, true, false), &mut cx);
+    assert!(inputs(&mut p).is_empty());
+    assert!(p.core.has_selection());
+}
+
 #[test]
 fn a_printable_key_replaces_the_selection_in_the_box() {
     let (mut p, mut cx) = pane_sized(40, 6);
