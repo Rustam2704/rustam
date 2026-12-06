@@ -743,8 +743,7 @@ pub(in crate::ui) mod tests {
         let items = r.ui.menu.as_ref().expect("the menu opened").items.clone();
         let of = |label: &str| items.iter().find(|i| i.label == label || i.shown.as_deref() == Some(label)).cloned().unwrap_or_else(|| panic!("{label}"));
         let pin = of(if r.ui.model.projects[0].pinned { "Unpin" } else { "Pin" });
-        let archive = of(if r.ui.model.projects[0].archived { "Unarchive" } else { "Archive" });
-        for it in [&pin, &archive, &of("Icon…")] { assert_eq!((it.act, it.why), (None, Some(UNREADABLE_OFF)), "{}", it.label); }
+        for it in [&pin, &of("Icon…")] { assert_eq!((it.act, it.why), (None, Some(UNREADABLE_OFF)), "{}", it.label); }
         assert!(of("Open folder").act.is_some(), "what needs no registry stays");
         run(&mut r, "menu-close");
         let session = r.ui.model.sessions.iter().find(|s| s.card.is_none()).map(|s| s.id).expect("a session row");

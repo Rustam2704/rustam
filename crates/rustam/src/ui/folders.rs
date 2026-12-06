@@ -653,9 +653,9 @@ mod tests {
         assert_eq!(shown, vec!["✓\u{2002}Work", "✓\u{2002}Home", "\u{2007}\u{2002}Empty", "\u{2007}\u{2002}New folder…"], "project 8 is in Work and Home, not in Empty");
         run(&mut r, "menu-item 1");
         assert_eq!(calls(&r), vec!["in 9 /p/8 false"], "a ticked folder takes it out");
-        run(&mut r, "menu project 8;menu-item 7;menu-item 2");
+        run(&mut r, "menu project 8;menu-item 4;menu-item 2");
         assert_eq!(calls(&r).last().map(String::as_str), Some("in 12 /p/8 true"), "an unticked folder puts it in");
-        run(&mut r, "menu project 8;menu-item 7;menu-item 3");
+        run(&mut r, "menu project 8;menu-item 4;menu-item 3");
         assert!(r.ui.dialog.is_some(), "\"New folder…\" asks a name");
         run(&mut r, "dialog-type Fresh;dialog-key enter");
         assert_eq!(calls(&r).last().map(String::as_str), Some("create Fresh [/p/8]"), "the new folder holds the project");

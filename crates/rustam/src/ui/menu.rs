@@ -1011,19 +1011,19 @@ mod tests {
     fn who(r: &Rig) -> usize { r.sent.borrow().iter().filter(|m| matches!(m, Message::WhoIsAlive)).count() }
 
     #[test]
-    fn right_click_on_a_project_row_opens_a_branch_with_eight_items() {
-        let mut r = rig("eight");
+    fn right_click_on_a_project_row_opens_a_branch_with_seven_items() {
+        let mut r = rig("seven");
         let (x, y) = centre(&r, project_key(0));
         right_click(&mut r, x, y);
-        assert!(r.ui.menu.is_some() && rows(&r) == 10);
+        assert!(r.ui.menu.is_some() && rows(&r) == 7);
         assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))));
         let menu = r.ui.laid.get(menu_key()).unwrap();
         assert!(menu.overlay.is_some_and(|o| o.modal), "a branch of the tree over the root, not a window of its own");
-        assert!(r.ui.laid.get(item_key(2)).is_some_and(|i| !i.behave.disabled), "Open folder works");
+        assert!(r.ui.laid.get(item_key(1)).is_some_and(|i| !i.behave.disabled), "Open folder works");
         assert!(r.ui.laid.get(item_key(0)).is_some_and(|i| i.behave.disabled), "Pin waits for the registry");
         let labels: Vec<_> = r.ui.menu.as_ref().unwrap().items.iter().map(|i| i.label).collect();
-        assert_eq!(labels, ["Pin", "Archive", "Open folder", "New project here…", "Copy path", "Copy reference", "Icon…", "Add to folder ▸", "Close all sessions", "Delete…"]);
-        assert!(r.ui.menu.as_ref().unwrap().items[9].danger);
+        assert_eq!(labels, ["Pin", "Open folder", "Copy path", "Icon…", "Add to folder ▸", "Close all sessions", "Delete…"]);
+        assert!(r.ui.menu.as_ref().unwrap().items[6].danger);
     }
     #[test]
     fn the_menu_has_the_size_the_item_rows_give_it() {
@@ -1243,10 +1243,10 @@ mod tests {
         open_at(&mut r, project_key(0), 100, 100);
         open_at(&mut r, session_key(2), 300, 200);
         assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Session(2))));
-        assert_eq!(rows(&r), 11, "only the second menu is in the tree");
+        assert_eq!(rows(&r), 8, "only the second menu is in the tree");
         let (x, y) = centre(&r, project_key(0));
         right_click(&mut r, x, y);
-        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 10);
+        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 7);
     }
     #[test]
     fn the_menu_goes_with_its_row() {
@@ -1261,7 +1261,7 @@ mod tests {
     fn copy_path_puts_the_folder_on_the_clipboard_and_closes_the_menu() {
         let mut r = rig("copy");
         open_at(&mut r, project_key(0), 100, 100);
-        let (x, y) = centre(&r, item_key(4));
+        let (x, y) = centre(&r, item_key(2));
         left_click(&mut r, x, y);
         assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "/tmp/p".to_string())]);
         assert!(r.ui.menu.is_none() && r.ui.laid.get(menu_key()).is_none());
@@ -1270,7 +1270,7 @@ mod tests {
     fn open_folder_runs_xdg_open_with_the_folder() {
         let mut r = rig("folder");
         open_at(&mut r, project_key(0), 100, 100);
-        let (x, y) = centre(&r, item_key(2));
+        let (x, y) = centre(&r, item_key(1));
         left_click(&mut r, x, y);
         assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec!["/tmp/p".to_string()])]);
         assert!(r.ui.menu.is_none());
@@ -1290,9 +1290,8 @@ mod tests {
     fn resume_of_a_saved_conversation_starts_a_session_with_its_id() {
         let mut r = rig("resume");
         open_at(&mut r, session_key(2), 300, 200);
-        assert_eq!(rows(&r), 11);
-        let (x, y) = centre(&r, item_key(0));
-        left_click(&mut r, x, y);
+        assert_eq!(rows(&r), 8);
+        r.ui.run_act(Act::Resume, Target::Session(2), &mut r.cx);
         let started = r.started.borrow();
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].resume.as_deref(), Some("conv-2"));
@@ -1344,13 +1343,13 @@ mod tests {
     }
     #[test]
     fn the_script_opens_chooses_and_closes() {
-        let list = parse_script("menu project 0;menu-item 4;menu session 1;menu-close;menu background 0").unwrap();
-        assert!(matches!(list[0], ScriptAction::Menu(RowKind::Project, 0)) && matches!(list[1], ScriptAction::MenuItem(4)) && matches!(list[3], ScriptAction::MenuClose));
+        let list = parse_script("menu project 0;menu-item 2;menu session 1;menu-close;menu background 0").unwrap();
+        assert!(matches!(list[0], ScriptAction::Menu(RowKind::Project, 0)) && matches!(list[1], ScriptAction::MenuItem(2)) && matches!(list[3], ScriptAction::MenuClose));
         assert!(parse_script("menu table 1").is_err() && parse_script("menu-item x").is_err());
         let mut r = rig("script");
         r.ui.run_script(ScriptAction::Menu(RowKind::Project, 0), &mut r.cx);
-        assert!(r.ui.menu.is_some() && rows(&r) == 10);
-        r.ui.run_script(ScriptAction::MenuItem(4), &mut r.cx);
+        assert!(r.ui.menu.is_some() && rows(&r) == 7);
+        r.ui.run_script(ScriptAction::MenuItem(2), &mut r.cx);
         assert!(r.ui.menu.is_none());
         assert_eq!(r.cx.take_copies().len(), 1);
         r.ui.run_script(ScriptAction::Menu(RowKind::Session, 0), &mut r.cx);
@@ -1410,12 +1409,10 @@ mod tests {
     #[test]
     fn copy_reference_puts_the_text_of_each_kind_of_row_on_the_clipboard() {
         let (mut r, _) = conversations("ref", false, false);
-        choose(&mut r, project_key(0), 5);
-        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "project /tmp/p".to_string())]);
-        assert_eq!(toast_of(&r), Some(("Reference copied".to_string(), false)));
         choose(&mut r, session_key(1), 1);
         assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "session conv-1".to_string())]);
-        choose(&mut r, session_key(2), 3);
+        assert_eq!(toast_of(&r), Some(("Reference copied".to_string(), false)));
+        choose(&mut r, session_key(2), 0);
         assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "session conv-2".to_string())]);
         assert!(r.ui.menu.is_none());
     }
@@ -1423,7 +1420,7 @@ mod tests {
     fn a_reference_that_cannot_be_made_is_a_message_and_not_a_copy() {
         let (mut r, _) = conversations("ref-err", false, false);
         r.ui.link.hooks.reference = Box::new(|_| Err("not in the list".into()));
-        choose(&mut r, session_key(2), 3);
+        choose(&mut r, session_key(2), 0);
         assert!(r.cx.take_copies().is_empty());
         assert_eq!(toast_of(&r), Some(("No reference: not in the list".to_string(), true)));
     }
@@ -1433,14 +1430,14 @@ mod tests {
         let ask = |id: u64| Message::Paste(rustam_proto::Paste { id, text: "session conv-2".into(), wait: false, terminal: false });
         let dismiss = |r: &mut Rig| r.ui.toasts.dismiss(std::time::Instant::now());
         // The project page is shown: there is no current session (the original's `overview_active`).
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         assert_eq!(toast_of(&r), Some((crate::ui::conversation::NO_SESSION.to_string(), true)));
         assert!(r.sent.borrow().is_empty() && r.cx.take_copies().is_empty());
         dismiss(&mut r);
         // The reader of the saved conversation, no live session selected before: none either.
         r.ui.state.selected_session = Some(2);
         r.ui.sync_pane(false);
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         assert_eq!(toast_of(&r), Some((crate::ui::conversation::NO_SESSION.to_string(), true)));
         dismiss(&mut r);
         // The live session is selected (its terminal opens), then the reader again: the reference goes to the
@@ -1451,27 +1448,27 @@ mod tests {
         r.ui.sync_pane(false);
         assert!(r.ui.pane.is_none());
         r.sent.borrow_mut().clear();
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         assert_eq!(*r.sent.borrow(), [ask(1)]);
         assert!(r.cx.take_copies().is_empty(), "it goes to the session, not to the clipboard");
         // the session took it: like the original, nothing is said; a refusal is said with the session's reason
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 1, refused: None }), &mut r.cx);
         assert!(!r.ui.toasts.is_shown());
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 2, refused: Some("the program has exited".into()) }), &mut r.cx);
         assert_eq!(toast_of(&r), Some(("the program has exited".to_string(), true)));
         dismiss(&mut r);
         // The session ended: it is no longer the current one.
         r.ui.model.sessions[0].live = false;
         r.sent.borrow_mut().clear();
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         assert!(r.sent.borrow().is_empty());
         assert_eq!(toast_of(&r), Some((crate::ui::conversation::NO_SESSION.to_string(), true)));
     }
     #[test]
     fn fork_starts_resume_with_fork_and_a_new_name() {
         let (mut r, _) = conversations("fork", false, false);
-        choose(&mut r, session_key(2), 2);
+        r.ui.run_act(Act::Fork, Target::Session(2), &mut r.cx);
         let started = r.started.borrow();
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].resume.as_deref(), Some("conv-2"));
@@ -1483,7 +1480,7 @@ mod tests {
     #[test]
     fn resume_is_not_a_fork() {
         let (mut r, _) = conversations("no-fork", false, false);
-        choose(&mut r, session_key(2), 0);
+        r.ui.run_act(Act::Resume, Target::Session(2), &mut r.cx);
         assert!(!r.started.borrow()[0].fork);
     }
     #[test]
@@ -1492,7 +1489,7 @@ mod tests {
         std::fs::write(&*file, "{}\n").unwrap();
         let (mut r, _) = conversations("location", false, false);
         r.ui.model.sessions[1].transcript = Some(file.to_path_buf());
-        choose(&mut r, session_key(2), 7);
+        choose(&mut r, session_key(2), 4);
         assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec![file.parent().unwrap().display().to_string()])]);
     }
     #[test]
@@ -1529,12 +1526,12 @@ mod tests {
         assert!(r.ui.dialog.is_none());
         assert_eq!(*calls.borrow(), vec!["name conv-1 \"new name\"".to_string()]);
         // A saved conversation too.
-        choose(&mut r, session_key(2), 6);
+        choose(&mut r, session_key(2), 3);
         r.ui.run_script(ScriptAction::DialogType("again\n".into()), &mut r.cx);
         assert_eq!(calls.borrow().last().map(String::as_str), Some("name conv-2 \"again\""));
         // Without the right: a message and no call.
         let (mut r, calls) = conversations("rename-off", false, false);
-        choose(&mut r, session_key(2), 6);
+        choose(&mut r, session_key(2), 3);
         r.ui.run_script(ScriptAction::DialogType("x\n".into()), &mut r.cx);
         assert!(calls.borrow().is_empty());
         assert_eq!(toast_of(&r).map(|t| t.1), Some(true));
@@ -1542,16 +1539,16 @@ mod tests {
     #[test]
     fn delete_with_the_right_asks_first_and_enter_is_cancel() {
         let (mut r, calls) = conversations("delete", true, true);
-        choose(&mut r, session_key(2), 9);
+        choose(&mut r, session_key(2), 6);
         let Some(Dialog::Alert { buttons, focus, .. }) = r.ui.dialog.clone() else { panic!("the question is a dialog") };
         assert_eq!(buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Cancel", "Delete"]);
         assert!(buttons[1].danger && focus == 0, "Cancel is the default");
         r.ui.run_script(ScriptAction::DialogKey(0xff0d), &mut r.cx);
         assert!(r.ui.dialog.is_none() && calls.borrow().is_empty(), "Enter cancels");
-        choose(&mut r, session_key(2), 9);
+        choose(&mut r, session_key(2), 6);
         r.ui.run_script(ScriptAction::DialogKey(0xff1b), &mut r.cx);
         assert!(r.ui.dialog.is_none() && calls.borrow().is_empty(), "Esc cancels");
-        choose(&mut r, session_key(2), 9);
+        choose(&mut r, session_key(2), 6);
         let (x, y) = centre(&r, crate::ui::dialog::button_key(1));
         left_click(&mut r, x, y);
         assert!(r.ui.dialog.is_none());
@@ -1563,9 +1560,9 @@ mod tests {
         for (name, write) in [("delete-write", true), ("delete-off", false)] {
             let (mut r, calls) = conversations(name, write, false);
             open_at(&mut r, session_key(2), 300, 200);
-            let item = r.ui.menu.as_ref().unwrap().items[9].clone();
+            let item = r.ui.menu.as_ref().unwrap().items[6].clone();
             assert!(item.act.is_none() && item.danger && item.why.is_some());
-            let (x, y) = centre(&r, item_key(9));
+            let (x, y) = centre(&r, item_key(6));
             left_click(&mut r, x, y);
             assert!(r.ui.dialog.is_none() && calls.borrow().is_empty());
             assert_eq!(toast_of(&r), Some(("Deleting is off: this window may not change the project list".to_string(), false)));
@@ -1584,20 +1581,20 @@ mod tests {
         let off = items.iter().position(|i| i.act.is_none() && !i.danger).expect("an item that is off");
         assert_eq!(colour(on), rustam_style::Role::Text.color());
         assert_eq!(colour(off), Color { r: 120, g: 122, b: 124, a: 255 });
-        assert!(items[9].danger && items[9].act.is_none());
-        assert_eq!(colour(9), colour(off), "a Delete that is off is not red");
+        assert!(items[6].danger && items[6].act.is_none());
+        assert_eq!(colour(6), colour(off), "a Delete that is off is not red");
     }
     #[test]
     fn the_other_deletes_work_with_the_right_and_say_why_without_it() {
         let (mut r, calls) = conversations("delete-others", true, true);
         open_at(&mut r, project_key(0), 100, 100);
-        assert_eq!(r.ui.menu.as_ref().unwrap().items[9].act, Some(Act::Delete), "a project");
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[6].act, Some(Act::Delete), "a project");
         open_at(&mut r, session_key(1), 300, 200);
         assert_eq!(r.ui.menu.as_ref().unwrap().items[5].act, Some(Act::Delete), "an open session");
         r.ui.run_script(ScriptAction::MenuItem(5), &mut r.cx);
         assert!(r.ui.dialog.is_some() && calls.borrow().is_empty(), "the question first");
         let (mut r, _) = conversations("delete-others-off", true, false);
-        for (row, k) in [(project_key(0), 9), (session_key(1), 5)] {
+        for (row, k) in [(project_key(0), 6), (session_key(1), 5)] {
             open_at(&mut r, row, 100, 100);
             let item = r.ui.menu.as_ref().unwrap().items[k].clone();
             assert!(item.act.is_none() && item.why == Some(NO_DELETE));
@@ -1622,7 +1619,7 @@ mod tests {
             r.ui.link.hooks.continued = Box::new(move |id| { log.borrow_mut().push(id.to_owned()); Ok((at.clone(), format!("Continue from {id} #{}. Task: ", log.borrow().len()))) });
             let conversation = match place {
                 0 => { choose(&mut r, session_key(1), 2); "conv-1" }
-                1 => { choose(&mut r, session_key(2), 5); "conv-2" }
+                1 => { choose(&mut r, session_key(2), 2); "conv-2" }
                 _ => {
                     assert!(r.ui.open_actions(2, Point { x: 300, y: 200 }));
                     assert_eq!(r.ui.menu.as_ref().unwrap().items[3].label, "Continue in new session…");
@@ -1653,12 +1650,12 @@ mod tests {
         open_at(&mut r, session_key(1), 300, 200);
         assert!(r.ui.menu.as_ref().unwrap().items[2].act.is_none(), "an open session with no conversation yet");
         open_at(&mut r, session_key(2), 300, 200);
-        assert_eq!(r.ui.menu.as_ref().unwrap().items[5].act, Some(Act::ContinueNew));
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[2].act, Some(Act::ContinueNew));
         assert_eq!(crate::ui::settings::Prompts::default().continue_text("Mine", "abc-1", std::path::Path::new("/c/p/abc-1.jsonl")),
             "Continue from session \"Mine\" (id abc-1, transcript /c/p/abc-1.jsonl). Read its last messages before acting. Task: ");
         // The lookup failed (the conversation is not in the store's list): a message, no dialog.
         r.ui.link.hooks.continued = Box::new(|_| Err("the conversation is not in the list".into()));
-        choose(&mut r, session_key(2), 5);
+        choose(&mut r, session_key(2), 2);
         assert!(r.ui.dialog.is_none());
         assert_eq!(toast_of(&r), Some(("Could not continue: the conversation is not in the list".to_string(), true)));
     }

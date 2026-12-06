@@ -439,7 +439,7 @@ mod tests {
         r.ui.rebuild(&mut r.cx);
         assert!(r.ui.laid.get(session_key(3)).is_none(), "folded: the saved row is not laid out");
         run(&mut r, "menu session 2");
-        assert!(r.ui.state.sessions_open && r.ui.menu.as_ref().is_some_and(|m| m.items[8].label == "Move to project…"), "the menu of the saved row");
+        assert!(r.ui.state.sessions_open && r.ui.menu.as_ref().is_some_and(|m| m.items[5].label == "Move to project…"), "the menu of the saved row");
         run(&mut r, "menu-close");
         r.ui.state.sessions_open = false;
         r.ui.rebuild(&mut r.cx);
@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn the_search_field_has_a_search_entrys_magnifier_and_clear_icon() {
         let (mut r, _, _) = window("m4-clear", true);
-        run(&mut r, "menu session 2;menu-item 8");
+        run(&mut r, "menu session 2;menu-item 5");
         assert!(open(&r));
         let clear = clear_key(search_key());
         assert!(r.ui.laid.get(search_key().child_text("icon")).is_some(), "the magnifier");
@@ -477,9 +477,9 @@ mod tests {
     fn the_saved_conversations_item_opens_the_chooser_beside_its_row_and_a_choice_moves_it() {
         let (mut r, calls, q) = window("m4-move", true);
         run(&mut r, "menu session 2");
-        let item = r.ui.menu.as_ref().unwrap().items[8].clone();
+        let item = r.ui.menu.as_ref().unwrap().items[5].clone();
         assert_eq!((item.label, item.act.is_some()), ("Move to project…", true));
-        run(&mut r, "menu-item 8");
+        run(&mut r, "menu-item 5");
         assert!(open(&r) && r.ui.menu.is_none(), "the menu gave way to the chooser");
         let (row, popup) = (r.ui.laid.get(session_key(3)).unwrap().rect, r.ui.laid.get(popup_key()).expect("laid out").rect);
         assert!(popup.x >= row.x + row.w - 1 || popup.x + popup.w <= r.ui.state.viewport.w, "{popup:?} {row:?}");
@@ -491,13 +491,13 @@ mod tests {
         assert_eq!(*calls.borrow(), [format!("c3 {} []", q.display())]);
         assert_eq!(toast(&mut r), Some(format!("Moved to {}", q.join("c3.jsonl").display())));
         // A click on a row does the same; Esc, a click outside and the window losing the keyboard close it.
-        run(&mut r, "menu session 2;menu-item 8");
+        run(&mut r, "menu session 2;menu-item 5");
         click(&mut r, row_key(5));
         assert!(!open(&r) && calls.borrow().len() == 2);
-        run(&mut r, "menu session 2;menu-item 8");
+        run(&mut r, "menu session 2;menu-item 5");
         r.ui.event(InputEvent::Key { raw: 4, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut r.cx);
         assert!(!open(&r) && !r.cx.take_quit());
-        run(&mut r, "menu session 2;menu-item 8");
+        run(&mut r, "menu session 2;menu-item 5");
         r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
         assert!(!open(&r));
         assert_eq!(calls.borrow().len(), 2);
@@ -509,7 +509,7 @@ mod tests {
         let (mut r, calls, q) = window("m4-keys", true);
         let press = |r: &mut Rig, keysym: u32| r.ui.event(InputEvent::Key { raw: 5, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut r.cx);
         let chosen = |r: &Rig| r.ui.laid.get(row_key(5)).is_some_and(|i| i.behave.selected);
-        run(&mut r, "menu session 2;menu-item 8");
+        run(&mut r, "menu session 2;menu-item 5");
         press(&mut r, 0xff0d);
         assert!(open(&r) && calls.borrow().is_empty() && !chosen(&r), "Enter in the field does nothing");
         press(&mut r, 0xff54);
@@ -525,7 +525,7 @@ mod tests {
     fn a_running_conversation_and_a_window_without_the_right_say_why_and_move_nothing() {
         let (mut r, calls, _) = window("m4-refuse", true);
         // The open session whose program runs, and the conversation running in another terminal.
-        for (n, k) in [(0, 4), (1, 8)] {
+        for (n, k) in [(0, 4), (1, 5)] {
             run(&mut r, &format!("menu session {n}"));
             let item = r.ui.menu.as_ref().unwrap().items[k].clone();
             assert_eq!((item.label, item.act, item.why), ("Move to project…", None, Some(CLOSE_FIRST)));
@@ -537,8 +537,8 @@ mod tests {
         // Writing without deleting: dimmed with the reason; opened to look, a choice is refused and nothing is called.
         let (mut r, calls_w, _) = window("m4-nodelete", false);
         run(&mut r, "menu session 2");
-        assert_eq!(r.ui.menu.as_ref().unwrap().items[8].why, Some(NO_MOVE));
-        run(&mut r, "menu-item 8");
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[5].why, Some(NO_MOVE));
+        run(&mut r, "menu-item 5");
         assert!(!open(&r));
         run(&mut r, "menu-close;move-open 2");
         assert!(open(&r));
@@ -564,7 +564,7 @@ mod tests {
         r.ui.registry.start();
         slow.release.send(()).unwrap();
         slow.back(&mut r);
-        run(&mut r, "menu session 2;menu-item 8;move-pick 0");
+        run(&mut r, "menu session 2;menu-item 5;move-pick 0");
         assert!(!open(&r) && r.ui.registry.reading(), "chosen: the chooser is closed, the move is on the worker");
         assert!(r.ui.toasts.current().is_none(), "nothing said before the answer");
         slow.back(&mut r);
@@ -638,7 +638,7 @@ mod tests {
         r.ui.state.selected_session = None;
         r.ui.rebuild(&mut r.cx);
         assert!(r.ui.open_menu(session_key(7), Point { x: 300, y: 200 }));
-        run(&mut r, "menu-item 8");
+        run(&mut r, "menu-item 5");
         assert!(open(&r), "the chooser is open: menu {:?}, message {:?}", r.ui.menu, r.ui.toasts.current());
         assert_eq!(shown_ids(&r), [2], "only the other project");
         run(&mut r, "move-search C;move-pick 0");

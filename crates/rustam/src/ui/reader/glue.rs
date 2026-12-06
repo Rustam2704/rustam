@@ -721,7 +721,7 @@ mod tests {
         assert_eq!(top(&ui), at, "Esc kept the place");
     }
     #[test]
-    fn the_actions_menu_has_the_six_items_of_the_rows_menu_and_show_location_is_the_same_act() {
+    fn the_actions_menu_has_its_six_items_and_show_location_is_the_same_act_as_the_rows() {
         let transcript = crate::ui::test_dir::TestDir::new("k3", "reader-location").file("a.jsonl");
         std::fs::write(&*transcript, "{}\n").unwrap();
         let (mut ui, mut cx, spawned) = file_rig(&Rc::default(), None);
@@ -734,7 +734,8 @@ mod tests {
         assert_eq!(labels, ["Fork", "Copy reference", "Send reference to current session", "Continue in new session…", "Rename…", "Show location"]);
         assert_eq!((0..16).filter(|k| ui.laid.get(menu::item_key(*k)).is_some()).count(), 6);
         let row_menu = menu::items_of(&ui.model, menu::Target::Session(1), Rights { write: false, delete: false }).unwrap();
-        for item in &open.items { assert_eq!(row_menu.iter().find(|r| r.label == item.label), Some(item), "{}", item.label); }
+        assert!(row_menu.iter().all(|r| r.label != "Fork"), "Fork is the Actions menu's own: the row's menu has none");
+        for item in open.items.iter().filter(|i| i.label != "Fork") { assert_eq!(row_menu.iter().find(|r| r.label == item.label), Some(item), "{}", item.label); }
         assert_eq!(open.items[5].act, Some(menu::Act::ShowLocation));
         ui.run_script(ScriptAction::MenuItem(5), &mut cx);
         assert_eq!(*spawned.borrow(), vec![("xdg-open".to_string(), vec![transcript.parent().unwrap().display().to_string()])], "the act of the row menu's item");

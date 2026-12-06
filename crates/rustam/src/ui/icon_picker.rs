@@ -585,13 +585,13 @@ mod tests {
     fn icon_works_only_with_the_right_to_write_and_opens_the_chooser_under_the_row() {
         let mut r = rig("icon-right");
         run(&mut r, "menu project 0");
-        assert!(r.ui.laid.get(item_key(6)).is_some_and(|i| i.behave.disabled), "sample data: Icon… is dimmed");
-        run(&mut r, "menu-item 6");
+        assert!(r.ui.laid.get(item_key(3)).is_some_and(|i| i.behave.disabled), "sample data: Icon… is dimmed");
+        run(&mut r, "menu-item 3");
         assert!(!open(&r), "a dimmed item opens nothing");
         let (mut r, _, _) = writable("icon-right-w");
         run(&mut r, "menu project 0");
-        assert!(r.ui.laid.get(item_key(6)).is_some_and(|i| !i.behave.disabled));
-        run(&mut r, "menu-item 6");
+        assert!(r.ui.laid.get(item_key(3)).is_some_and(|i| !i.behave.disabled));
+        run(&mut r, "menu-item 3");
         assert!(open(&r) && r.ui.menu.is_none(), "the menu gave way to the chooser");
         let row = r.ui.laid.get(project_key(0)).unwrap().rect;
         let popup = r.ui.laid.get(popup_key()).expect("the chooser is laid out").rect;
@@ -617,7 +617,7 @@ mod tests {
         assert!(row.y > first_row.y + first_row.h, "two rows apart: {first_row:?} {row:?}");
         assert!(r.ui.open_menu(second, Point { x: row.x + 10, y: row.y + 10 }));
         r.ui.rebuild(&mut r.cx);
-        run(&mut r, "menu-item 6");
+        run(&mut r, "menu-item 3");
         assert!(open(&r), "Icon… opened the chooser");
         let popup = r.ui.laid.get(popup_key()).expect("the chooser is laid out").rect;
         assert!(popup.y >= row.y + row.h - 1 || popup.y + popup.h <= row.y + 1, "by the row the menu was opened on: {popup:?} {row:?}");
