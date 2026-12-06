@@ -131,11 +131,10 @@ pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(
     }
     if delegates.is_empty() { return out; }
     if !shown.1 { out.push(header("search-sessions-header", &tr("Sessions"))); }
-    // The old hub's fold here is a `gtk::Expander` (`sidebar.rs:525`): its arrow is the theme's `pan-end-symbolic` /
-    // `pan-down-symbolic` before the words; the glyph stands in where no theme has it.
+    // The old hub's fold here is a `gtk::Expander` (`sidebar.rs:525`): its arrow before the words, drawn as the window's
+    // other folds' (the owner 6.12: one chevron everywhere, not a theme's icon or a letter of the font).
     let mut fold = plain_row(delegates_group_key(), &trf("Delegate runs ({0})", &[&delegates.len()]), None);
-    let (arrow, glyph) = if open { ("pan-down-symbolic", "▾") } else { ("pan-end-symbolic", "▸") };
-    fold.children.insert(0, super::theme_icons::symbol(delegates_group_key().child_text("arrow"), arrow, glyph, rustam_style::Role::Text.color()));
+    fold.children.insert(0, super::widgets::fold_chevron(delegates_group_key().child_text("arrow"), open, 13.0, rustam_style::Role::Text.color()));
     fold.flex.gap = 6.0;
     out.push((ROW, fold));
     if open {
@@ -702,9 +701,11 @@ mod tests {
         assert_eq!(folded.iter().map(|(_, n)| n.key).collect::<Vec<_>>(), vec![Key::from_text("search-sessions-header"), delegates_group_key()], "\"Sessions\", then the folded fold");
         assert_eq!(label(&folded, delegates_group_key()).as_deref(), Some("Delegate runs (3)"));
         let fold = &folded[1].1.children[0];
-        let Kind::Leaf(Leaf::Image(spec)) = &fold.kind else { panic!("the fold's arrow is the theme's icon") };
-        let rustam_tree::ImageSource::Theme(text) = &spec.source else { panic!("a theme source") };
-        assert_eq!(crate::ui::theme_icons::decode(text), Some(("pan-end-symbolic", "▸")), "folded: the arrow to the end, as GtkExpander's");
+        let Kind::Leaf(Leaf::Image(spec)) = &fold.kind else { panic!("the fold's arrow is a drawn chevron") };
+        assert_eq!(crate::ui::icons::Chevron::of(&spec.source), Some(crate::ui::icons::Chevron::Unfold), "folded: the chevron to the end, as GtkExpander's arrow");
+        let open = rows(&model, &walk, None, &delegates, true);
+        let Kind::Leaf(Leaf::Image(spec)) = &open[1].1.children[0].kind else { panic!("the open fold's arrow is a drawn chevron") };
+        assert_eq!(crate::ui::icons::Chevron::of(&spec.source), Some(crate::ui::icons::Chevron::Down), "open: the chevron down");
         let mut r = rig(model);
         r.ui.run_script(ScriptAction::SelectProject(5), &mut r.cx);
         r.ui.run_script(ScriptAction::Search("delegate".into()), &mut r.cx);

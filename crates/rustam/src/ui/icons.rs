@@ -118,21 +118,27 @@ impl Section {
 const SECTION_ASSET: u64 = 0x5345_4354_0000;
 
 /// The chevron of a column's fold toggle: the old hub's `panel_icon` (`collapsible.rs:5-23`), one stroke of 2 units with
-/// round ends in a 20-unit box, pointing where the column goes (`Unfold`: `>`, `Fold`: `<`), in the button's colour.
+/// round ends in a 20-unit box, pointing where the column goes (`Unfold`: `>`, `Fold`: `<`), in the button's colour. The
+/// same stroke turned marks a list that opens downwards (`Down`: `v`) and one that closes upwards (`Up`: `^`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum Chevron { Fold, Unfold }
+pub enum Chevron { Fold, Unfold, Down, Up }
 impl Chevron {
     /// The image source of the chevron (the painter asks `Cache::chevron` for it).
     pub fn source(self) -> ImageSource { ImageSource::Raster(CHEVRON_ASSET + self as u64) }
     /// The chevron a source made by `source` names; `None` for any other source.
     pub fn of(source: &ImageSource) -> Option<Self> {
         let ImageSource::Raster(id) = source else { return None };
-        [Self::Fold, Self::Unfold].into_iter().find(|c| CHEVRON_ASSET + *c as u64 == *id)
+        [Self::Fold, Self::Unfold, Self::Down, Self::Up].into_iter().find(|c| CHEVRON_ASSET + *c as u64 == *id)
     }
     /// The old hub's drawing as an SVG: from the tail at (tail, 3.5) to the tip at (tip, 10) and back to (tail, 16.5).
     fn svg(self) -> String {
-        let (tip, tail) = match self { Self::Unfold => (13.25, 6.75), Self::Fold => (6.75, 13.25) };
-        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M{tail} 3.5L{tip} 10L{tail} 16.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
+        let (tip, tail) = match self { Self::Unfold | Self::Down => (13.25, 6.75), Self::Fold | Self::Up => (6.75, 13.25) };
+        // the horizontal chevrons run from (tail, 3.5) through (tip, 10); the vertical ones are the same stroke with x and y swapped
+        let d = match self {
+            Self::Unfold | Self::Fold => format!("M{tail} 3.5L{tip} 10L{tail} 16.5"),
+            Self::Down | Self::Up => format!("M3.5 {tail}L10 {tip}L16.5 {tail}"),
+        };
+        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="{d}" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
     }
 }
 const CHEVRON_ASSET: u64 = 0x4348_4556_0000;
@@ -663,5 +669,20 @@ mod tests {
         let mut cache = Cache::default();
         let Picture::Pixels(p) = cache.picture("x", Some(&format!("file:{}", path.display())), 32) else { panic!("the SVG is read") };
         assert_eq!((alpha(p, 0, 0), alpha(p, 16, 16)), (0, 255));
+    }
+    #[test]
+    fn the_four_chevrons_are_four_pictures_that_name_themselves() {
+        let mut cache = Cache::default();
+        let all = [Chevron::Fold, Chevron::Unfold, Chevron::Down, Chevron::Up];
+        let pictures: Vec<Vec<u8>> = all.iter().map(|c| cache.chevron(*c, 20, [216, 216, 216]).expect("drawn").data().to_vec()).collect();
+        for (i, a) in pictures.iter().enumerate() {
+            assert!(a.iter().any(|b| *b != 0), "{:?} has ink", all[i]);
+            for b in &pictures[i + 1..] { assert_ne!(a, b, "{:?} differs from the others", all[i]); }
+            assert_eq!(Chevron::of(&all[i].source()), Some(all[i]));
+        }
+        let mut ink = |c: Chevron, x: u32, y: u32| cache.chevron(c, 20, [216, 216, 216]).and_then(|p| p.pixel(x, y)).map_or(0, |p| p.alpha());
+        // the tip of "v" is at the bottom in the middle, of "^" at the top; the tails the other way round
+        assert!(ink(Chevron::Down, 10, 13) > 128 && ink(Chevron::Down, 10, 7) == 0, "v");
+        assert!(ink(Chevron::Up, 10, 7) > 128 && ink(Chevron::Up, 10, 13) == 0, "^");
     }
 }
