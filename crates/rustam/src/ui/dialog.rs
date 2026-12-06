@@ -501,11 +501,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 buttons.push(if page.selected.is_some() { restore } else { super::view::dimmed(restore) });
             } else {
                 col.children.push(scrolled(super::settings_dialog::content(page), viewport, scale120));
-                let empty = button(0, &tr("Empty…"), true, !asking && page.focus == 0);
-                buttons.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
-                let restore = button(2, &tr("Restore…"), false, !asking && page.focus == 2);
-                buttons.push(if page.can_restore() { restore } else { super::view::dimmed(restore) });
-                buttons.push(button(1, &tr("Close"), false, !asking && page.focus == 1));
+                buttons.push(button(super::settings_dialog::FOCUS_CLOSE, &tr("Close"), false, !asking && page.focus == super::settings_dialog::FOCUS_CLOSE));
             }
         },
         Dialog::Form(form) => {
