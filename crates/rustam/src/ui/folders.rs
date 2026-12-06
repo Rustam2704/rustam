@@ -138,7 +138,8 @@ pub(super) fn project_items(model: &Model, id: u64, writable: bool, unreadable: 
         let tick = if f.projects.contains(&project.dir) { "✓\u{2002}" } else { "\u{2007}\u{2002}" };
         Item { shown: Some(format!("{tick}{}", f.name)), ..super::menu::registry_item(tr_key("Add to folder ▸"), Act::InFolder(f.id), writable && !project.dir.as_os_str().is_empty(), writable, unreadable) }
     }).collect();
-    items.push(super::menu::registry_item(tr_key("New folder…"), Act::NewFolder, writable, writable, unreadable));
+    // its words stand under the folders' names, not under their ticks
+    items.push(Item { shown: Some(format!("\u{2007}\u{2002}{}", tr("New folder…"))), ..super::menu::registry_item(tr_key("New folder…"), Act::NewFolder, writable, writable, unreadable) });
     Some(items)
 }
 /// The target of the menu a click of the right button on `key` opens, when the key is a tab or the strip.
@@ -430,9 +431,8 @@ mod tests {
         run(&mut r, "folder 2");
         assert!(r.ui.state.folder == Some(12), "the third tab is chosen");
         run(&mut r, "search Project 30");
-        let key = Key::from_text("search-projects");
-        let _ = key;
-        assert!(r.ui.model.projects.iter().any(|p| p.name == "Project 30") && r.ui.laid.get(strip_key()).is_none(), "no strip over the results of the search");
+        assert!(words(&r.ui.root).contains("Project 30"), "a project of no folder is found while the empty folder is chosen");
+        assert!(r.ui.laid.get(strip_key()).is_none(), "no strip over the results of the search");
     }
     #[test]
     fn a_tab_counts_the_projects_of_its_folder_that_wait_and_a_count_of_nothing_is_not_drawn() {
@@ -492,7 +492,7 @@ mod tests {
         run(&mut r, &format!("menu-item {at}"));
         let menu = r.ui.menu.as_ref().expect("the list of folders replaces the menu");
         let shown: Vec<String> = menu.items.iter().map(|i| i.shown.clone().unwrap_or_else(|| i.label.to_owned())).collect();
-        assert_eq!(shown, vec!["✓\u{2002}Work", "✓\u{2002}Home", "\u{2007}\u{2002}Empty", "New folder…"], "project 8 is in Work and Home, not in Empty");
+        assert_eq!(shown, vec!["✓\u{2002}Work", "✓\u{2002}Home", "\u{2007}\u{2002}Empty", "\u{2007}\u{2002}New folder…"], "project 8 is in Work and Home, not in Empty");
         run(&mut r, "menu-item 1");
         assert_eq!(calls(&r), vec!["in 9 /p/8 false"], "a ticked folder takes it out");
         run(&mut r, "menu project 8;menu-item 7;menu-item 2");
@@ -548,6 +548,28 @@ mod tests {
         assert!(calls(&r).is_empty());
         run(&mut r, "folder-menu 0");
         assert!(r.ui.menu.as_ref().unwrap().items.iter().all(|i| i.act.is_none()));
+    }
+    #[test]
+    fn a_finger_swiping_sideways_on_the_strip_scrolls_it_and_a_hold_on_a_tab_opens_its_menu() {
+        use crate::ui::touch::Sample;
+        use crate::wl::input::TouchPhase;
+        let folders: Vec<Folder> = (0..14).map(|i| folder(100 + i, &format!("Folder number {i}"), &[i])).collect();
+        let mut r = rig_sized(folders, 500);
+        let tab = r.ui.laid.get(tab_key(101)).unwrap().rect;
+        let (x, y) = (f64::from(tab.x + tab.w / 2), f64::from(tab.y + tab.h / 2));
+        let now = std::time::Instant::now();
+        let sample = |phase, x: f64, ms| Sample { id: 1, phase, x, y, time_ms: ms };
+        r.ui.finger_event(sample(TouchPhase::Down, x, 0), now, &mut r.cx);
+        for (k, dx) in [10.0, 30.0, 60.0].into_iter().enumerate() { r.ui.finger_event(sample(TouchPhase::Move, x - dx, 20 * (k as u32 + 1)), now, &mut r.cx); }
+        r.ui.finger_event(sample(TouchPhase::Up, x - 60.0, 100), now, &mut r.cx);
+        assert!(r.ui.state.tree.scroll.get(&strip_key()).copied().unwrap_or_default().x > 0, "the tabs followed the finger");
+        assert_eq!(r.ui.state.folder, None, "a swipe chooses nothing");
+        // a finger that stays: the menu of the tab, as the right button opens it
+        let tab = r.ui.laid.get(tab_key(102)).unwrap().rect;
+        let (x, y) = (f64::from(tab.x + tab.w / 2), f64::from(tab.y + tab.h / 2));
+        r.ui.finger_event(Sample { id: 2, phase: TouchPhase::Down, x, y, time_ms: 1000 }, now, &mut r.cx);
+        r.ui.touch_timer(now + crate::ui::touch::LONG_PRESS, &mut r.cx);
+        assert_eq!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Folder(102)), "the hold opens the menu of the tab");
     }
     #[test]
     fn many_tabs_scroll_sideways_with_the_wheel_and_the_chosen_tab_is_always_in_view() {

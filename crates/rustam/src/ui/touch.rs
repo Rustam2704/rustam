@@ -83,6 +83,8 @@ struct Finger {
     at: (f64, f64),
     /// The vertical position (points) up to which the movement is already scrolled.
     last_y: f64,
+    /// The same for a finger that came down on the strip of folder tabs and goes sideways: the strip follows it.
+    last_x: f64,
     /// `None` while the finger is inside the slop.
     axis: Option<Axis>,
     /// This finger scrolls (the first that went up or down while no other did).
@@ -171,7 +173,7 @@ impl Ui {
         let mut tracker = Tracker::new();
         tracker.push(time_ms, at.1);
         let mut finger = Finger {
-            id, down: at, down_ms: time_ms, at, last_y: at.1, axis: None, scrolls: false,
+            id, down: at, down_ms: time_ms, at, last_y: at.1, last_x: at.0, axis: None, scrolls: false,
             press_due: (!held && !stopper).then_some(now + PRESS_SHOWN), pressing: false,
             long_due: (!held).then_some(now + LONG_PRESS), hold: None, stopper, handle: None, grab: None, tracker,
         };
@@ -198,6 +200,8 @@ impl Ui {
         let held = self.touch.pointer_held(id);
         let other_scrolls = self.touch.fingers.iter().any(|f| f.id != id && f.scrolls);
         let viewer = self.gallery_is_open();
+        // A finger that came down on the strip of folder tabs may go sideways: the strip follows it (`folders.rs`).
+        let on_strip = self.on_folder_strip(self.touch.fingers[i].down);
         let finger = &mut self.touch.fingers[i];
         finger.at = (x, y);
         let gone = (x - finger.down.0).hypot(y - finger.down.1);
@@ -219,7 +223,7 @@ impl Ui {
             let (dx, dy) = (x - finger.down.0, y - finger.down.1);
             // Sideways means something only where a sideways gesture is: a handle within reach, the picture viewer.
             // Anywhere else a finger that starts a little aslant still scrolls (the window scrolls only up and down).
-            let sideways_here = finger.handle.is_some() || viewer;
+            let sideways_here = finger.handle.is_some() || viewer || on_strip;
             let axis = if sideways_here && dx.abs() > dy.abs() { Axis::Sideways } else { Axis::UpDown };
             finger.axis = Some(axis);
             finger.press_due = None;
@@ -237,6 +241,13 @@ impl Ui {
             }
         }
         let finger = &mut self.touch.fingers[i];
+        if on_strip && finger.axis == Some(Axis::Sideways) {
+            // the tabs follow the finger: a finger going left brings the tabs on the right
+            let (moved, at) = (x - finger.last_x, finger.down);
+            finger.last_x = x;
+            self.scroll_strip(at, -moved, cx);
+            return;
+        }
         if !finger.scrolls { return; }
         // the content follows the finger: a finger going up scrolls the wheel's way (down the list)
         let (moved, at) = (y - finger.last_y, finger.down);
@@ -392,6 +403,20 @@ impl Ui {
 
     /// Scroll by `points` of finger path (positive = the way the wheel's positive step goes) at the point `at`, with
     /// the rest of earlier movement. `false`: the list is at its end and did not move.
+    /// The point (points of the window) is on the strip of folder tabs (`folders.rs`).
+    fn on_folder_strip(&self, at: (f64, f64)) -> bool {
+        let p = self.point(at.0, at.1);
+        self.laid.get(super::folders::strip_key()).is_some_and(|i| p.x >= i.rect.x && p.x < i.rect.x + i.rect.w && p.y >= i.rect.y && p.y < i.rect.y + i.rect.h)
+    }
+    /// A finger going sideways over the strip of folder tabs: it scrolls by `points` (to the right when positive).
+    fn scroll_strip(&mut self, at: (f64, f64), points: f64, cx: &mut Cx) {
+        let device = points * f64::from(self.state.scale120) / 120.0 + self.touch.rest;
+        let whole = device.trunc();
+        self.touch.rest = device - whole;
+        if whole == 0.0 { return; }
+        let out = self.state.tree.wheel(&self.laid, self.point(at.0, at.1), whole as i32, 0);
+        self.apply(out, cx);
+    }
     fn scroll_points(&mut self, at: (f64, f64), points: f64, cx: &mut Cx) -> bool {
         let device = points * f64::from(self.state.scale120) / 120.0 + self.touch.rest;
         let whole = device.trunc();
