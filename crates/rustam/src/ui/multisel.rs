@@ -95,7 +95,7 @@ impl Ui {
         let items = self.marked_items();
         if items.is_empty() { return false; }
         let around = self.laid.get(key).map(|i| (key, i.rect));
-        self.show_menu(Menu { anchor: at, around, target: Target::Marked, items, actions: false, sends: false, width: WIDTH, finger: false });
+        self.show_menu(Menu { anchor: at, around, target: Target::Marked, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None });
         true
     }
     /// The items of the menu of the set: "Close N sessions" (N: the ticked rows that are open tabs; none without one),
@@ -108,11 +108,11 @@ impl Ui {
         let mut items = Vec::new();
         if open > 0 {
             let shown = if open == 1 { tr("Close 1 session").into_owned() } else { trf("Close {0} sessions", &[&open]) };
-            items.push(Item { label: tr_key("Close {0} sessions"), act: Some(Act::CloseMarked), danger: false, why: None, shown: Some(shown) });
+            items.push(Item { label: tr_key("Close {0} sessions"), act: Some(Act::CloseMarked), danger: false, why: None, shown: Some(shown), sub: None, tick: None });
         }
         let delete = self.rights().delete;
         items.push(super::menu::item(tr_key("Clear selection"), Act::ClearMarks, true));
-        items.push(Item { label: tr_key("Delete {0}…"), act: delete.then_some(Act::DeleteMarked), danger: true, why: (!delete).then_some(NO_DELETE), shown: Some(trf("Delete {0}…", &[&rows.len()])) });
+        items.push(Item { label: tr_key("Delete {0}…"), act: delete.then_some(Act::DeleteMarked), danger: true, why: (!delete).then_some(NO_DELETE), shown: Some(trf("Delete {0}…", &[&rows.len()])), sub: None, tick: None });
         items
     }
     /// "Delete N…": one question naming the ticked rows (up to `NAMED`, then "and M more"); its «Delete» deletes them.

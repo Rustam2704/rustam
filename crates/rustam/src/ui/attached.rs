@@ -172,7 +172,8 @@ impl Attached {
                         // This window's only menu is the node's: its items are the node's acts.
                         if let Act::Term(act) = act { self.with_pane(cx, |pane, cx| pane.menu_act(act, cx)); }
                     }
-                    None => {}
+                    // This window's menu has no item that opens a list.
+                    Some(Picked::Sub(..)) | None => {}
                 },
                 _ => {}
             }

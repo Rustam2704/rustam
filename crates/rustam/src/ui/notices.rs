@@ -78,7 +78,7 @@ impl Ui {
     /// The lines of the lane's list: every ask that waits, the longest first, then every notice, the newest first.
     pub(super) fn lane_items(&self) -> Vec<Item> {
         let mut items = super::permission::items(&self.model);
-        items.extend(self.notices.newest_first().into_iter().map(|n| Item { label: "", act: Some(Act::News(n.order)), danger: false, why: None, shown: Some(n.words.clone()) }));
+        items.extend(self.notices.newest_first().into_iter().map(|n| Item { label: "", act: Some(Act::News(n.order)), danger: false, why: None, shown: Some(n.words.clone()), sub: None, tick: None }));
         items
     }
     pub(super) fn notices_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {

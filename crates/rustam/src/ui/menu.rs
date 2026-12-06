@@ -15,7 +15,7 @@
 //!   the answers ("Path copied!") are toasts (`toast.rs`), the questions ("Rename…") are dialogs (`dialog.rs`).
 use rustam_tree::{Action, Align, Anchor, Behave, Color, Cursor, Edges, Fills, ImageSpec, Key, Kind, Laid, Leaf, Measure, Node, Outcome, Overlay, Point, RectPx, ScrollOffsets, Side, SizePx, Stroke, TreeState};
 use super::Ui;
-use super::icons::Arrow;
+use super::icons::{Arrow, Chevron};
 use super::dialog::{Dialog, DialogAct};
 use super::bar;
 use super::model::{BgRow, Model, ProjectRow, SessionRow};
@@ -34,11 +34,11 @@ const LABEL_PAD: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    Pin, Archive, OpenFolder, NewProjectHere, CopyPath, CopyReference, Icon,
+    Pin, OpenFolder, CopyPath, CopyReference, Icon,
     Close, ContinueNew, Rename, MoveTo,
     Resume, Read, Fork, SendReference, ShowLocation,
     Attach, StopJob, Delete,
-    /// "Add to folder ▸" of a project's menu opens the list of folders (`Target::ProjectFolders`); an item of that list puts
+    /// "Add to folder" of a project's menu opens the list of folders beside the menu (`Item::sub`, `Target::ProjectFolders`); an item of that list puts
     /// the project into the folder (or takes it out); "New folder…" asks a name (`folders.rs`).
     AddToFolder, InFolder(u64), NewFolder,
     /// The items of the menu of a folder's tab (`Target::Folder`).
@@ -79,7 +79,8 @@ pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of t
     Folders,
     /// The tab "All": its place among the tabs, a new folder.
     AllTab,
-    /// The list "Add to folder ▸" of the project: its folders, ticked where it is in them, and "New folder…".
+    /// The list "Add to folder" of the project, the target of the submenu beside the project's menu (`SubMenu`): its folders,
+    /// ticked where it is in them, and "New folder…".
     ProjectFolders(u64),
     /// The menu of the terminal node shown in the work area (right button, long touch); its target text is the node's.
     Terminal,
@@ -103,6 +104,12 @@ pub struct Item {
     pub why: Option<&'static str>,
     /// The text shown instead of `label`, for an item made from data (a session of the "Send to session" list).
     pub shown: Option<String>,
+    /// The item opens the list of that target in a box beside the menu (`Menu::sub`) instead of choosing: it shows a chevron
+    /// at the end of its row.
+    pub sub: Option<Target>,
+    /// The item is one of a list of things that are on or off (a folder the project is in or not): its row starts with a
+    /// place of one width for the tick, filled when on, so the words of every row of the list start in one column.
+    pub tick: Option<bool>,
 }
 /// What the owner may do to the registry and the files, as the items are made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,19 +133,49 @@ pub struct Menu {
     /// A finger opened it (a hold, the lift of a finger's selection): its items are `FINGER_ROW` high, not `ROW`. Set
     /// when it is shown (`Ui::show_menu` from the finger's events, the terminal's `Ask::Menu`), kept while it is open.
     pub finger: bool,
+    /// The list an item of this menu opened beside it (`Item::sub`), kept open while the menu is. The only fact that a list is
+    /// open: the tree's node of it is made from this (`sub_branch`).
+    pub sub: Option<SubMenu>,
 }
+/// The list beside a menu: the items of `target` (made from the model as every menu's, `Ui::refresh_menu`), opened by the
+/// item `by` of the menu (its position among `Menu::items`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubMenu {
+    pub target: Target, pub items: Vec<Item>, pub by: usize, pub width: f32,
+}
+/// How far past its item's end the list beside a menu starts: the item ends `PAD` inside the menu's box, and the list's
+/// edge lies over the menu's (one line between them, not two).
+const SUB_JOIN: i32 = PAD as i32 - 1;
+/// The least width (logical) of a list beside a menu.
+pub const SUB_WIDTH: f32 = 160.0;
+/// The chevron of an item that opens a list: its size, and the room it takes at the end of the row (with a gap before it).
+const CHEVRON: f32 = 14.0;
+const CHEVRON_ROOM: f32 = CHEVRON + 6.0;
+/// The place of the tick at the start of the row of an item that is on or off (`Item::tick`).
+const TICK_ROOM: f32 = 20.0;
+/// Where an item's node stands: in the menu (`lit`: the list that item opened is open, so it stays lit as the row a menu was
+/// opened from) or in the list beside it (its own keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum List { Menu { lit: bool }, Sub }
 impl Menu {
     /// The height of its items (logical).
     pub fn row(&self) -> f32 { if self.finger { FINGER_ROW } else { ROW } }
-    /// The width of the widest item as the tree measures its label, with the item's padding and the menu's.
+    /// The width of the widest item as the tree measures its label, with the item's padding and the menu's; the list beside
+    /// it too.
     pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
-        let widest = self.items.iter().enumerate().filter_map(|(k, it)| match &item_node(k, it, (WIDTH, ROW)).children.first()?.kind {
-            Kind::Leaf(Leaf::Text(spec)) => Some(measure.text(spec, None, scale120).w),
-            _ => None,
-        }).max().unwrap_or(0);
-        let label = widest as f32 * 120.0 / scale120.max(1) as f32;
-        self.width = WIDTH.max((label + LABEL_PAD + 2.0 * PAD).ceil());
+        self.width = fitted(&self.items, WIDTH, measure, scale120);
+        if let Some(sub) = self.sub.as_mut() { sub.width = fitted(&sub.items, SUB_WIDTH, measure, scale120); }
     }
+}
+/// The width (logical) of a box of `items`: as wide as its widest label, with its padding and the chevron's room, at least `least`.
+fn fitted(items: &[Item], least: f32, measure: &impl Measure, scale120: u32) -> f32 {
+    let widest = items.iter().enumerate().filter_map(|(k, it)| {
+        let node = item_node(k, it, (WIDTH, ROW), List::Menu { lit: false });
+        let Kind::Leaf(Leaf::Text(spec)) = &node.children.iter().find(|c| c.key == node.key.child_text("label"))?.kind else { return None };
+        let around = if it.sub.is_some() { CHEVRON_ROOM } else { 0.0 } + if it.tick.is_some() { TICK_ROOM } else { 0.0 };
+        Some(measure.text(spec, None, scale120).w as f32 * 120.0 / scale120.max(1) as f32 + around)
+    }).fold(0.0, f32::max);
+    least.max((widest + LABEL_PAD + 2.0 * PAD).ceil())
 }
 
 pub fn menu_key() -> Key { Key::from_text("context-menu") }
@@ -159,27 +196,45 @@ pub fn item_key_of(k: usize, it: &Item) -> Key {
         _ => item_key(k),
     }
 }
-/// The line of `menu` that `key` is the key of: by the thing a line stands for, else by its place (never a line that is
-/// keyed by its thing, so a stale place does not reach it).
-pub fn item_at(menu: &Menu, key: Key) -> Option<&Item> {
+/// The position of the line of `menu` that `key` is the key of: by the thing a line stands for, else by its place (never a
+/// line that is keyed by its thing, so a stale place does not reach it).
+pub fn item_pos(menu: &Menu, key: Key) -> Option<usize> {
     let own = |it: &Item| matches!(it.act, Some(Act::Notice(_) | Act::News(_)));
-    menu.items.iter().find(|it| own(it) && item_key_of(0, it) == key)
-        .or_else(|| item_index(key, menu.items.len()).and_then(|k| menu.items.get(k)).filter(|it| !own(it)))
+    menu.items.iter().position(|it| own(it) && item_key_of(0, it) == key)
+        .or_else(|| item_index(key, menu.items.len()).filter(|k| !own(&menu.items[*k])))
+}
+/// The key of the line `k` of the list beside the menu, `it` being that line: a line that stands for a folder is keyed by
+/// the folder, so a click made while the list changes under it (a folder made or deleted elsewhere) cannot reach the
+/// folder that took its place; the other lines are keyed by their place (`item_key_of` does the same for the menu's).
+pub fn sub_item_key_of(k: usize, it: &Item) -> Key {
+    match it.act {
+        Some(Act::InFolder(folder)) => sub_key().child_text("folder").child_number(folder),
+        _ => sub_key().child_text("item").child_number(k as u64),
+    }
+}
+/// The key of the line `k` of the list beside `menu`, when it has one.
+pub fn sub_key_at(menu: &Menu, k: usize) -> Option<Key> { menu.sub.as_ref().and_then(|sub| sub.items.get(k).map(|it| sub_item_key_of(k, it))) }
+/// The list beside the menu: its box, and its scroll area.
+pub fn sub_key() -> Key { menu_key().child_text("sub") }
+pub fn sub_scroll_key() -> Key { sub_key().child_text("scroll") }
+/// The position of the item `key` is among the items of the list beside the menu, when it is one.
+pub fn sub_pos(menu: &Menu, key: Key) -> Option<usize> {
+    menu.sub.as_ref()?.items.iter().enumerate().position(|(k, it)| sub_item_key_of(k, it) == key)
 }
 /// The scroll area of the menu's items: a menu taller than the window scrolls, as the lists do (`vscroll`).
 pub fn scroll_key() -> Key { menu_key().child_text("scroll") }
 /// The gap kept between a menu that fills the window's height and its edges.
 const EDGE: f32 = 8.0;
 
-pub(super) fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None, shown: None } }
+pub(super) fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None, shown: None, sub: None, tick: None } }
 /// The red "Delete…": it works when `works` and the right to delete is given; without the right it says why.
 fn delete_item(works: bool, rights: Rights) -> Item {
-    Item { label: tr_key("Delete…"), act: (works && rights.delete).then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE), shown: None }
+    Item { label: tr_key("Delete…"), act: (works && rights.delete).then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE), shown: None, sub: None, tick: None }
 }
 /// The list of the page's "Send to session" when several sessions run (original `project_page.rs:551`): one item per
 /// live session, "name — folder". `targets` are `Ui::live_targets`.
 fn send_items(targets: Vec<(u64, String, String)>) -> Vec<Item> {
-    targets.into_iter().map(|(row, _, label)| Item { label: tr_key("Send to session"), act: Some(Act::SendTo(row)), danger: false, why: None, shown: Some(label) }).collect()
+    targets.into_iter().map(|(row, _, label)| Item { label: tr_key("Send to session"), act: Some(Act::SendTo(row)), danger: false, why: None, shown: Some(label), sub: None, tick: None }).collect()
 }
 /// "Delete…" of a saved conversation: it works only with the right to delete and with a known transcript; without the
 /// right it says why.
@@ -195,7 +250,7 @@ pub const NO_MOVE: &str = tr_key("Moving is off: this window may not change the 
 fn move_to(s: &SessionRow, rights: Rights) -> Item {
     let runs = s.foreign_pid.is_some() || (s.terminal.is_some() && !super::view::ended(s));
     let why = if runs { Some(CLOSE_FIRST) } else if !rights.delete { Some(NO_MOVE) } else { None };
-    Item { label: tr_key("Move to project…"), act: (why.is_none() && s.claude.is_some()).then_some(Act::MoveTo), danger: false, why, shown: None }
+    Item { label: tr_key("Move to project…"), act: (why.is_none() && s.claude.is_some()).then_some(Act::MoveTo), danger: false, why, shown: None, sub: None, tick: None }
 }
 
 /// What the window can do now: a project folder is known; a running session of ours can be asked to close;
@@ -208,13 +263,10 @@ fn project_items(p: &ProjectRow, rights: Rights, unreadable: bool, tabs: bool) -
     let writer = |label, act, works| registry_item(label, act, works, writable, unreadable);
     vec![
         writer(if p.pinned { tr_key("Unpin") } else { tr_key("Pin") }, Act::Pin, writable),
-        writer(if p.archived { tr_key("Unarchive") } else { tr_key("Archive") }, Act::Archive, writable),
         item(tr_key("Open folder"), Act::OpenFolder, known),
-        item(tr_key("New project here…"), Act::NewProjectHere, known),
         item(tr_key("Copy path"), Act::CopyPath, known),
-        item(tr_key("Copy reference"), Act::CopyReference, known),
         writer(tr_key("Icon…"), Act::Icon, writable && known),
-        writer(tr_key("Add to folder ▸"), Act::AddToFolder, writable && known),
+        Item { sub: Some(Target::ProjectFolders(p.id)), ..writer(tr_key("Add to folder"), Act::AddToFolder, writable && known) },
         item(tr_key("Close all sessions"), Act::CloseAll, tabs),
         delete_item(known, rights),
     ]
@@ -243,12 +295,10 @@ fn session_items(s: &SessionRow, reader: bool, rights: Rights, unreadable: bool)
         ]
     } else {
         // A reader tab (the open row that says "Read-only") has "Close", then the saved conversation's menu (the old hub's
-        // open row of a reader, `workspace.rs:575-577`).
+        // open row of a reader, `workspace.rs:575-577`). The menu has no Read, Resume or Fork (the owner 6.12): a click on
+        // the row reads the conversation, and it is resumed or forked from its reader, after a look at it.
         let close = reader.then(|| item(tr_key("Close"), Act::Close, true));
         close.into_iter().chain([
-            item(tr_key("Resume"), Act::Resume, s.claude.is_some()),
-            item(tr_key("Read"), Act::Read, s.transcript.is_some()),
-            item(tr_key("Fork"), Act::Fork, s.claude.is_some()),
             item(tr_key("Copy reference"), Act::CopyReference, s.claude.is_some()),
             item(tr_key("Send reference to current session"), Act::SendReference, s.claude.is_some()),
             item(tr_key("Continue in new session…"), Act::ContinueNew, s.claude.is_some()),
@@ -296,10 +346,12 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
 }
 /// The items of the reader's "Actions" menu, in this order. They are taken from the saved conversation's own menu, so the acts and the
 /// rules that dim them are those of that menu and not copies.
-const ACTIONS: [&str; 6] = ["Fork", "Copy reference", "Send reference to current session", "Continue in new session…", "Rename…", "Show location"];
+const ACTIONS: [&str; 5] = ["Copy reference", "Send reference to current session", "Continue in new session…", "Rename…", "Show location"];
 pub fn actions_of(model: &Model, row: u64, rights: Rights) -> Option<Vec<Item>> {
     let items = items_of(model, Target::Session(row), rights)?;
-    Some(ACTIONS.iter().filter_map(|label| items.iter().find(|i| i.label == *label).cloned()).collect())
+    // "Fork" is this menu's own: a saved conversation is forked from its reader, not from its row (the owner 6.12).
+    let fork = model.sessions.iter().find(|s| s.id == row && s.terminal.is_none() && s.card.is_none()).map(|s| item(tr_key("Fork"), Act::Fork, s.claude.is_some()));
+    Some(fork.into_iter().chain(ACTIONS.iter().filter_map(|label| items.iter().find(|i| i.label == *label).cloned())).collect())
 }
 /// The row a key of the tree is, when it has a menu.
 fn target_of(model: &Model, key: Key) -> Option<Target> {
@@ -354,9 +406,11 @@ fn rows_height(rows: usize, row: f32, viewport: SizePx, scale120: u32) -> f32 {
 }
 /// The menu's width (logical): its own (`Menu::fit`), or the window's width less `EDGE` on each side when that is
 /// narrower (the labels then end in "…"); never less than a row's padding.
-fn width(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
+fn width(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 { within(menu.width, viewport, scale120) }
+/// `own` (logical) of a box, or the window's width less `EDGE` on each side when that is narrower.
+fn within(own: f32, viewport: SizePx, scale120: u32) -> f32 {
     let room = viewport.w as f32 * 120.0 / scale120 as f32 - 2.0 * EDGE;
-    menu.width.min(room).max(LABEL_PAD + 2.0 * PAD)
+    own.min(room).max(LABEL_PAD + 2.0 * PAD)
 }
 /// The menu's size in device pixels: the item rows are fixed and the width is fitted, so it is known before the layout.
 pub fn size(menu: &Menu, viewport: SizePx, scale120: u32) -> SizePx { SizePx { w: px(width(menu, viewport, scale120), scale120), h: px(height(menu, viewport, scale120), scale120) } }
@@ -414,19 +468,34 @@ fn light(node: &mut Node, owner: Key) -> bool {
 }
 
 /// `width`, `row`: the menu's and its items' height (logical).
-fn item_node(k: usize, it: &Item, (width, row): (f32, f32)) -> Node {
-    let key = item_key_of(k, it);
+fn item_node(k: usize, it: &Item, (width, row): (f32, f32), list: List) -> Node {
+    let key = if list == List::Sub { sub_item_key_of(k, it) } else { item_key_of(k, it) };
+    let lit = list == (List::Menu { lit: true });
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fixed(width - 2.0 * PAD); n.size.h = fixed(row);
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
+    // The item that opened the list beside the menu stays lit, as the row a menu was opened from (`light`).
+    let normal = if lit { rustam_style::Role::Hover.color() } else { Color { r: 0, g: 0, b: 0, a: 0 } };
+    n.style.fill = Some(Fills { normal, hover: Some(rustam_style::Role::Hover.color()), pressed: Some(rustam_style::Role::Pressed.color()), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     let color = if it.danger { rustam_style::Role::Danger.color() } else { rustam_style::Role::Text.color() };
+    // An item that is on or off starts with the tick's place: the tick when on, the same room when off.
+    if let Some(on) = it.tick {
+        let mut tick = text(key.child_text("tick"), if on { "✓" } else { "" }, color, 13.0, false);
+        tick.size.w = fixed(TICK_ROOM);
+        n.children.push(tick);
+    }
     // Ends in "…" only when the window is narrower than the menu's own width.
     let shown = match it.shown.as_deref() { Some(name) => std::borrow::Cow::Borrowed(name), None => tr(it.label) };
     n.children.push(text(key.child_text("label"), shown, color, 13.0, true));
+    // An item that opens a list beside the menu ends in the chevron of the column's fold toggle, in its text's colour.
+    if it.sub.is_some() {
+        let mut chevron = Node::new(key.child_text("chevron"), Kind::Leaf(Leaf::Image(ImageSpec { source: Chevron::Unfold.source(), tint: Some(color), round: false })));
+        chevron.size.w = fixed(CHEVRON); chevron.size.h = fixed(CHEVRON);
+        n.children.push(chevron);
+    }
     if it.act.is_some() { return n; }
     // Dimmed to the eye as the old hub's insensitive popover button is (libadwaita's `filter: opacity(50%)`; a red Delete
     // goes grey first, `style.css` `destructive-action:disabled`). An item that knows why it is off still takes the click,
@@ -434,29 +503,52 @@ fn item_node(k: usize, it: &Item, (width, row): (f32, f32)) -> Node {
     let mut n = dimmed(n);
     for child in &mut n.children {
         if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for span in &mut spec.spans { span.color = rustam_style::Role::TextDisabled.color(); } }
+        if let Kind::Leaf(Leaf::Image(spec)) = &mut child.kind && spec.tint.is_some() { spec.tint = Some(rustam_style::Role::TextDisabled.color()); }
     }
     if it.why.is_some() { n.behave.disabled = false; n.behave.click = true; }
     n
 }
-/// `offset_px`: how far the items are scrolled (the tree's own offset of `scroll_key`).
-fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node {
-    let (w, h) = (width(menu, viewport, scale120), height(menu, viewport, scale120));
-    let mut col = Node::new(body_key(), Kind::Col);
+/// A box of items `w` wide and `h` high (logical) with its edge: the menu's body and the list beside it. The items scroll
+/// by `scroll` (`offset_px` px).
+fn boxed(key: Key, (w, h): (f32, f32), entries: Vec<(f32, Node)>, scroll: Key, offset_px: i32, scale120: u32) -> Node {
+    let mut col = Node::new(key, Kind::Col);
     col.size.w = fixed(w); col.size.h = fixed(h);
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
     col.style.fill = Some(Fills { normal: rustam_style::Role::Popup.color(), hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: rustam_style::Role::Edge.color(), width: 1.0 });
+    col.children.push(vscroll(scroll, entries, offset_px, px(h - 2.0 * PAD, scale120), scale120));
+    col
+}
+/// The list beside the menu: a box of its own, an overlay child of the menu's branch (so a click on it is inside the menu,
+/// not outside it, and it is painted over the menu), anchored to the item that opened it: to the right of that item, to
+/// its left when there is no room on the right (the tree's flip), moved inside the window by the tree. `None` when the
+/// item is not there.
+fn sub_branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Option<Node> {
+    let sub = menu.sub.as_ref()?;
+    let by = menu.items.get(sub.by)?;
     let row = menu.row();
-    let entries = menu.items.iter().enumerate().map(|(k, it)| (row, item_node(k, it, (w, row)))).collect();
-    col.children.push(vscroll(scroll_key(), entries, offset_px, px(h - 2.0 * PAD, scale120), scale120));
+    let w = within(sub.width, viewport, scale120);
+    let h = rows_height(sub.items.len(), row, viewport, scale120);
+    let entries = sub.items.iter().enumerate().map(|(k, it)| (row, item_node(k, it, (w, row), List::Sub))).collect();
+    let mut col = boxed(sub_key(), (w, h), entries, sub_scroll_key(), offset_px, scale120);
+    col.overlay = Some(Overlay { anchor: Anchor::NodeGrown(item_key_of(sub.by, by), SUB_JOIN, PAD as i32), min_width_of_anchor: false, prefer: Side::Right, modal: false });
+    Some(col)
+}
+/// `offset_px`: how far the items are scrolled (the tree's own offset of `scroll_key`); `sub_px`: the list beside it.
+fn branch(menu: &Menu, (offset_px, sub_px): (i32, i32), viewport: SizePx, scale120: u32) -> Node {
+    let (w, h) = (width(menu, viewport, scale120), height(menu, viewport, scale120));
+    let row = menu.row();
+    let entries = menu.items.iter().enumerate().map(|(k, it)| (row, item_node(k, it, (w, row), List::Menu { lit: menu.sub.as_ref().is_some_and(|s| s.by == k) }))).collect();
+    let col = boxed(body_key(), (w, h), entries, scroll_key(), offset_px, scale120);
+    let sub = sub_branch(menu, sub_px, viewport, scale120);
     // The branch: the box, and over it the arrow on the side of the node (painted after the box, so it covers the box's
     // edge under its base). The tree places every child of a stack over its whole box; the paddings put each in its place.
     let mut branch = Node::new(menu_key(), Kind::Stack);
     let pointer = pointer(menu, viewport, scale120);
     let side = if menu.target == Target::Terminal { term_side(menu, viewport, scale120) } else { Side::Below };
     branch.overlay = Some(Overlay { anchor: anchor(menu, viewport, scale120), min_width_of_anchor: false, prefer: pointer.map_or(side, |p| p.side), modal: true });
-    let Some(pointer) = pointer else { branch.children.push(col); return branch };
+    let Some(pointer) = pointer else { branch.children.push(col); branch.children.extend(sub); return branch };
     let below = pointer.side == Side::Below;
     let mut body = Node::new(menu_key().child_text("place"), Kind::Col);
     body.style.padding = if below { Edges { top: ARROW_H, ..Edges::default() } } else { Edges { bottom: ARROW_H, ..Edges::default() } };
@@ -474,6 +566,7 @@ fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node 
     arrow.children.push(picture);
     branch.children.push(body);
     branch.children.push(arrow);
+    branch.children.extend(sub);
     branch
 }
 /// A key while a menu is open: Up and Down move its items by a row, Page Up and Page Down by what is seen, Home and End
@@ -498,7 +591,7 @@ pub fn scroll_by_key(tree: &mut TreeState, laid: &Laid, keysym: u32, row: f32, s
 pub fn term_menu(at: (i32, i32), over: Option<RectPx>, items: Vec<(&'static str, crate::term::MenuAct, bool)>) -> Menu {
     let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
     let around = over.map(|rect| (selection_key(), rect));
-    Menu { anchor: Point { x: at.0, y: at.1 }, around, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH, finger: false }
+    Menu { anchor: Point { x: at.0, y: at.1 }, around, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None }
 }
 /// The key a menu over a finger's selection is opened from (`term_menu`, the window's text, `touch_text.rs`): not a node
 /// of the tree.
@@ -547,7 +640,8 @@ pub fn wrap_lit(mut root: Node, menu: Option<&Menu>) -> Node {
 }
 /// The open menu's branch, its items scrolled by the tree's own offset of `scroll_key`.
 pub fn over(menu: &Menu, scroll: &ScrollOffsets, viewport: SizePx, scale120: u32) -> Node {
-    branch(menu, scroll.get(&scroll_key()).copied().unwrap_or_default().y, viewport, scale120)
+    let offset = |key| scroll.get(&key).copied().unwrap_or_default().y;
+    branch(menu, (offset(scroll_key()), offset(sub_scroll_key())), viewport, scale120)
 }
 
 impl Ui {
@@ -561,7 +655,7 @@ impl Ui {
         let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
         let items = super::multisel::with_marks(items, target, &self.state.marks);
         let around = self.laid.get(key).map(|i| (key, i.rect));
-        self.show_menu(Menu { anchor: at, around, target, items, actions: false, sends: false, width: WIDTH, finger: false });
+        self.show_menu(Menu { anchor: at, around, target, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None });
         true
     }
     /// Every menu of this window opens here, the same way as in the window of `--attach` (`node_host::show_menu`). A menu
@@ -582,14 +676,14 @@ impl Ui {
         let items = send_items(self.live_targets());
         if items.len() < 2 { return false; }
         let around = self.laid.get(super::overview::send_key()).map(|i| (super::overview::send_key(), i.rect));
-        self.show_menu(Menu { anchor: at, around, target: Target::Project(project), items, actions: false, sends: true, width: WIDTH, finger: false });
+        self.show_menu(Menu { anchor: at, around, target: Target::Project(project), items, actions: false, sends: true, width: WIDTH, finger: false, sub: None });
         true
     }
     /// The reader's "Actions" button: the menu of the conversation's actions opens at the point.
     pub(super) fn open_actions(&mut self, row: u64, at: Point) -> bool {
         let Some(items) = actions_of(&self.model, row, self.rights()) else { return false };
         let around = self.laid.get(super::reader::actions_key()).map(|i| (super::reader::actions_key(), i.rect));
-        self.show_menu(Menu { anchor: at, around, target: Target::Session(row), items, actions: true, sends: false, width: WIDTH, finger: false });
+        self.show_menu(Menu { anchor: at, around, target: Target::Session(row), items, actions: true, sends: false, width: WIDTH, finger: false, sub: None });
         true
     }
     /// What the registry gate says the owner may do now.
@@ -639,7 +733,14 @@ impl Ui {
             (true, Target::Session(row)) => actions_of(&self.model, row, rights),
             _ => items_of(&self.model, menu.target, rights).map(|items| super::multisel::with_marks(items, menu.target, &self.state.marks)),
         };
-        match items { Some(items) => menu.items = items, None => self.menu = None }
+        let Some(items) = items else { self.menu = None; return };
+        menu.items = items;
+        // The list beside the menu follows the model as the menu does (a tick that changed shows at the next layout); it
+        // goes when the item that opened it stopped opening it or its list is gone.
+        if let Some(sub) = menu.sub.take() {
+            let opens = menu.items.get(sub.by).is_some_and(|it| it.sub == Some(sub.target) && it.act.is_some());
+            if let (true, Some(items)) = (opens, items_of(&self.model, sub.target, rights)) { menu.sub = Some(SubMenu { items, ..sub }); }
+        }
     }
     /// A click on a key of the overlays (`None` when it is not one): the toast closes; a chosen item closes the menu and
     /// its act runs; a dimmed item does nothing, or says why in a toast (`node_host::Overlays::click`). True when
@@ -651,14 +752,41 @@ impl Ui {
         match self.overlays().click(key, cx.now())? {
             super::node_host::Picked::Changed(changed) => Some(changed),
             super::node_host::Picked::Chosen(act, target) => { self.run_act_from(act, target, from, cx); Some(true) }
+            super::node_host::Picked::Sub(by, target) => Some(self.open_sub(by, target)),
         }
+    }
+    /// The item `by` of the open menu opens the list of `target` beside it: by a click on it (a finger's tap) or by the
+    /// pointer coming onto it, the same act either way, and done twice it changes nothing — the pointer comes onto the item
+    /// before it clicks it, so a click that closed the list would close what the pointer had just opened. The list closes
+    /// with its menu. True when the list opened (the window lays out again). Nothing opens for an item that is dimmed or
+    /// is not the one that opens `target`.
+    pub(super) fn open_sub(&mut self, by: usize, target: Target) -> bool {
+        let rights = self.rights();
+        let Some(menu) = self.menu.as_mut() else { return false };
+        if menu.sub.as_ref().is_some_and(|s| s.by == by) { return false; }
+        if !menu.items.get(by).is_some_and(|it| it.sub == Some(target) && it.act.is_some()) { return false }
+        let Some(items) = items_of(&self.model, target, rights) else { return false };
+        menu.sub = Some(SubMenu { target, items, by, width: SUB_WIDTH });
+        // its items start from the top
+        self.state.tree.scroll.remove(&sub_scroll_key());
+        true
+    }
+    /// The pointer came onto the node `now` from `was` (the tree's hover): an item that opens a list opens it, at once. A
+    /// finger does not hover. True when the list opened.
+    pub(super) fn hover_opens_sub(&mut self, was: Option<Key>) -> bool {
+        let now = self.state.tree.hover;
+        // Not while a button is held: a press that began on another item is that item's until it is let go.
+        if now == was || self.by_finger() || self.route.tree_grab { return false; }
+        let Some(key) = now else { return false };
+        let Some(menu) = self.menu.as_ref() else { return false };
+        let Some((by, target)) = menu.items.iter().enumerate().find(|(k, it)| item_key_of(*k, it) == key).and_then(|(k, it)| it.sub.map(|t| (k, t))) else { return false };
+        self.open_sub(by, target)
     }
     pub(super) fn run_act(&mut self, act: Act, target: Target, cx: &mut Cx) { self.run_act_from(act, target, None, cx) }
     /// `run_act` of a menu opened from the node `from` (`Menu::around`).
     fn run_act_from(&mut self, act: Act, target: Target, from: Option<Key>, cx: &mut Cx) {
         match (act, target) {
             (Act::Pin, Target::Project(id)) => self.toggle_pinned(id, cx),
-            (Act::Archive, Target::Project(id)) => self.toggle_archived(id, cx),
             (Act::OpenFolder, Target::Project(id)) => {
                 let Some(dir) = self.model.projects.iter().find(|p| p.id == id).map(|p| p.dir.clone()) else { return };
                 let mut command = std::process::Command::new("xdg-open");
@@ -672,8 +800,6 @@ impl Ui {
                     self.toast(tr("Path copied!"), cx);
                 }
             }
-            (Act::NewProjectHere, Target::Project(id)) => { self.open_new_project_here(id, cx); }
-            (Act::AddToFolder, Target::Project(id)) => self.open_folder_menu(id, from),
             (Act::InFolder(folder), Target::ProjectFolders(id)) => { self.toggle_in_folder(folder, id, cx); }
             (Act::NewFolder, Target::ProjectFolders(id)) => self.ask_new_folder(Some(id), cx),
             (Act::NewFolder, Target::Folders | Target::AllTab) => self.ask_new_folder(None, cx),
@@ -682,7 +808,7 @@ impl Ui {
             (Act::FolderLeft | Act::FolderRight, Target::Folder(id)) => { self.move_tab(Some(id), act == Act::FolderLeft, cx); }
             (Act::DeleteFolder, Target::Folder(id)) => { self.delete_folder(id, cx); }
             (Act::Icon, Target::Project(id)) => { self.icon_open(id, from, cx); }
-            (Act::CopyReference, Target::Project(_) | Target::Session(_)) => self.copy_reference(target, cx),
+            (Act::CopyReference, Target::Session(_)) => self.copy_reference(target, cx),
             (Act::SendReference, Target::Session(_)) => self.send_reference(target, cx),
             (Act::SendTo(row), Target::Project(id)) => self.send_project_to(id, row, cx),
             (Act::Fork, Target::Session(id)) => self.fork_conversation(id, cx),
@@ -760,7 +886,7 @@ impl Ui {
     /// (dimmed without a selection), Select All. A menu already open is replaced, as for the rows.
     pub(super) fn open_reader_menu(&mut self, at: Point, copy: bool, cx: &mut Cx) {
         let items = vec![item(tr_key("Copy"), Act::ReaderCopy, copy), item(tr_key("Select All"), Act::ReaderSelectAll, true)];
-        self.show_menu(Menu { anchor: at, around: None, target: Target::Reader, items, actions: false, sends: false, width: WIDTH, finger: false });
+        self.show_menu(Menu { anchor: at, around: None, target: Target::Reader, items, actions: false, sends: false, width: WIDTH, finger: false, sub: None });
         self.rebuild(cx);
     }
     /// The script's `term-menu X Y`: the right button at the point (X, Y) of the terminal (points from its top left
@@ -840,6 +966,11 @@ impl Ui {
     }
     pub(super) fn script_menu_item(&mut self, k: usize, cx: &mut Cx) -> (usize, u64) {
         let key = self.menu.as_ref().and_then(|menu| menu.items.get(k)).map_or_else(|| item_key(k), |it| item_key_of(k, it));
+        self.apply(Outcome { actions: vec![Action::Click(key)], ..Outcome::default() }, cx)
+    }
+    /// The script's `menu-sub-item K`: a click on the item K of the list beside the open menu, by the same route.
+    pub(super) fn script_menu_sub_item(&mut self, k: usize, cx: &mut Cx) -> (usize, u64) {
+        let Some(key) = self.menu.as_ref().and_then(|menu| sub_key_at(menu, k)) else { return (0, 0) };
         self.apply(Outcome { actions: vec![Action::Click(key)], ..Outcome::default() }, cx)
     }
     pub(super) fn script_menu_close(&mut self, cx: &mut Cx) -> (usize, u64) {
@@ -980,7 +1111,7 @@ mod tests {
     fn a_menu_that_fits_on_neither_side_of_its_row_is_cut_to_the_larger_side() {
         let viewport = SizePx { w: 800, h: 600 };
         let items = (0..11).map(|_| item("Item", Act::Term(crate::term::MenuAct::Paste), true)).collect::<Vec<_>>();
-        let menu = |y: i32| Menu { anchor: Point { x: 100, y }, around: Some((session_key(3), RectPx { x: 50, y, w: 170, h: 58 })), target: Target::Session(3), items: items.clone(), actions: true, sends: false, width: WIDTH, finger: true };
+        let menu = |y: i32| Menu { anchor: Point { x: 100, y }, around: Some((session_key(3), RectPx { x: 50, y, w: 170, h: 58 })), target: Target::Session(3), items: items.clone(), actions: true, sends: false, width: WIDTH, finger: true, sub: None };
         assert!(full_height(&menu(250), viewport, 120) > 400.0, "eleven rows of a fingertip do not fit in 600 either way");
         for y in [150, 250, 380] {
             let m = menu(y);
@@ -1016,19 +1147,43 @@ mod tests {
     fn who(r: &Rig) -> usize { r.sent.borrow().iter().filter(|m| matches!(m, Message::WhoIsAlive)).count() }
 
     #[test]
-    fn right_click_on_a_project_row_opens_a_branch_with_eight_items() {
-        let mut r = rig("eight");
+    fn an_item_that_opens_a_list_ends_in_the_drawn_chevron_of_its_text_colour_and_has_no_glyph_arrow() {
+        let image = |n: &Node| n.children.iter().find_map(|c| match &c.kind { Kind::Leaf(Leaf::Image(spec)) => Some((spec.clone(), c.size)), _ => None });
+        let plain = item_node(0, &item("Copy path", Act::CopyPath, true), (WIDTH, ROW), List::Menu { lit: false });
+        assert!(image(&plain).is_none(), "an item that opens nothing has no chevron");
+        let opens = Item { sub: Some(Target::ProjectFolders(1)), ..item("Add to folder", Act::AddToFolder, true) };
+        let node = item_node(4, &opens, (WIDTH, ROW), List::Menu { lit: false });
+        let (spec, size) = image(&node).expect("the chevron");
+        assert_eq!(Chevron::of(&spec.source), Some(Chevron::Unfold));
+        assert_eq!(spec.tint, Some(rustam_style::Role::Text.color()), "the colour of the text");
+        assert_eq!((size.w, size.h), (fixed(CHEVRON), fixed(CHEVRON)));
+        assert!(matches!(&node.children[0].kind, Kind::Leaf(Leaf::Text(t)) if t.spans.iter().all(|s| !s.text.contains('▸'))), "no arrow after the words");
+        assert!(node.children.last().is_some_and(|c| matches!(c.kind, Kind::Leaf(Leaf::Image(_)))), "at the end of the row");
+        let dim = item_node(4, &Item { act: None, ..opens.clone() }, (WIDTH, ROW), List::Menu { lit: false });
+        assert_eq!(image(&dim).and_then(|(spec, _)| spec.tint), Some(rustam_style::Role::TextDisabled.color()), "dimmed with the text");
+        assert!(!dim.behave.click, "and opens nothing");
+        let lit = item_node(4, &opens, (WIDTH, ROW), List::Menu { lit: true });
+        assert_eq!(lit.style.fill.as_ref().map(|f| f.normal), Some(rustam_style::Role::Hover.color()), "the item of the open list stays lit");
+        let mut menu = Menu { anchor: Point { x: 0, y: 0 }, around: None, target: Target::Project(1), items: vec![item("Copy path", Act::CopyPath, true), opens], actions: false, sends: false, width: WIDTH, finger: false, sub: None };
+        menu.sub = Some(SubMenu { target: Target::ProjectFolders(1), items: vec![item("A", Act::NewFolder, true)], by: 1, width: SUB_WIDTH });
+        let branch = over(&menu, &ScrollOffsets::default(), SizePx { w: 800, h: 600 }, 120);
+        let list = branch.children.iter().find(|c| c.key == sub_key()).expect("the list is a child of the menu's branch");
+        assert!(list.overlay.is_some_and(|o| o.anchor == Anchor::NodeGrown(item_key(1), SUB_JOIN, PAD as i32) && o.prefer == Side::Right && !o.modal));
+    }
+    #[test]
+    fn right_click_on_a_project_row_opens_a_branch_with_seven_items() {
+        let mut r = rig("seven");
         let (x, y) = centre(&r, project_key(0));
         right_click(&mut r, x, y);
-        assert!(r.ui.menu.is_some() && rows(&r) == 10);
+        assert!(r.ui.menu.is_some() && rows(&r) == 7);
         assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))));
         let menu = r.ui.laid.get(menu_key()).unwrap();
         assert!(menu.overlay.is_some_and(|o| o.modal), "a branch of the tree over the root, not a window of its own");
-        assert!(r.ui.laid.get(item_key(2)).is_some_and(|i| !i.behave.disabled), "Open folder works");
+        assert!(r.ui.laid.get(item_key(1)).is_some_and(|i| !i.behave.disabled), "Open folder works");
         assert!(r.ui.laid.get(item_key(0)).is_some_and(|i| i.behave.disabled), "Pin waits for the registry");
         let labels: Vec<_> = r.ui.menu.as_ref().unwrap().items.iter().map(|i| i.label).collect();
-        assert_eq!(labels, ["Pin", "Archive", "Open folder", "New project here…", "Copy path", "Copy reference", "Icon…", "Add to folder ▸", "Close all sessions", "Delete…"]);
-        assert!(r.ui.menu.as_ref().unwrap().items[9].danger);
+        assert_eq!(labels, ["Pin", "Open folder", "Copy path", "Icon…", "Add to folder", "Close all sessions", "Delete…"]);
+        assert!(r.ui.menu.as_ref().unwrap().items[6].danger);
     }
     #[test]
     fn the_menu_has_the_size_the_item_rows_give_it() {
@@ -1053,7 +1208,7 @@ mod tests {
         let k = menu.items.iter().position(|i| i.label == "Send reference to current session").expect("the item");
         let cache = super::super::text::MeasureCache::default();
         let measure = super::super::text::TextMeasure::new(&r.cx, &cache);
-        let label = match &item_node(k, &menu.items[k], (WIDTH, ROW)).children[0].kind { Kind::Leaf(Leaf::Text(spec)) => measure.text(spec, None, 120).w, _ => unreachable!() };
+        let label = match &item_node(k, &menu.items[k], (WIDTH, ROW), List::Menu { lit: false }).children[0].kind { Kind::Leaf(Leaf::Text(spec)) => measure.text(spec, None, 120).w, _ => unreachable!() };
         let (m, item) = (menu_rect(&r), r.ui.laid.get(item_key(k)).unwrap().rect);
         assert!(label as f32 + LABEL_PAD + 2.0 * PAD > WIDTH, "the label is wider than the old fixed menu: {label}");
         assert!(m.w as f32 >= label as f32 + LABEL_PAD + 2.0 * PAD && item.right() <= m.right(), "the item fits the menu: {m:?} {item:?}");
@@ -1248,10 +1403,10 @@ mod tests {
         open_at(&mut r, project_key(0), 100, 100);
         open_at(&mut r, session_key(2), 300, 200);
         assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Session(2))));
-        assert_eq!(rows(&r), 11, "only the second menu is in the tree");
+        assert_eq!(rows(&r), 8, "only the second menu is in the tree");
         let (x, y) = centre(&r, project_key(0));
         right_click(&mut r, x, y);
-        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 10);
+        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 7);
     }
     #[test]
     fn the_menu_goes_with_its_row() {
@@ -1266,7 +1421,7 @@ mod tests {
     fn copy_path_puts_the_folder_on_the_clipboard_and_closes_the_menu() {
         let mut r = rig("copy");
         open_at(&mut r, project_key(0), 100, 100);
-        let (x, y) = centre(&r, item_key(4));
+        let (x, y) = centre(&r, item_key(2));
         left_click(&mut r, x, y);
         assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "/tmp/p".to_string())]);
         assert!(r.ui.menu.is_none() && r.ui.laid.get(menu_key()).is_none());
@@ -1275,7 +1430,7 @@ mod tests {
     fn open_folder_runs_xdg_open_with_the_folder() {
         let mut r = rig("folder");
         open_at(&mut r, project_key(0), 100, 100);
-        let (x, y) = centre(&r, item_key(2));
+        let (x, y) = centre(&r, item_key(1));
         left_click(&mut r, x, y);
         assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec!["/tmp/p".to_string()])]);
         assert!(r.ui.menu.is_none());
@@ -1295,9 +1450,8 @@ mod tests {
     fn resume_of_a_saved_conversation_starts_a_session_with_its_id() {
         let mut r = rig("resume");
         open_at(&mut r, session_key(2), 300, 200);
-        assert_eq!(rows(&r), 11);
-        let (x, y) = centre(&r, item_key(0));
-        left_click(&mut r, x, y);
+        assert_eq!(rows(&r), 8);
+        r.ui.run_act(Act::Resume, Target::Session(2), &mut r.cx);
         let started = r.started.borrow();
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].resume.as_deref(), Some("conv-2"));
@@ -1349,13 +1503,13 @@ mod tests {
     }
     #[test]
     fn the_script_opens_chooses_and_closes() {
-        let list = parse_script("menu project 0;menu-item 4;menu session 1;menu-close;menu background 0").unwrap();
-        assert!(matches!(list[0], ScriptAction::Menu(RowKind::Project, 0)) && matches!(list[1], ScriptAction::MenuItem(4)) && matches!(list[3], ScriptAction::MenuClose));
+        let list = parse_script("menu project 0;menu-item 2;menu session 1;menu-close;menu background 0").unwrap();
+        assert!(matches!(list[0], ScriptAction::Menu(RowKind::Project, 0)) && matches!(list[1], ScriptAction::MenuItem(2)) && matches!(list[3], ScriptAction::MenuClose));
         assert!(parse_script("menu table 1").is_err() && parse_script("menu-item x").is_err());
         let mut r = rig("script");
         r.ui.run_script(ScriptAction::Menu(RowKind::Project, 0), &mut r.cx);
-        assert!(r.ui.menu.is_some() && rows(&r) == 10);
-        r.ui.run_script(ScriptAction::MenuItem(4), &mut r.cx);
+        assert!(r.ui.menu.is_some() && rows(&r) == 7);
+        r.ui.run_script(ScriptAction::MenuItem(2), &mut r.cx);
         assert!(r.ui.menu.is_none());
         assert_eq!(r.cx.take_copies().len(), 1);
         r.ui.run_script(ScriptAction::Menu(RowKind::Session, 0), &mut r.cx);
@@ -1415,12 +1569,10 @@ mod tests {
     #[test]
     fn copy_reference_puts_the_text_of_each_kind_of_row_on_the_clipboard() {
         let (mut r, _) = conversations("ref", false, false);
-        choose(&mut r, project_key(0), 5);
-        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "project /tmp/p".to_string())]);
-        assert_eq!(toast_of(&r), Some(("Reference copied".to_string(), false)));
         choose(&mut r, session_key(1), 1);
         assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "session conv-1".to_string())]);
-        choose(&mut r, session_key(2), 3);
+        assert_eq!(toast_of(&r), Some(("Reference copied".to_string(), false)));
+        choose(&mut r, session_key(2), 0);
         assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "session conv-2".to_string())]);
         assert!(r.ui.menu.is_none());
     }
@@ -1428,7 +1580,7 @@ mod tests {
     fn a_reference_that_cannot_be_made_is_a_message_and_not_a_copy() {
         let (mut r, _) = conversations("ref-err", false, false);
         r.ui.link.hooks.reference = Box::new(|_| Err("not in the list".into()));
-        choose(&mut r, session_key(2), 3);
+        choose(&mut r, session_key(2), 0);
         assert!(r.cx.take_copies().is_empty());
         assert_eq!(toast_of(&r), Some(("No reference: not in the list".to_string(), true)));
     }
@@ -1438,14 +1590,14 @@ mod tests {
         let ask = |id: u64| Message::Paste(rustam_proto::Paste { id, text: "session conv-2".into(), wait: false, terminal: false });
         let dismiss = |r: &mut Rig| r.ui.toasts.dismiss(std::time::Instant::now());
         // The project page is shown: there is no current session (the original's `overview_active`).
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         assert_eq!(toast_of(&r), Some((crate::ui::conversation::NO_SESSION.to_string(), true)));
         assert!(r.sent.borrow().is_empty() && r.cx.take_copies().is_empty());
         dismiss(&mut r);
         // The reader of the saved conversation, no live session selected before: none either.
         r.ui.state.selected_session = Some(2);
         r.ui.sync_pane(false);
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         assert_eq!(toast_of(&r), Some((crate::ui::conversation::NO_SESSION.to_string(), true)));
         dismiss(&mut r);
         // The live session is selected (its terminal opens), then the reader again: the reference goes to the
@@ -1456,27 +1608,27 @@ mod tests {
         r.ui.sync_pane(false);
         assert!(r.ui.pane.is_none());
         r.sent.borrow_mut().clear();
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         assert_eq!(*r.sent.borrow(), [ask(1)]);
         assert!(r.cx.take_copies().is_empty(), "it goes to the session, not to the clipboard");
         // the session took it: like the original, nothing is said; a refusal is said with the session's reason
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 1, refused: None }), &mut r.cx);
         assert!(!r.ui.toasts.is_shown());
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 2, refused: Some("the program has exited".into()) }), &mut r.cx);
         assert_eq!(toast_of(&r), Some(("the program has exited".to_string(), true)));
         dismiss(&mut r);
         // The session ended: it is no longer the current one.
         r.ui.model.sessions[0].live = false;
         r.sent.borrow_mut().clear();
-        choose(&mut r, session_key(2), 4);
+        choose(&mut r, session_key(2), 1);
         assert!(r.sent.borrow().is_empty());
         assert_eq!(toast_of(&r), Some((crate::ui::conversation::NO_SESSION.to_string(), true)));
     }
     #[test]
     fn fork_starts_resume_with_fork_and_a_new_name() {
         let (mut r, _) = conversations("fork", false, false);
-        choose(&mut r, session_key(2), 2);
+        r.ui.run_act(Act::Fork, Target::Session(2), &mut r.cx);
         let started = r.started.borrow();
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].resume.as_deref(), Some("conv-2"));
@@ -1488,7 +1640,7 @@ mod tests {
     #[test]
     fn resume_is_not_a_fork() {
         let (mut r, _) = conversations("no-fork", false, false);
-        choose(&mut r, session_key(2), 0);
+        r.ui.run_act(Act::Resume, Target::Session(2), &mut r.cx);
         assert!(!r.started.borrow()[0].fork);
     }
     #[test]
@@ -1497,7 +1649,7 @@ mod tests {
         std::fs::write(&*file, "{}\n").unwrap();
         let (mut r, _) = conversations("location", false, false);
         r.ui.model.sessions[1].transcript = Some(file.to_path_buf());
-        choose(&mut r, session_key(2), 7);
+        choose(&mut r, session_key(2), 4);
         assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec![file.parent().unwrap().display().to_string()])]);
     }
     #[test]
@@ -1534,12 +1686,12 @@ mod tests {
         assert!(r.ui.dialog.is_none());
         assert_eq!(*calls.borrow(), vec!["name conv-1 \"new name\"".to_string()]);
         // A saved conversation too.
-        choose(&mut r, session_key(2), 6);
+        choose(&mut r, session_key(2), 3);
         r.ui.run_script(ScriptAction::DialogType("again\n".into()), &mut r.cx);
         assert_eq!(calls.borrow().last().map(String::as_str), Some("name conv-2 \"again\""));
         // Without the right: a message and no call.
         let (mut r, calls) = conversations("rename-off", false, false);
-        choose(&mut r, session_key(2), 6);
+        choose(&mut r, session_key(2), 3);
         r.ui.run_script(ScriptAction::DialogType("x\n".into()), &mut r.cx);
         assert!(calls.borrow().is_empty());
         assert_eq!(toast_of(&r).map(|t| t.1), Some(true));
@@ -1547,16 +1699,16 @@ mod tests {
     #[test]
     fn delete_with_the_right_asks_first_and_enter_is_cancel() {
         let (mut r, calls) = conversations("delete", true, true);
-        choose(&mut r, session_key(2), 9);
+        choose(&mut r, session_key(2), 6);
         let Some(Dialog::Alert { buttons, focus, .. }) = r.ui.dialog.clone() else { panic!("the question is a dialog") };
         assert_eq!(buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Cancel", "Delete"]);
         assert!(buttons[1].danger && focus == 0, "Cancel is the default");
         r.ui.run_script(ScriptAction::DialogKey(0xff0d), &mut r.cx);
         assert!(r.ui.dialog.is_none() && calls.borrow().is_empty(), "Enter cancels");
-        choose(&mut r, session_key(2), 9);
+        choose(&mut r, session_key(2), 6);
         r.ui.run_script(ScriptAction::DialogKey(0xff1b), &mut r.cx);
         assert!(r.ui.dialog.is_none() && calls.borrow().is_empty(), "Esc cancels");
-        choose(&mut r, session_key(2), 9);
+        choose(&mut r, session_key(2), 6);
         let (x, y) = centre(&r, crate::ui::dialog::button_key(1));
         left_click(&mut r, x, y);
         assert!(r.ui.dialog.is_none());
@@ -1568,9 +1720,9 @@ mod tests {
         for (name, write) in [("delete-write", true), ("delete-off", false)] {
             let (mut r, calls) = conversations(name, write, false);
             open_at(&mut r, session_key(2), 300, 200);
-            let item = r.ui.menu.as_ref().unwrap().items[9].clone();
+            let item = r.ui.menu.as_ref().unwrap().items[6].clone();
             assert!(item.act.is_none() && item.danger && item.why.is_some());
-            let (x, y) = centre(&r, item_key(9));
+            let (x, y) = centre(&r, item_key(6));
             left_click(&mut r, x, y);
             assert!(r.ui.dialog.is_none() && calls.borrow().is_empty());
             assert_eq!(toast_of(&r), Some(("Deleting is off: this window may not change the project list".to_string(), false)));
@@ -1584,25 +1736,25 @@ mod tests {
         let (mut r, _) = conversations("off-colour", false, false);
         open_at(&mut r, session_key(2), 300, 200);
         let items = r.ui.menu.as_ref().unwrap().items.clone();
-        let colour = |k: usize| match &item_node(k, &items[k], (300.0, ROW)).children[0].kind { Kind::Leaf(Leaf::Text(t)) => t.spans[0].color, _ => unreachable!() };
+        let colour = |k: usize| match &item_node(k, &items[k], (300.0, ROW), List::Menu { lit: false }).children[0].kind { Kind::Leaf(Leaf::Text(t)) => t.spans[0].color, _ => unreachable!() };
         let on = items.iter().position(|i| i.act.is_some()).expect("an item that works");
         let off = items.iter().position(|i| i.act.is_none() && !i.danger).expect("an item that is off");
         assert_eq!(colour(on), rustam_style::Role::Text.color());
         assert_eq!(colour(off), Color { r: 120, g: 122, b: 124, a: 255 });
-        assert!(items[9].danger && items[9].act.is_none());
-        assert_eq!(colour(9), colour(off), "a Delete that is off is not red");
+        assert!(items[6].danger && items[6].act.is_none());
+        assert_eq!(colour(6), colour(off), "a Delete that is off is not red");
     }
     #[test]
     fn the_other_deletes_work_with_the_right_and_say_why_without_it() {
         let (mut r, calls) = conversations("delete-others", true, true);
         open_at(&mut r, project_key(0), 100, 100);
-        assert_eq!(r.ui.menu.as_ref().unwrap().items[9].act, Some(Act::Delete), "a project");
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[6].act, Some(Act::Delete), "a project");
         open_at(&mut r, session_key(1), 300, 200);
         assert_eq!(r.ui.menu.as_ref().unwrap().items[5].act, Some(Act::Delete), "an open session");
         r.ui.run_script(ScriptAction::MenuItem(5), &mut r.cx);
         assert!(r.ui.dialog.is_some() && calls.borrow().is_empty(), "the question first");
         let (mut r, _) = conversations("delete-others-off", true, false);
-        for (row, k) in [(project_key(0), 9), (session_key(1), 5)] {
+        for (row, k) in [(project_key(0), 6), (session_key(1), 5)] {
             open_at(&mut r, row, 100, 100);
             let item = r.ui.menu.as_ref().unwrap().items[k].clone();
             assert!(item.act.is_none() && item.why == Some(NO_DELETE));
@@ -1627,7 +1779,7 @@ mod tests {
             r.ui.link.hooks.continued = Box::new(move |id| { log.borrow_mut().push(id.to_owned()); Ok((at.clone(), format!("Continue from {id} #{}. Task: ", log.borrow().len()))) });
             let conversation = match place {
                 0 => { choose(&mut r, session_key(1), 2); "conv-1" }
-                1 => { choose(&mut r, session_key(2), 5); "conv-2" }
+                1 => { choose(&mut r, session_key(2), 2); "conv-2" }
                 _ => {
                     assert!(r.ui.open_actions(2, Point { x: 300, y: 200 }));
                     assert_eq!(r.ui.menu.as_ref().unwrap().items[3].label, "Continue in new session…");
@@ -1658,12 +1810,12 @@ mod tests {
         open_at(&mut r, session_key(1), 300, 200);
         assert!(r.ui.menu.as_ref().unwrap().items[2].act.is_none(), "an open session with no conversation yet");
         open_at(&mut r, session_key(2), 300, 200);
-        assert_eq!(r.ui.menu.as_ref().unwrap().items[5].act, Some(Act::ContinueNew));
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[2].act, Some(Act::ContinueNew));
         assert_eq!(crate::ui::settings::Prompts::default().continue_text("Mine", "abc-1", std::path::Path::new("/c/p/abc-1.jsonl")),
             "Continue from session \"Mine\" (id abc-1, transcript /c/p/abc-1.jsonl). Read its last messages before acting. Task: ");
         // The lookup failed (the conversation is not in the store's list): a message, no dialog.
         r.ui.link.hooks.continued = Box::new(|_| Err("the conversation is not in the list".into()));
-        choose(&mut r, session_key(2), 5);
+        choose(&mut r, session_key(2), 2);
         assert!(r.ui.dialog.is_none());
         assert_eq!(toast_of(&r), Some(("Could not continue: the conversation is not in the list".to_string(), true)));
     }

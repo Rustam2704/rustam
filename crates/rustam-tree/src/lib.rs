@@ -367,6 +367,10 @@ pub enum Kind {
 pub enum Anchor {
     Point(Point),
     NodeRect(Key),
+    /// A laid node's rectangle grown by so many logical points at its left and right, and at its top and bottom: a box
+    /// beside an item of a padded box anchors to the item and stands at the padded box's edge, its own first row level
+    /// with the item (a list beside its menu). The growth is the same on both sides, so a flip keeps the join.
+    NodeGrown(Key, i32, i32),
     /// A rectangle the builder knows (a tooltip's: the pointer and the cursor under it); it flips as a node's does.
     Rect(RectPx),
     /// The middle of the window: the box stands centred in both axes (a GTK dialog over its parent), moved inside the
@@ -936,6 +940,18 @@ impl Context<'_> {
                                 w: 0,
                                 h: 0,
                             })
+                        }
+                        Anchor::NodeGrown(key, dx, dy) => {
+                            let (dx, dy) = (logical_px(dx as f32, self.scale120), logical_px(dy as f32, self.scale120));
+                            self.laid
+                                .get(key)
+                                .map(|item| RectPx {
+                                    x: item.rect.x - dx,
+                                    y: item.rect.y - dy,
+                                    w: item.rect.w + 2 * dx,
+                                    h: item.rect.h + 2 * dy,
+                                })
+                                .unwrap_or(RectPx { x: inner.x, y: inner.y, w: 0, h: 0 })
                         }
                     };
                     // Never larger than the window: a box wider or taller than a narrow window is given the window's

@@ -1357,11 +1357,9 @@ mod tests {
         saved(&mut r, "a search result");
         r.ui.search.editor.set_text("");
         editing(&mut r);
-        r.ui.run_script(ScriptAction::Menu(crate::ui::menu::RowKind::Session, 0), &mut r.cx);
-        let read = r.ui.menu.as_ref().and_then(|m| m.items.iter().position(|i| i.label == "Read")).expect("the row's menu has Read");
-        r.ui.run_script(ScriptAction::MenuItem(read), &mut r.cx);
-        assert_eq!(r.ui.state.selected_session, Some(9), "the menu's Read chose the row");
-        saved(&mut r, "the menu's Read");
+        r.ui.run_act(crate::ui::menu::Act::Read, crate::ui::menu::Target::Session(9), &mut r.cx);
+        assert_eq!(r.ui.state.selected_session, Some(9), "Read chose the row");
+        saved(&mut r, "the Read act");
         editing(&mut r);
         r.ui.event(InputEvent::KeyboardFocus(true), &mut r.cx);
         let (x, y) = centre(&r, project_key(5));

@@ -14,7 +14,7 @@ use rustam_data::store::{Folder, tab_order};
 use rustam_tree::{Align, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Node, Offset, Point, ScrollAxis, ScrollSpec, Stroke};
 use super::Ui;
 use super::dialog::{Dialog, DialogAct};
-use super::menu::{Act, Item, Menu, Target, WIDTH};
+use super::menu::{Act, Item, Target};
 use super::model::{Model, Status, split_sections, split_sections_in};
 use super::touch::SWIPE;
 use super::view::{PROJECT_SCROLL, ViewState, in_view};
@@ -223,16 +223,15 @@ pub(super) fn all_tab_items(model: &Model, writable: bool, unreadable: bool) -> 
 pub(super) fn all_items(writable: bool, unreadable: bool) -> Vec<Item> {
     vec![super::menu::registry_item(tr_key("New folder…"), Act::NewFolder, writable, writable, unreadable)]
 }
-/// The list "Add to folder ▸" opens for the project `id`: each folder with a tick where the project is in it, then "New
+/// The list "Add to folder" opens beside the project's menu for the project `id`: each folder with a tick where the project is in it, then "New
 /// folder…" (the new folder holds the project).
 pub(super) fn project_items(model: &Model, id: u64, writable: bool, unreadable: bool) -> Option<Vec<Item>> {
     let project = model.projects.iter().find(|p| p.id == id)?;
     let mut items: Vec<Item> = model.folders.iter().map(|f| {
-        let tick = if f.projects.contains(&project.dir) { "✓\u{2002}" } else { "\u{2007}\u{2002}" };
-        Item { shown: Some(format!("{tick}{}", f.name)), ..super::menu::registry_item(tr_key("Add to folder ▸"), Act::InFolder(f.id), writable && !project.dir.as_os_str().is_empty(), writable, unreadable) }
+        Item { tick: Some(f.projects.contains(&project.dir)), shown: Some(f.name.clone()), ..super::menu::registry_item(tr_key("Add to folder"), Act::InFolder(f.id), writable && !project.dir.as_os_str().is_empty(), writable, unreadable) }
     }).collect();
     // its words stand under the folders' names, not under their ticks
-    items.push(Item { shown: Some(format!("\u{2007}\u{2002}{}", tr("New folder…"))), ..super::menu::registry_item(tr_key("New folder…"), Act::NewFolder, writable, writable, unreadable) });
+    items.push(Item { tick: Some(false), ..super::menu::registry_item(tr_key("New folder…"), Act::NewFolder, writable, writable, unreadable) });
     Some(items)
 }
 /// The target of the menu a click of the right button on `key` opens, when the key is a tab or the strip.
@@ -371,14 +370,6 @@ impl Ui {
         let Some(name) = self.model.folders.iter().find(|f| f.id == id).map(|f| f.name.clone()) else { return };
         self.open_dialog(Dialog::prompt(tr("Rename folder"), tr("Name"), &name, tr("Rename"), DialogAct::RenameFolder(id)), cx);
     }
-    /// "Add to folder ▸" of the project `id`: the list of folders opens in the place of the project's menu, at the row it
-    /// was opened from.
-    pub(super) fn open_folder_menu(&mut self, id: u64, from: Option<Key>) {
-        let Some(items) = super::menu::items_of(&self.model, Target::ProjectFolders(id), self.rights()) else { return };
-        let around = from.and_then(|key| self.laid.get(key).map(|i| (key, i.rect)));
-        let anchor = around.map_or(Point { x: 0, y: 0 }, |(_, r)| Point { x: r.x + r.w / 2, y: r.y + r.h / 2 });
-        self.show_menu(Menu { anchor, around, target: Target::ProjectFolders(id), items, actions: false, sends: false, width: WIDTH, finger: false });
-    }
     /// A new folder named `name` (holding the project `project`, when given), made in the registry.
     pub(super) fn create_folder(&mut self, name: &str, project: Option<u64>, cx: &mut Cx) -> bool {
         if !self.registry_writable() { return false; }
@@ -412,7 +403,7 @@ impl Ui {
         let Some(dir) = self.model.projects.iter().find(|p| p.id == project).map(|p| p.dir.clone()).filter(|d| !d.as_os_str().is_empty()) else { return false };
         self.registry_write("folder", cx, move |sink| sink.set_in_folder(id, std::slice::from_ref(&dir), value))
     }
-    /// A pick in the list of "Add to folder ▸": the project is put into the folder, or taken out when it is in.
+    /// A pick in the list of "Add to folder": the project is put into the folder, or taken out when it is in.
     pub(super) fn toggle_in_folder(&mut self, id: u64, project: u64, cx: &mut Cx) -> bool {
         let Some(dir) = self.model.projects.iter().find(|p| p.id == project).map(|p| p.dir.clone()) else { return false };
         let inside = self.model.folders.iter().find(|f| f.id == id).is_some_and(|f| f.projects.contains(&dir));
@@ -640,25 +631,195 @@ mod tests {
         next.ui.apply_model(gone, &mut next.cx);
         assert_eq!(next.ui.state.folder, None);
     }
-    #[test]
-    fn the_menu_of_a_project_has_the_list_of_folders_ticked_where_it_is_and_a_pick_puts_or_takes() {
-        let mut r = rig(three());
-        run(&mut r, "menu project 8");
+    use crate::ui::menu::{body_key, item_key, sub_key};
+    /// The key of the line `k` of the list beside the open menu.
+    fn sub_item_key(r: &Rig, k: usize) -> Key { crate::ui::menu::sub_key_at(r.ui.menu.as_ref().expect("a menu"), k).expect("the line of the list") }
+    use rustam_tree::RectPx;
+    fn rect(r: &Rig, key: Key) -> RectPx { r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect }
+    fn centre(r: &Rig, key: Key) -> (f64, f64) { let b = rect(r, key); (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2)) }
+    fn pointer(r: &mut Rig, x: f64, y: f64) { r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx); }
+    /// A press and a release of the left button where the pointer is told to be (no move before it: a move onto an item that
+    /// opens a list opens it, as the owner's pointer does on its way).
+    fn click(r: &mut Rig, x: f64, y: f64) {
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
+    }
+    fn click_on(r: &mut Rig, key: Key) { let (x, y) = centre(r, key); click(r, x, y); }
+    fn esc(r: &mut Rig) {
+        for pressed in [true, false] { r.ui.event(InputEvent::Key { raw: 1, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: crate::wl::input::Modifiers::default(), pressed, repeat: false }, &mut r.cx); }
+    }
+    /// The project 8's menu and its "Add to folder" at 4 (the script's way, so the tree has laid it out).
+    fn menu_of_8(r: &mut Rig) -> usize {
+        run(r, "menu project 8");
         let menu = r.ui.menu.as_ref().expect("the menu of the project");
-        let at = menu.items.iter().position(|i| i.label == "Add to folder ▸").expect("the item is in the menu");
-        assert!(menu.items[at].act.is_some());
-        run(&mut r, &format!("menu-item {at}"));
-        let menu = r.ui.menu.as_ref().expect("the list of folders replaces the menu");
-        let shown: Vec<String> = menu.items.iter().map(|i| i.shown.clone().unwrap_or_else(|| i.label.to_owned())).collect();
-        assert_eq!(shown, vec!["✓\u{2002}Work", "✓\u{2002}Home", "\u{2007}\u{2002}Empty", "\u{2007}\u{2002}New folder…"], "project 8 is in Work and Home, not in Empty");
-        run(&mut r, "menu-item 1");
+        let at = menu.items.iter().position(|i| i.label == "Add to folder").expect("the item is in the menu");
+        assert!(menu.items[at].act.is_some() && menu.items[at].sub == Some(Target::ProjectFolders(8)));
+        at
+    }
+    fn sub_shown(r: &Rig) -> Vec<String> {
+        r.ui.menu.as_ref().and_then(|m| m.sub.as_ref()).expect("the list beside the menu").items.iter().map(|i| format!("{}{}", match i.tick { Some(true) => "✓ ", Some(false) => "- ", None => "" }, i.shown.as_deref().unwrap_or(i.label))).collect()
+    }
+    #[test]
+    fn a_click_on_add_to_folder_keeps_the_menu_and_opens_the_list_beside_it_level_with_the_item() {
+        let mut r = rig(three());
+        let at = menu_of_8(&mut r);
+        assert!(r.ui.menu.as_ref().unwrap().sub.is_none());
+        click_on(&mut r, item_key(at));
+        let menu = r.ui.menu.as_ref().expect("the project's menu stays open");
+        assert_eq!(menu.target, Target::Project(8));
+        assert_eq!(sub_shown(&r), vec!["✓ Work", "✓ Home", "- Empty", "- New folder…"], "project 8 is in Work and Home, not in Empty");
+        // The tick has a place of its own at the start of every row: the names stand in one column, ticked or not.
+        let name_x = |k: usize| rect(&r, sub_item_key(&r, k).child_text("label")).x;
+        assert!(name_x(0) == name_x(2) && name_x(0) == name_x(3), "{} {} {}", name_x(0), name_x(2), name_x(3));
+        assert!(rect(&r, sub_item_key(&r, 0).child_text("tick")).right() <= name_x(0));
+        let (item, body, sub) = (rect(&r, item_key(at)), rect(&r, body_key()), rect(&r, sub_key()));
+        assert_eq!(sub.x, body.right() - 1, "to the right of the menu, its edge over the menu's: {sub:?} {body:?}");
+        let first = rect(&r, sub_item_key(&r, 0));
+        assert_eq!(first.y, item.y, "the first row is level with the item: {first:?} {item:?}");
+        assert!(sub.w >= 160 && first.w == sub.w - 8, "at least the least width, its rows are the box's: {sub:?} {first:?}");
+        assert!(r.ui.laid.get(item_key(at)).is_some(), "the menu is still laid out under it");
+    }
+    #[test]
+    fn where_the_menu_stands_at_the_right_edge_the_list_stands_on_the_left_of_the_item() {
+        let mut r = rig(three());
+        // the menu of the project 8 opened by a point at the right edge: the menu turns left there, and so must its list
+        let items = crate::ui::menu::items_of(&r.ui.model, Target::Project(8), r.ui.rights()).expect("items");
+        r.ui.show_menu(crate::ui::menu::Menu { anchor: rustam_tree::Point { x: 1400, y: 300 }, around: None, target: Target::Project(8), items, actions: false, sends: false, width: crate::ui::menu::WIDTH, finger: false, sub: None });
+        run(&mut r, "menu-item 4");
+        let (item, body, sub) = (rect(&r, item_key(4)), rect(&r, body_key()), rect(&r, sub_key()));
+        assert!(body.right() > 1405 - 40, "the menu is at the right edge: {body:?}");
+        assert_eq!(sub.right(), body.x + 1, "on the left of the menu, its edge over the menu's: {sub:?} {body:?}");
+        assert!(sub.x >= 0 && sub.right() <= 1405, "inside the window: {sub:?}");
+        let first = rect(&r, sub_item_key(&r, 0));
+        assert_eq!(first.y, item.y, "level with the item: {first:?} {item:?}");
+    }
+    #[test]
+    fn a_click_on_a_folder_of_the_list_puts_the_project_in_or_takes_it_out_and_closes_both_boxes() {
+        let mut r = rig(three());
+        let at = menu_of_8(&mut r);
+        click_on(&mut r, item_key(at));
+        let line = sub_item_key(&r, 1);
+        click_on(&mut r, line);
         assert_eq!(calls(&r), vec!["in 9 /p/8 false"], "a ticked folder takes it out");
-        run(&mut r, "menu project 8;menu-item 7;menu-item 2");
+        assert!(r.ui.menu.is_none(), "both boxes closed");
+        run(&mut r, "menu project 8;menu-item 4;menu-sub-item 2");
         assert_eq!(calls(&r).last().map(String::as_str), Some("in 12 /p/8 true"), "an unticked folder puts it in");
-        run(&mut r, "menu project 8;menu-item 7;menu-item 3");
-        assert!(r.ui.dialog.is_some(), "\"New folder…\" asks a name");
+        assert!(r.ui.menu.is_none());
+        let at = menu_of_8(&mut r);
+        click_on(&mut r, item_key(at));
+        let line = sub_item_key(&r, 3);
+        click_on(&mut r, line);
+        assert!(r.ui.dialog.is_some() && r.ui.menu.is_none(), "\"New folder…\" asks a name");
         run(&mut r, "dialog-type Fresh;dialog-key enter");
         assert_eq!(calls(&r).last().map(String::as_str), Some("create Fresh [/p/8]"), "the new folder holds the project");
+    }
+    #[test]
+    fn the_list_has_the_rows_of_the_menu_a_fingers_menu_has_forty_point_rows_in_both_boxes() {
+        let mut r = rig(three());
+        let at = menu_of_8(&mut r);
+        run(&mut r, &format!("menu-item {at}"));
+        assert_eq!((rect(&r, item_key(0)).h, rect(&r, sub_item_key(&r, 0)).h), (30, 30));
+        r.ui.menu.as_mut().unwrap().finger = true;
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!((rect(&r, item_key(0)).h, rect(&r, sub_item_key(&r, 0)).h), (40, 40));
+    }
+    #[test]
+    fn the_scripts_sub_item_step_does_what_the_clicks_do() {
+        let mut r = rig(three());
+        run(&mut r, "menu project 8;menu-item 4;menu-sub-item 0");
+        assert_eq!(calls(&r), vec!["in 7 /p/8 false"]);
+        assert!(r.ui.menu.is_none());
+    }
+    #[test]
+    fn the_tick_follows_the_model_and_the_list_goes_with_its_project() {
+        let mut r = rig(three());
+        let at = menu_of_8(&mut r);
+        click_on(&mut r, item_key(at));
+        // Work lets the project go: its tick is gone at the next layout, the list stays
+        r.ui.apply_model(model(vec![folder(7, "Work", &[1, 2]), folder(9, "Home", &[8, 15, 20]), folder(12, "Empty", &[])]), &mut r.cx);
+        assert_eq!(sub_shown(&r)[0], "- Work");
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_some()), "the list stays");
+        // the item that opened it stops opening it: the list goes, the menu stays
+        r.ui.menu.as_mut().unwrap().sub.as_mut().unwrap().by = 0;
+        r.ui.apply_model(model(three()), &mut r.cx);
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_none()), "no item opens it any more");
+        click_on(&mut r, item_key(at));
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_some()));
+        let mut gone = model(three());
+        gone.projects.retain(|p| p.id != 8);
+        r.ui.apply_model(gone, &mut r.cx);
+        assert!(r.ui.menu.is_none(), "the project is gone and takes both boxes");
+    }
+    #[test]
+    fn the_pointer_coming_onto_the_item_opens_the_list_and_other_items_and_clicks_on_it_keep_it() {
+        let mut r = rig(three());
+        let at = menu_of_8(&mut r);
+        let (x, y) = centre(&r, item_key(at));
+        pointer(&mut r, x, y);
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_some()), "opened at once, no click");
+        let (ox, oy) = centre(&r, item_key(1));
+        pointer(&mut r, ox, oy);
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_some()), "another item of the menu does not close it");
+        assert!(r.ui.laid.get(sub_key()).is_some());
+        click(&mut r, x, y);
+        click(&mut r, x, y);
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.target == Target::Project(8) && m.sub.is_some()), "clicks on the item keep the list and the menu");
+        // With no pointer coming first (a finger's tap, the script) the click opens it, and a second one keeps it.
+        run(&mut r, "menu project 8");
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_none()), "a menu opened again has no list");
+        run(&mut r, &format!("menu-item {at}"));
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_some()), "a click with no pointer coming opens it");
+        run(&mut r, &format!("menu-item {at}"));
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_some()), "and the next click keeps it");
+    }
+    #[test]
+    fn the_parent_item_stays_lit_while_its_list_is_open() {
+        let mut r = rig(three());
+        let at = menu_of_8(&mut r);
+        let lit = |r: &Rig| {
+            fn find(n: &Node, key: Key) -> Option<&Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
+            let tree = crate::ui::menu::over(r.ui.menu.as_ref().unwrap(), &r.ui.state.tree.scroll, r.ui.state.viewport, r.ui.state.scale120);
+            find(&tree, item_key(at)).and_then(|n| n.style.fill.as_ref()).is_some_and(|f| f.normal == rustam_style::Role::Hover.color())
+        };
+        assert!(!lit(&r));
+        click_on(&mut r, item_key(at));
+        assert!(lit(&r), "lit while the list is open");
+    }
+    #[test]
+    fn esc_and_a_click_outside_close_both_boxes_and_a_click_on_the_list_is_not_a_dismissal() {
+        let mut r = rig(three());
+        let at = menu_of_8(&mut r);
+        click_on(&mut r, item_key(at));
+        // on the list's own edge (its padding, no item): the menu and the list stay
+        let sub = rect(&r, sub_key());
+        click(&mut r, f64::from(sub.x) + 1.0, f64::from(sub.y) + 1.0);
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_some()), "a click inside the list is not a click outside");
+        esc(&mut r);
+        assert!(r.ui.menu.is_none(), "Esc closes both");
+        let at = menu_of_8(&mut r);
+        click_on(&mut r, item_key(at));
+        click(&mut r, 1300.0, 800.0);
+        assert!(r.ui.menu.is_none(), "a click outside closes both");
+        assert!(calls(&r).is_empty());
+    }
+    #[test]
+    fn a_dimmed_add_to_folder_opens_nothing_and_says_why() {
+        let mut r = rig(three());
+        r.ui.model.registry_unreadable = Some("broken".into());
+        let at = menu_of_8_dimmed(&mut r);
+        let (x, y) = centre(&r, item_key(at));
+        pointer(&mut r, x, y);
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_none()), "the pointer opens nothing");
+        click(&mut r, x, y);
+        assert!(r.ui.menu.as_ref().is_some_and(|m| m.sub.is_none()), "a click opens nothing");
+        assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()), Some(crate::i18n::tr_known(crate::ui::registry::UNREADABLE_OFF).into_owned()), "it says why");
+    }
+    fn menu_of_8_dimmed(r: &mut Rig) -> usize {
+        run(r, "menu project 8");
+        let menu = r.ui.menu.as_ref().expect("the menu of the project");
+        let at = menu.items.iter().position(|i| i.label == "Add to folder").expect("the item is in the menu");
+        assert!(menu.items[at].act.is_none() && menu.items[at].sub.is_some(), "dimmed, and still the item that opens the list");
+        at
     }
     #[test]
     fn the_menu_of_a_tab_renames_moves_and_deletes_and_all_makes_a_folder() {

@@ -252,7 +252,7 @@ impl Ui {
             Fixed::FoldProjects => { self.fold(Side::Projects); true }
             Fixed::FoldSessions => { self.fold(Side::Sessions); true }
             Fixed::NewSession => self.open_new_dialog(cx),
-            Fixed::NewProject => self.open_new_project(None, cx),
+            Fixed::NewProject => self.open_new_project(cx),
             Fixed::ForeignShow => self.foreign_show(),
             Fixed::ForeignMonitor => self.foreign_monitor(),
             Fixed::ForeignRead => self.foreign_read(cx),
@@ -1017,7 +1017,7 @@ impl Ui {
             Chord::QuickReference => self.quick_chord(cx),
             Chord::Draft => { self.draft_chord(); self.rebuild(cx) }
             Chord::NewSession => { self.open_new_dialog(cx); (0, 0) }
-            Chord::NewProject => { self.open_new_project(None, cx); (0, 0) }
+            Chord::NewProject => { self.open_new_project(cx); (0, 0) }
             // The old hub's `close-tab`: the selected open session is closed as by the bar's close button (with its
             // question "who is alive" when it asks one); a reader tab closes; a saved conversation or an overview: nothing.
             Chord::CloseSession => if self.bar_do(bar::Act::Close, cx) || self.close_selected_reader(cx) { self.rebuild(cx) } else { (0, 0) },
@@ -1177,10 +1177,13 @@ impl Ui {
         }
         let finger = self.by_finger();
         let (wheel_step, look, pane) = (&mut self.wheel_step, &self.settings.look, self.pane.as_ref().map(|open| &open.pane));
+        let was_hover = self.state.tree.hover;
         if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), finger, |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);
+            // The pointer coming onto an item that opens a list beside the menu opens it at once (not on a click's release).
+            if self.hover_opens_sub(was_hover) { self.rebuild(cx); }
             self.bars_pointer(&ev, cx);
             // A drag of a selection goes on when the wheel moved the text under the still pointer: the pointer's place is sent
             // again (as GTK's window does after a layout, `gdk_surface_request_motion`), and the drag's own step takes it (the

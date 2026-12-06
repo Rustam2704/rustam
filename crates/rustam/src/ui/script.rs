@@ -11,7 +11,7 @@ use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { /** A step of the folders of projects (`folders.rs`). */ Folder(super::folders::Step), SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderFindClear, ReaderScroll(i32), ReaderWheel(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, UsageReading(u8), AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle, OpenToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), Ask(ask::Step), Report(report::Step), Chat(super::chat::Step), Memory(super::memory::Step), SettingsMemory(String), Language(String), Style(String), StyleNew(String), StylePalette(String), StyleColor(String, String), StyleReset(String), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), /** The right button on the search field (`None`) or a dialog's field `k`. */ FieldMenu(Option<usize>), Leave, Key(KeyStep), Mods(Modifiers), TermPicture(std::path::PathBuf), Gallery(super::gallery::Step), Permission(super::permission::Step), Draft(super::draft::Step), /** A click on the row N of the session column with the modifier of the pick held (`multisel.rs`). */ ClickSession(usize, super::selection::Pick),
+pub enum ScriptAction { /** A step of the folders of projects (`folders.rs`). */ Folder(super::folders::Step), SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), /** A click on the item of the list beside the open menu. */ MenuSubItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderFindClear, ReaderScroll(i32), ReaderWheel(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, UsageReading(u8), AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle, OpenToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), Ask(ask::Step), Report(report::Step), Chat(super::chat::Step), Memory(super::memory::Step), SettingsMemory(String), Language(String), Style(String), StyleNew(String), StylePalette(String), StyleColor(String, String), StyleReset(String), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), /** The right button on the search field (`None`) or a dialog's field `k`. */ FieldMenu(Option<usize>), Leave, Key(KeyStep), Mods(Modifiers), TermPicture(std::path::PathBuf), Gallery(super::gallery::Step), Permission(super::permission::Step), Draft(super::draft::Step), /** A click on the row N of the session column with the modifier of the pick held (`multisel.rs`). */ ClickSession(usize, super::selection::Pick),
     /** `resize W H`: the window sizes itself, as a drag of its edge (logical points). */ Resize(u32, u32),
     /** `columns-handle`: the handle of the hidden columns (`fold.rs`); `bar-more`: «⋯» of the narrowest bar. */ FoldClick(Key),
     /** `selection-exit`, `selection-close`, `selection-delete`: a button of the bar of the mode of selection (`selbar.rs`). */ SelBar(super::selbar::Button) }
@@ -197,9 +197,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["bar-more"] => Ok(ScriptAction::FoldClick(bar::more_key())),
             ["new-session"] => Ok(ScriptAction::NewSession),
             ["new-dialog"] => Ok(ScriptAction::NewDialog),
-            // `new-project`: the dialog of a new project; `new-project-here N`: the same from the menu of project N.
+            // `new-project`: the dialog of a new project.
             ["new-project"] => Ok(ScriptAction::NewProject),
-            ["new-project-here", n] => n.parse().map(ScriptAction::NewProjectHere).map_err(|_| format!("invalid project number: {n}")),
             ["dialog-program", "codex"] => Ok(ScriptAction::DialogProgram(new_session::Program::Codex)),
             ["dialog-program", "claude"] => Ok(ScriptAction::DialogProgram(new_session::Program::Claude)),
             ["resume-tab"] => Ok(ScriptAction::ResumeTab),
@@ -238,6 +237,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
                 let pick = match *name { "ctrl-click-session" => super::selection::Pick::Toggle, "shift-click-session" => super::selection::Pick::Range, _ => super::selection::Pick::Show };
                 n.parse().map(|n| ScriptAction::ClickSession(n, pick)).map_err(|_| format!("invalid row number: {n}"))
             }
+            ["menu-sub-item", k] => k.parse().map(ScriptAction::MenuSubItem).map_err(|_| format!("invalid item number: {k}")),
             ["menu-item", k] => k.parse().map(ScriptAction::MenuItem).map_err(|_| format!("invalid item number: {k}")),
             ["menu-close"] => Ok(ScriptAction::MenuClose),
             ["term-menu", x, y] => Ok(ScriptAction::TermMenu(x.parse().map_err(|_| format!("invalid term-menu X: {x}"))?, y.parse().map_err(|_| format!("invalid term-menu Y: {y}"))?)),
@@ -428,10 +428,9 @@ impl Ui {
             ScriptAction::NewSession => if self.launch(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::NewDialog => { self.open_new_dialog(cx); (0, 0) }
             ScriptAction::DialogField(n, text) => if self.dialog_set_field(n, &text) || self.project_set_field(n, &text) { self.rebuild(cx) } else { (0, 0) },
-            ScriptAction::NewProject => { self.open_new_project(None, cx); (0, 0) }
+            ScriptAction::NewProject => { self.open_new_project(cx); (0, 0) }
             ScriptAction::Quit => self.run_chord(Chord::Quit, cx),
             ScriptAction::CloseTab(id) => if self.close_tab(&id, cx) { self.rebuild(cx) } else { (0, 0) },
-            ScriptAction::NewProjectHere(n) => { if let Some(id) = self.model.projects.get(n).map(|p| p.id) { self.open_new_project_here(id, cx); } (0, 0) }
             ScriptAction::DialogProgram(program) => if self.dialog_set_program(program) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DialogChoose(path) => if self.dialog_choose_answer(path) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Icon(step) => self.script_icon(step, cx),
@@ -479,6 +478,7 @@ impl Ui {
             ScriptAction::Menu(kind, n) => self.script_menu(kind, n, cx),
             ScriptAction::ClickSession(n, pick) => self.script_click_session(n, pick, cx),
             ScriptAction::MenuItem(k) => self.script_menu_item(k, cx),
+            ScriptAction::MenuSubItem(k) => self.script_menu_sub_item(k, cx),
             ScriptAction::MenuClose => self.script_menu_close(cx),
             ScriptAction::TermMenu(x, y) => self.script_term_menu(x, y, cx),
             ScriptAction::ReaderMenu(x, y) => self.script_reader_menu(x, y, cx),

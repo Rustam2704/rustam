@@ -154,7 +154,7 @@ pub fn under_lane(view: Node, strip: Option<Node>) -> Node {
 pub fn items(model: &Model) -> Vec<super::menu::Item> {
     let mut asks: Vec<_> = model.permission.iter().collect();
     asks.sort_by_key(|(_, ask)| ask.order);
-    asks.into_iter().map(|(id, ask)| super::menu::Item { label: "", act: Some(super::menu::Act::Notice(ask.order)), danger: false, why: None, shown: Some(format!("{}: {}", name_of(model, id), ask.what)) }).collect()
+    asks.into_iter().map(|(id, ask)| super::menu::Item { label: "", act: Some(super::menu::Act::Notice(ask.order)), danger: false, why: None, shown: Some(format!("{}: {}", name_of(model, id), ask.what)), sub: None, tick: None }).collect()
 }
 
 /// The row of a session that asks: a red ground and a red "!" before its right column (the list), at its end (the rail).
@@ -339,7 +339,7 @@ impl Ui {
         if items.len() < 2 { return false; }
         let grey = super::notices::strip_key();
         let from = [strip_key().child_text("more"), strip_key(), grey.child_text("more"), grey].into_iter().find_map(|key| self.laid.get(key).map(|item| (key, item.rect)));
-        self.show_menu(super::menu::Menu { anchor: rustam_tree::Point { x: 0, y: 0 }, around: from, target: super::menu::Target::Notices, items, actions: false, sends: false, width: super::menu::WIDTH, finger: false });
+        self.show_menu(super::menu::Menu { anchor: rustam_tree::Point { x: 0, y: 0 }, around: from, target: super::menu::Target::Notices, items, actions: false, sends: false, width: super::menu::WIDTH, finger: false, sub: None });
         true
     }
     /// A line of the list chosen: the session of the ask of that place, when it still waits.
@@ -491,9 +491,9 @@ mod tests {
         step(&mut r, "perm-clear s4");
         let menu_now = r.ui.menu.clone().expect("the list stays with two asks");
         assert_eq!(menu_now.items.len(), 2);
-        assert!(menu::item_at(&menu_now, keys[0]).is_none(), "the line of the gone ask reaches nothing");
-        assert!(menu::item_at(&menu_now, menu::item_key(1)).is_none(), "a place reaches no line of this list");
-        assert_eq!(menu::item_at(&menu_now, keys[1]).map(|it| it.act), Some(menu_now.items[0].act), "the line of s1 is still the line of s1");
+        assert!(menu::item_pos(&menu_now, keys[0]).is_none(), "the line of the gone ask reaches nothing");
+        assert!(menu::item_pos(&menu_now, menu::item_key(1)).is_none(), "a place reaches no line of this list");
+        assert_eq!(menu::item_pos(&menu_now, keys[1]).map(|k| menu_now.items[k].act), Some(menu_now.items[0].act), "the line of s1 is still the line of s1");
         assert!(laid(&r, keys[1]) && laid(&r, keys[2]) && !laid(&r, keys[0]), "the lines are laid out by their asks");
         click(&mut r, keys[1]);
         assert_eq!(r.ui.state.selected_session, Some(1), "the click on s1's line goes to s1, not to its neighbour");

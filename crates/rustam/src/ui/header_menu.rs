@@ -43,9 +43,9 @@ impl Ui {
         let writable = self.registry_writable();
         let running = self.batch.is_some();
         vec![
-            Item { label: GENERATE, act: (writable && !running).then_some(Act::GenerateSummaries), danger: false, why: (!writable).then_some(NO_SUMMARIES), shown: None },
-            Item { label: CANCEL, act: running.then_some(Act::CancelSummaries), danger: false, why: None, shown: None },
-            Item { label: tr_key("Quit"), act: Some(Act::Quit), danger: false, why: None, shown: None },
+            Item { label: GENERATE, act: (writable && !running).then_some(Act::GenerateSummaries), danger: false, why: (!writable).then_some(NO_SUMMARIES), shown: None, sub: None, tick: None },
+            Item { label: CANCEL, act: running.then_some(Act::CancelSummaries), danger: false, why: None, shown: None, sub: None, tick: None },
+            Item { label: tr_key("Quit"), act: Some(Act::Quit), danger: false, why: None, shown: None, sub: None, tick: None },
         ]
     }
     /// "Generate missing summaries": the projects with no summary of their own, one after another. Nothing when a batch
