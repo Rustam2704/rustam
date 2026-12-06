@@ -631,7 +631,9 @@ mod tests {
         next.ui.apply_model(gone, &mut next.cx);
         assert_eq!(next.ui.state.folder, None);
     }
-    use crate::ui::menu::{body_key, item_key, sub_item_key, sub_key};
+    use crate::ui::menu::{body_key, item_key, sub_key};
+    /// The key of the line `k` of the list beside the open menu.
+    fn sub_item_key(r: &Rig, k: usize) -> Key { crate::ui::menu::sub_key_at(r.ui.menu.as_ref().expect("a menu"), k).expect("the line of the list") }
     use rustam_tree::RectPx;
     fn rect(r: &Rig, key: Key) -> RectPx { r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect }
     fn centre(r: &Rig, key: Key) -> (f64, f64) { let b = rect(r, key); (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2)) }
@@ -667,14 +669,13 @@ mod tests {
         assert_eq!(menu.target, Target::Project(8));
         assert_eq!(sub_shown(&r), vec!["✓ Work", "✓ Home", "- Empty", "- New folder…"], "project 8 is in Work and Home, not in Empty");
         // The tick has a place of its own at the start of every row: the names stand in one column, ticked or not.
-        let name_x = |k: usize| rect(&r, sub_item_key(k).child_text("label")).x;
+        let name_x = |k: usize| rect(&r, sub_item_key(&r, k).child_text("label")).x;
         assert!(name_x(0) == name_x(2) && name_x(0) == name_x(3), "{} {} {}", name_x(0), name_x(2), name_x(3));
-        assert!(rect(&r, sub_item_key(0).child_text("tick")).right() <= name_x(0));
+        assert!(rect(&r, sub_item_key(&r, 0).child_text("tick")).right() <= name_x(0));
         let (item, body, sub) = (rect(&r, item_key(at)), rect(&r, body_key()), rect(&r, sub_key()));
-        assert_eq!(sub.x, item.right(), "to the right of the menu, at the item's end");
-        assert!(sub.x >= body.right() - 8 && sub.x > body.x, "beside the menu: {sub:?} {body:?}");
-        let first = rect(&r, sub_item_key(0));
-        assert!((first.y - item.y).abs() <= 4, "the first row is level with the item (the box's padding): {first:?} {item:?}");
+        assert_eq!(sub.x, body.right() - 1, "to the right of the menu, its edge over the menu's: {sub:?} {body:?}");
+        let first = rect(&r, sub_item_key(&r, 0));
+        assert_eq!(first.y, item.y, "the first row is level with the item: {first:?} {item:?}");
         assert!(sub.w >= 160 && first.w == sub.w - 8, "at least the least width, its rows are the box's: {sub:?} {first:?}");
         assert!(r.ui.laid.get(item_key(at)).is_some(), "the menu is still laid out under it");
     }
@@ -687,17 +688,18 @@ mod tests {
         run(&mut r, "menu-item 4");
         let (item, body, sub) = (rect(&r, item_key(4)), rect(&r, body_key()), rect(&r, sub_key()));
         assert!(body.right() > 1405 - 40, "the menu is at the right edge: {body:?}");
-        assert_eq!(sub.right(), item.x, "on the left of the item: {sub:?} {item:?}");
+        assert_eq!(sub.right(), body.x + 1, "on the left of the menu, its edge over the menu's: {sub:?} {body:?}");
         assert!(sub.x >= 0 && sub.right() <= 1405, "inside the window: {sub:?}");
-        let first = rect(&r, sub_item_key(0));
-        assert!((first.y - item.y).abs() <= 4, "level with the item: {first:?} {item:?}");
+        let first = rect(&r, sub_item_key(&r, 0));
+        assert_eq!(first.y, item.y, "level with the item: {first:?} {item:?}");
     }
     #[test]
     fn a_click_on_a_folder_of_the_list_puts_the_project_in_or_takes_it_out_and_closes_both_boxes() {
         let mut r = rig(three());
         let at = menu_of_8(&mut r);
         click_on(&mut r, item_key(at));
-        click_on(&mut r, sub_item_key(1));
+        let line = sub_item_key(&r, 1);
+        click_on(&mut r, line);
         assert_eq!(calls(&r), vec!["in 9 /p/8 false"], "a ticked folder takes it out");
         assert!(r.ui.menu.is_none(), "both boxes closed");
         run(&mut r, "menu project 8;menu-item 4;menu-sub-item 2");
@@ -705,7 +707,8 @@ mod tests {
         assert!(r.ui.menu.is_none());
         let at = menu_of_8(&mut r);
         click_on(&mut r, item_key(at));
-        click_on(&mut r, sub_item_key(3));
+        let line = sub_item_key(&r, 3);
+        click_on(&mut r, line);
         assert!(r.ui.dialog.is_some() && r.ui.menu.is_none(), "\"New folder…\" asks a name");
         run(&mut r, "dialog-type Fresh;dialog-key enter");
         assert_eq!(calls(&r).last().map(String::as_str), Some("create Fresh [/p/8]"), "the new folder holds the project");
@@ -715,10 +718,10 @@ mod tests {
         let mut r = rig(three());
         let at = menu_of_8(&mut r);
         run(&mut r, &format!("menu-item {at}"));
-        assert_eq!((rect(&r, item_key(0)).h, rect(&r, sub_item_key(0)).h), (30, 30));
+        assert_eq!((rect(&r, item_key(0)).h, rect(&r, sub_item_key(&r, 0)).h), (30, 30));
         r.ui.menu.as_mut().unwrap().finger = true;
         r.ui.rebuild(&mut r.cx);
-        assert_eq!((rect(&r, item_key(0)).h, rect(&r, sub_item_key(0)).h), (40, 40));
+        assert_eq!((rect(&r, item_key(0)).h, rect(&r, sub_item_key(&r, 0)).h), (40, 40));
     }
     #[test]
     fn the_scripts_sub_item_step_does_what_the_clicks_do() {

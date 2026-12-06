@@ -424,6 +424,17 @@ fn overlay_flips_and_min_width() {
     root.children.push(side);
     let laid = layout_at(&root, 100, 100);
     assert_eq!(rect(&laid, 4).x, 65);
+
+    // A box beside a node, anchored to the node grown by 3 points across and 4 along: it starts 3 past the node's right
+    // edge and 4 above its top; without room on the right it stands as far before the node's left edge.
+    let mut beside = fixed(node(5, Kind::Stack), 30.0, 20.0);
+    beside.overlay = Some(Overlay { anchor: Anchor::NodeGrown(key(1), 3, 4), min_width_of_anchor: false, prefer: Side::Right, modal: false });
+    root.children.push(beside);
+    let laid = layout_at(&root, 100, 100);
+    let a = rect(&laid, 1);
+    assert_eq!((rect(&laid, 5).x, rect(&laid, 5).y), (a.x + a.w + 3, a.y - 4));
+    let narrow = layout_at(&root, 45, 100);
+    assert_eq!(rect(&narrow, 5).x, 15, "no room on either side of a node at the left edge: pushed inside the window, its end at the window's");
 }
 
 #[test]

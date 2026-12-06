@@ -143,6 +143,9 @@ pub struct Menu {
 pub struct SubMenu {
     pub target: Target, pub items: Vec<Item>, pub by: usize, pub width: f32,
 }
+/// How far past its item's end the list beside a menu starts: the item ends `PAD` inside the menu's box, and the list's
+/// edge lies over the menu's (one line between them, not two).
+const SUB_JOIN: i32 = PAD as i32 - 1;
 /// The least width (logical) of a list beside a menu.
 pub const SUB_WIDTH: f32 = 160.0;
 /// The chevron of an item that opens a list: its size, and the room it takes at the end of the row (with a gap before it).
@@ -200,15 +203,23 @@ pub fn item_pos(menu: &Menu, key: Key) -> Option<usize> {
     menu.items.iter().position(|it| own(it) && item_key_of(0, it) == key)
         .or_else(|| item_index(key, menu.items.len()).filter(|k| !own(&menu.items[*k])))
 }
-/// The key of the line `k` of the list beside the menu.
-pub fn sub_item_key(k: usize) -> Key { sub_key().child_text("item").child_number(k as u64) }
+/// The key of the line `k` of the list beside the menu, `it` being that line: a line that stands for a folder is keyed by
+/// the folder, so a click made while the list changes under it (a folder made or deleted elsewhere) cannot reach the
+/// folder that took its place; the other lines are keyed by their place (`item_key_of` does the same for the menu's).
+pub fn sub_item_key_of(k: usize, it: &Item) -> Key {
+    match it.act {
+        Some(Act::InFolder(folder)) => sub_key().child_text("folder").child_number(folder),
+        _ => sub_key().child_text("item").child_number(k as u64),
+    }
+}
+/// The key of the line `k` of the list beside `menu`, when it has one.
+pub fn sub_key_at(menu: &Menu, k: usize) -> Option<Key> { menu.sub.as_ref().and_then(|sub| sub.items.get(k).map(|it| sub_item_key_of(k, it))) }
 /// The list beside the menu: its box, and its scroll area.
 pub fn sub_key() -> Key { menu_key().child_text("sub") }
 pub fn sub_scroll_key() -> Key { sub_key().child_text("scroll") }
 /// The position of the item `key` is among the items of the list beside the menu, when it is one.
 pub fn sub_pos(menu: &Menu, key: Key) -> Option<usize> {
-    let sub = menu.sub.as_ref()?;
-    child_index(sub_key().child_text("item"), key, sub.items.len())
+    menu.sub.as_ref()?.items.iter().enumerate().position(|(k, it)| sub_item_key_of(k, it) == key)
 }
 /// The scroll area of the menu's items: a menu taller than the window scrolls, as the lists do (`vscroll`).
 pub fn scroll_key() -> Key { menu_key().child_text("scroll") }
@@ -458,7 +469,7 @@ fn light(node: &mut Node, owner: Key) -> bool {
 
 /// `width`, `row`: the menu's and its items' height (logical).
 fn item_node(k: usize, it: &Item, (width, row): (f32, f32), list: List) -> Node {
-    let key = if list == List::Sub { sub_item_key(k) } else { item_key_of(k, it) };
+    let key = if list == List::Sub { sub_item_key_of(k, it) } else { item_key_of(k, it) };
     let lit = list == (List::Menu { lit: true });
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fixed(width - 2.0 * PAD); n.size.h = fixed(row);
@@ -521,7 +532,7 @@ fn sub_branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> O
     let h = rows_height(sub.items.len(), row, viewport, scale120);
     let entries = sub.items.iter().enumerate().map(|(k, it)| (row, item_node(k, it, (w, row), List::Sub))).collect();
     let mut col = boxed(sub_key(), (w, h), entries, sub_scroll_key(), offset_px, scale120);
-    col.overlay = Some(Overlay { anchor: Anchor::NodeRect(item_key_of(sub.by, by)), min_width_of_anchor: false, prefer: Side::Right, modal: false });
+    col.overlay = Some(Overlay { anchor: Anchor::NodeGrown(item_key_of(sub.by, by), SUB_JOIN, PAD as i32), min_width_of_anchor: false, prefer: Side::Right, modal: false });
     Some(col)
 }
 /// `offset_px`: how far the items are scrolled (the tree's own offset of `scroll_key`); `sub_px`: the list beside it.
@@ -764,7 +775,8 @@ impl Ui {
     /// finger does not hover. True when the list opened.
     pub(super) fn hover_opens_sub(&mut self, was: Option<Key>) -> bool {
         let now = self.state.tree.hover;
-        if now == was || self.by_finger() { return false; }
+        // Not while a button is held: a press that began on another item is that item's until it is let go.
+        if now == was || self.by_finger() || self.route.tree_grab { return false; }
         let Some(key) = now else { return false };
         let Some(menu) = self.menu.as_ref() else { return false };
         let Some((by, target)) = menu.items.iter().enumerate().find(|(k, it)| item_key_of(*k, it) == key).and_then(|(k, it)| it.sub.map(|t| (k, t))) else { return false };
@@ -958,7 +970,8 @@ impl Ui {
     }
     /// The script's `menu-sub-item K`: a click on the item K of the list beside the open menu, by the same route.
     pub(super) fn script_menu_sub_item(&mut self, k: usize, cx: &mut Cx) -> (usize, u64) {
-        self.apply(Outcome { actions: vec![Action::Click(sub_item_key(k))], ..Outcome::default() }, cx)
+        let Some(key) = self.menu.as_ref().and_then(|menu| sub_key_at(menu, k)) else { return (0, 0) };
+        self.apply(Outcome { actions: vec![Action::Click(key)], ..Outcome::default() }, cx)
     }
     pub(super) fn script_menu_close(&mut self, cx: &mut Cx) -> (usize, u64) {
         self.apply(Outcome { actions: vec![Action::DismissOverlay(menu_key())], ..Outcome::default() }, cx)
@@ -1155,7 +1168,7 @@ mod tests {
         menu.sub = Some(SubMenu { target: Target::ProjectFolders(1), items: vec![item("A", Act::NewFolder, true)], by: 1, width: SUB_WIDTH });
         let branch = over(&menu, &ScrollOffsets::default(), SizePx { w: 800, h: 600 }, 120);
         let list = branch.children.iter().find(|c| c.key == sub_key()).expect("the list is a child of the menu's branch");
-        assert!(list.overlay.is_some_and(|o| o.anchor == Anchor::NodeRect(item_key(1)) && o.prefer == Side::Right && !o.modal));
+        assert!(list.overlay.is_some_and(|o| o.anchor == Anchor::NodeGrown(item_key(1), SUB_JOIN, PAD as i32) && o.prefer == Side::Right && !o.modal));
     }
     #[test]
     fn right_click_on_a_project_row_opens_a_branch_with_seven_items() {
