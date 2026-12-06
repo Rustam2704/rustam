@@ -480,8 +480,8 @@ impl Registry {
     pub fn delete_folder(&mut self, id: u64) -> io::Result<()> {
         self.write(|store| store.delete_folder(id))
     }
-    pub fn move_folder(&mut self, id: u64, to_index: usize) -> io::Result<()> {
-        self.write(|store| store.move_folder(id, to_index))
+    pub fn move_tab(&mut self, tab: Option<u64>, to_index: usize) -> io::Result<()> {
+        self.write(|store| store.move_tab(tab, to_index))
     }
     pub fn set_in_folder(&mut self, id: u64, projects: &[PathBuf], value: bool) -> io::Result<()> {
         match projects.first() {

@@ -14,6 +14,13 @@ pub mod usage;
 
 pub use projects::Config;
 pub use registry::Folder;
+/// The tabs over the project list in their order: each folder's id, and `None` for "All" at `all_at` (past the folders:
+/// the last).
+pub fn tab_order(folders: &[Folder], all_at: usize) -> Vec<Option<u64>> {
+    let mut order: Vec<Option<u64>> = folders.iter().map(|f| Some(f.id)).collect();
+    order.insert(all_at.min(folders.len()), None);
+    order
+}
 pub use types::{BgSession, LiveSession, Naming, Project, SessionMeta, Source};
 
 use chrono::Utc;
@@ -250,6 +257,8 @@ impl Store {
     }
     /// The owner's folders of projects, in the order of their tabs.
     pub fn folders(&self) -> &[Folder] { &self.registry.folders }
+    /// The place of the tab "All" among the tabs (`Registry::all_at`, never past the folders).
+    pub fn all_at(&self) -> usize { self.registry.all_at.min(self.registry.folders.len()) }
     /// The canonical folders of `projects`, each listed by the store (a project the store does not list is refused), once.
     fn listed_projects(&self, projects: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
         let mut out: Vec<PathBuf> = Vec::new();
@@ -282,20 +291,27 @@ impl Store {
         self.folder_mut(id)?.name = name.to_owned();
         registry::save(&self.registry_path, &self.registry)
     }
-    /// The folder goes; the projects in it are not touched.
+    /// The folder goes; the projects in it are not touched. "All" keeps its neighbours: a folder left of it takes it one
+    /// place left.
     pub fn delete_folder(&mut self, id: u64) -> io::Result<()> {
         self.writable()?;
         let at = self.registry.folders.iter().position(|f| f.id == id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "folder not found"))?;
+        let all = self.all_at();
         self.registry.folders.remove(at);
+        self.registry.all_at = if at < all { all - 1 } else { all };
         registry::save(&self.registry_path, &self.registry)
     }
-    /// The folder's tab goes to `to_index` among the tabs (past the end: the last place).
-    pub fn move_folder(&mut self, id: u64, to_index: usize) -> io::Result<()> {
+    /// The tab `tab` (a folder's id; `None`: "All") goes to `to_index` among all the tabs, "All" counted (past the end:
+    /// the last place). The folders keep the order of their tabs, "All" its place among them (`Registry::all_at`).
+    pub fn move_tab(&mut self, tab: Option<u64>, to_index: usize) -> io::Result<()> {
         self.writable()?;
-        let at = self.registry.folders.iter().position(|f| f.id == id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "folder not found"))?;
-        let folder = self.registry.folders.remove(at);
-        let to = to_index.min(self.registry.folders.len());
-        self.registry.folders.insert(to, folder);
+        let mut order = tab_order(&self.registry.folders, self.all_at());
+        let at = order.iter().position(|t| *t == tab).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "folder not found"))?;
+        let moved = order.remove(at);
+        order.insert(to_index.min(order.len()), moved);
+        let mut folders = std::mem::take(&mut self.registry.folders);
+        self.registry.all_at = order.iter().position(Option::is_none).unwrap_or(0);
+        self.registry.folders = order.into_iter().flatten().filter_map(|id| folders.iter().position(|f| f.id == id).map(|at| folders.remove(at))).collect();
         registry::save(&self.registry_path, &self.registry)
     }
     /// Put `projects` into the folder (`value`) or take them out of it; a project already in (or out) stays so.
@@ -1029,18 +1045,28 @@ pub(crate) mod tests {
         assert!(store.create_folder("  ", &[]).is_err() && store.rename_folder(play, "").is_err(), "a name is needed");
         assert!(store.create_folder("X", &[dir.join("nowhere")]).is_err(), "a project the store does not list is refused");
         store.rename_folder(play, "Fun").unwrap();
-        store.move_folder(play, 0).unwrap();
+        store.move_tab(Some(play), 1).unwrap();
         let on_disk = registry::load(&dir.join("projects.json"));
         assert_eq!(on_disk.folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Fun", "Work"]);
         assert_eq!(on_disk.folders[1].projects, vec![a.clone()]);
-        store.move_folder(play, 99).unwrap();
+        store.move_tab(Some(play), 99).unwrap();
         assert_eq!(store.folders().iter().map(|f| f.id).collect::<Vec<_>>(), [work, play], "past the end is the last place");
+        // "All" moves among the folders as a tab of them, and a folder goes left of it.
+        store.move_tab(None, 1).unwrap();
+        assert_eq!(tab_order(store.folders(), store.all_at()), [Some(work), None, Some(play)]);
+        store.move_tab(Some(play), 0).unwrap();
+        assert_eq!(tab_order(store.folders(), store.all_at()), [Some(play), Some(work), None], "a folder stands first, All last");
+        let on_disk = registry::load(&dir.join("projects.json"));
+        assert_eq!((on_disk.all_at, on_disk.folders.iter().map(|f| f.id).collect::<Vec<_>>()), (2, vec![play, work]), "the file keeps the place of All");
+        store.move_tab(Some(play), 2).unwrap();
+        assert_eq!(tab_order(store.folders(), store.all_at()), [Some(work), None, Some(play)]);
         store.set_in_folder(work, &[b.clone(), a.clone(), c.clone()], true).unwrap();
         assert_eq!(store.folders()[0].projects, vec![a.clone(), b.clone(), c.clone()], "a project already in stays once");
         store.set_in_folder(work, std::slice::from_ref(&b), false).unwrap();
         assert_eq!(store.folders()[0].projects, vec![a.clone(), c.clone()]);
         assert!(store.set_in_folder(99, std::slice::from_ref(&a), true).is_err() && store.rename_folder(99, "x").is_err() && store.delete_folder(99).is_err());
         store.delete_folder(work).unwrap();
+        assert_eq!(tab_order(store.folders(), store.all_at()), [None, Some(play)], "a folder left of All going takes All one place left");
         assert_eq!(store.projects().len(), 3, "the projects of a deleted folder stay");
         assert_eq!(registry::load(&dir.join("projects.json")).folders.iter().map(|f| f.id).collect::<Vec<_>>(), [play]);
         let again = store.create_folder("New", &[]).unwrap();

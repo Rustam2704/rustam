@@ -23,6 +23,7 @@ pub struct Record {
 }
 fn seed_source() -> String { "seed".into() }
 fn is_zero(n: &u64) -> bool { *n == 0 }
+fn is_first(n: &usize) -> bool { *n == 0 }
 impl Default for Record {
     fn default() -> Self {
         Self { title: None, icon: None, summary: String::new(), tags: Vec::new(), pinned: false, pin_order: None, archived: false,
@@ -47,6 +48,9 @@ pub struct Registry {
     /// The highest id a folder ever had: a deleted folder's id is not given to a new one, so a window that remembers the
     /// folder it showed never lands on another.
     #[serde(default, skip_serializing_if = "is_zero")] pub last_folder_id: u64,
+    /// The place of the tab "All" among the tabs: 0 (the first, as before it could move) up to the number of folders (the
+    /// last). The owner 6.12: "All" is not the main tab, a folder may stand left of it.
+    #[serde(default, skip_serializing_if = "is_first")] pub all_at: usize,
     #[serde(default)] pub session_names: BTreeMap<String, String>,
     /// When the owner gave each name of `session_names` in the hub ("Rename…"), in milliseconds since the epoch, by
     /// Claude Code's id: a running Claude Code's own name goes before the hub's only when the program took it later

@@ -75,8 +75,10 @@ pub enum Act {
 pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window,
     /// The tab of a folder of projects (`folders.rs`): rename, move, delete.
     Folder(u64),
-    /// The tab "All" and the strip beside the tabs: a new folder.
+    /// The strip beside the tabs: a new folder.
     Folders,
+    /// The tab "All": its place among the tabs, a new folder.
+    AllTab,
     /// The list "Add to folder ▸" of the project: its folders, ticked where it is in them, and "New folder…".
     ProjectFolders(u64),
     /// The menu of the terminal node shown in the work area (right button, long touch); its target text is the node's.
@@ -275,6 +277,7 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
         Target::Window => None,
         Target::Folder(id) => super::folders::tab_items(model, id, rights.write, model.registry_unreadable.is_some()),
         Target::Folders => Some(super::folders::all_items(rights.write, model.registry_unreadable.is_some())),
+        Target::AllTab => Some(super::folders::all_tab_items(model, rights.write, model.registry_unreadable.is_some())),
         Target::ProjectFolders(id) => super::folders::project_items(model, id, rights.write, model.registry_unreadable.is_some()),
         // Made by the node from what is under the pointer and its selection when the menu is asked for (`open_term_menu`).
         Target::Terminal => None,
@@ -673,9 +676,10 @@ impl Ui {
             (Act::AddToFolder, Target::Project(id)) => self.open_folder_menu(id, from),
             (Act::InFolder(folder), Target::ProjectFolders(id)) => { self.toggle_in_folder(folder, id, cx); }
             (Act::NewFolder, Target::ProjectFolders(id)) => self.ask_new_folder(Some(id), cx),
-            (Act::NewFolder, Target::Folders) => self.ask_new_folder(None, cx),
+            (Act::NewFolder, Target::Folders | Target::AllTab) => self.ask_new_folder(None, cx),
+            (Act::FolderLeft | Act::FolderRight, Target::AllTab) => { self.move_tab(None, act == Act::FolderLeft, cx); }
             (Act::RenameFolder, Target::Folder(id)) => self.ask_rename_folder(id, cx),
-            (Act::FolderLeft | Act::FolderRight, Target::Folder(id)) => { self.move_folder(id, act == Act::FolderLeft, cx); }
+            (Act::FolderLeft | Act::FolderRight, Target::Folder(id)) => { self.move_tab(Some(id), act == Act::FolderLeft, cx); }
             (Act::DeleteFolder, Target::Folder(id)) => { self.delete_folder(id, cx); }
             (Act::Icon, Target::Project(id)) => { self.icon_open(id, from, cx); }
             (Act::CopyReference, Target::Project(_) | Target::Session(_)) => self.copy_reference(target, cx),

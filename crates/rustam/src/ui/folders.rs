@@ -9,7 +9,7 @@
 //! (`WindowState::selected_folder`); a folder the model does not have shows as "All" and is let go
 //! (`Ui::folder_follows_model`). The sections of the list are the same with a folder chosen, of its projects only
 //! (`shown_sections`); the search looks through all projects, as it did.
-use rustam_data::store::Folder;
+use rustam_data::store::{Folder, tab_order};
 use rustam_tree::{Align, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Node, Offset, Point, ScrollAxis, ScrollSpec, Stroke};
 use super::Ui;
 use super::dialog::{Dialog, DialogAct};
@@ -106,8 +106,13 @@ fn strip(model: &Model, state: &ViewState) -> Node {
     tabs.size.h = fill();
     tabs.flex = Flex { gap: 2.0, align: Align::Center, ..Flex::default() };
     tabs.style.padding = Edges { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 };
-    tabs.children.push(tab(all_key(), &tr("All"), statuses(model, None), chosen.is_none()));
-    for f in &model.folders { tabs.children.push(tab(tab_key(f.id), &f.name, statuses(model, Some(f)), chosen == Some(f.id))); }
+    // "All" stands where the owner put it among the folders (`Model::all_at`): it is not the main tab.
+    for t in tab_order(&model.folders, model.all_at) {
+        match t.and_then(|id| model.folders.iter().find(|f| f.id == id)) {
+            Some(f) => tabs.children.push(tab(tab_key(f.id), &f.name, statuses(model, Some(f)), chosen == Some(f.id))),
+            None => tabs.children.push(tab(all_key(), &tr("All"), statuses(model, None), chosen.is_none())),
+        }
+    }
     let mut scroll = Node::new(strip_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Horizontal, external: false, bar: false }));
     scroll.size.w = fill(); scroll.size.h = fixed(STRIP_H);
     // A click on the strip beside the tabs is nothing; its right button opens "New folder…".
@@ -135,18 +140,34 @@ pub(super) fn head(model: &Model, state: &ViewState, folded: bool, searching: bo
     } else { strip(model, state) })
 }
 
+/// The place of the tab `tab` (`None`: "All") among all the tabs, and how many tabs there are.
+fn tab_place(model: &Model, tab: Option<u64>) -> Option<(usize, usize)> {
+    let order = tab_order(&model.folders, model.all_at);
+    order.iter().position(|t| *t == tab).map(|at| (at, order.len()))
+}
 /// The items of the menu of a tab (right button, long touch): its name, its place, its end.
 pub(super) fn tab_items(model: &Model, id: u64, writable: bool, unreadable: bool) -> Option<Vec<Item>> {
-    let at = model.folders.iter().position(|f| f.id == id)?;
+    if !model.folders.iter().any(|f| f.id == id) { return None; }
+    let (at, tabs) = tab_place(model, Some(id))?;
     let writer = |label, act, works| super::menu::registry_item(label, act, works, writable, unreadable);
     let mut delete = writer(tr_key("Delete folder"), Act::DeleteFolder, writable);
     delete.danger = true;
     Some(vec![
         writer(tr_key("Rename…"), Act::RenameFolder, writable),
         writer(tr_key("Move left"), Act::FolderLeft, writable && at > 0),
-        writer(tr_key("Move right"), Act::FolderRight, writable && at + 1 < model.folders.len()),
+        writer(tr_key("Move right"), Act::FolderRight, writable && at + 1 < tabs),
         delete,
     ])
+}
+/// The menu of the tab "All": its place among the tabs, as a folder's, and a new folder.
+pub(super) fn all_tab_items(model: &Model, writable: bool, unreadable: bool) -> Vec<Item> {
+    let (at, tabs) = tab_place(model, None).unwrap_or((0, 1));
+    let writer = |label, act, works| super::menu::registry_item(label, act, works, writable, unreadable);
+    vec![
+        writer(tr_key("Move left"), Act::FolderLeft, writable && at > 0),
+        writer(tr_key("Move right"), Act::FolderRight, writable && at + 1 < tabs),
+        writer(tr_key("New folder…"), Act::NewFolder, writable),
+    ]
 }
 /// The menu of "All" and of the strip beside the tabs: a new folder.
 pub(super) fn all_items(writable: bool, unreadable: bool) -> Vec<Item> {
@@ -168,7 +189,7 @@ pub(super) fn project_items(model: &Model, id: u64, writable: bool, unreadable: 
 pub(super) fn menu_target(model: &Model, key: Key) -> Option<Target> {
     match tab_of_key(model, key) {
         Some(Some(id)) => Some(Target::Folder(id)),
-        Some(None) => Some(Target::Folders),
+        Some(None) => Some(Target::AllTab),
         None => (key == strip_key()).then_some(Target::Folders),
     }
 }
@@ -187,8 +208,8 @@ pub enum Step {
     Rename(usize, String),
     /// `folder-delete N`.
     Delete(usize),
-    /// `folder-move N left|right`.
-    Move(usize, bool),
+    /// `folder-move N|all left|right`.
+    Move(Option<usize>, bool),
     /// `folder-put N P` / `folder-take N P`: the project is put into the folder, taken out of it.
     Put(usize, usize, bool),
 }
@@ -212,9 +233,9 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         },
         "folder-delete" => number(rest).map(Step::Delete),
         "folder-move" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
-            [n, "left"] => number(n).map(|n| Step::Move(n, true)),
-            [n, "right"] => number(n).map(|n| Step::Move(n, false)),
-            _ => Err(format!("folder-move requires N left|right: {part}")),
+            [n, "left"] => tab(n).map(|n| Step::Move(n, true)),
+            [n, "right"] => tab(n).map(|n| Step::Move(n, false)),
+            _ => Err(format!("folder-move requires N|all left|right: {part}")),
         },
         "folder-put" | "folder-take" => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
             [f, p] => number(f).and_then(|f| number(p).map(|p| Step::Put(f, p, word == "folder-put"))),
@@ -300,14 +321,15 @@ impl Ui {
         if !self.registry_writable() || !self.model.folders.iter().any(|f| f.id == id) { return false; }
         self.registry_write("folder", cx, move |sink| sink.delete_folder(id))
     }
-    /// The tab of `id` goes one place left or right.
-    pub(super) fn move_folder(&mut self, id: u64, left: bool, cx: &mut Cx) -> bool {
-        if !self.registry_writable() { return false; }
-        let Some(at) = self.model.folders.iter().position(|f| f.id == id) else { return false };
-        let to = if left { at.saturating_sub(1) } else { (at + 1).min(self.model.folders.len() - 1) };
+    /// The tab of a folder (`None`: "All") goes one place left or right among all the tabs.
+    pub(super) fn move_tab(&mut self, tab: Option<u64>, left: bool, cx: &mut Cx) -> bool {
+        if !self.registry_writable() || self.model.folders.is_empty() { return false; }
+        if tab.is_some_and(|id| !self.model.folders.iter().any(|f| f.id == id)) { return false; }
+        let Some((at, tabs)) = tab_place(&self.model, tab) else { return false };
+        let to = if left { at.saturating_sub(1) } else { (at + 1).min(tabs - 1) };
         if to == at { return false; }
         self.state.folder_reveal = true;
-        self.registry_write("folder", cx, move |sink| sink.move_folder(id, to))
+        self.registry_write("folder", cx, move |sink| sink.move_tab(tab, to))
     }
     /// The project `project` goes into the folder `id` (`value`) or out of it.
     pub(super) fn put_in_folder(&mut self, id: u64, project: u64, value: bool, cx: &mut Cx) -> bool {
@@ -336,7 +358,8 @@ impl Ui {
             Step::New(p, name) => self.create_folder(&name, p.and_then(|p| project(self, p)), cx),
             Step::Rename(n, name) => folder(self, n).is_some_and(|id| self.rename_folder(id, &name, cx)),
             Step::Delete(n) => folder(self, n).is_some_and(|id| self.delete_folder(id, cx)),
-            Step::Move(n, left) => folder(self, n).is_some_and(|id| self.move_folder(id, left, cx)),
+            Step::Move(None, left) => self.move_tab(None, left, cx),
+            Step::Move(Some(n), left) => folder(self, n).is_some_and(|id| self.move_tab(Some(id), left, cx)),
             Step::Put(n, p, value) => match (folder(self, n), project(self, p)) { (Some(f), Some(p)) => self.put_in_folder(f, p, value, cx), _ => false },
         };
         if changed { self.rebuild(cx) } else { (0, 0) }
@@ -373,7 +396,7 @@ mod tests {
         }
         fn rename_folder(&mut self, id: u64, name: &str) -> io::Result<()> { self.0.borrow_mut().push(format!("rename {id} {name}")); Ok(()) }
         fn delete_folder(&mut self, id: u64) -> io::Result<()> { self.0.borrow_mut().push(format!("delete {id}")); Ok(()) }
-        fn move_folder(&mut self, id: u64, to: usize) -> io::Result<()> { self.0.borrow_mut().push(format!("move {id} {to}")); Ok(()) }
+        fn move_tab(&mut self, tab: Option<u64>, to: usize) -> io::Result<()> { self.0.borrow_mut().push(format!("move {} {to}", tab.map_or("all".to_owned(), |id| id.to_string()))); Ok(()) }
         fn set_in_folder(&mut self, id: u64, projects: &[PathBuf], value: bool) -> io::Result<()> {
             self.0.borrow_mut().push(format!("in {id} {} {value}", projects.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","))); Ok(())
         }
@@ -568,13 +591,14 @@ mod tests {
         run(&mut r, "folder-menu 1");
         let labels: Vec<_> = r.ui.menu.as_ref().unwrap().items.iter().map(|i| (i.label, i.act.is_some())).collect();
         assert_eq!(labels, vec![("Rename…", true), ("Move left", true), ("Move right", true), ("Delete folder", true)]);
+        // the places are among all the tabs, "All" first: Home is the third
         run(&mut r, "menu-item 1");
         run(&mut r, "folder-menu 1;menu-item 2");
         run(&mut r, "folder-menu 1;menu-item 3");
-        assert_eq!(calls(&r), vec!["move 9 0", "move 9 2", "delete 9"]);
-        // the ends have no way further
-        run(&mut r, "folder-menu 0");
-        assert!(!r.ui.menu.as_ref().unwrap().items[1].act.is_some(), "the first tab cannot go left");
+        assert_eq!(calls(&r), vec!["move 9 1", "move 9 3", "delete 9"]);
+        // the first folder goes left of "All", which is not the main tab; the last tab has no way further
+        run(&mut r, "folder-menu 0;menu-item 1");
+        assert_eq!(calls(&r).last().map(String::as_str), Some("move 7 0"), "Work goes before All");
         run(&mut r, "folder-menu 2");
         assert!(!r.ui.menu.as_ref().unwrap().items[2].act.is_some(), "the last tab cannot go right");
         run(&mut r, "folder-menu 0;menu-item 0");
@@ -582,9 +606,29 @@ mod tests {
         run(&mut r, "dialog-key esc;folder-menu 0;menu-item 0;dialog-type Office;dialog-key enter");
         assert_eq!(calls(&r).last().map(String::as_str), Some("rename 7 Office"), "the name is the dialog's answer");
         run(&mut r, "folder-menu all");
-        assert_eq!(r.ui.menu.as_ref().unwrap().items.iter().map(|i| i.label).collect::<Vec<_>>(), vec!["New folder…"]);
-        run(&mut r, "menu-item 0;dialog-type Plain;dialog-key enter");
+        let labels: Vec<_> = r.ui.menu.as_ref().unwrap().items.iter().map(|i| (i.label, i.act.is_some())).collect();
+        assert_eq!(labels, vec![("Move left", false), ("Move right", true), ("New folder…", true)], "All moves as a folder's tab");
+        run(&mut r, "menu-item 1");
+        assert_eq!(calls(&r).last().map(String::as_str), Some("move all 1"));
+        run(&mut r, "folder-menu all;menu-item 2;dialog-type Plain;dialog-key enter");
         assert_eq!(calls(&r).last().map(String::as_str), Some("create Plain []"));
+        run(&mut r, "folder-move all right;folder-move all left");
+        assert_eq!(calls(&r).last().map(String::as_str), Some("move all 1"), "All at the first place cannot go left: the right step only");
+    }
+    #[test]
+    fn all_stands_where_the_registry_puts_it_and_its_menu_knows_the_ends() {
+        let mut m = model(three());
+        m.all_at = 2;
+        let n = strip(&m, &state_with(None));
+        let tabs = find(&n, strip_key().child_text("tabs")).expect("the tabs");
+        assert_eq!(tabs.children.iter().map(|t| t.key).collect::<Vec<_>>(), vec![tab_key(7), tab_key(9), all_key(), tab_key(12)]);
+        let acts = |items: Vec<Item>| items.iter().map(|i| i.act.is_some()).collect::<Vec<_>>();
+        assert_eq!(acts(all_tab_items(&m, true, false)), [true, true, true]);
+        m.all_at = 9;
+        assert_eq!(acts(all_tab_items(&m, true, false)), [true, false, true], "past the folders is the last place");
+        assert_eq!(acts(tab_items(&m, 7, true, false).unwrap())[1..3], [false, true], "Work stands first now");
+        let n = strip(&m, &state_with(None));
+        assert_eq!(find(&n, strip_key().child_text("tabs")).unwrap().children.last().map(|t| t.key), Some(all_key()));
     }
     #[test]
     fn every_action_is_a_step_of_the_script() {
@@ -594,7 +638,7 @@ mod tests {
         run(&mut r, "folder all");
         assert_eq!(r.ui.state.folder, None);
         run(&mut r, "folder-new Fresh;folder-new-with 3 Mine;folder-rename 0 Job;folder-move 0 right;folder-delete 2;folder-put 1 4;folder-take 0 4");
-        assert_eq!(calls(&r), vec!["create Fresh []", "create Mine [/p/3]", "rename 7 Job", "move 7 1", "delete 12", "in 9 /p/4 true", "in 7 /p/4 false"]);
+        assert_eq!(calls(&r), vec!["create Fresh []", "create Mine [/p/3]", "rename 7 Job", "move 7 2", "delete 12", "in 9 /p/4 true", "in 7 /p/4 false"]);
         for bad in ["folder", "folder x", "folder-new", "folder-new-with 3", "folder-rename 1", "folder-move 1 up", "folder-put 1"] {
             assert!(parse_script(bad).is_err(), "{bad}");
         }

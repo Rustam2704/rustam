@@ -90,6 +90,8 @@ pub struct Loaded {
     pub session_named_at: std::collections::BTreeMap<String, i64>,
     /// The owner's folders of projects (the registry's `folders`), in the order of their tabs.
     pub folders: Vec<store::Folder>,
+    /// The place of the tab "All" among the folders' tabs (the registry's `all_at`, never past the folders).
+    pub all_at: usize,
     /// The number of registry writes of this process when the load began, before it read the registry
     /// (`registry::writes`, as `Scanned::overtaken`): a name this process wrote at a later number is not in this load.
     pub registry_writes: u64,
@@ -142,7 +144,8 @@ pub fn load_with(paths: &Paths, write_cache: bool, running: &[projects::LiveFold
     let projects = projects::discover_with_live(&config, sessions, &folders, &registry, &places);
     let session_counters = registry.projects.iter().map(|(path, record)| (path.clone(), record.session_counter)).collect();
     let saved_names = store::saved_names(&projects, &registry.session_names);
-    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_named_at: registry.session_named_at, folders: registry.folders, registry_writes, session_counters, saved_names, read }
+    let all_at = registry.all_at.min(registry.folders.len());
+    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_named_at: registry.session_named_at, folders: registry.folders, all_at, registry_writes, session_counters, saved_names, read }
 }
 
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes

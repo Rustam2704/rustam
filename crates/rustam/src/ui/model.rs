@@ -113,6 +113,8 @@ pub struct Model {
     pub projects: Vec<ProjectRow>,
     /// The owner's folders of projects (the registry's), in the order of their tabs (`folders.rs`).
     pub folders: Vec<rustam_data::store::Folder>,
+    /// The place of the tab "All" among the folders' tabs (`rustam_data::store::tab_order`).
+    pub all_at: usize,
     pub sessions: Vec<SessionRow>,
     pub background: Vec<BgRow>,
     /// Count of live background jobs over all projects.
